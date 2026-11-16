@@ -88,8 +88,8 @@ rmdir "$stock" || :
 # make sure a later steamos-bootconf that no longer calls splctl still does.
 case $(splctl get-current) in A) new_slot=B ;; B) new_slot=A ;; *) new_slot= ;; esac
 if (( rc == 0 )) && [[ -n $new_slot ]]; then
-    if [[ $(splctl get-primary) != "$new_slot" ]]; then
-        echo "steamac: stock post-install left the primary slot unchanged: splctl set-primary $new_slot" >&2
+    if [[ $(splctl get-primary) != "$new_slot" || $(splctl get-state "$new_slot") != good ]]; then
+        echo "steamac: stock post-install did not make slot $new_slot primary with boot tries left: splctl set-primary $new_slot" >&2
         splctl set-primary "$new_slot" || rc=$?
     fi
 fi
