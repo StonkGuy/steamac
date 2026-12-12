@@ -21,7 +21,7 @@ until both threads have left their loops, then joins them.
  2 files changed, 15 insertions(+), 2 deletions(-)
 
 diff --git a/src/dxmt/dxmt_command_queue.cpp b/src/dxmt/dxmt_command_queue.cpp
-index 3c668a6..8ab0ff7 100644
+index 3c668a6e68846142f4eb948d817f76af01f61c54..8ab0ff7c660cf73e5a4992c645e18c3f5c91cc77 100644
 --- a/src/dxmt/dxmt_command_queue.cpp
 +++ b/src/dxmt/dxmt_command_queue.cpp
 @@ -90,10 +90,18 @@ CommandQueue::~CommandQueue() {
@@ -62,7 +62,7 @@ index 3c668a6..8ab0ff7 100644
  }
  
 diff --git a/src/dxmt/dxmt_command_queue.hpp b/src/dxmt/dxmt_command_queue.hpp
-index 222ddf6..9fbf4bc 100644
+index 222ddf6e489b2c094fc53c511a585f22191f2350..9fbf4bc7b5c36df91392199578296654917115c9 100644
 --- a/src/dxmt/dxmt_command_queue.hpp
 +++ b/src/dxmt/dxmt_command_queue.hpp
 @@ -167,6 +167,9 @@ private:
