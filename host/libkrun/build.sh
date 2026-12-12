@@ -149,9 +149,10 @@ done
 		cargo test -q --features net --lib -- missing_proxy_reports_connect_operation_and_peer_path
 	# Hypervisor-backed guest RAM and free-page block replacement (patches 0032/0033, v1.19.8's
 	# reclaimer). The macOS VMM tests map guest memory, so the test binary needs the hypervisor
-	# entitlement: built, signed, then run.
+	# entitlement: built, signed, then run. Built with gpu like the shipped library: without it the
+	# pause handle in resources.rs (patch 0011) has no Arc import and the test target does not compile.
 	cd "$src"
-	bin=$(cargo test -q -p krun-vmm --lib --no-run --message-format=json |
+	bin=$(cargo test -q -p krun-vmm --features gpu --lib --no-run --message-format=json |
 		sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' | tail -1)
 	codesign --force -s - --entitlements "$here/test/hypervisor.entitlements" "$bin"
 	# A Mac without Hypervisor.framework support (GitHub's macOS runners are VMs without nested
