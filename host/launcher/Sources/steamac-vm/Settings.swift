@@ -20,7 +20,7 @@ final class LauncherSettings: ObservableObject {
     /// Preference keys. `nextStart` keys are read once per boot (see Options.applySettings).
     enum Key: String, CaseIterable {
         // General
-        case showOverlay, showStallIndicator, openFullscreen, perfStats, sendCrashReports, muteInBackground, pauseInBackground,
+        case showOverlay, showStallIndicator, showShaderCompiles, openFullscreen, perfStats, sendCrashReports, muteInBackground, pauseInBackground,
              closeAction, checkForUpdates, followMacTime, followMacKeyboard, shareClipboard, shareConcealedClipboard, shareGameStats
         // Display
         case dpiSource, fixedDPI, fixedWidthMM, fixedHeightMM, refreshRate, followWindowSize, windowWidth, windowHeight,
@@ -36,6 +36,8 @@ final class LauncherSettings: ObservableObject {
         // Advanced
         case cpus, memMiB, sshEnabled, sshPort, network, lanRemotePlay, diskImage, sharedFolder, sharedMount, sharedLibrary,
              steamosBranch, steamClient, vulkanDriver, graphicsPath, frameLatency, wmtr, wmtrLibrary, experimentalGameSupport
+        // Shaders
+        case shaderCacheGiB, asyncShaderCompile, shaderCompilesBackground
         // VR
         case vrEnabled, vrBitrateMbps, vrEyeSize, vrCodec, vrPairOnRequest, vrHeadsetAudio, vrGameAppID, vrTrackerAppID
         case vrRenderScale, vrUpscaler, vrSharpness, vrForceSRGB, vrKeyframeInterval, vrTCPOnly, vrVirtualDesktop, vrShowStats
@@ -46,7 +48,7 @@ final class LauncherSettings: ObservableObject {
                  .windowWidth, .windowHeight, .windowSizePreset, .retinaResolution, .metalHUD, .renderScale, .soundEnabled, .cpus,
                  .memMiB, .sshEnabled, .sshPort, .network, .lanRemotePlay,
                  .diskImage, .sharedFolder, .sharedMount, .sharedLibrary, .steamClient, .followMacTime, .vulkanDriver, .graphicsPath,
-                 .wmtr, .wmtrLibrary, .frameLatency, .experimentalGameSupport, .vrEnabled,
+                 .wmtr, .wmtrLibrary, .frameLatency, .experimentalGameSupport, .asyncShaderCompile, .vrEnabled,
                  .vrEyeSize, .vrCodec, .vrPairOnRequest, .vrHeadsetAudio, .vrRenderScale, .vrUpscaler, .vrSharpness,
                  .vrForceSRGB, .vrKeyframeInterval, .vrTCPOnly, .vrVirtualDesktop, .vrTrackerAppID:
                 return true
@@ -217,7 +219,7 @@ final class LauncherSettings: ObservableObject {
 
     /// How Windows games draw: through DXMT and the wmtr remoting context straight to Metal (lean), or
     /// through DXVK, Venus and the host Vulkan driver (classic). The VM process enables the wmtr
-    /// virtio-gpu context (libkrun patch 0021) for the lean path; in the guest, the Proton-lean
+    /// virtio-gpu context (libkrun patch 0016) for the lean path; in the guest, the Proton-lean
     /// compatibility tool uses DXMT only when that context is there and plain Proton otherwise.
     enum GraphicsPath: String, CaseIterable, Identifiable {
         case dxmt
@@ -274,7 +276,7 @@ final class LauncherSettings: ObservableObject {
         static let switchNote = String(localized: "Applies from the next start.")
     }
 
-    /// Experimental: the wmtr virtio-gpu context type (libkrun patch 0018, capset 30), which runs
+    /// Experimental: the wmtr virtio-gpu context type (libkrun patch 0016, capset 30), which runs
     /// DXMT's winemetal calls on the Mac's Metal through a host executor library. libkrun offers it
     /// only with STEAMAC_WMTR=1 and a loadable STEAMAC_WMTR_LIB (set by VM.start); the library
     /// checks its own ABI version against libkrun's.
@@ -409,6 +411,7 @@ final class LauncherSettings: ObservableObject {
     // General
     @Published var showOverlay = true { didSet { save(.showOverlay, showOverlay) } }
     @Published var showStallIndicator = true { didSet { save(.showStallIndicator, showStallIndicator) } }
+    @Published var showShaderCompiles = true { didSet { save(.showShaderCompiles, showShaderCompiles) } }
     @Published var openFullscreen = false { didSet { save(.openFullscreen, openFullscreen) } }
     @Published var perfStats = false { didSet { save(.perfStats, perfStats) } }
     /// Crash reports and diagnostics through Sentry (CrashReporting); applies now.
@@ -593,6 +596,14 @@ final class LauncherSettings: ObservableObject {
     /// Off by default: the guest's DXVK config is left unchanged.
     @Published var frameLatency = false { didSet { save(.frameLatency, frameLatency) } }
     @Published var experimentalGameSupport = false { didSet { save(.experimentalGameSupport, experimentalGameSupport) } }
+    /// The shader store's budget (ShaderStore, Settings > Shaders); applies now.
+    @Published var shaderCacheGiB = ShaderStore.defaultBudgetGiB { didSet { save(.shaderCacheGiB, shaderCacheGiB) } }
+    /// KosmicKrisp leaves a draw or dispatch out of its frame while its program compiles instead
+    /// of waiting for it (off: MESA_KK_ASYNC_DRAWS=0 in the VM process); next start.
+    @Published var asyncShaderCompile = true { didSet { save(.asyncShaderCompile, asyncShaderCompile) } }
+    /// The "Compiling shaders" card counts Steam's background pre-compilation and windows not on
+    /// screen too (off: only what the screen waits for, ShaderCompileMonitor); applies now.
+    @Published var shaderCompilesBackground = true { didSet { save(.shaderCompilesBackground, shaderCompilesBackground) } }
 
     init() {
         let domain = LauncherSettings.domain
@@ -619,6 +630,9 @@ final class LauncherSettings: ObservableObject {
         func string(_ k: Key, _ v: inout String) { if let s = d.string(forKey: k.rawValue) { v = s } }
         bool(.showOverlay, &showOverlay)
         bool(.showStallIndicator, &showStallIndicator)
+        bool(.showShaderCompiles, &showShaderCompiles)
+        bool(.asyncShaderCompile, &asyncShaderCompile)
+        bool(.shaderCompilesBackground, &shaderCompilesBackground)
         bool(.openFullscreen, &openFullscreen)
         bool(.perfStats, &perfStats)
         bool(.sendCrashReports, &sendCrashReports)
@@ -659,6 +673,7 @@ final class LauncherSettings: ObservableObject {
         bool(.additionalPads, &additionalPads)
         bool(.swapABXY, &swapABXY)
         int(.stickDeadzone, &stickDeadzone)
+        int(.shaderCacheGiB, &shaderCacheGiB)
         bool(.soundEnabled, &soundEnabled)
         string(.soundOutputUID, &soundOutputUID)
         if let v = d.object(forKey: Key.soundVolume.rawValue) as? Double { soundVolume = v }
@@ -734,6 +749,9 @@ final class LauncherSettings: ObservableObject {
         switch key {
         case .showOverlay: guard let b else { return false }; showOverlay = b
         case .showStallIndicator: guard let b else { return false }; showStallIndicator = b
+        case .showShaderCompiles: guard let b else { return false }; showShaderCompiles = b
+        case .asyncShaderCompile: guard let b else { return false }; asyncShaderCompile = b
+        case .shaderCompilesBackground: guard let b else { return false }; shaderCompilesBackground = b
         case .openFullscreen: guard let b else { return false }; openFullscreen = b
         case .perfStats: guard let b else { return false }; perfStats = b
         case .sendCrashReports: guard let b else { return false }; sendCrashReports = b
@@ -772,6 +790,7 @@ final class LauncherSettings: ObservableObject {
         case .additionalPads: guard let b else { return false }; additionalPads = b
         case .swapABXY: guard let b else { return false }; swapABXY = b
         case .stickDeadzone: guard let i else { return false }; stickDeadzone = i
+        case .shaderCacheGiB: guard let i, ShaderStore.budgetChoices.contains(i) else { return false }; shaderCacheGiB = i
         case .soundEnabled: guard let b else { return false }; soundEnabled = b
         case .soundOutputUID: soundOutputUID = text == "default" ? "" : text
         case .soundVolume: guard let d else { return false }; soundVolume = d
@@ -827,6 +846,8 @@ final class LauncherSettings: ObservableObject {
         let fresh = LauncherSettings(blank: ())
         loading = true
         showOverlay = fresh.showOverlay; showStallIndicator = fresh.showStallIndicator
+        showShaderCompiles = fresh.showShaderCompiles; asyncShaderCompile = fresh.asyncShaderCompile
+        shaderCompilesBackground = fresh.shaderCompilesBackground
         openFullscreen = fresh.openFullscreen; perfStats = fresh.perfStats; sendCrashReports = fresh.sendCrashReports
         muteInBackground = fresh.muteInBackground; pauseInBackground = fresh.pauseInBackground
         shareClipboard = fresh.shareClipboard; shareConcealedClipboard = fresh.shareConcealedClipboard
@@ -842,6 +863,7 @@ final class LauncherSettings: ObservableObject {
         virtualPad = fresh.virtualPad; padType = fresh.padType; dualSensePassthrough = fresh.dualSensePassthrough
         controllerID = fresh.controllerID; additionalPads = fresh.additionalPads; swapABXY = fresh.swapABXY
         stickDeadzone = fresh.stickDeadzone; soundEnabled = fresh.soundEnabled; soundOutputUID = fresh.soundOutputUID
+        shaderCacheGiB = fresh.shaderCacheGiB
         soundVolume = fresh.soundVolume; soundMute = fresh.soundMute; soundLatency = fresh.soundLatency
         cpus = fresh.cpus; memMiB = fresh.memMiB; sshEnabled = fresh.sshEnabled; sshPort = fresh.sshPort; network = fresh.network
         lanRemotePlay = fresh.lanRemotePlay
@@ -893,7 +915,7 @@ final class LauncherSettings: ObservableObject {
             .diskImage: diskImage, .sharedFolder: sharedFolder, .sharedMount: sharedMount, .sharedLibrary: sharedLibrary,
             .steamClient: steamClient.rawValue, .followMacTime: followMacTime,
             .vulkanDriver: vulkanDriver.rawValue, .wmtr: wmtr, .wmtrLibrary: wmtrLibrary, .frameLatency: frameLatency,
-            .experimentalGameSupport: experimentalGameSupport,
+            .experimentalGameSupport: experimentalGameSupport, .asyncShaderCompile: asyncShaderCompile,
             .vrEnabled: vrEnabled, .vrEyeSize: vrEyeSize, .vrCodec: vrCodec.rawValue,
             .vrPairOnRequest: vrPairOnRequest, .vrHeadsetAudio: vrHeadsetAudio, .vrRenderScale: vrRenderScale,
             .vrUpscaler: vrUpscaler.rawValue, .vrSharpness: vrSharpness, .vrForceSRGB: vrForceSRGB,

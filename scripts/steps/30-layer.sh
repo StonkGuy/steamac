@@ -75,7 +75,7 @@ else
     vr_info=ABSENT
 fi
 
-# Mullion (steam-gfx-path's experimental mullion path: a DXMT fork with Direct3D 12): its PE dlls (Wine builtins:
+# Mullion (steam-dxmt-tool's experimental Mullion tool: a DXMT fork with Direct3D 12): its PE dlls (Wine builtins:
 # d3d11, dxgi, d3d10core, d3d12, d3d12core, winemetal) and the Mullion flavour of the wmtr guest client winemetal.so,
 # staged in /work/out/mullion by host/mullion/build.sh payload. Optional: without it the layer has no Mullion path.
 MULLION=/work/out/mullion
@@ -90,6 +90,21 @@ if [[ -f $MULLION/x86_64-unix/winemetal.so ]]; then
 else
     mullion_info=ABSENT
 fi
+
+# Fossilize's replayer for steam-shader-precache (pipelines compiled into the Mac's caches while no
+# game runs), staged in /work/out/fossilize by guest/fossilize/build.sh. Optional: without it the
+# service exits at once.
+FOSSILIZE=/work/out/fossilize
+fossilize_info=ABSENT
+if [[ -x $FOSSILIZE/usr/lib/steamac/fossilize-replay ]]; then
+    install -m 0755 "$FOSSILIZE/usr/lib/steamac/fossilize-replay" "$ST/usr/lib/steamac/fossilize-replay"
+    fossilize_info=$(sha256sum "$FOSSILIZE/usr/lib/steamac/fossilize-replay" | cut -c1-16)
+    echo "[layer] included fossilize-replay from $FOSSILIZE ($fossilize_info)"
+fi
+[[ -x $ST/usr/lib/steamac/steam-shader-precache ]] \
+    && grep -q '^ExecStart=/usr/lib/steamac/steam-shader-precache$' "$ST/usr/lib/systemd/user/steamac-shader-precache.service" \
+    && [[ -L $ST/usr/lib/systemd/user/gamescope-session.target.wants/steamac-shader-precache.service ]] \
+    || { echo "[layer] steam-shader-precache (script, steamac-shader-precache.service, gamescope wants) missing" >&2; exit 1; }
 
 AGENT=/work/cache/progress-agent/fx-progress-agent
 [[ -x $AGENT ]] || { echo "[layer] $AGENT missing: run step 25 (scripts/build-image.sh layer does)" >&2; exit 1; }
@@ -133,6 +148,15 @@ grep -q 'fx-progress-agent sleep suspend$' "$ST/usr/lib/systemd/system/systemd-s
     && grep -q '^PathExists=/home/steamos/.local/share/steamac/compact-request$' \
         "$ST/usr/lib/systemd/system/fx-compact-disk.path" \
     || { echo "[layer] fx-compact-disk (compact-disk script / path+service / multi-user wants) missing" >&2; exit 1; }
+# Give spare memory back to the Mac: same pattern, drop_caches + compact_memory as root.
+[[ -x $ST/usr/lib/steamac/reclaim-memory ]] \
+    && [[ -f $ST/usr/lib/systemd/system/fx-reclaim-memory.service \
+          && -f $ST/usr/lib/systemd/system/fx-reclaim-memory.path ]] \
+    && [[ -L $ST/usr/lib/systemd/system/multi-user.target.wants/fx-reclaim-memory.path ]] \
+    && grep -q '^ExecStart=/usr/lib/steamac/reclaim-memory$' "$ST/usr/lib/systemd/system/fx-reclaim-memory.service" \
+    && grep -q '^PathExists=/home/steamos/.local/share/steamac/reclaim-request$' \
+        "$ST/usr/lib/systemd/system/fx-reclaim-memory.path" \
+    || { echo "[layer] fx-reclaim-memory (reclaim-memory script / path+service / multi-user wants) missing" >&2; exit 1; }
 
 # Once per boot: drop the boot's clean page cache so free page reporting returns it to the Mac.
 [[ -L $ST/usr/lib/systemd/system/timers.target.wants/steamac-mem-trim.timer ]] \
@@ -153,15 +177,17 @@ for f in usr/bin/splctl usr/lib/rauc/post-install.sh usr/lib/steamac/kernelsetup
          usr/lib/steamac/nested-desktop usr/lib/steamac/steam-gfx-path usr/lib/steamac/steam-vr-path usr/lib/steamac/steam-frame-latency usr/lib/steamac/mem-trim usr/lib/steamac/swap-fallback usr/lib/steamac/steam-ui-gpu \
          usr/lib/steamac/desktop-bin/kwin_wayland_wrapper \
          usr/lib/steamac/desktop-bin/steamosctl usr/lib/steamos/gamescope-session \
-         usr/lib/steamac/compact-disk; do
+         usr/lib/steamac/compact-disk usr/lib/steamac/reclaim-memory; do
     [[ -x $ST/$f ]] || { echo "[layer] $f missing or not executable" >&2; exit 1; }
     bash -n "$ST/$f"
 done
-# steam-gfx-path's Python helper (Proton Experimental as Steam's default tool while DXMT is on).
+[[ -x $ST/usr/lib/steamac/steam-native-resolution && -x $ST/usr/lib/steamac/steam-idle-screensaver ]] \
+    || { echo "[layer] Steam display defaults helpers missing or not executable" >&2; exit 1; }
+# steam-gfx-path's helpers: DXMT games' compatibility tool and the thin DXMT tools.
 [[ -x $ST/usr/lib/steamac/steam-compat-default ]] \
     || { echo "[layer] usr/lib/steamac/steam-compat-default missing or not executable" >&2; exit 1; }
-[[ -x $ST/usr/lib/steamac/steam-dxmt-arm64ec ]] \
-    || { echo "[layer] usr/lib/steamac/steam-dxmt-arm64ec missing or not executable" >&2; exit 1; }
+[[ -x $ST/usr/lib/steamac/steam-dxmt-tool ]] \
+    || { echo "[layer] usr/lib/steamac/steam-dxmt-tool missing or not executable" >&2; exit 1; }
 [[ -f $ST/usr/lib/systemd/user/steam.service.d/50-steamac.conf ]] \
     || { echo "[layer] steam.service drop-in missing" >&2; exit 1; }
 [[ ! -e $ST/usr/lib/systemd/user/steam.service && ! -e $ST/usr/share/deckard/RUNSTEAM.sh ]] \
@@ -171,10 +197,7 @@ grep -q 'ExecStartPre=/usr/lib/steamac/steam-client' "$ST/usr/lib/systemd/user/s
     || { echo "[layer] steam.service client setup or watcher missing" >&2; exit 1; }
 ls "$ST"/usr/lib/steamac/masks.d/*.list >/dev/null
 grep -q 'ExecStartPre=-/usr/lib/steamac/steam-gfx-path' "$ST/usr/lib/systemd/user/steam.service.d/50-steamac.conf" \
-    && grep -q '^ExecStart=/usr/lib/steamac/steam-gfx-path --watch$' "$ST/usr/lib/systemd/user/steamac-gfx-path.service" \
-    && [[ -L $ST/usr/lib/systemd/user/gamescope-session.target.wants/steamac-gfx-path.service \
-          && -L $ST/usr/lib/systemd/user/plasma-session.target.wants/steamac-gfx-path.service ]] \
-    || { echo "[layer] steam-gfx-path (steam.service ExecStartPre, steamac-gfx-path.service) missing" >&2; exit 1; }
+    || { echo "[layer] steam-gfx-path (steam.service ExecStartPre) missing" >&2; exit 1; }
 grep -q 'ExecStartPre=-/usr/lib/steamac/steam-vr-path' "$ST/usr/lib/systemd/user/steam.service.d/50-steamac.conf" \
     || { echo "[layer] steam-vr-path (steam.service ExecStartPre) missing" >&2; exit 1; }
 grep -q 'ExecStartPre=-/usr/lib/steamac/steam-frame-latency' "$ST/usr/lib/systemd/user/steam.service.d/50-steamac.conf" \
@@ -191,7 +214,7 @@ done
 # layer-release: content hash (excluding itself) so a boot log identifies the layer.
 tree_hash=$(cd "$ST" && find usr -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -c1-16)
 cat > "$ST/usr/lib/steamac/layer-release" <<EOF
-steamac-layer content=$tree_hash rootfs-pin=$STEAMOS_BUILDID venus=$venus_info dxmt=$dxmt_info mullion=$mullion_info vr=$vr_info
+steamac-layer content=$tree_hash rootfs-pin=$STEAMOS_BUILDID venus=$venus_info dxmt=$dxmt_info mullion=$mullion_info vr=$vr_info fossilize=$fossilize_info
 EOF
 
 # Directory/file modes come from the repo checkout; normalise and make root-owned.

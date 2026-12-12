@@ -18,7 +18,9 @@
 #    variant; cs_composite_blit must write the expected pixels from s_samplers[0] and from
 #    the Y'CbCr (NV12) array s_ycbcr_samplers[0]. Metal argument buffers stay on (default). Run twice:
 #    as gamescope creates its device, and with robustBufferAccess + robustBufferAccess2 (bounds-checked
-#    MSL; the packed mat3x4 u_ctm[] select of the composite shaders failed to compile).
+#    MSL; the packed mat3x4 u_ctm[] select of the composite shaders failed to compile). KosmicKrisp:
+#    with draws and dispatches left out while their program compiles (0106/0107, the default), as in
+#    the guest: a compute-only one-time-submit command buffer must still wait (0107 left it black).
 # 2. geometry.c: shaders/ (zink-style passthrough geometry shader with gl_PrimitiveIDIn,
 #    list and strip draws, an array output varying: one mesh vertex member per element; DXVK-style
 #    value-returning helpers, also nested helpers emitting vertices; vertex shaders with inactive or
@@ -55,7 +57,9 @@
 #    bindings, with and without geometry shader emulation), one process per case; points check the
 #    elements read; a shader input without a vertex attribute (STEAMAC-2Y: Metal failed the pipeline) reads zeros;
 #    packed vertex formats (10-10-10-2, RG11B10F, RGB9E5, BGRA8) through geometry shader emulation read their values
-#    (American Truck Simulator's 2_10_10_10 normals failed pipeline creation under zink's provoking-vertex geometry shader).
+#    (American Truck Simulator's 2_10_10_10 normals failed pipeline creation under zink's provoking-vertex geometry shader);
+#    a used binding at maxVertexInputBindings fails creation instead of aborting (STEAMAC-DY/DZ: buffer index 4294967295)
+#    and a vertex buffer bind there no longer overwrites the index buffer binding.
 # 11. device_address.c: atomics on vector components behind buffer device addresses (vkd3d-proton's
 #    scalar-layout uvec3 counter, std430 uvec4 with a dynamic component, ivec2), values read back; an atomic
 #    through an address held as a uvec2 and bitcast to a pointer in a helper (dxil-spirv's
@@ -222,12 +226,39 @@
 # sentry-ah-no-vertex.c (KosmicKrisp only; STEAMAC-AH): a graphics pipeline without a vertex shader (fragment
 # shader only) must fail creation instead of faulting the process (the bind dereferenced the missing vertex
 # shader); a vertex + fragment control draws every pixel green.
+# compile_pool.c (KosmicKrisp only; KK 0109): the process-wide compile pool on the real driver, with the Mesa
+# disk cache off so every program compiles: 200 programs from a reusable command buffer; 60 dispatched after a
+# render pass from one-time-submit frames (async on: left out while compiling, all must land within 30 s);
+# a device destroyed with 300 destroyed programs queued; the pool restarting for a new device; two devices on
+# two threads, one destroyed while the other compiles. Default thread count and MESA_KK_COMPILE_THREADS=1.
 # sentry-bj-destroyed-view.c (KosmicKrisp only, REPRO_CASE=sentry-bj; STEAMAC-BJ/BK): a render pass with a live
 # view clears to green without a log line; one whose framebuffer view was destroyed must be named ("not alive")
 # before Mesa's common vkCmdBeginRenderPass dereferences it (the fault itself remains: invalid application use).
 # sentry-bn-entrypoint.m (KosmicKrisp only, REPRO_CASE=sentry-bn; STEAMAC-BN/BP): the driver's
 # mtl_new_render_pipeline with a missing, fragment-stage or absent vertex function must return NULL instead of
 # Metal's `vertexFunction must not be nil` abort; a valid pair draws 16 green pixels.
+# sentry-bn-bc6h.c (KosmicKrisp only, REPRO_CASE=sentry-bn-bc6h; STEAMAC-BN/D5 on 1.9.15): a graphics pipeline with a
+# BC6H_UFLOAT color attachment (never advertised as COLOR_ATTACHMENT) must fail creation instead of aborting in
+# Metal's "not color renderable" descriptor validation; an RGBA8 control draws 16 green pixels.
+# sentry-cg-mesh.c (KosmicKrisp only, REPRO_CASE=sentry-cg-mesh; STEAMAC-CG/CH): a mesh + fragment pipeline, which has no
+# input assembly state, must fail creation on a driver without mesh shading instead of faulting kk_gather_program.
+# sentry-ct-encoders.c (KosmicKrisp only, REPRO_CASE=sentry-ct-encoders; STEAMAC-G/CT): 40,000 clear-only render
+# passes and 40,000 dependent buffer copies in one command buffer; Metal 4 failed the single Metal command buffer at
+# commit with OutOfMemory (nothing ran, M1 Max: past ~37,000 render passes) until KosmicKrisp split it every 4096
+# encoders. Every copy must see the one before it. Uses several GB of command-allocator storage.
+# sentry_ag.c statistics on KosmicKrisp (REPRO_CASE=sentry-dn-statistics, also in the full KosmicKrisp run;
+# STEAMAC-DN/DP): vkCmdBeginQuery on a pipeline statistics pool (not supported) faulted kk_CmdBeginQueryIndexedEXT
+# on the pool's NULL occlusion index table; its queries must report zero counters with availability.
+# queue_residency.c (REPRO_CASE=queue-residency; STEAMAC-3/D8/D9): 40 VkDevices alive at once on one physical
+# device each fill and read back their own buffer, then half are replaced; MoltenVK aborted at the 33rd
+# (32 residency sets per shared MTLCommandQueue).
+# sentry-5-copy-range.c (MoltenVK only, REPRO_CASE=sentry-5-copy-range; STEAMAC-5/D3/D4): a 128x128 readback is
+# checked byte for byte and its shape logged once ("[mvk-copy] shape"); the same copy into a 4 KiB buffer is logged
+# ("buffer span past the Metal buffer") and not encoded, where Metal API validation aborted the process.
+# sentry-e9-cache-msl.c (MoltenVK only, REPRO_CASE=sentry-e9-cache-msl, also in the full MoltenVK run; STEAMAC-E9): a
+# pipeline cache whose cached MSL has zeroed bytes (a damaged cache file) must drop that entry ("[mvk-cache] dropped")
+# instead of compiling the source cut off at the zero byte ("Shader library compile failed"); a pipeline created with
+# the cache still writes its value. The unmodified cache is the control.
 # All run with Metal API validation in assert mode (MTL_DEBUG_LAYER), so a Metal validation error
 # fails the run instead of aborting a VM later.
 # All applicable tests must pass on MoltenVK. On KosmicKrisp all but 5 and 10 must pass (1 sizes the descriptor pool with
@@ -270,6 +301,10 @@ kosmickrisp)
 		"$kk" > "$work/kosmickrisp_icd.json"
 	export VK_DRIVER_FILES="$work/kosmickrisp_icd.json"
 	unset VK_ICD_FILENAMES
+	# Every case reads back exact results, so draws and dispatches wait for their programs instead of
+	# being left out of a "frame" while they compile (0106/0107; with a cold Metal cache after a fresh
+	# build that blanked random draw cases). Cases that cover the async path set it back on.
+	export MESA_KK_ASYNC_DRAWS=0
 	;;
 *)
 	echo "REPRO_DRIVER must be moltenvk or kosmickrisp" >&2
@@ -300,6 +335,29 @@ run_sentry_ag() {
 		return 1
 	fi
 	python3 "$here/sentry_ag_gpu.py" "${REPRO_MOLTENVK_SOURCE:-$root/work/build/host-moltenvk/src}" "$work/sentry-ag-gpu"
+}
+
+# run_sentry_e9 <sentry_e9.comp.spv>
+run_sentry_e9() {
+	build sentry-e9-cache-msl
+	for mode in control damaged; do
+		e9_log=$work/sentry-e9-$mode.log
+		"$work/sentry-e9-cache-msl" "$1" "$mode" > "$e9_log" 2>&1 || { cat "$e9_log"; return 1; }
+		grep '^OK sentry-e9' "$e9_log"
+		if grep -q 'Shader library compile failed' "$e9_log"; then
+			cat "$e9_log"
+			echo "FAIL sentry-e9-cache-msl $mode: Metal compiled a cached MSL source" >&2
+			return 1
+		fi
+		dropped=$(grep -c '^\[mvk-cache\] dropped' "$e9_log" || true)
+		expected=0
+		[ "$mode" = damaged ] && expected=1
+		if [ "$dropped" -ne "$expected" ]; then
+			cat "$e9_log"
+			echo "FAIL sentry-e9-cache-msl $mode: $dropped dropped cache entries, expected $expected" >&2
+			return 1
+		fi
+	done
 }
 
 if [ "${REPRO_CASE:-}" = shared_image ]; then
@@ -362,6 +420,52 @@ if [ "${REPRO_CASE:-}" = sentry-bn ]; then
 	done
 	exit
 fi
+if [ "${REPRO_CASE:-}" = sentry-bn-bc6h ]; then
+	[ "$driver" = kosmickrisp ] || { echo "sentry-bn-bc6h requires KosmicKrisp" >&2; exit 2; }
+	glslangValidator -V --quiet -x "$here/shaders/sentry_ah.vert" -o "$work/sentry_ah.vert.inc"
+	glslangValidator -V --quiet -x "$here/shaders/sentry_ah.frag" -o "$work/sentry_ah.frag.inc"
+	build sentry-bn-bc6h -I"$work"
+	"$work/sentry-bn-bc6h"
+	exit
+fi
+if [ "${REPRO_CASE:-}" = sentry-cg-mesh ]; then
+	[ "$driver" = kosmickrisp ] || { echo "sentry-cg-mesh requires KosmicKrisp" >&2; exit 2; }
+	glslangValidator -V --quiet --target-env vulkan1.3 -S mesh -x "$here/shaders/sentry_cg.mesh" -o "$work/sentry_cg.mesh.inc"
+	glslangValidator -V --quiet -x "$here/shaders/sentry_ah.frag" -o "$work/sentry_ah.frag.inc"
+	build sentry-cg-mesh -I"$work"
+	"$work/sentry-cg-mesh"
+	exit
+fi
+if [ "${REPRO_CASE:-}" = sentry-ct-encoders ]; then
+	[ "$driver" = kosmickrisp ] || { echo "sentry-ct-encoders requires KosmicKrisp" >&2; exit 2; }
+	build sentry-ct-encoders
+	"$work/sentry-ct-encoders"
+	exit
+fi
+if [ "${REPRO_CASE:-}" = sentry-dn-statistics ]; then
+	[ "$driver" = kosmickrisp ] || { echo "sentry-dn-statistics requires KosmicKrisp" >&2; exit 2; }
+	build sentry_ag
+	"$work/sentry_ag" statistics
+	exit
+fi
+if [ "${REPRO_CASE:-}" = sentry-5-copy-range ]; then
+	[ "$driver" = moltenvk ] || { echo "sentry-5-copy-range requires MoltenVK" >&2; exit 2; }
+	build sentry-5-copy-range
+	log=$work/sentry-5-copy-range.log
+	"$work/sentry-5-copy-range" > "$log" 2>&1 || { cat "$log"; exit 1; }
+	cat "$log"
+	grep -q '^\[mvk-copy\] shape vkCmdCopyImageToBuffer: texture MTLPixelFormatRGBA8Uint' "$log" ||
+		{ echo "FAIL sentry-5-copy-range: no shape line for the valid copy" >&2; exit 1; }
+	grep -q '^\[mvk-copy\] buffer span past the Metal buffer vkCmdCopyImageToBuffer' "$log" ||
+		{ echo "FAIL sentry-5-copy-range: the out-of-range copy was not reported" >&2; exit 1; }
+	exit
+fi
+if [ "${REPRO_CASE:-}" = sentry-e9-cache-msl ]; then
+	[ "$driver" = moltenvk ] || { echo "sentry-e9-cache-msl requires MoltenVK" >&2; exit 2; }
+	glslangValidator -V --quiet --target-env vulkan1.3 "$here/shaders/sentry_e9.comp" -o "$work/sentry_e9.comp.spv"
+	run_sentry_e9 "$work/sentry_e9.comp.spv"
+	exit
+fi
 if [ "${REPRO_CASE:-}" = sentry-ag ]; then
 	[ "$driver" = moltenvk ] || { echo "sentry-ag requires MoltenVK" >&2; exit 2; }
 	run_sentry_ag
@@ -370,6 +474,11 @@ fi
 if [ "${REPRO_CASE:-}" = sentry-87-components ]; then
 	[ "$driver" = moltenvk ] || { echo "sentry-87-components requires MoltenVK" >&2; exit 2; }
 	exec "$here/sentry-87-components.sh" "$libdir" "$work/sentry-87-components"
+fi
+if [ "${REPRO_CASE:-}" = queue-residency ]; then
+	build queue_residency
+	"$work/queue_residency"
+	exit
 fi
 
 src=$work/gamescope
@@ -391,8 +500,8 @@ for s in "$src"/src/shaders/cs_*.comp; do
 done
 
 build gamescope_cs
-"$work/gamescope_cs" "$spv"
-"$work/gamescope_cs" "$spv" robust2
+MESA_KK_ASYNC_DRAWS= "$work/gamescope_cs" "$spv"
+MESA_KK_ASYNC_DRAWS= "$work/gamescope_cs" "$spv" robust2
 
 gspv=$work/geometry-spv
 rm -rf "$gspv"
@@ -416,6 +525,9 @@ build linear_pitch
 "$work/linear_pitch"
 if [ "$driver" = moltenvk ]; then
 	run_sentry_ag
+else
+	build sentry_ag
+	"$work/sentry_ag" statistics
 fi
 
 if [ "$driver" = moltenvk ]; then
@@ -455,6 +567,7 @@ if [ "$driver" = moltenvk ]; then
 
 	build vertex_input
 	"$work/vertex_input" "$gspv"
+	run_sentry_e9 "$gspv/sentry_e9.comp.spv"
 fi
 
 if [ "$driver" = moltenvk ]; then
@@ -673,6 +786,12 @@ if [ "$driver" = kosmickrisp ]; then
 	glslangValidator -V --quiet -x "$here/shaders/sentry_ah.frag" -o "$work/sentry_ah.frag.inc"
 	build sentry-ah-no-vertex -I"$work"
 	"$work/sentry-ah-no-vertex"
+
+	# KK 0109: the process-wide compile pool (the order alone: host/kosmickrisp/test/compile_queue.c)
+	glslangValidator -V --quiet "$here/shaders/compile_pool.comp" -o "$work/compile_pool.spv"
+	build compile_pool -lpthread
+	MESA_SHADER_CACHE_DISABLE=1 MESA_KK_ASYNC_DRAWS= "$work/compile_pool" "$work/compile_pool.spv"
+	MESA_SHADER_CACHE_DISABLE=1 MESA_KK_ASYNC_DRAWS= MESA_KK_COMPILE_THREADS=1 "$work/compile_pool" "$work/compile_pool.spv"
 
 	# STEAMAC-6H/6G: unused NULL sets and missing descriptor declarations.
 	build sentry_descriptors

@@ -19,9 +19,14 @@ _spec = importlib.util.spec_from_loader(_loader.name, _loader)
 assert _spec is not None
 compat = importlib.util.module_from_spec(_spec)
 sys.dont_write_bytecode = True
+sys.path.insert(0, str(SCRIPT.parent))
 _loader.exec_module(compat)
-native_fixture = runpy.run_path(str(Path(__file__).with_name("steam-dxmt-arm64ec.py")))
-native_builder = native_fixture["native"]
+tool_fixture = runpy.run_path(str(Path(__file__).with_name("steam-dxmt-tool.py")))
+tool_builder = tool_fixture["tool_builder"]
+VARIANTS = tool_builder.VARIANTS
+NATIVE = VARIANTS["arm64ec"].name
+X86 = VARIANTS["x86_64"].name
+MULLION = VARIANTS["mullion"].name
 
 CONFIG = '''"InstallConfigStore"
 {
@@ -100,8 +105,12 @@ class CompatDefaultTests(unittest.TestCase):
         self.profiles = root / ".config/steamac/game-profiles.json"
         self.profiles.parent.mkdir(parents=True)
         self.profiles.write_text(json.dumps({"v": 1, "games": {a: {"gfx": "dxmt"} for a in APPS}}))
+        self.payload = root / "payload"
+        (self.payload / "x86_64-unix").mkdir(parents=True)
+        (self.payload / "x86_64-unix/winemetal.so").write_bytes(b"x86-64 winemetal")
         self.env = dict(os.environ, HOME=str(root), XDG_RUNTIME_DIR=str(root / "runtime"),
-                        STEAMAC_STEAM_ROOT=str(self.steam), STEAMAC_GFX_STATE=str(root / "state"))
+                        STEAMAC_STEAM_ROOT=str(self.steam), STEAMAC_GFX_STATE=str(root / "state"),
+                        STEAMAC_DXMT_DIR=str(self.payload), STEAMAC_MULLION_DIR=str(root / "mullion-payload"))
         (self.steam / "appcache").mkdir(parents=True)
         (self.steam / "appcache/appinfo.vdf").write_bytes(appinfo_v29(APPS))
         (self.steam / "steamapps").mkdir()
@@ -112,9 +121,9 @@ class CompatDefaultTests(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def run_mode(self, mode):
-        result = subprocess.run([sys.executable, str(SCRIPT), mode], env=self.env, capture_output=True, text=True)
-        self.assertEqual(result.returncode, 0, result.stderr)
+    def run_mode(self, mode, expected_status=0):
+        result = subprocess.run([sys.executable, "-B", str(SCRIPT), mode], env=self.env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, expected_status, result.stderr)
         return result.stderr
 
     def write(self, text):
@@ -165,6 +174,20 @@ class CompatDefaultTests(unittest.TestCase):
         self.assertFalse(self.config.exists())
         self.assertFalse(self.marker.exists())
 
+    def test_unterminated_quotes_leave_configs_and_marker_untouched(self):
+        self.write(CONFIG % "")
+        folders = self.steam / "steamapps/libraryfolders.vdf"
+        originals = {path: path.read_bytes() for path in (self.config, folders)}
+        for malformed in originals:
+            with self.subTest(vdf=malformed.name):
+                expected = {path: data + b'"' if path == malformed else data for path, data in originals.items()}
+                for path, data in expected.items():
+                    path.write_bytes(data)
+                self.assertIn("invalid VDF token", self.run_mode("dxmt", expected_status=1))
+                for path, data in expected.items():
+                    self.assertEqual(path.read_bytes(), data)
+                self.assertFalse(self.marker.exists())
+
 
     def test_profile_subset_removes_old_blanket_entries(self):
         self.write(CONFIG % USER_TOOL)
@@ -197,17 +220,29 @@ class CompatDefaultTests(unittest.TestCase):
         self.run_mode("vulkan")
         self.assertEqual(self.mapped(), {})
 
-    def test_mullion_boot_maps_dxmt_profiles_to_proton10_never_the_native_tool(self):
-        # the Mullion executor runs Mullion's x86-64 dlls (steam-gfx-path puts them into Proton 10.0); the native
-        # tool holds DXMT's ARM64X dlls, which that executor cannot run
+    def test_mullion_boot_maps_dxmt_profiles_to_the_mullion_tool_never_a_dxmt_tool(self):
+        # the Mullion executor runs Mullion's dlls (its thin tool over Proton 10.0); the DXMT tools hold DXMT's,
+        # which that executor cannot run
         self.write(CONFIG % "")
-        self.native_tool()
+        mullion_payload = Path(self.env["STEAMAC_MULLION_DIR"])
+        (mullion_payload / "x86_64-unix").mkdir(parents=True)
+        (mullion_payload / "x86_64-unix/winemetal.so").write_bytes(b"Mullion winemetal")
+        self.thin_tool("arm64ec")
         self.run_mode("dxmt")
-        self.assertEqual(self.mapped()["894020"]["name"], compat.NATIVE_TOOL)
+        self.assertEqual(self.mapped()["894020"]["name"], NATIVE)
+        # no Mullion tool and no Proton 10.0 yet: Steam downloads Proton 10.0, never the native DXMT tool
         self.run_mode("mullion")
         self.assertEqual(self.mapped(), {a: compat.OURS for a in ("883710", "894020", "3564860")})
+        # Proton 10.0 with the x86-64 DXMT tool but no Mullion tool: Steam's default tool, not a DXMT tool
+        x86 = self.thin_tool("x86_64")
+        self.assertIn("no Mullion compatibility tool", self.run_mode("mullion"))
+        self.assertEqual(self.mapped(), {})
+        self.thin_tool("mullion")
+        self.run_mode("mullion")
+        self.assertEqual({a: m["name"] for a, m in self.mapped().items()}, {a: MULLION for a in ("883710", "894020", "3564860")})
         self.run_mode("dxmt")
-        self.assertEqual(self.mapped()["894020"]["name"], compat.NATIVE_TOOL)
+        self.assertEqual(self.mapped()["894020"]["name"], NATIVE)
+        shutil.rmtree(x86)
         self.run_mode("vulkan")
         self.assertEqual(self.mapped(), {})
 
@@ -219,38 +254,40 @@ class CompatDefaultTests(unittest.TestCase):
         self.run_mode("dxmt")
         self.assertEqual(self.mapped(), {"3564860": compat.OURS})
 
-    def native_tool(self):
-        payload = Path(self.tmp.name) / "payload"
-        self.source = native_fixture["make_fixture"](self.steam, payload)
-        root = self.steam / "compatibilitytools.d" / native_builder.DIRECTORY
-        native_builder.install(self.source, payload, root)
+    def thin_tool(self, variant="arm64ec"):
+        payload = Path(self.env["STEAMAC_MULLION_DIR"]) if variant == "mullion" else self.payload
+        source = tool_fixture["make_fixture"](self.steam, payload, VARIANTS[variant])
+        if variant == "arm64ec":
+            self.source = source
+        root = self.steam / "compatibilitytools.d" / VARIANTS[variant].directory
+        tool_builder.install(VARIANTS[variant], source, payload, root)
         return root
 
     def test_native_tool_migrates_our_mappings_and_restores(self):
         self.write(CONFIG % USER_TOOL)
         self.run_mode("dxmt")
-        self.native_tool()
+        self.thin_tool()
         self.run_mode("dxmt")
-        self.assertEqual(self.mapped()["894020"]["name"], compat.NATIVE_TOOL)
+        self.assertEqual(self.mapped()["894020"]["name"], NATIVE)
         self.assertEqual(self.mapped()["883710"]["name"], "proton_9")
-        self.assertEqual(json.loads(self.marker.read_text())["tool"], compat.NATIVE_TOOL)
+        self.assertEqual(json.loads(self.marker.read_text())["tool"], NATIVE)
         self.run_mode("vulkan")
         self.assertEqual(set(self.mapped()), {"883710"})
 
     def test_native_tool_preserves_user_edit_and_falls_back_if_removed(self):
         self.write(CONFIG % "")
-        native = self.native_tool()
+        native = self.thin_tool()
         self.run_mode("dxmt")
         own = {"name": "proton_9", "config": "", "priority": "250"}
         self.write(compat.set_mapping(self.config.read_text(), "894020", own))
-        (native / ".steamac-arm64ec.json").unlink()
+        (native / tool_builder.RECEIPT).unlink()
         self.run_mode("dxmt")
         self.assertEqual(self.mapped()["894020"], own)
         self.assertEqual(self.mapped()["3564860"], compat.OURS)
 
     def test_native_source_removed_falls_back_even_before_builder_runs(self):
         self.write(CONFIG % "")
-        self.native_tool()
+        self.thin_tool()
         self.run_mode("dxmt")
         shutil.rmtree(self.source)
         self.run_mode("dxmt")
@@ -258,8 +295,8 @@ class CompatDefaultTests(unittest.TestCase):
 
     def test_rejected_update_falls_back_and_normal_rebuild_returns_to_native(self):
         self.write(CONFIG % "")
-        tool = self.native_tool()
-        payload = Path(self.tmp.name) / "payload"
+        tool = self.thin_tool()
+        variant = VARIANTS["arm64ec"]
         self.run_mode("dxmt")
         proton = self.source / "proton"
         original = proton.read_text()
@@ -267,29 +304,69 @@ class CompatDefaultTests(unittest.TestCase):
         self.run_mode("dxmt")
         self.assertEqual(self.mapped()["894020"], compat.OURS)
         with self.assertRaises(ValueError):
-            native_builder.install(self.source, payload, tool)
+            tool_builder.install(variant, self.source, self.payload, tool)
         self.assertFalse(tool.exists())
         proton.write_text(original)
         (self.source / "version").write_text("new supported version")
-        native_builder.install(self.source, payload, tool)
+        tool_builder.install(variant, self.source, self.payload, tool)
         self.run_mode("dxmt")
-        self.assertEqual(self.mapped()["894020"]["name"], compat.NATIVE_TOOL)
+        self.assertEqual(self.mapped()["894020"]["name"], NATIVE)
         # A supported update is unavailable until its receipt is rebuilt too.
         (self.source / "version").write_text("another supported version")
         self.run_mode("dxmt")
         self.assertEqual(self.mapped()["894020"], compat.OURS)
-        native_builder.install(self.source, payload, tool)
+        tool_builder.install(variant, self.source, self.payload, tool)
         self.run_mode("dxmt")
-        self.assertEqual(self.mapped()["894020"]["name"], compat.NATIVE_TOOL)
+        self.assertEqual(self.mapped()["894020"]["name"], NATIVE)
 
     def test_dangling_native_key_link_falls_back(self):
         self.write(CONFIG % "")
-        tool = self.native_tool()
+        tool = self.thin_tool()
         self.run_mode("dxmt")
         (tool / "tool/proton").unlink()
         (tool / "tool/proton").symlink_to(self.source / "missing-proton")
         self.run_mode("dxmt")
         self.assertEqual(self.mapped()["894020"], compat.OURS)
+
+    def test_bootstrap_then_x86_tool_then_native(self):
+        self.write(CONFIG % USER_TOOL)
+        # no tool and no Proton 10.0: Steam downloads Proton 10.0 for the first run
+        self.run_mode("dxmt")
+        self.assertEqual(self.mapped()["894020"], compat.OURS)
+        # the next Steam start: Proton 10.0 is there and steam-dxmt-tool built the x86-64 tool over it
+        self.thin_tool("x86_64")
+        self.run_mode("dxmt")
+        self.assertEqual({a: m["name"] for a, m in self.mapped().items()},
+                         {"894020": X86, "3564860": X86, "883710": "proton_9"})
+        self.assertEqual(json.loads(self.marker.read_text())["tool"], X86)
+        # the native tool wins once it is there
+        self.thin_tool("arm64ec")
+        self.run_mode("dxmt")
+        self.assertEqual(self.mapped()["894020"]["name"], NATIVE)
+        self.run_mode("vulkan")
+        self.assertEqual(set(self.mapped()), {"883710"})
+
+    def test_never_stock_proton_10_once_it_is_installed(self):
+        # Proton 10.0 is installed but its x86-64 tool is unavailable (rejected, or an update in use):
+        # DXMT games go back to Steam's default tool instead of a stock Proton with DXVK
+        self.write(CONFIG % "")
+        self.run_mode("dxmt")
+        self.assertEqual(self.mapped()["894020"], compat.OURS)
+        tool = self.thin_tool("x86_64")
+        shutil.rmtree(tool)
+        self.assertIn("no DXMT compatibility tool", self.run_mode("dxmt"))
+        self.assertEqual(self.mapped(), {})
+        self.assertFalse(self.marker.exists())
+
+    def test_no_x86_payload_no_bootstrap(self):
+        self.write(CONFIG % "")
+        shutil.rmtree(self.payload / "x86_64-unix")
+        self.run_mode("dxmt")
+        self.assertEqual(self.mapped(), {})
+        self.thin_tool("arm64ec")
+        self.run_mode("dxmt")
+        self.assertEqual(self.mapped()["894020"]["name"], NATIVE)
+
 
 if __name__ == "__main__":
     unittest.main()

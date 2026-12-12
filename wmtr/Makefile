@@ -22,7 +22,10 @@ DXMT_PE ?= ../work/out/mullion-pe
 PAYLOAD ?= ../work/out/mullion
 PAYLOAD_DLLS = d3d11 dxgi d3d10core d3d12 d3d12core winemetal
 SDK_CHECK = mullion-sdk
+HOST_LIB = libwmtr_host_mullion.dylib
 endif
+# the name `make install` gives the host library in $(PREFIX)/lib (the launcher bundle's Frameworks name)
+HOST_LIB ?= libwmtr_host.dylib
 DXMT ?= ../work/src/dxmt
 DXMT_BUILD ?= $(DXMT)/build-native
 LLVM ?= ../work/out/host/llvm15
@@ -63,9 +66,11 @@ $(OUT)/wmtr_host.o: src/wmtr_host.m include/*.h src/*.inc src/wmtr_objects.h | $
 	$(CC) $(CFLAGS) -ObjC -c $< -o $@
 $(OUT)/wmtr_vr.o: src/wmtr_vr.m include/wmtr_vr.h ../host/vrhost/include/vrlink.h | $(OUT)
 	$(CC) $(CFLAGS) -ObjC -c $< -o $@
+$(OUT)/wmtr_store.o: src/wmtr_store.m include/wmtr_store.h | $(OUT)
+	$(CC) $(CFLAGS) -ObjC -c $< -o $@
 
 host: $(OUT)/libwmtr_host.dylib
-$(OUT)/libwmtr_host.dylib: $(OUT)/wmtr_host.o $(OUT)/wmtr_vr.o $(OUT)/winemetal_unix.o $(OUT)/cache.o $(AIRCONV)
+$(OUT)/libwmtr_host.dylib: $(OUT)/wmtr_host.o $(OUT)/wmtr_vr.o $(OUT)/wmtr_store.o $(OUT)/winemetal_unix.o $(OUT)/cache.o $(AIRCONV)
 	$(CC) -dynamiclib -install_name @rpath/libwmtr_host.dylib -o $@ $^ $(LLVM_LIBS) $(FRAMEWORKS) -lsqlite3
 	codesign -s - -f $@
 
@@ -88,8 +93,8 @@ test: $(OUT)/wmtr_loopback $(OUT)/wmtr_present_test $(OUT)/wmtr_spin_test $(OUT)
 	./$(OUT)/wmtr_spin_test
 	./$(OUT)/wmtr_lifetime_test
 	./$(OUT)/wmtr_dxmt_test $(OUT)/dxmt_test.metallib
-$(OUT)/wmtr_lifetime_test: tests/wmtr_lifetime_test.m src/wmtr_host.m src/wmtr_objects.h src/*.inc src/wmtr_vr.m include/*.h | $(OUT) $(SDK_CHECK)
-	$(CC) $(CFLAGS) -o $@ tests/wmtr_lifetime_test.m src/wmtr_vr.m -framework Foundation -framework Metal -framework Cocoa -framework QuartzCore -framework IOSurface
+$(OUT)/wmtr_lifetime_test: tests/wmtr_lifetime_test.m src/wmtr_host.m src/wmtr_objects.h src/*.inc src/wmtr_vr.m src/wmtr_store.m include/*.h | $(OUT) $(SDK_CHECK)
+	$(CC) $(CFLAGS) -o $@ tests/wmtr_lifetime_test.m src/wmtr_vr.m src/wmtr_store.m -framework Foundation -framework Metal -framework Cocoa -framework QuartzCore -framework IOSurface
 $(OUT)/wmtr_spin_test: tests/wmtr_spin_test.c include/wmtr_spin.h | $(OUT)
 	$(CC) -O2 -Wall $(INC) -o $@ tests/wmtr_spin_test.c -lpthread
 $(OUT)/wmtr_present_test: tests/wmtr_present_test.m $(OUT)/libwmtr_host.dylib
@@ -100,8 +105,8 @@ $(OUT)/wmtr_dxmt_test: tests/wmtr_dxmt_test.m tests/dxmt-shim/wineunixlib.h src/
 	  -L$(OUT) -lwmtr_host -Wl,-rpath,@executable_path -framework Foundation -framework Metal -framework QuartzCore
 $(OUT)/dxmt_test.metallib: tests/dxmt_test.metal | $(OUT)
 	xcrun -sdk macosx metal -o $@ $<
-$(OUT)/wmtr_loopback: tests/wmtr_loopback.m src/wmtr_host.m src/wmtr_objects.h src/*.inc src/wmtr_vr.m src/wmtr_client.c include/*.h | $(OUT) $(SDK_CHECK)
-	$(CC) $(CFLAGS) -DWMTR_TESTING -o $@ tests/wmtr_loopback.m src/wmtr_host.m src/wmtr_vr.m src/wmtr_client.c -framework Foundation -framework Metal -framework Cocoa -framework QuartzCore -framework IOSurface
+$(OUT)/wmtr_loopback: tests/wmtr_loopback.m src/wmtr_host.m src/wmtr_objects.h src/*.inc src/wmtr_vr.m src/wmtr_store.m src/wmtr_client.c include/*.h | $(OUT) $(SDK_CHECK)
+	$(CC) $(CFLAGS) -DWMTR_TESTING -o $@ tests/wmtr_loopback.m src/wmtr_host.m src/wmtr_vr.m src/wmtr_store.m src/wmtr_client.c -framework Foundation -framework Metal -framework Cocoa -framework QuartzCore -framework IOSurface
 
 # -mtls-dialect=gnu: newer GCC defaults to TLS descriptors, which need GLIBC_ABI_GNU2_TLS (absent in the
 # Steam Runtime's and the FEX rootfs's glibc), so the unixlib would not load
@@ -136,8 +141,6 @@ PAYLOAD_DLLS ?= d3d11 dxgi d3d10core winemetal
 dxmt-payload:
 	install -d $(PAYLOAD)/x86_64-windows $(PAYLOAD)/x86_64-unix
 	for f in $(PAYLOAD_DLLS); do install -m 644 $(DXMT_PE)/$$f.dll $(PAYLOAD)/x86_64-windows/$$f.dll; done
-	@# optional: DXMT's D3D12 (steam-gfx-path routes it over vkd3d-proton only when the payload has it)
-	if [ -f $(DXMT_PE)/d3d12.dll ]; then install -m 644 $(DXMT_PE)/d3d12.dll $(PAYLOAD)/x86_64-windows/d3d12.dll; fi
 	install -m 644 $(OUT)/x86_64-linux/winemetal.so $(PAYLOAD)/x86_64-unix/winemetal.so
 
 DXMT_ARM64EC_PE ?= ../work/out/dxmt-arm64ec/aarch64-windows

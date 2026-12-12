@@ -129,7 +129,7 @@ __attribute__((visibility("default"))) NTSTATUS wmtr_test_NtClose(void *h) {
   int i = atomic_fetch_add(&n_ev_closed, 1); if (i < 8) ev_closed[i] = (uint64_t)(uintptr_t)h; return 0;
 }
 static NTSTATUS remote(int call, void *p);
-static void *listener_thread(void *l) {
+static void *mullion_listener_thread(void *l) {
   struct unixcall_generic_obj_noret p = {(obj_handle_t)(uintptr_t)l};
   remote(109, &p);
   return NULL;
@@ -792,6 +792,24 @@ test_hostile_requests(id<MTLDevice> dev) {
   }
 }
 
+/* section 9: a stop marker for a listener, written to the event ring the way the host's push_event writes it */
+static void ring_push_stop(uint64_t listener) {
+  struct wmtr_ring *R = blob_base[0];
+  uint64_t head = R->event_head;
+  R->event_ring[head % WMTR_EVENT_RING] = (struct wmtr_event){listener, 0};
+  __atomic_store_n(&R->event_head, head + 1, __ATOMIC_RELEASE);
+}
+
+/* section 9: a listener thread (call 109) until it returns */
+struct listener_run { uint64_t id; volatile int done; };
+static void *listener_thread(void *arg) {
+  struct listener_run *l = arg;
+  struct unixcall_generic_obj_noret p = {.handle = l->id};
+  remote(109, &p);
+  __atomic_store_n(&l->done, 1, __ATOMIC_RELEASE);
+  return NULL;
+}
+
 int main(void) {
   @autoreleasepool {
     test_vr_cadence();
@@ -1188,7 +1206,7 @@ int main(void) {
         struct unixcall_generic_obj_ret nl = {0};
         remote(108, &nl);
         pthread_t lt;
-        CHECK(nl.ret && pthread_create(&lt, NULL, listener_thread, (void *)(uintptr_t)nl.ret) == 0, "listener");
+        CHECK(nl.ret && pthread_create(&lt, NULL, mullion_listener_thread, (void *)(uintptr_t)nl.ret) == 0, "listener");
         DelayedSharedEvent *ev1 = [[DelayedSharedEvent alloc] init], *ev2 = [[DelayedSharedEvent alloc] init];
         struct unixcall_mtlsharedevent_setevent r1 = {.shared_event = (obj_handle_t)ev1, .shared_event_listener = nl.ret,
                                                       .event_handle = 0x40, .value = 1, .reference = 1};
@@ -1197,11 +1215,23 @@ int main(void) {
         remote(104, &r1); remote(104, &r2);
         { struct unixcall_generic_obj_uint64_ret q = {0}; remote(39, &q); }
         [ev1 fire]; [ev2 fire];
-        for (int i = 0; i < 2000 && (atomic_load(&n_ev_set) < 2 || atomic_load(&n_ev_closed) < 1); i++) usleep(1000);
-        CHECK(atomic_load(&n_ev_set) == 2 && atomic_load(&n_ev_closed) == 1 && ev_closed[0] == 0x1040 &&
-              ((ev_set[0] == 0x1040 && ev_set[1] == 0x44) || (ev_set[0] == 0x44 && ev_set[1] == 0x1040)),
-              "reference events: set %d (%llx %llx), closed %d (%llx)", atomic_load(&n_ev_set), (unsigned long long)ev_set[0],
-              (unsigned long long)ev_set[1], atomic_load(&n_ev_closed), (unsigned long long)ev_closed[0]);
+        /* every listener thread sets any event of the ring (e20def6), so this one also sets the earlier late event
+           (0x1234) still queued there: only this block's two count */
+        int set_dup = 0, set_plain = 0, other = 0;
+        for (int i = 0; i < 2000; i++) {
+          set_dup = set_plain = other = 0;
+          for (int k = 0; k < atomic_load(&n_ev_set) && k < 8; k++) {
+            if (ev_set[k] == 0x1040) set_dup++;
+            else if (ev_set[k] == 0x44) set_plain++;
+            else other++;
+          }
+          if (set_dup && set_plain && atomic_load(&n_ev_closed) >= 1) break;
+          usleep(1000);
+        }
+        CHECK(set_dup == 1 && set_plain == 1 && atomic_load(&n_ev_closed) == 1 && ev_closed[0] == 0x1040,
+              "reference events: set %d (%llx %llx %llx), closed %d (%llx)", atomic_load(&n_ev_set),
+              (unsigned long long)ev_set[0], (unsigned long long)ev_set[1], (unsigned long long)ev_set[2],
+              atomic_load(&n_ev_closed), (unsigned long long)ev_closed[0]);
         struct unixcall_generic_obj_noret d = {nl.ret};
         remote(110, &d);
         pthread_join(lt, NULL);
@@ -1277,6 +1307,25 @@ int main(void) {
               "20 ms spin: %llu sleeps in 20 gaps of 0.3 ms (%llu gaps lasted >= 20 ms)",
               st2.idle_sleeps - st1.idle_sleeps, long_gaps);
         wmtr_host_set_spin(H, WMTR_HOST_SPIN_US_DEFAULT * 1000);
+      }
+      /* 9. two devices, two listener threads on the one event ring: each returns once its device is destroyed,
+       * whichever thread reads the stop marker (dropping another device's marker left its thread waiting and hung
+       * the game's exit) */
+      {
+        /* listener ids only route events: any distinct nonzero values do */
+        struct listener_run l1 = {0x1111}, l2 = {0x2222};
+        pthread_t t1, t2;
+        pthread_create(&t1, NULL, listener_thread, &l1);
+        pthread_create(&t2, NULL, listener_thread, &l2);
+        usleep(50000); /* both threads waiting on the ring */
+        ring_push_stop(l2.id); /* back to back, as two device destroys (call 110) push them: one thread reads both */
+        ring_push_stop(l1.id);
+        for (int i = 0; i < 300 && !(__atomic_load_n(&l1.done, __ATOMIC_ACQUIRE) && __atomic_load_n(&l2.done, __ATOMIC_ACQUIRE)); i++)
+          usleep(10000);
+        CHECK(l1.done && l2.done, "listener threads after both devices were destroyed: first returned %d, second %d",
+              l1.done, l2.done);
+        if (l1.done) pthread_join(t1, NULL); /* a hung thread is left behind: the test reports it and moves on */
+        if (l2.done) pthread_join(t2, NULL);
       }
       wmtr_host_destroy(H);
       uint64_t destroyed_wakes = __atomic_load_n(&wake_count, __ATOMIC_RELAXED);

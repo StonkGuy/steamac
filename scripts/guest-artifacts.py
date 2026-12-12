@@ -17,19 +17,20 @@ OUT = ROOT / "work/out"
 MESA_INPUTS = (
     "guest/mesa/build.sh", "guest/mesa/versions.env", "guest/mesa/container", "guest/mesa/patches",
     "scripts/config.env", "scripts/steps/10-rootfs.sh",
-    "scripts/builder/Dockerfile", "scripts/keys/steamdeck-images.pem",
+    "scripts/keys/steamdeck-images.pem",
 )
 INPUTS = {
     "kernel": ("guest/kernel/build.sh", "guest/kernel/container-build.sh",
-               "guest/kernel/Dockerfile", "guest/kernel/check-config.sh",
+               "docker/steamac.kernel.Dockerfile", "guest/kernel/check-config.sh",
                "guest/kernel/config", "guest/kernel/patches"),
     "initramfs": ("guest/initramfs/init", "scripts/build-image.sh",
                   "scripts/steps/20-initramfs.sh", "scripts/config.env",
-                  "scripts/builder/Dockerfile"),
+                  "docker/steamac.disk-builder.Dockerfile"),
     "mesa": MESA_INPUTS,
     "mesa-aarch64": MESA_INPUTS,
     "mesa-x86": MESA_INPUTS,
     "layer": ("guest/layer/usr", "guest/progress-agent", "fex-eac/build-fex.sh", "fex-eac/install-fex-tool.sh", "scripts/build-image.sh",
+              "docker/steamac.disk-builder.Dockerfile",
               "scripts/steps/25-progress-agent.sh", "scripts/steps/30-layer.sh") + MESA_INPUTS,
 }
 OUTPUTS = {
@@ -124,13 +125,14 @@ def input_digest(kind):
     if kind == "layer":
         check("mesa")
         add_record(digest, "mesa-receipt", file_digest(stamp_path("mesa")))
-        # This optional build output is ignored by Git, so ls-files cannot
-        # include it. Bind both its absence and its complete working-tree bytes.
-        dxmt = OUT / "dxmt"
-        if dxmt.exists() or dxmt.is_symlink():
-            hash_tree(digest, dxmt, "work/out/dxmt")
-        else:
-            add_record(digest, "work/out/dxmt", "ABSENT")
+        # These optional build outputs are ignored by Git, so ls-files cannot
+        # include them. Bind both their absence and their complete working-tree bytes.
+        for optional in ("dxmt", "fossilize"):
+            tree = OUT / optional
+            if tree.exists() or tree.is_symlink():
+                hash_tree(digest, tree, f"work/out/{optional}")
+            else:
+                add_record(digest, f"work/out/{optional}", "ABSENT")
         # The same for the experimental Mullion payload; only bound when present, so layers built without it keep
         # their receipts.
         mullion = OUT / "mullion"

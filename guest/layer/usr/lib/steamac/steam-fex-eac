@@ -74,7 +74,7 @@ def configure_vrchat():
 
     def set_missing(path, key, value):
         text = path.read_bytes().decode("utf-8")
-        values, _ = vdf["vdf_entries"](text)
+        values, _, _ = vdf["vdf_entries"](text)
         current = values.get(tuple(part.lower() for part in key))
         if current and current[0]:
             return current[0] == value

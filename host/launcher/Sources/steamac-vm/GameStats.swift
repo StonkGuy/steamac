@@ -10,9 +10,9 @@ import os
 ///
 /// GameSessionTracker (VM process, main thread) turns the guest agent's game lifecycle
 /// (`game-start` / `game-mem` / `game-proton` / `game-gfx` / `game-exit`, games.rs), its focus lines
-/// and the guest's scanout flushes (FrameMeter) into one GameSessionReport per game run: how long
-/// it ran and had focus, whether a window ever appeared, frame rate, memory peaks, the graphics
-/// configuration and the Mac's chip and memory. GameStatsStore keeps every report on this Mac
+/// and frame intervals from scanout flushes or DXMT presents (FrameMeter) into one GameSessionReport
+/// per game run: how long it ran and had focus, whether a window ever appeared, frame rate, memory
+/// peaks, the graphics configuration and the Mac's chip and memory. GameStatsStore keeps every report on this Mac
 /// (Settings > Games lists them, with the player's optional rating and a per-game sharing switch) and, only while
 /// Settings `shareGameStats` is on, uploads them to the statistics service (Cloudflare Worker,
 /// services/game-stats). Never sent: names, Steam account, IP address (the service does not
@@ -162,8 +162,8 @@ struct GameRatingReport: Encodable {
 
 // MARK: - frame meter
 
-/// Guest scanout flush intervals while a game has focus: 0.25 ms buckets up to 1 s (longer gaps
-/// are loading screens, menus without redraws or pauses and are left out).
+/// Frame intervals while a game has focus: 0.25 ms buckets up to 1 s (longer gaps are loading
+/// screens, menus without redraws or pauses and are left out).
 struct FrameHistogram: Equatable {
     static let bucketMs = 0.25
     static let buckets = 4000
@@ -188,7 +188,7 @@ struct FrameHistogram: Equatable {
 
     mutating func merge(_ other: FrameHistogram) {
         guard other.intervals > 0 else { return }
-        if counts.isEmpty { counts = [UInt32](repeating: 0, count: FrameHistogram.buckets) }
+        if intervals == 0 { self = other; return }
         for i in 0..<FrameHistogram.buckets where other.counts[i] > 0 { counts[i] += other.counts[i] }
         intervals += other.intervals
         sumMs += other.sumMs
@@ -215,15 +215,38 @@ struct FrameHistogram: Equatable {
     }
 }
 
-/// Counts guest flushes of scanout 0 (libkrun present_frame, GPU worker thread) while a game is
-/// active (GameSessionTracker). Off: one relaxed atomic load per flush.
+/// Keep both sources across every focused span. DXMT presents on a separate Metal layer, so
+/// scanout 0 can keep flushing Steam UI frames that don't reflect the game's frame rate.
+fileprivate struct GameFrames {
+    var scanout = FrameHistogram()
+    var dxmt = FrameHistogram()
+
+    mutating func merge(_ span: GameFrames) {
+        scanout.merge(span.scanout)
+        dxmt.merge(span.dxmt)
+    }
+
+    var fps: GameSessionReport.FPS? { dxmt.fps ?? scanout.fps }
+}
+
+/// Counts scanout 0 flushes (libkrun present_frame, GPU worker thread) and wmtr presents while
+/// a game is active (GameSessionTracker). Off: one relaxed atomic load per flush.
 final class FrameMeter: @unchecked Sendable {
     static let shared = FrameMeter()
     private static let active = Atomic<Bool>(false)
 
     private var lock = os_unfair_lock()
-    private var histogram = FrameHistogram()
+    private var frames = GameFrames()
     private var last: CFTimeInterval = 0
+    private var wmtrLast: CFTimeInterval = 0
+    // Rolling 30 s window of DXMT frames, logged live so a session can be watched while it runs.
+    private var windowHistogram = FrameHistogram()
+    private var windowStart: CFTimeInterval = 0
+    private var windowMaxMs = 0.0
+    private var windowLong = 0
+    // Long frames are logged always (level 0): at most one line per 10 s, the rest counted.
+    private var longLimit = LogLimit(every: 10)
+    private static let clock: DateFormatter = { let f = DateFormatter(); f.dateFormat = "HH:mm:ss.SSS"; return f }()
 
     /// GPU worker thread: the guest flushed scanout 0.
     static func flushed() {
@@ -231,23 +254,160 @@ final class FrameMeter: @unchecked Sendable {
         shared.record(CACurrentMediaTime())
     }
 
+    /// wmtr frame reader: a DXMT frame finished presenting at `seconds` (mach uptime, CACurrentMediaTime's clock).
+    static func wmtrPresented(at seconds: CFTimeInterval) {
+        guard active.load(ordering: .relaxed) else { return }
+        for line in shared.recordWmtr(seconds) { log(line) }
+    }
+
     private func record(_ now: CFTimeInterval) {
         os_unfair_lock_lock(&lock)
-        if last > 0 { histogram.add(ms: (now - last) * 1000) }
+        if last > 0 { frames.scanout.add(ms: (now - last) * 1000) }
         last = now
         os_unfair_lock_unlock(&lock)
     }
 
-    /// Main thread: start / stop counting; returns what was counted since the last call (the
-    /// interval across a stop and the next start is never counted).
-    func set(active on: Bool) -> FrameHistogram {
+    /// The log lines for this frame: at most one window summary per 30 s and one long frame per 10 s.
+    private func recordWmtr(_ now: CFTimeInterval) -> [String] {
+        os_unfair_lock_lock(&lock)
+        defer { os_unfair_lock_unlock(&lock) }
+        var lines: [String] = []
+        if wmtrLast > 0, now > wmtrLast {
+            let ms = (now - wmtrLast) * 1000
+            frames.dxmt.add(ms: ms)
+            windowHistogram.add(ms: ms)
+            windowMaxMs = max(windowMaxMs, ms)
+            // Long frames with their wall-clock time, to line them up with other logs (pauses over 2 s are menus/loads).
+            if ms > 150, ms < 2000 {
+                windowLong += 1
+                if let dropped = longLimit.allow(at: now) {
+                    lines.append(String(format: "game frames: long frame %.0f ms ending at %@", ms, FrameMeter.clock.string(from: Date()))
+                                 + (dropped > 0 ? " (\(dropped) more since the last one logged)" : ""))
+                }
+            }
+        }
+        wmtrLast = now
+        if windowStart == 0 { windowStart = now }
+        if now - windowStart >= 30 {
+            if let f = windowHistogram.fps {
+                lines.append(String(format: "game frames: %.0f s %.1f FPS avg, p50 %.1f, 1%% low %.1f, hitches>50ms %d, long>150ms %d, longest %.0f ms",
+                                    now - windowStart, f.avg, f.p50, f.low1, windowHistogram.hitches, windowLong, windowMaxMs))
+            }
+            windowHistogram = FrameHistogram()
+            windowStart = now
+            windowMaxMs = 0
+            windowLong = 0
+        }
+        return lines
+    }
+
+    /// --selftest-game-layers: bounded live logs and one frame source per game report.
+    static func selfCheck() -> [String] {
+        let meter = FrameMeter()
+        var lines: [String] = []
+        for i in 0...240 { lines += meter.recordWmtr(1000 + Double(i) * 0.25) }
+        let long = lines.filter { $0.contains("long frame") }, summaries = lines.count - long.count
+        var failures: [String] = []
+        if summaries != 2 { failures.append("game frames: \(summaries) summary lines in 60 s, expected 2") }
+        if long.count != 6 { failures.append("game frames: \(long.count) long-frame lines in 60 s, expected 6") }
+        if !(long.last?.hasSuffix("(39 more since the last one logged)") ?? false) { failures.append("game frames: dropped long frames not counted") }
+
+        let sessionMeter = FrameMeter()
+        var session = GameFrames()
+        func focusSpan(at start: CFTimeInterval, dxmtIntervals: Int) {
+            for i in 0...100 { sessionMeter.record(start + Double(i) / 32) }
+            for i in 0...dxmtIntervals { _ = sessionMeter.recordWmtr(start + Double(i) / 64) }
+            session.merge(sessionMeter.set(active: false))
+        }
+        focusSpan(at: 1000, dxmtIntervals: 50)
+        focusSpan(at: 1004, dxmtIntervals: 49)
+        if session.fps?.avg != 32 { failures.append("game report: expected scanout FPS with 99 DXMT intervals") }
+        focusSpan(at: 1008, dxmtIntervals: 1)
+        if session.fps?.avg != 64 { failures.append("game report: expected only DXMT FPS with 100 intervals across focus spans") }
+        return failures
+    }
+
+    /// Main thread: start / stop counting; returns both sources counted since the last call
+    /// (the interval across a stop and the next start is never counted).
+    fileprivate func set(active on: Bool) -> GameFrames {
         FrameMeter.active.store(on, ordering: .relaxed)
         os_unfair_lock_lock(&lock)
         defer { os_unfair_lock_unlock(&lock) }
-        let taken = histogram
-        histogram = FrameHistogram()
+        let taken = frames
+        frames = GameFrames()
+        windowHistogram = FrameHistogram()
+        windowStart = 0
+        windowMaxMs = 0
+        windowLong = 0
         last = 0
+        wmtrLast = 0
         return taken
+    }
+}
+
+/// At most one line per `every` seconds: allow(at:) is nil for a line to drop, else how many were
+/// dropped since the last one allowed.
+struct LogLimit {
+    let every: CFTimeInterval
+    private var lastAt = -CFTimeInterval.infinity
+    private var dropped = 0
+
+    mutating func allow(at now: CFTimeInterval) -> Int? {
+        guard now - lastAt >= every else { dropped += 1; return nil }
+        defer { lastAt = now; dropped = 0 }
+        return dropped
+    }
+}
+
+/// Reads wmtr's per-frame export (WMTR_FRAMES, one `t_ns,...` line per presented DXMT frame) from a
+/// FIFO this process owns and feeds FrameMeter. Not started when WMTR_FRAMES is already set (a
+/// developer's own capture file wins).
+enum WmtrFrameFeed {
+    private static var source: DispatchSourceRead?
+    private static var pending = Data()
+
+    static func start(in runDir: String) {
+        guard source == nil, getenv("WMTR_FRAMES") == nil else { return }
+        // The supervisor owns this directory and removes it even when libkrun calls _exit.
+        let path = runDir + "/wmtr-frames"
+        unlink(path)
+        guard mkfifo(path, 0o600) == 0 else { return }
+        // Read end first and non-blocking, so wmtr's fopen(path, "a") never waits for a reader.
+        let fd = open(path, O_RDONLY | O_NONBLOCK)
+        guard fd >= 0 else { unlink(path); return }
+        // A write end held here keeps the FIFO from reporting EOF between wmtr clients.
+        let keep = open(path, O_WRONLY | O_NONBLOCK)
+        let s = DispatchSource.makeReadSource(fileDescriptor: fd, queue: DispatchQueue(label: "wmtr-frames", qos: .userInitiated))
+        s.setEventHandler {
+            var buf = [UInt8](repeating: 0, count: 16384)
+            while true {
+                let n = read(fd, &buf, buf.count)
+                if n <= 0 { break }
+                pending.append(contentsOf: buf[0..<n])
+            }
+            while let nl = pending.firstIndex(of: UInt8(ascii: "\n")) {
+                let line = pending[pending.startIndex..<nl]
+                pending.removeSubrange(pending.startIndex...nl)
+                if let t = WmtrFrameFeed.timestamp(line) { FrameMeter.wmtrPresented(at: t) }
+            }
+        }
+        s.setCancelHandler { close(fd); if keep >= 0 { close(keep) } }
+        s.resume()
+        source = s
+        setenv("WMTR_FRAMES", path, 1)
+    }
+
+    /// Seconds from a `t_ns,0,0,0,0,0` line (wmtr writes one per completed present); nil for anything else.
+    static func timestamp<S: Sequence>(_ line: S) -> CFTimeInterval? where S.Element == UInt8 {
+        var ns: UInt64 = 0
+        var digits = 0
+        for c in line {
+            if c == UInt8(ascii: ",") { break }
+            guard c >= 48, c <= 57 else { return nil }
+            ns = ns &* 10 &+ UInt64(c - 48)
+            digits += 1
+        }
+        return digits > 0 ? CFTimeInterval(ns) / 1e9 : nil
     }
 }
 
@@ -271,7 +431,7 @@ final class GameSessionTracker {
         var proton: String?
         var gfx: String?
         var res: String?
-        var frames = FrameHistogram()
+        var frames = GameFrames()
         var anonPeakKiB = 0
         var guestPeakKiB = 0
         var hostPeak: UInt64 = 0
@@ -306,6 +466,10 @@ final class GameSessionTracker {
     private var activeSince: CFTimeInterval = 0
     /// The whole VM is paused (suspend, guest sleep).
     var vmPaused = false { didSet { if vmPaused != oldValue { updateActivity() } } }
+    /// A game's first scope appeared (`game-start`): its app id.
+    var onGameStart: ((Int) -> Void)?
+    /// A game's session ended: its app id, title, the report and how it ended.
+    var onGameEnd: ((Int, String, GameSessionReport, GameSessionReport.End) -> Void)?
 
     init(options: Options, progress: BootProgress, store: GameStatsStore = .shared, vmWindow: @escaping () -> NSWindow?) {
         self.options = options
@@ -336,10 +500,7 @@ final class GameSessionTracker {
             if let previous = focused, previous != id, live[previous]?.fromGameStart == false {
                 end(previous, .replaced)
             }
-            if live[id] == nil {
-                live[id] = Live(appid: id, fromGameStart: false)
-                log("game stats: \(id) started (first focus)")
-            }
+            if live[id] == nil { begin(id, fromGameStart: false) }
             if live[id]?.firstWindow == nil { live[id]?.firstWindow = Date() }
             focused = id
         case .sessionEnded:
@@ -365,8 +526,7 @@ final class GameSessionTracker {
         switch e {
         case .start(let id):
             if live[id] == nil {
-                live[id] = Live(appid: id, fromGameStart: true)
-                log("game stats: \(id) started")
+                begin(id, fromGameStart: true)
             } else {
                 live[id]?.fromGameStart = true
             }
@@ -408,15 +568,64 @@ final class GameSessionTracker {
         updateActivity()
         guard let s = live.removeValue(forKey: id) else { return }
         let report = makeReport(s, end: how)
-        // Built in steps: as one expression it exceeds the type checker's time limit on Xcode 26.6 (release CI).
-        var line = "game stats: \(id) ended (\(how.rawValue)): ran \(report.runS) s, played \(report.playS) s, "
-        line += "window \(report.launched ? "yes" : "no")"
-        if let fps = report.fps { line += String(format: ", %.1f FPS avg, 1%% low %.1f", fps.avg, fps.low1) }
-        if let peak = report.mem?.hostMiB { line += ", host peak \(peak) MiB" }
-        log(line)
+        // Built in parts: Swift 6.3 (Xcode 26.6) fails to type-check the single concatenation in time.
+        let fps: String = report.fps.map { String(format: ", %.1f FPS avg, 1%% low %.1f", $0.avg, $0.low1) } ?? ""
+        let peak: String = report.mem?.hostMiB.map { ", host peak \($0) MiB" } ?? ""
+        let window = report.launched ? "yes" : "no"
+        log("game stats: \(id) ended (\(how.rawValue)): ran \(report.runS) s, played \(report.playS) s, window \(window)\(fps)\(peak)")
         store.record(report)
+        onGameEnd?(id, title(of: id), report, how)
         // Offer sharing once, after a game the player saw (never while the VM shuts down).
         if how != .shutdown && report.launched { store.offerSharingIfNeeded(beside: vmWindow()) }
+    }
+
+    /// A new session, created by `game-start` or by the game's first focus (the focus can come
+    /// first): onGameStart hears of it once, whichever path created it.
+    private func begin(_ id: Int, fromGameStart: Bool) {
+        live[id] = Live(appid: id, fromGameStart: fromGameStart)
+        log("game stats: \(id) started\(fromGameStart ? "" : " (first focus)")")
+        onGameStart?(id)
+    }
+
+    /// From the Mac a crash and a quit look the same, so the "did it close by itself?" card is
+    /// offered only when a crash is likely: a short session (under 10 minutes of play) or an exit
+    /// while macOS is under memory pressure. A normal evening of play ends without it.
+    static func offersReportAfterExit(playS: Int, hostPressure: String) -> Bool {
+        playS < 600 || hostPressure == "warning" || hostPressure == "critical"
+    }
+
+    /// --selftest-settings: onGameStart fires once per session whether the focus or `game-start`
+    /// comes first, and not again for either of them later in the session. No session ends, so
+    /// nothing is recorded.
+    static func selfCheck() -> [String] {
+        var failures: [String] = []
+        if !offersReportAfterExit(playS: 120, hostPressure: "normal")
+            || offersReportAfterExit(playS: 3600, hostPressure: "normal")
+            || !offersReportAfterExit(playS: 3600, hostPressure: "warning")
+            || !offersReportAfterExit(playS: 3600, hostPressure: "critical") {
+            failures.append("game exit report card: short sessions or memory pressure only")
+        }
+        return failures + sessionStartCheck()
+    }
+
+    private static func sessionStartCheck() -> [String] {
+        let progress = BootProgress()
+        let tracker = GameSessionTracker(options: Options(), progress: progress) { nil }
+        var starts: [Int] = []
+        tracker.onGameStart = { starts.append($0) }
+        progress.onFocus?(.game(570))
+        progress.onGameEvent?(.start(appid: 570))
+        progress.onGameEvent?(.start(appid: 730))
+        progress.onFocus?(.game(730))
+        progress.onFocus?(.game(570))
+        progress.onGameEvent?(.start(appid: 730))
+        progress.onFocus?(.steam)
+        return starts == [570, 730] ? [] : ["game stats: onGameStart \(starts), expected [570, 730] (focus first, start first, repeats)"]
+    }
+
+    /// The game's name as Steam's store knows it, else "App <id>".
+    func title(of id: Int) -> String {
+        store.games.first { $0.appid == id }?.title ?? String(localized: "App \(String(id))", comment: "Game without a known name; Steam app ID")
     }
 
     private func makeReport(_ s: Live, end: GameSessionReport.End) -> GameSessionReport {
@@ -444,7 +653,8 @@ final class GameSessionTracker {
             let focus: String = s.appid == focused ? " (focused)" : ""
             let window: String = s.firstWindow != nil ? "yes" : "no"
             var line = "\(s.appid)\(active)\(focus): "
-            line += "\(Int(Date().timeIntervalSince(s.started))) s, \(s.frames.intervals) intervals counted, "
+            line += "\(Int(Date().timeIntervalSince(s.started))) s, "
+            line += "\(s.frames.scanout.intervals) scanout / \(s.frames.dxmt.intervals) DXMT intervals counted, "
             line += "window \(window), anon peak \(s.anonPeakKiB) KiB"
             return line
         }.joined(separator: "; ")

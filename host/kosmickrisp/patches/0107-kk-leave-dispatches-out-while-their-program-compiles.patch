@@ -1,0 +1,211 @@
+From: steamac <steamac@fxgam.es>
+Date: Fri, 4 Dec 2026 21:40:00 +0300
+Subject: [PATCH] kk: leave dispatches out while their program compiles
+
+Patch 0106 left draws out of one-time-submit command buffers while their
+program compiled; dispatches still waited for it. DXVK creates a title's
+compute pipelines with its shaders, so their programs were queued during
+loading and still compiling at the first dispatch, which then compiled or
+waited for them on the ring thread, under virglrenderer's submission lock
+that every guest context shares. UE4 compute programs are large (MSL up to
+1.2 MB, compile time grows with it: 0.6-3 s), and Boltgun's first cold
+minute spent 17 s of its ring in 31 such waits (0.7 s each on average).
+
+Dispatches of one-time-submit command buffers now take the draws' budget
+(MESA_KK_COMPILE_WAIT_MS, 2 ms per command buffer) and are left out of
+that frame past it. What such a frame shows wrong is the effect the
+dispatch computes, for that frame. Boltgun, bot route, empty Metal caches,
+60 s: 3,759 frames (warm: ~3,900; draws only: ~2,400) and worst stall
+0.35 s (draws only: 2.5-8.8 s). MESA_KK_ASYNC_DISPATCHES=0 makes them
+wait again; MESA_KK_ASYNC_DRAWS=0 still turns both off.
+
+Only dispatches of command buffers that began a render pass are left out:
+a compute-only submission is read back or composited right away, and
+leaving its dispatch out showed as a black or wrong result, not one
+effect missing from a frame (host/moltenvk/repro cs_composite_blit,
+gamescope's composite shader: 0 of 64 pixels). Those still wait.
+
+Measurements that led here are logged with MESA_KK_DEBUG=compiles: a
+pipeline creation that took 5 ms or more (it runs on the ring thread) and
+a wait for a program of 5 ms or more, with whether that thread compiled
+the program itself or waited for a worker, and "dispatch skipped" next to
+"draw skipped".
+
+Generated-by: LLM
+---
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.c b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+index d2e45a6..3c5269d 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+@@ -342,6 +342,7 @@ kk_BeginCommandBuffer(VkCommandBuffer commandBuffer,
+    cmd->one_time_submit =
+       pBeginInfo->flags & VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    cmd->compile_budget_ns = kk_cmd_buffer_device(cmd)->draw_compile_budget_ns;
++   cmd->rendered = false;
+    cmd->replay = false;
+    memset(&cmd->record, 0, sizeof(cmd->record));
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.h b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+index d646519..9c0f5a7 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.h
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+@@ -344,6 +344,10 @@ struct kk_cmd_buffer {
+    /* What this command buffer's draws may still wait for programs that are
+     * compiling (kk_device::draw_compile_budget_ns) */
+    int64_t compile_budget_ns;
++   /* A render pass began in this recording (kk_CmdBeginRendering): only such
++    * frame command buffers leave dispatches out while their program compiles.
++    * Compute-only ones (readbacks, uploads, gamescope's composite) wait. */
++   bool rendered;
+    /* Metal command buffers are single-shot: a resubmission must re-record
+     * by replaying the enqueued commands (see rerecord_cmd_buffer). */
+    bool submitted;
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_draw.c b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+index 4119f1c..ab30896 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+@@ -290,6 +290,7 @@ kk_CmdBeginRendering(VkCommandBuffer commandBuffer,
+    struct kk_rendering_state *render = &cmd->state.gfx.render;
+ 
+    memset(render, 0, sizeof(*render));
++   cmd->rendered = true;
+ 
+    render->flags = pRenderingInfo->flags;
+    render->area = pRenderingInfo->renderArea;
+diff --git a/src/kosmickrisp/vulkan/kk_device.h b/src/kosmickrisp/vulkan/kk_device.h
+index a5f4231..af640d4 100644
+--- a/src/kosmickrisp/vulkan/kk_device.h
++++ b/src/kosmickrisp/vulkan/kk_device.h
+@@ -171,6 +171,8 @@ struct kk_device {
+     * as long as each compile takes. MESA_KK_COMPILE_WAIT_MS (default 2),
+     * MESA_KK_ASYNC_DRAWS=0 for 0. */
+    int64_t draw_compile_budget_ns;
++   /* Dispatches are left out like draws (MESA_KK_ASYNC_DISPATCHES=0: no) */
++   bool async_dispatches;
+ 
+    /* os_time_get_nano() at creation (command queue error diagnostics) */
+    int64_t created_ns;
+diff --git a/src/kosmickrisp/vulkan/kk_shader.c b/src/kosmickrisp/vulkan/kk_shader.c
+index 29f0008..66d89f7 100644
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -2729,18 +2729,34 @@ kk_compile_pool_init(struct kk_device *dev)
+     * virglrenderer's submission lock, so every guest context freezes with
+     * the game, a frame per new program. Draws wait a little in case it comes
+     * from the caches (well under a millisecond), then are left out while it
+-    * compiles. Needs the pool: without workers nothing would compile it. */
++    * compiles. Needs the pool: without workers nothing would compile it.
++    *
++    * Dispatches too: DXVK creates a title's compute pipelines with its
++    * shaders, and their programs (UE4's: MSL up to 1.2 MB, 0.6-3 s to
++    * compile) were still compiling at their first dispatch, which held the
++    * ring for them: 17 s of Boltgun's first cold minute, 0.7 s a dispatch.
++    * Leaving them out of the frame took that minute from ~2,400 to 3,759
++    * frames (of ~3,900 warm) and its worst stall from 2.5-8.8 s to 0.35 s;
++    * what such a frame shows wrong is the effect the dispatch computes, for
++    * that frame. Only in command buffers that rendered: compute-only
++    * submissions (readbacks, uploads, gamescope's composite) are consumed
++    * whole, and still wait. MESA_KK_ASYNC_DISPATCHES=0 makes them wait again. */
+    if (dev->compile_thread_count != 0) {
+       const char *async = getenv("MESA_KK_ASYNC_DRAWS");
+       const char *wait = getenv("MESA_KK_COMPILE_WAIT_MS");
+       const int64_t ms = wait != NULL ? MAX2(atoi(wait), 0) : 2;
+       dev->draw_compile_budget_ns =
+          async != NULL && strcmp(async, "0") == 0 ? 0 : ms * 1000000ll;
++      const char *dispatches = getenv("MESA_KK_ASYNC_DISPATCHES");
++      dev->async_dispatches = dev->draw_compile_budget_ns != 0 &&
++                              !(dispatches != NULL && strcmp(dispatches, "0") == 0);
+       if (KK_DEBUG(COMPILES))
+-         mesa_logi("kk: draws wait for compiling programs %s",
++         mesa_logi("kk: draws wait for compiling programs %s%s",
+                    dev->draw_compile_budget_ns != 0
+                       ? "up to the command buffer's budget, then skip"
+-                      : "until they are compiled");
++                      : "until they are compiled",
++                   dev->async_dispatches ? " (dispatches too, after a render pass)"
++                                         : "");
+    }
+ }
+ 
+@@ -3012,7 +3028,7 @@ kk_check_graphics_stages(struct kk_device *dev, uint32_t shader_count,
+ }
+ 
+ static VkResult
+-kk_compile_shaders(struct vk_device *device, uint32_t shader_count,
++kk_compile_shaders_impl(struct vk_device *device, uint32_t shader_count,
+                    struct vk_shader_compile_info *infos,
+                    const struct vk_graphics_pipeline_state *state,
+                    const struct vk_features *enabled_features,
+@@ -3116,6 +3132,29 @@ kk_compile_shaders(struct vk_device *device, uint32_t shader_count,
+    return result;
+ }
+ 
++/* Runs on the ring thread of the guest context creating the pipeline:
++ * MESA_KK_DEBUG=compiles logs the slow ones (every guest context waits). */
++static VkResult
++kk_compile_shaders(struct vk_device *device, uint32_t shader_count,
++                   struct vk_shader_compile_info *infos,
++                   const struct vk_graphics_pipeline_state *state,
++                   const struct vk_features *enabled_features,
++                   const VkAllocationCallbacks *pAllocator,
++                   struct vk_shader **shaders_out)
++{
++   const mesa_shader_stage first = infos[0].stage;
++   const int64_t start = os_time_get_nano();
++   VkResult result =
++      kk_compile_shaders_impl(device, shader_count, infos, state,
++                              enabled_features, pAllocator, shaders_out);
++   const double ms = (os_time_get_nano() - start) / 1e6;
++   if (KK_DEBUG(COMPILES) && ms >= 5.0)
++      mesa_logi("kk: %s pipeline creation took %.1f ms (%u shaders)",
++                first == MESA_SHADER_COMPUTE ? "compute" : "graphics", ms,
++                shader_count);
++   return result;
++}
++
+ /* A GS and the VS holding its pipeline also carry the GS compute pass. */
+ static bool
+ kk_has_gs_main(const struct kk_shader_info *info)
+@@ -3374,19 +3413,37 @@ kk_cmd_shader_pipeline(struct kk_cmd_buffer *cmd, struct kk_shader *shader,
+          mesa_logi("kk: %s program of a pipeline compiled on first use",
+                    program != shader ? "min/max emulating" : "plain");
+       VkResult result;
+-      /* One-time-submit command buffers are never replayed, so a draw left
+-       * out stays out of one frame only; other command buffers and dispatches
+-       * (whose results later work depends on) still wait. */
++      /* One-time-submit command buffers are never replayed, so a draw or
++       * dispatch left out stays out of one frame only; other command buffers
++       * still wait (kk_compile_pool_init). A dispatch only once the command
++       * buffer rendered: a compute-only submission is usually read back or
++       * composited right away (gamescope), and leaving it out shows as a
++       * wrong or black result instead of one effect missing from a frame. */
+       if (dev->draw_compile_budget_ns != 0 && cmd->one_time_submit &&
+-          !cmd->replay && shader->info.stage != MESA_SHADER_COMPUTE) {
++          !cmd->replay &&
++          (shader->info.stage != MESA_SHADER_COMPUTE ||
++           (dev->async_dispatches && cmd->rendered))) {
+          result = kk_compile_wait_budget(dev, program, &cmd->compile_budget_ns);
+          if (result == VK_NOT_READY) {
+             if (KK_DEBUG(COMPILES))
+-               mesa_logi("kk: draw skipped: its program is still compiling");
++               mesa_logi("kk: %s skipped: its program is still compiling",
++                         shader->info.stage == MESA_SHADER_COMPUTE ? "dispatch"
++                                                                    : "draw");
+             return NULL;
+          }
+       } else {
++         /* What the wait is for: compiling it here (queued or never queued) or
++          * a worker that has it */
++         const bool worker = program->compile_running;
++         const int64_t start = os_time_get_nano();
+          result = kk_compile_wait(dev, program);
++         const double ms = (os_time_get_nano() - start) / 1e6;
++         if (KK_DEBUG(COMPILES) && ms >= 5.0)
++            mesa_logi("kk: %s waited %.1f ms for its program (%s%s)",
++                      shader->info.stage == MESA_SHADER_COMPUTE ? "dispatch"
++                                                                 : "draw",
++                      ms, worker ? "a worker compiled it" : "compiled here",
++                      cmd->one_time_submit ? "" : ", reusable command buffer");
+       }
+       if (result != VK_SUCCESS) {
+          /* The pipeline's other program may still be ready */

@@ -34,8 +34,9 @@ final class VM {
     /// Boot EDID; its mm-per-pixel is reused for every resize (constant DPI).
     let edid: EdidSize.Result
     private var displaySize: (Int, Int, Int, Int)   // px w, h, mm w, h
-    /// Largest guest display side libkrun's EDID detailed timing can describe.
-    static let maxDisplaySide = 4095
+    /// Largest guest display side: Linux virtio-gpu's mode limit. libkrun advertises sides
+    /// above 4095 (the EDID detailed timing limit) with a DisplayID extension.
+    static let maxDisplaySide = 8192
 
     /// A macOS guest can expose a paravirtual Metal GPU but no usable nested Hypervisor API
     /// (STEAMAC-15: IpaGetMaximum failed before the first guest instruction).
@@ -87,6 +88,17 @@ final class VM {
         try krun("krun_init_log", krun_init_log(KRUN_LOG_TARGET_DEFAULT, o.krunLogLevel, UInt32(KRUN_LOG_STYLE_AUTO), 0))
         ctx = UInt32(try krun("krun_create_ctx", krun_create_ctx()))
         try krun("krun_set_vm_config", krun_set_vm_config(ctx, UInt8(o.cpus), UInt32(o.memMiB)))
+        VMMemoryDiagnostics.shared.setGuestMemory(miB: o.memMiB)
+        // Free page reporting (guest CONFIG_PAGE_REPORTING + virtio-balloon): libkrun's default
+        // madvise(MADV_FREE)s the reported pages, which on macOS keeps every page the guest has
+        // written to charged to this process; after a game the RAM it freed stayed in the footprint
+        // and macOS compressed and swapped it (a 12 GiB VM at a 32 GiB footprint, 22 GiB of it
+        // compressed, on a 24 GB Mac). Replace has the VMM swap the reported 2 MiB blocks for fresh
+        // memory, which releases them; the guest's next touch faults a page in again.
+        let freePages = o.freePageReplace ? KRUN_FREE_PAGE_REPORTING_MODE_REPLACE : KRUN_FREE_PAGE_REPORTING_MODE_DEFAULT
+        try krun("krun_set_balloon_free_page_reporting_mode",
+                 krun_set_balloon_free_page_reporting_mode(ctx, UInt32(freePages)))
+        log("memory: free page reporting \(o.freePageReplace ? "replaces freed guest RAM (given back to macOS)" : "madvise()s freed guest RAM (--no-free-page-replace)")")
 
         // No TSI/vsock in this guest; hvc0 = our pty (explicit console instead of the implicit
         // stdio one, so console output also works when stdout is a pipe/file).
@@ -152,6 +164,8 @@ final class VM {
         // GPU: Venus only (no virgl GL), host-visible shm window for blobs. virglrenderer (in this
         // process) opens the Vulkan driver named by VKR_VULKAN_DRIVER (its patch 0013).
         Self.applyGraphicsEnv(o)
+        // DXMT frames bypass scanout 0; read their presents for game stats.
+        if o.wmtrLibrary != nil, let runDir = Supervisor.runDir { WmtrFrameFeed.start(in: runDir) }
         VRHost.apply(o, ctx: ctx, sound: hasSound && o.vrHeadsetAudio) // Settings > VR "Game audio in the headset"
         setenv("VKR_VULKAN_DRIVER", "@rpath/" + o.vulkanDriver.library, 1)
         setenv("VKR_GPU_BUDGET_MIB", String(o.gpuBudgetMiB), 1)
@@ -191,7 +205,7 @@ final class VM {
         if shutdownFd < 0 { log("warning: krun_get_shutdown_eventfd: \(shutdownFd)"); shutdownFd = -1 }
     }
 
-    /// Settings > Advanced "Allow DXMT" (or --wmtr-lib / --no-wmtr): libkrun (patch 0018) offers the wmtr virtio-gpu
+    /// Settings > Advanced "Allow DXMT" (or --wmtr-lib / --no-wmtr): libkrun (patch 0016) offers the wmtr virtio-gpu
     /// context type, whose host side is the executor library (the bundled libwmtr_host.dylib unless another is
     /// chosen), when it builds the GPU; the game's CAMetalLayer goes on top of the VM view (WMTR_PRESENT=overlay).
     /// Off clears all of it, also when inherited from a shell: the setting decides, not the environment.
@@ -248,8 +262,8 @@ final class VM {
         t.start()
     }
 
-    /// Ask the guest to switch its display to `width`x`height` px at the boot DPI (any thread;
-    /// libkrun regenerates the EDID and sends a display-change notification). No-op if unchanged.
+    /// Ask the guest to switch to `width`x`height` px at the boot DPI, up to the EDID physical
+    /// size limit (any thread; libkrun regenerates the EDID and notifies the guest).
     func resizeDisplay(width: Int, height: Int) {
         let (wmm, hmm) = edid.millimetres(width, height)
         guard (width, height, wmm, hmm) != displaySize else { return }
@@ -259,10 +273,10 @@ final class VM {
             return
         }
         displaySize = (width, height, wmm, hmm)
-        log("display: resized to \(width)x\(height) px (\(wmm)×\(hmm) mm, same DPI)")
+        log("display: resized to \(width)x\(height) px (\(wmm)×\(hmm) mm)")
     }
 
-    /// Press the guest power key (gpio-keys, KEY_RESTART in libkrun 1.19.6's FDT; systemd-logind
+    /// Press the guest power key (gpio-keys, KEY_RESTART in libkrun 1.19.8's FDT; systemd-logind
     /// shuts down and libkrun exits on PSCI SYSTEM_OFF/RESET). Returns false if unavailable.
     @discardableResult
     func requestShutdown() -> Bool {

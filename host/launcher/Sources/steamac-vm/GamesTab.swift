@@ -19,6 +19,7 @@ struct GamesTab: View {
     }
 
     var body: some View {
+        let games = self.games
         Form {
             Section {
                 Toggle(isOn: $settings.shareGameStats) {
@@ -55,17 +56,16 @@ struct GamesTab: View {
             } header: {
                 Text("Games")
             } footer: {
-                Text("Ratings are optional and shared with the statistics. A game with Share off is kept only on this Mac.")
-                    .font(.caption).foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Ratings are optional. Sessions and ratings are uploaded only for games with sharing enabled.")
+                    if !games.isEmpty {
+                        Text("Recommendations aren't fetched automatically. Get Recommendation and Retry send the game's Steam App ID and this Mac's RAM, GPU core count, and performance core count to the statistics service, even with sharing off.")
+                    }
+                }
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
         }
-        .onAppear {
-            recommendations.reset()
-            for game in games { recommendations.fetch(game.appid) }
-        }
-        .onChange(of: games.map(\.appid)) { _, ids in
-            for id in ids { recommendations.fetch(id) }
-        }
+        .onAppear { recommendations.reset() }
     }
 }
 
@@ -118,7 +118,7 @@ private struct GameProfileRow: View {
             }
             recommendation
         }
-        .onAppear { env = profile.env; recommendations.fetch(appid) }
+        .onAppear { env = profile.env }
         .alert("Allow DXMT?", isPresented: $showSecurity) {
             Button("Allow DXMT") { settings.wmtr = true }
             Button("Cancel", role: .cancel) {}
@@ -134,10 +134,19 @@ private struct GameProfileRow: View {
                 Button("Apply") {
                     settings.setProfile(row.profile, for: appid)
                     env = row.profile.env
+                    // a DXMT recommendation does nothing while Allow DXMT is off: ask for it right away
+                    if row.profile.gfx == "dxmt" && !settings.wmtr { showSecurity = true }
                 }.disabled(!row.usable)
             }
         case .loading: Text("Recommended: loading…").font(.caption).foregroundStyle(.secondary)
-        default: Text("Recommended: unavailable").font(.caption).foregroundStyle(.secondary)
+        case .unavailable:
+            HStack {
+                Text("Recommended: unavailable").font(.caption).foregroundStyle(.secondary)
+                Spacer()
+                Button("Retry") { recommendations.fetch(appid) }
+            }
+        case nil:
+            Button("Get Recommendation") { recommendations.fetch(appid) }
         }
     }
 }
@@ -179,7 +188,7 @@ private struct GameStatsRow: View {
             Toggle("Share", isOn: Binding(get: { game.sharing }, set: { store.setSharing($0, for: game.appid) }))
                 .toggleStyle(.checkbox)
                 .help(sharingOn ? String(localized: "Send this game's sessions and rating")
-                      : String(localized: "Turn on Share game statistics above to send anything"))
+                      : String(localized: "Turn on Share game statistics above to upload sessions and ratings"))
         }
     }
 

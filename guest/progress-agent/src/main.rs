@@ -42,11 +42,14 @@
 //!   cursor 0|1                    the focused game's cursor visible (cursor.rs; DXMT path overlay)
 //!   cursor-image <w> <h> <xhot> <yhot> <base64>   the X cursor bitmap (BGRA), on change
 //!   cursor-pos <x> <y> <win_w> <win_h>           its position in the focused game's X window
+//!   cursor-report <appid> <x> <y> <win_w> <win_h>  known position, including blank cursors
 //!
 //! Host -> guest (same port): `collect-logs <id>`, served at any point of the
 //! lifecycle below (worker thread; the bundle goes out from the main loop);
 //! `compact-disk <id>` (compact.rs: root fstrim via fx-compact-disk.service so
-//! the Mac's sparse steamos.img reclaims SSD space); `freeze-game <appid>` /
+//! the Mac's sparse steamos.img reclaims SSD space); `reclaim-memory <id>`
+//! (compact.rs: root drop_caches + compact_memory via fx-reclaim-memory.service so
+//! free page reporting gives the freed RAM back to the Mac); `freeze-game <appid>` /
 //! `thaw-game` / `still-background` (freeze.rs: pause the focused game while the
 //! launcher is in the background); `profiles <base64-json>`, `launch <appid>`,
 //! `restart-steam` (profiles.rs: serialized background worker);
@@ -342,14 +345,14 @@ fn serve_host(port: &mut Port, collector: &mut collect::Collector, freezer: &mut
         let line = line.trim();
         if let Some(enabled) = port::cursor_tracking(line) {
             cursor.set_tracking(enabled);
-            // Hide old state until the new snapshot (also when a host reconnects).
+            // Invalidate any previous cursor report until the new snapshot (also on reconnect).
             port.send_quiet("cursor 0");
             continue;
         }
         let (cmd, arg) = line.split_once(' ').map_or((line, ""), |(c, a)| (c, a.trim()));
         match cmd {
             "collect-logs" => collector.request(arg, port, games.diagnostic_appid()),
-            "compact-disk" => compact.request(arg),
+            "compact-disk" | "reclaim-memory" => compact.request(cmd, arg),
             "profiles" | "launch" | "restart-steam" => profiles.request(cmd, arg),
             "freeze-game" => match arg.parse::<u32>() {
                 // Only the game that has the focus (the host may be a step behind).

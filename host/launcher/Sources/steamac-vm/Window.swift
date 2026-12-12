@@ -34,7 +34,12 @@ final class WindowController: NSObject, NSWindowDelegate {
     let overlay: OverlayView
     /// "Loading…" card shown when the guest GPU goes idle (StallMonitor), above the overlay.
     let stallView: StallIndicatorView
+    /// Short notices near the bottom: a game closed (Report…), low memory at a game start.
+    let noticeView: NoticeCardView
     private var stall: StallMonitor?
+    /// "Compiling shaders…" card in the upper left (ShaderCompileMonitor), above the GPU-idle card.
+    let compileView: StallIndicatorView
+    private var compiles: ShaderCompileMonitor?
     /// Compact boot / shutdown progress while the full overlay is not up before `ready`, and the
     /// no-picture guard's report after it (bottom centre, above the GPU-idle card).
     let pill: ProgressPillView
@@ -75,8 +80,16 @@ final class WindowController: NSObject, NSWindowDelegate {
     /// Last reported presentation state; log changes, not every mouse motion / wmtr present.
     private var lastCursorPresentation: (captured: Bool, covered: Bool, hidden: Bool, overlay: Bool)?
     private var relRemainder = (0.0, 0.0)
+    // Captured relative motion is summed and sent at most every relInterval: high-rate mice (3-6k
+    // events/s measured on a swipe) flood Wine's raw input under FEX and stall the game's frames.
+    private var relPending: (Int32, Int32) = (0, 0)
+    private var relLastSent: CFTimeInterval = 0
+    private var relFlushScheduled = false
+    private static let relInterval: CFTimeInterval = 0.004
     /// Auto mode: where the guest cursor is (guest pixels); nil = unknown, re-anchor first.
     private var guestCursor: (Int, Int)?
+    /// Last position in the game's X window coordinates, including when its X cursor is blank.
+    private var gameCursorReport: GuestCursorReport?
     private var lastPointerMotion = Date.distantPast
     /// The surface gamescope moves the cursor on, in its pixels, as the agent reports it with
     /// each focus line (nil = not reported: the display).
@@ -141,6 +154,8 @@ final class WindowController: NSObject, NSWindowDelegate {
         view = VMView(frame: rect, renderer: renderer, contentPixelSize: CGSize(width: guest.0, height: guest.1))
         overlay = OverlayView(frame: rect)
         stallView = StallIndicatorView(frame: rect)
+        compileView = StallIndicatorView(frame: rect, placement: .topLeft)
+        noticeView = NoticeCardView(frame: rect)
         pill = ProgressPillView(frame: rect)
         pauseView = PauseOverlayView(frame: rect)
         sleepView = PauseOverlayView(frame: rect, style: .sleeping)
@@ -162,6 +177,10 @@ final class WindowController: NSObject, NSWindowDelegate {
         view.addSubview(overlay)
         stallView.frame = view.bounds
         view.addSubview(stallView)
+        compileView.frame = view.bounds
+        view.addSubview(compileView)
+        noticeView.frame = view.bounds
+        view.addSubview(noticeView)
         pill.frame = view.bounds
         view.addSubview(pill)
         pill.onClick = { [weak self] in self?.expandPill() }
@@ -171,6 +190,7 @@ final class WindowController: NSObject, NSWindowDelegate {
             self?.updatePill()
         }
         stallView.onVisibilityChange = { [weak self] in self?.refreshHostCursor() }
+        noticeView.onVisibilityChange = { [weak self] in self?.refreshHostCursor() }
         pauseView.frame = view.bounds
         view.addSubview(pauseView)
         sleepView.frame = view.bounds
@@ -184,7 +204,7 @@ final class WindowController: NSObject, NSWindowDelegate {
             if on { self?.scheduleGuestResize() }
         })
         subscriptions.append(settings.$showOverlay.dropFirst().receive(on: DispatchQueue.main).sink { [weak self] on in
-            guard let self else { return }
+            guard let self, self.progress?.isShrinking != true else { return }
             if !on { self.overlay.hide() }
             else if self.bootOrShutdown, !self.overlayCollapsed { self.overlay.show() }
         })
@@ -479,8 +499,9 @@ final class WindowController: NSObject, NSWindowDelegate {
             previousCursorPosition?(x, y, w, h)
             self?.view.guestCursorPosition(x: x, y: y, windowWidth: w, windowHeight: h)
         }
+        progress.onCursorReport = { [weak self] report in self?.gameCursorReport = report }
         let previousReady = progress.onReady
-        progress.onReady = { [weak self] in previousReady?(); self?.overlay.hide() }
+        progress.onReady = { [weak self] in previousReady?(); self?.overlay.hide(launch: true) }
         let previousShutdown = progress.onShutdown
         progress.onShutdown = { [weak self] reboot in
             previousShutdown?(reboot)
@@ -540,7 +561,7 @@ final class WindowController: NSObject, NSWindowDelegate {
     /// Full overlay → pill (the progress stays on screen; input goes through). `sticky`: the menu
     /// or the timeout, which download-type stages respect until `ready`.
     private func collapseOverlay(_ why: String, sticky: Bool = false) {
-        guard overlay.shown else { return }
+        guard overlay.shown, progress?.isShrinking != true else { return }
         if bootOrShutdown {
             overlayCollapsed = true
             collapseIsSticky = sticky
@@ -620,9 +641,28 @@ final class WindowController: NSObject, NSWindowDelegate {
         stall.start()
     }
 
+    /// The shader-compile card follows `ready` and the overlay like the GPU-idle card, and
+    /// Settings > Shaders; the owner sets the game / VM pauses.
+    func attach(compiles: ShaderCompileMonitor) {
+        self.compiles = compiles
+        compiles.enabled = settings.showShaderCompiles
+        compiles.includeBackground = settings.shaderCompilesBackground
+        subscriptions.append(settings.$showShaderCompiles.dropFirst().receive(on: DispatchQueue.main).sink { [weak compiles] on in
+            log("shaders: indicator \(on ? "on" : "off")")
+            compiles?.enabled = on
+        })
+        subscriptions.append(settings.$shaderCompilesBackground.dropFirst().receive(on: DispatchQueue.main).sink { [weak compiles] on in
+            log("shaders: indicator counts \(on ? "every compile" : "what the screen waits for")")
+            compiles?.includeBackground = on
+        })
+        updateStallGate()
+        compiles.start()
+    }
+
     private func updateStallGate() {
-        guard let stall else { return }
-        stall.suppressed = overlay.shown || bootOrShutdown
+        let suppressed = overlay.shown || bootOrShutdown
+        stall?.suppressed = suppressed
+        compiles?.suppressed = suppressed
     }
 
     /// "Waiting for SteamOS to draw…" in the pill after `ready` (never during game focus, sleep,
@@ -666,7 +706,7 @@ final class WindowController: NSObject, NSWindowDelegate {
     private static let keepOverlayStages: Set<String> = ["provision", "steam-download", "steam-install"]
 
     /// Read back the next presented drawable; `composite` = drawable with the overlay, the
-    /// GPU-idle indicator, the progress pill, the "Game paused" / "SteamOS is sleeping" cards and
+    /// GPU-idle indicator, the notice card, the progress pill, the "Game paused" / "SteamOS is sleeping" cards and
     /// the "Resuming…" chip on top, at 2x.
     func captureWindow(_ done: @escaping (_ drawable: CGImage?, _ composite: CGImage?) -> Void) {
         let wasFramebufferOnly = view.metalLayer.framebufferOnly
@@ -679,6 +719,8 @@ final class WindowController: NSObject, NSWindowDelegate {
                 guard let self else { return done(drawable, nil) }
                 var composite = self.overlay.renderImage(scale: 2, under: drawable)
                 composite = self.stallView.renderImage(scale: 2, under: composite)
+                composite = self.compileView.renderImage(scale: 2, under: composite)
+                composite = self.noticeView.renderLayerImage(scale: 2, under: composite)
                 composite = self.pill.renderLayerImage(scale: 2, under: composite)
                 for v in [self.pauseView, self.sleepView, self.resumeChip] as [NSView] {
                     composite = v.renderLayerImage(scale: 2, under: composite)
@@ -816,6 +858,7 @@ final class WindowController: NSObject, NSWindowDelegate {
         guestSurface = s
         log("input: guest pointer surface " + (s.map { "\($0.0)x\($0.1)" } ?? "= display"))
         guestCursor = nil
+        gameCursorReport = nil
         refreshHostCursor()   // auto mode: the picture is this surface's rectangle
     }
 
@@ -856,6 +899,7 @@ final class WindowController: NSObject, NSWindowDelegate {
         log("input: guest focus \(f)")
         refreshLowerResolution()
         guestCursor = nil
+        gameCursorReport = nil
         // Back in Steam / desktop (or a game without auto-capture): give the pointer back.
         if captured && mouseMode == .auto && !clickCaptures { releasePointer() }
         updateTitle()
@@ -951,6 +995,7 @@ extension WindowController {
         releaseButtons()
         captured = true
         relRemainder = (0, 0)
+        relPending = (0, 0)
         CGAssociateMouseAndMouseCursorPosition(0)
         NSCursor.hide()
         refreshHostCursor()
@@ -974,6 +1019,7 @@ extension WindowController {
     }
 
     private func releaseButtons() {
+        flushRelative()
         endLookHold()
         for b in tabletButtons { inputs?.tablet.send([(EV.KEY, b, 0)]) }
         for b in mouseButtons { inputs?.mouse.send([(EV.KEY, b, 0)]) }
@@ -1132,6 +1178,18 @@ extension WindowController {
         inputs.tablet.send([(EV.ABS, ABS.X, x), (EV.ABS, ABS.Y, y)])
     }
 
+    /// Starting point for the next emulated move, or nil to anchor with a jump. A game's blank
+    /// X cursor may mean mouse-look or a self-drawn cursor. In either case use its actual position
+    /// if known, rather than jumping to a corner or assuming it is under the Mac pointer.
+    func guestCursorStart(current: (Int, Int)?, idle: TimeInterval) -> (Int, Int)? {
+        if let current, idle <= Self.reanchorAfterIdle { return current }
+        guard view.cursorTracking, let report = gameCursorReport, report.appid == focusedGame else { return nil }
+        let (w, h) = pointerMap.surface
+        let x = min(max(0, report.x), report.width) * w / report.width
+        let y = min(max(0, report.y), report.height) * h / report.height
+        return (min(x, w - 1), min(y, h - 1))
+    }
+
     /// Auto mode: steer the guest cursor onto the host pointer with relative motion.
     /// `reanchor: false` (a right press that starts mouse-look): never the far jump, which the game would read as
     /// camera motion in the same frame as the press; the re-anchor waits until after the hold.
@@ -1139,8 +1197,12 @@ extension WindowController {
         guard let inputs else { return }
         let target = guestPoint(e)
         let now = Date()
+        // After a mouse-look hold the remembered position is stale; prefer the game's reported cursor.
         let afterLook = reanchorAt.map { now >= $0 } ?? false
-        if guestCursor == nil || afterLook || now.timeIntervalSince(lastPointerMotion) > WindowController.reanchorAfterIdle {
+        if let start = guestCursorStart(current: afterLook ? nil : guestCursor, idle: now.timeIntervalSince(lastPointerMotion)) {
+            guestCursor = start
+            if afterLook { reanchorAt = nil }
+        } else {
             if !reanchor {
                 reanchorAt = now
                 lastPointerMotion = now
@@ -1166,14 +1228,30 @@ extension WindowController {
     /// Captured: raw relative motion, one count per host point (also with Retina resolution: games
     /// keep their mouse sensitivity; no acceleration in gamescope).
     func moveRelative(dx: Double, dy: Double) {
-        guard let inputs else { return }
+        guard inputs != nil else { return }
         let fx = dx + relRemainder.0
         let fy = dy + relRemainder.1
         let ix = Int32(fx.rounded(.towardZero)), iy = Int32(fy.rounded(.towardZero))
         relRemainder = (fx - Double(ix), fy - Double(iy))
+        relPending = (relPending.0 &+ ix, relPending.1 &+ iy)
+        let wait = relLastSent + Self.relInterval - CACurrentMediaTime()
+        if wait <= 0 { flushRelative(); return }
+        guard !relFlushScheduled else { return }
+        relFlushScheduled = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + wait) { [weak self] in
+            self?.relFlushScheduled = false
+            self?.flushRelative()
+        }
+    }
+
+    /// Send the summed captured motion now (before buttons and wheel, so clicks land where aimed).
+    func flushRelative() {
+        guard let inputs, relPending != (0, 0) else { return }
         var ev: [(UInt16, UInt16, Int32)] = []
-        if ix != 0 { ev.append((EV.REL, REL.X, ix)) }
-        if iy != 0 { ev.append((EV.REL, REL.Y, iy)) }
+        if relPending.0 != 0 { ev.append((EV.REL, REL.X, relPending.0)) }
+        if relPending.1 != 0 { ev.append((EV.REL, REL.Y, relPending.1)) }
+        relPending = (0, 0)
+        relLastSent = CACurrentMediaTime()
         inputs.mouse.send(ev)
     }
 
@@ -1213,6 +1291,7 @@ extension WindowController {
         if !down && swallowedButtons.remove(b) != nil { return }
         if down { userInput("click") }
         if captured {
+            flushRelative()
             if down ? mouseButtons.insert(b).inserted : mouseButtons.remove(b) != nil {
                 inputs.mouse.send([(EV.KEY, b, down ? 1 : 0)])
             }
@@ -1263,6 +1342,7 @@ extension WindowController {
     /// REL_*_HI_RES plus whole REL_WHEEL/REL_HWHEEL notches.
     func sendWheel(hiResY: Double, hiResX: Double) {
         guard let inputs else { return }
+        flushRelative()
         let vy = hiResY + wheelHiRemainder.0
         let vx = hiResX + wheelHiRemainder.1
         let hy = Int32(vy.rounded(.towardZero)), hx = Int32(vx.rounded(.towardZero))
