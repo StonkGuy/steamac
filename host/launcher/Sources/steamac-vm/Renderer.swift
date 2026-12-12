@@ -6,6 +6,11 @@ import QuartzCore
 
 /// Uploads guest frames into an MTLTexture (swizzled per virtio-gpu format) and draws them
 /// aspect-fit into a CAMetalLayer, optionally upscaled by MetalFX (`superResolution`).
+/// When a drawable's command buffer completed, read by its presented handler (perf stats).
+private final class CompletionTime: @unchecked Sendable {
+    var at: CFTimeInterval = 0
+}
+
 final class Renderer {
     let device: MTLDevice
     private let queue: MTLCommandQueue
@@ -36,6 +41,40 @@ final class Renderer {
     /// Called once, on the main queue, after a drawable has actually reached the screen.
     var onFirstOnScreen: (() -> Void)?
     private var textureGeneration = -1
+    /// Minimum time each new drawable stays on screen (`present(_:afterMinimumDuration:)`), set by
+    /// VMView from the guest refresh rate and its screen (`minimumFrameDuration(...)`); 0 = the
+    /// next refresh. The guest clock is not phase-locked to the Mac's, so a frame flushed near a
+    /// refresh boundary was shown one refresh early or late: a 60 Hz guest on a 120 Hz display
+    /// held frames for one, two or three refreshes. Now it holds every frame for two.
+    var minimumFrameDuration: CFTimeInterval = 0 {
+        didSet { PerfStats.instance.setMinimumFrameDuration(minimumFrameDuration) }
+    }
+    /// Main thread: drawables presented with a minimum duration and not yet on screen. While one
+    /// waits, a new frame is drawn once it is shown instead of blocking the main thread (input)
+    /// in nextDrawable: the drawable on screen, the one the compositor is still releasing and a
+    /// waiting one already take the layer's three. The texture then holds the newest frame.
+    private var queuedPresents = 0
+    private var lastQueuedPresent: CFTimeInterval = 0
+    private var deferredDraw: (layer: CAMetalLayer, stamp: PerfStats.FrameStamp)?
+    /// A presented handler can be missed (a window going off screen): after this long the count
+    /// is ignored, and a timer draws a deferred frame even if the guest sends no new one.
+    private static let presentedHandlerTimeout: CFTimeInterval = 0.1
+    private var deferredDrawTimerArmed = false
+
+    /// The whole display refreshes that fit in one guest frame (`refreshInterval`: the screen's
+    /// shortest, `NSScreen.minimumRefreshInterval`), less 0.5 ms so a display a little slower
+    /// than its nominal rate still shows the frame at that refresh, not the next. Never longer
+    /// than a guest frame, so it cannot slow the guest down: 60 Hz on 120 or 240 Hz holds every
+    /// frame for 2 or 4 refreshes, on 144 Hz for 2 or 3 as the ratio requires (never 1); 0 when
+    /// not even two refreshes fit (60 Hz on a 60 or 100 Hz display: nothing to even out).
+    /// `STEAMAC_EVEN_PACING=0` restores presenting at the next refresh.
+    static func minimumFrameDuration(guestRefresh: Int, refreshInterval: CFTimeInterval,
+                                     environment: [String: String]) -> CFTimeInterval {
+        let slack: CFTimeInterval = 0.0005
+        guard environment["STEAMAC_EVEN_PACING"] != "0", guestRefresh > 0, refreshInterval > slack else { return 0 }
+        let refreshes = ((1 / CFTimeInterval(guestRefresh) + slack) / refreshInterval).rounded(.down)
+        return refreshes >= 2 ? refreshes * refreshInterval - slack : 0
+    }
     static let layerFormat: MTLPixelFormat = .bgra8Unorm
     /// Ring size: enough that two frames in flight leave a slot to write while a third draws.
     private static let slotCount = 3
@@ -276,6 +315,26 @@ final class Renderer {
 
     /// `stamp.flushedAt` > 0 marks a new guest frame for the perf stats (on-screen time, latency, export).
     func draw(to layer: CAMetalLayer, stamp: PerfStats.FrameStamp = .init()) {
+        let paced = minimumFrameDuration > 0
+        if paced, queuedPresents >= 1 {
+            let waited = CACurrentMediaTime() - lastQueuedPresent
+            if waited < Self.presentedHandlerTimeout {
+                // Keep the newest guest frame's stamp (a redraw without a new frame has flushedAt 0).
+                let held = deferredDraw?.stamp ?? .init()
+                deferredDraw = (layer, stamp.flushedAt >= held.flushedAt ? stamp : held)
+                if !deferredDrawTimerArmed {
+                    deferredDrawTimerArmed = true
+                    DispatchQueue.main.asyncAfter(deadline: .now() + (Self.presentedHandlerTimeout - waited)) { [weak self] in
+                        guard let self else { return }
+                        self.deferredDrawTimerArmed = false
+                        if let d = self.deferredDraw { self.draw(to: d.layer, stamp: d.stamp) }
+                    }
+                }
+                return
+            }
+            queuedPresents = 0
+        }
+        deferredDraw = nil
         let perf = stamp.flushedAt > 0 ? PerfStats.shared : nil
         let t0 = perf != nil ? CACurrentMediaTime() : 0
         guard layer.drawableSize.width >= 1, layer.drawableSize.height >= 1,
@@ -293,7 +352,14 @@ final class Renderer {
         }
         if let perf {
             perf.waitedForDrawable(ms: (CACurrentMediaTime() - t0) * 1000)
-            cb.addCompletedHandler { _ in perf.rendered(stamp) }
+            // The drawable's real on-screen time against when its rendering completed: a fixed
+            // refresh shows it at the next grid refresh, a variable one when it arrives.
+            let completed = CompletionTime()
+            cb.addCompletedHandler { _ in
+                completed.at = CACurrentMediaTime()
+                perf.rendered(stamp)
+            }
+            drawable.addPresentedHandler { d in perf.presented(at: d.presentedTime, completedAt: completed.at) }
         }
         encode(into: drawable.texture, commandBuffer: cb)
         if let capture = captureNextDraw, !layer.framebufferOnly {
@@ -311,7 +377,20 @@ final class Renderer {
                 }
             }
         }
-        cb.present(drawable)
+        if paced {
+            queuedPresents += 1
+            lastQueuedPresent = CACurrentMediaTime()
+            drawable.addPresentedHandler { [weak self] _ in
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    self.queuedPresents = max(0, self.queuedPresents - 1)
+                    if let d = self.deferredDraw { self.draw(to: d.layer, stamp: d.stamp) }
+                }
+            }
+            cb.present(drawable, afterMinimumDuration: minimumFrameDuration)
+        } else {
+            cb.present(drawable)
+        }
         cb.commit()
         // The frame texture in this command buffer is in use until it completes; the next upload
         // picks another slot rather than waiting.

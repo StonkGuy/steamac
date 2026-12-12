@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build everything steamac needs, in dependency order. Each step is idempotent and can be
-# re-run on its own (see README.md). Needs: macOS 15+ on Apple silicon, Xcode, Homebrew,
+# re-run on its own (see manual/building.md). Needs: macOS 15+ on Apple silicon, Xcode, Homebrew,
 # rustup, OrbStack (or another Docker with arm64 + privileged containers).
 #
 #   ./build.sh            host stack, guest kernel, guest Venus Mesa, disk image
@@ -25,13 +25,19 @@ host() {
     host/libepoxy/build.sh
     host/virglrenderer/build.sh
     host/libkrun/build.sh
+    host/shader-store/build.sh
     host/launcher/build.sh
 }
 
 guest() {
     guest/kernel/build.sh
-    scripts/build-image.sh builder rootfs      # verified OTA rootfs, needed by the Mesa verify step
-    guest/mesa/build.sh
+    scripts/build-image.sh builder rootfs
+    # An explicit image override still goes through Mesa's verifier.
+    if [[ -z ${ROOTFS_IMG:-} ]] && python3 scripts/guest-artifacts.py check mesa >/dev/null 2>&1; then
+        echo ">> guest Mesa: reused verified libraries"
+    else
+        guest/mesa/build.sh
+    fi
     scripts/build-image.sh initramfs layer disk check
 }
 
@@ -39,7 +45,7 @@ case ${1:-all} in
     host) host ;;
     guest) guest ;;
     vrhost) host/vrhost/build.sh ;;
-    all) host; guest ;;
     dxmt) host/dxmt/build.sh ;;
+    all) guest; host ;;  # Launcher packaging requires current guest artifacts.
     *) echo "usage: $0 [all|host|guest|vrhost|dxmt]" >&2; exit 64 ;;
 esac

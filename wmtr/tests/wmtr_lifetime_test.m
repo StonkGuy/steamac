@@ -10,6 +10,18 @@ static int alive, dispatched, failures;
 - (instancetype)init { if ((self = [super init])) alive++; return self; }
 - (void)dealloc { alive--; [super dealloc]; }
 @end
+/* Use observable lifetimes for ownership checks, not Metal's private queue retains. */
+static id throwing_queue;
+@interface QueueProbe : LifetimeProbe
+@end
+@implementation QueueProbe
+- (id)device { return self; }
+- (id)newCommandQueueWithMaxCommandBufferCount:(NSUInteger)count { return [[QueueProbe alloc] init]; }
+- (id)commandBuffer {
+  if (self == throwing_queue) [NSException raise:@"QueueProbeFailure" format:@"commandBuffer failed"];
+  return nil;
+}
+@end
 static NTSTATUS make_probe(void *p) { ((struct unixcall_generic_obj_ret *)p)->ret = (uint64_t)[[[LifetimeProbe alloc] init] autorelease]; return 0; }
 static NTSTATUS make_owned(void *p) { ((struct unixcall_generic_obj_ret *)p)->ret = (uint64_t)[[LifetimeProbe alloc] init]; return 0; }
 static NTSTATUS query(void *p) { dispatched++; ((struct unixcall_generic_obj_uint64_ret *)p)->ret = 42; return 0; }
@@ -19,6 +31,16 @@ static NTSTATUS noop(void *p) { dispatched++; return 0; }
 static NTSTATUS command_buffer(void *p) {
   ((struct unixcall_generic_obj_obj_ret *)p)->ret = (uint64_t)[(id<MTLCommandQueue>)((struct unixcall_generic_obj_obj_ret *)p)->handle commandBuffer]; return 0;
 }
+static id next_queue; /* the next call 9 returns this queue (+1), as if a new queue reused its address */
+static NTSTATUS new_queue(void *p) {
+  struct unixcall_generic_obj_uint64_obj_ret *a = p;
+  a->ret = next_queue ? (uint64_t)next_queue : (uint64_t)[MTLCreateSystemDefaultDevice() newCommandQueueWithMaxCommandBufferCount:a->arg];
+  next_queue = nil; return 0;
+}
+static uint64_t last_set_queue, last_set;
+static NTSTATUS add_residency_set(void *p) {
+  last_set_queue = ((struct unixcall_generic_obj_obj_noret *)p)->handle; last_set = ((struct unixcall_generic_obj_obj_noret *)p)->arg; return 0;
+}
 static NTSTATUS queue(void *p) { ((struct unixcall_generic_obj_ret *)p)->ret = (uint64_t)[[MTLCreateSystemDefaultDevice() newCommandQueue] autorelease]; return 0; }
 static NTSTATUS blit_encoder(void *p) {
   dispatched++;
@@ -27,7 +49,10 @@ static NTSTATUS blit_encoder(void *p) {
   return 0;
 }
 static NTSTATUS bad_string(void *p) { char buffer[8]; [(id)((struct unixcall_nsstring_getcstring *)p)->str getCString:buffer maxLength:sizeof buffer encoding:NSUTF8StringEncoding]; return 0; }
-const void *wmtr_impl_funcs[WMTR_NCALLS] = {[0]=retain_object, [1]=release_object, [4]=make_owned, [5]=query, [53]=make_probe, [62]=queue, [11]=command_buffer, [30]=blit_encoder, [38]=noop, [8]=bad_string, [92]=query};
+static uintptr_t sm50_next; static int sm50_destroyed[4];
+static NTSTATUS sm50_init(void *p) { *((struct sm50_initialize_params *)p)->shader = (sm50_shader_t)++sm50_next; return 0; }
+static NTSTATUS sm50_destroy(void *p) { sm50_destroyed[(uintptr_t)((struct sm50_destroy_params *)p)->shader]++; return 0; }
+const void *wmtr_impl_funcs[WMTR_NCALLS] = {[74]=sm50_init, [75]=sm50_destroy, [0]=retain_object, [1]=release_object, [4]=make_owned, [5]=query, [53]=make_probe, [62]=queue, [11]=command_buffer, [9]=new_queue, [137]=add_residency_set, [30]=blit_encoder, [38]=noop, [8]=bad_string, [92]=query};
 uint64_t wmtr_test_present_create_view(void *c, uint64_t hwnd, void *dev, uint64_t *layer) { return 0; }
 void wmtr_test_present_release_view(void *c, uint64_t v) {}
 static void *blob(void *ctx, uint32_t n, uint64_t *size) { *size = WMTR_RING_BLOB_BYTES; return n ? NULL : ctx; }
@@ -49,6 +74,7 @@ static NTSTATUS call(struct wmtr_host *h, uint16_t n, void *params, uint32_t siz
 }
 int main(void) { @autoreleasepool {
   setenv("WMTR_TEST_STRICT_OBJECTS", "1", 1);
+  setenv("WMTR_QUEUE_RECOVERY", "1", 1);
   struct wmtr_host *a=new_host(), *b=new_host(); CHECK(a && b);
   struct unixcall_generic_obj_uint64_ret color={WMTColorSpaceHDR10,0};
   CHECK(call(a,92,&color,sizeof color)==0 && color.ret==42); /* enum, not an object handle */
@@ -121,6 +147,84 @@ int main(void) { @autoreleasepool {
   qr=(struct unixcall_generic_obj_ret){0}; CHECK(call(a,62,&qr,sizeof qr)==0);
   cb=(struct unixcall_generic_obj_obj_ret){qr.ret,0}; CHECK(call(a,11,&cb,sizeof cb)==0);
   enc=(struct unixcall_generic_obj_obj_ret){cb.ret,0}; CHECK(call(a,30,&enc,sizeof enc)==0 && enc.ret);
+  destroy_host(a);
+  CHECK(alive==0);
+  /* parsed shaders the client never destroyed are destroyed with it, once; those it destroyed are not */
+  a=new_host(); sm50_shader_t shaders[3];
+  for (int i=0; i<3; i++) { struct sm50_initialize_params ip={.shader=&shaders[i]}; CHECK(call(a,74,&ip,sizeof ip)==0); }
+  struct sm50_destroy_params dp={shaders[1]}; CHECK(call(a,75,&dp,sizeof dp)==0);
+  destroy_host(a);
+  CHECK(sm50_destroyed[1]==1 && sm50_destroyed[2]==1 && sm50_destroyed[3]==1);
+  /* Queue recovery: its state lives exactly as long as the client's queue (a queue at a reused address
+   * must not inherit a replacement or sets), holds the sets it re-adds, and has no queue limit.
+   * The residency sets are probes: the fake call 137 only records which queue got which set. */
+  a = new_host(); CHECK(call(a,10,&pa,sizeof pa)==0);
+  struct unixcall_generic_obj_uint64_obj_ret nq = {0, 8, 0}; CHECK(call(a,9,&nq,sizeof nq)==0 && nq.ret);
+  id set = [[LifetimeProbe alloc] init];
+  struct unixcall_generic_obj_obj_noret add = {nq.ret, (uint64_t)set}; CHECK(call(a,137,&add,sizeof add)==0);
+  [set release]; CHECK(alive==1); /* the recovery state holds its own reference */
+  cb = (struct unixcall_generic_obj_obj_ret){nq.ret,0}; CHECK(call(a,11,&cb,sizeof cb)==0);
+  CHECK([(id<MTLCommandBuffer>)cb.ret commandQueue] == (id)nq.ret); /* no failure: the client's queue */
+  qr_failed(a->callbacks, (id)nq.ret, (id)nq.ret, MTLCommandBufferErrorPageFault); /* its completion handler */
+  cb = (struct unixcall_generic_obj_obj_ret){nq.ret,0}; CHECK(call(a,11,&cb,sizeof cb)==0 && cb.ret && cb.handle==nq.ret);
+  id<MTLCommandQueue> repl = [(id<MTLCommandBuffer>)cb.ret commandQueue];
+  CHECK(repl && repl != (id)nq.ret && last_set_queue == (uint64_t)repl && last_set == (uint64_t)set);
+  /* a late failure of a buffer from the replaced queue does not replace again */
+  qr_failed(a->callbacks, (id)nq.ret, (id)nq.ret, MTLCommandBufferErrorAccessRevoked);
+  cb = (struct unixcall_generic_obj_obj_ret){nq.ret,0}; CHECK(call(a,11,&cb,sizeof cb)==0);
+  CHECK([(id<MTLCommandBuffer>)cb.ret commandQueue] == repl);
+  /* The client's last release removes the recovery state and drops its residency sets. */
+  pool = pa.ret; CHECK(call(a,1,&pool,8)==0);
+  id<MTLCommandQueue> old_queue = [(id)nq.ret retain]; /* kept, so that call 9 can return its address again */
+  handle = nq.ret; CHECK(call(a,1,&handle,8)==0);
+  CHECK(CFDictionaryGetCount(a->queues) == 0 && alive == 0);
+  /* a new queue at that address starts clean */
+  next_queue = old_queue;
+  nq = (struct unixcall_generic_obj_uint64_obj_ret){0, 8, 0}; CHECK(call(a,9,&nq,sizeof nq)==0 && nq.ret == (uint64_t)old_queue);
+  cb = (struct unixcall_generic_obj_obj_ret){nq.ret,0}; CHECK(call(a,11,&cb,sizeof cb)==0);
+  CHECK([(id<MTLCommandBuffer>)cb.ret commandQueue] == old_queue);
+  struct queue_recovery *qs = (void *)CFDictionaryGetValue(a->queues, old_queue);
+  CHECK(qs && qs->current == old_queue && CFArrayGetCount(qs->sets) == 0 && !qs->failed);
+  destroy_host(a); /* frees the state of a queue the client never released */
+  /* With no Metal-owned references, both queues must die on the last guest release, or at
+   * teardown after an exception on the replacement. Unleasing the replacement frees it early. */
+  for (int throws = 0; throws <= 1; throws++) {
+    a = new_host();
+    next_queue = [[QueueProbe alloc] init];
+    nq = (struct unixcall_generic_obj_uint64_obj_ret){0, 8, 0}; CHECK(call(a,9,&nq,sizeof nq)==0 && nq.ret);
+    qr_failed(a->callbacks, (id)nq.ret, (id)nq.ret, MTLCommandBufferErrorPageFault);
+    id replacement = qr_serving(a, (id)nq.ret);
+    CHECK(replacement && replacement != (id)nq.ret && alive == 2);
+    throwing_queue = throws ? replacement : nil;
+    cb = (struct unixcall_generic_obj_obj_ret){nq.ret,0};
+    CHECK(call(a,11,&cb,sizeof cb) == (throws ? STATUS_INVALID_PARAMETER : STATUS_SUCCESS) && cb.handle == nq.ret);
+    throwing_queue = nil;
+    CHECK(alive == 2);
+    if (!throws) {
+      handle = nq.ret; CHECK(call(a,1,&handle,8)==0);
+      CHECK(alive == 0);
+    }
+    destroy_host(a);
+    CHECK(alive == 0);
+  }
+  /* more than 16 queues recover; at most 3 recoveries per 30 s per client */
+  a = new_host(); CHECK(call(a,10,&pa,sizeof pa)==0);
+  uint64_t made[20];
+  for (int i = 0; i < 20; i++) {
+    nq = (struct unixcall_generic_obj_uint64_obj_ret){0, 8, 0}; CHECK(call(a,9,&nq,sizeof nq)==0); made[i] = nq.ret;
+  }
+  for (int i = 16; i < 20; i++) {
+    qr_failed(a->callbacks, (id)made[i], (id)made[i], MTLCommandBufferErrorTimeout);
+    cb = (struct unixcall_generic_obj_obj_ret){made[i],0}; CHECK(call(a,11,&cb,sizeof cb)==0);
+    id served = [(id<MTLCommandBuffer>)cb.ret commandQueue];
+    CHECK(i < 19 ? served != (id)made[i] : served == (id)made[i]);
+  }
+  a->recoveries[0] = 0; /* make room in the rate window without waiting */
+  cb = (struct unixcall_generic_obj_obj_ret){made[19],0};
+  CHECK(call(a,11,&cb,sizeof cb)==0 && cb.ret && [(id<MTLCommandBuffer>)cb.ret commandQueue] != (id)made[19]);
+  qr_failed(a->callbacks, (id)made[0], (id)made[0], MTLCommandBufferErrorTimeout);
+  cb = (struct unixcall_generic_obj_obj_ret){made[0],0};
+  CHECK(call(a,11,&cb,sizeof cb)==0 && [(id<MTLCommandBuffer>)cb.ret commandQueue] == (id)made[0]);
   destroy_host(a);
   CHECK(alive==0);
   printf("wmtr_lifetime_test: %s\n", failures ? "FAILED" : "all passed");

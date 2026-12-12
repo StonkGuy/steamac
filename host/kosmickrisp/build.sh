@@ -466,6 +466,62 @@
 #              libmalloc-cleared view; DOOM 2016). Diagnostic only, recording is unchanged.
 #              Repro: REPRO_CASE=sentry-bj; a destroyed framebuffer view faults at the reported
 #              frames and offsets on 1.9.14 and is named first after; a live view logs nothing.
+#   0101       steamac: a graphics pipeline whose color attachment format the driver does not
+#              advertise as COLOR_ATTACHMENT fails creation, logged, instead of Metal's process
+#              abort "MTLPixelFormatBC6H_RGBUfloat is not color renderable" (STEAMAC-BN/D5 on
+#              1.9.15, Hunt: Showdown). Repro: REPRO_CASE=sentry-bn-bc6h aborts 1.9.15; after,
+#              creation fails and an RGBA8 control draws 16 green pixels.
+#   0102       steamac: graphics pipelines with mesh/task stages or without input assembly state
+#              fail creation (no mesh shading is exposed; 0092 accepts a mesh stage in place of a
+#              vertex shader) instead of reading a NULL state->ia in kk_gather_program
+#              (STEAMAC-CG/CH, Final Fantasy VII Rebirth). Repro: REPRO_CASE=sentry-cg-mesh faults
+#              1.9.15 at the reported kk_gather_program+724 <- kk_compile_shaders+672.
+#   0103       steamac: occlusion pools keep their heap indices in host memory for every CPU path
+#              and log (once per pool) and restore a GPU-visible entry something overwrote
+#              (STEAMAC-7C/7D: kk_ResetQueryPool read index 0xc4d80000 after a GPU address fault,
+#              AC Valhalla). Containment and diagnostics; the stray writer is not identified.
+#   0104       steamac: a recording starts another Metal command buffer (same allocator) every 4096
+#              encoders, between encoders and outside pre_gfx passes (STEAMAC-G/CT: Black Mesa's
+#              30,721 render passes in one Metal command buffer failed at commit with OutOfMemory
+#              and nothing ran; M1 Max fails past ~37,000 clear-only render passes, not a byte
+#              budget). Repro: REPRO_CASE=sentry-ct-encoders (40,000 render passes, dependent copies).
+#   0105       steamac: query pools of unsupported types (pipeline statistics, ...) report zero
+#              counters, available at vkCmdEndQuery; vkCmdBeginQuery took the occlusion path for
+#              them and, since 0103, faulted on a NULL oq_indices (STEAMAC-DN/DP, 1.9.16).
+#              Repro: REPRO_CASE=sentry-dn-statistics (sentry_ag statistics).
+#   0106       steamac: draws of one-time-submit command buffers wait at most
+#              MESA_KK_COMPILE_WAIT_MS (2 ms) per command buffer for a program still compiling,
+#              then are left out while it compiles at the head of the queue; the ring thread no
+#              longer waits out cold Metal compiles (50-750 ms each) under virglrenderer's
+#              submission lock (report ebc67619: Boltgun froze for 2.6-28 s with empty caches).
+#              MESA_KK_ASYNC_DRAWS=0 waits as before. Exports steamac_kk_compile_activity
+#              (programs queued/compiling and compiled) for the launcher's "Compiling shaders…".
+#   0107       steamac: dispatches of one-time-submit command buffers take the same budget and
+#              are left out while their program compiles; DXVK's compute programs (UE4's: 0.6-3 s
+#              each) were still compiling at their first dispatch, which held the ring 0.7 s a
+#              time (Boltgun cold minute: 17 s; with this: worst stall 0.35 s, 3,759 of ~3,900
+#              frames). Only in command buffers that began a render pass: compute-only ones
+#              (readbacks, gamescope's composite) still wait. MESA_KK_ASYNC_DISPATCHES=0 waits
+#              as before. MESA_KK_DEBUG=compiles logs slow pipeline creations and program waits
+#              on the ring thread.
+#   0108       steamac: trim completed MSL buffers to the source length plus the terminator.
+#              Keep geometric growth during generation and the original allocation on failure.
+#   0109       steamac: one compile pool for the process instead of one per VkDevice (gamescope,
+#              Steam, a game and the pre-cache each ran a worker per core: 2-3x the cores in
+#              Metal compiles). Programs wait in per-device min-heaps (kk_compile_queue.c); a free
+#              worker takes what a frame needs first (by first need, not last), then programs of
+#              devices that submitted within 1 s, then the rest; cheapest first by MSL size, aged
+#              by 0.5 s units. Device teardown drops its queue. test/compile_queue.c tests the
+#              order; MESA_KK_DEBUG=compiles logs MSL size, compile, queue and need times.
+#   0110       steamac: the translated MSL goes to the launcher's shader store (host/shader-store,
+#              namespace kk-msl) when the process opened it: one budget, eviction by last use,
+#              usage per game. Mesa's directory cache evicted by atime, which macOS does not update
+#              on reads. util/disk_cache: disk_cache_create_with_callbacks() (no directory) and
+#              values over 64 KB read again at their size. Without the store: Mesa's cache.
+#   0111       steamac: steamac_kk_compile_activity_on_screen for the launcher's "Compiling shaders"
+#              card: queued programs of devices that submitted within 1 s and urgent ones of the
+#              others, compiled ones a frame needed or of a device on screen; not Steam's shader
+#              pre-cache, which never submits (repro compile_pool.c: background).
 #
 # Two meson builds: (1) the host compiler tools mesa_clc + vtn_bindgen2 against Homebrew LLVM
 # (shared) and SPIRV-LLVM-Translator, installed into work/build/host-kosmickrisp/clc; (2) the driver
@@ -554,10 +610,13 @@ echo ">> Metal 4 SDK: $sdk${toolchain:+ (toolchain: $toolchain/usr/bin)}"
 for dep in $BREW_DEPS; do
 	brew list --versions "$dep" > /dev/null 2>&1 || brew install "$dep"
 done
+# The first Python >= 3.10: a versioned name, else Homebrew's python3 (a newer release
+# than the names below), else the one on PATH.
 python=
-for v in 3.14 3.13 3.12 3.11 3.10; do
-	if command -v "python$v" > /dev/null 2>&1; then
-		python=$(command -v "python$v")
+for p in python3.14 python3.13 python3.12 python3.11 python3.10 "$(brew --prefix)/bin/python3" python3; do
+	if command -v "$p" > /dev/null 2>&1 &&
+		"$p" -c 'import sys; sys.exit(sys.version_info < (3, 10))' 2> /dev/null; then
+		python=$(command -v "$p")
 		break
 	fi
 done
@@ -629,6 +688,12 @@ eval xcrun clang $("$work/venv/bin/python3" "$here/test/util-cflags.py" "$work/b
 	"$work/build/src/util/libmesa_util.a" "$work/build/src/util/blake3/libblake3.a" \
 	"$work/build/src/c11/impl/libmesa_util_c11.a" -lz -lpthread -framework CoreFoundation -o "$noi"
 "$noi"
+
+# --- compile pool order (0109): the scheduler alone, against a brute-force model
+cq=$work/compile_queue
+eval xcrun clang $("$work/venv/bin/python3" "$here/test/util-cflags.py" "$work/build" src/kosmickrisp/vulkan/kk_compile_queue.c) \
+	-I"$src/src/kosmickrisp/vulkan" "$src/src/kosmickrisp/vulkan/kk_compile_queue.c" "$here/test/compile_queue.c" -o "$cq"
+"$cq"
 
 # --- stage
 stage=$work/stage
@@ -751,6 +816,17 @@ mv -f "$lib.tmp.$$" "$lib"
 	echo "  0098 = steamac: rejected image views log real format features, external memory and block compatibility (STEAMAC-G)"
 	echo "  0099 = steamac: render pipelines whose vertex function does not resolve fail, logged, instead of aborting (STEAMAC-BN/BP)"
 	echo "  0100 = steamac: render pass begin names attachments whose image view was destroyed (STEAMAC-BJ/BK)"
+	echo "  0101 = steamac: pipelines with non-renderable color attachment formats fail, logged, instead of Metal aborting (STEAMAC-BN/D5)"
+	echo "  0102 = steamac: mesh/task pipelines and pipelines without input assembly state fail, logged (STEAMAC-CG/CH)"
+	echo "  0103 = steamac: occlusion query indices from a host copy; overwritten GPU-visible entries logged and restored (STEAMAC-7C/7D)"
+	echo "  0104 = steamac: Metal command buffers split every 4096 encoders; one with ~37k+ render passes ran nothing (STEAMAC-G/CT)"
+	echo "  0105 = steamac: unsupported query pool types report zero counters; BeginQuery faulted on them since 0103 (STEAMAC-DN/DP)"
+	echo "  0106 = steamac: draws left out while their program compiles (2 ms budget per command buffer); compile counters for the launcher"
+	echo "  0107 = steamac: dispatches of frame command buffers left out too while their program compiles (MESA_KK_ASYNC_DISPATCHES=0 waits)"
+	echo "  0108 = steamac: trim finished MSL source buffers to release unused capacity"
+	echo "  0109 = steamac: one compile pool for the process; urgent, on-screen devices, then idle ones; cheapest MSL first"
+	echo "  0110 = steamac: translated shaders in the launcher's shader store (one budget, last-use eviction); Mesa's cache without it"
+	echo "  0111 = steamac: compile counters of what the screen waits for (not Steam's background pre-cache), for the launcher"
 	echo
 	echo "Known gaps (host/moltenvk/repro/run.sh): transform feedback with strip geometry shaders and"
 	echo "the overflow counter (draft !44928)."

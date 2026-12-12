@@ -1,7 +1,25 @@
 {
   "sourceLanguage" : "en",
   "strings" : {
-    "" : {},
+    "" : {
+
+    },
+    "\"Compiling shaders…\" card in the upper left with its progress (compiled/total, %), while the KosmicKrisp driver compiles new shaders (first runs, new areas)." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Карточка «Компиляция шейдеров…» в левом верхнем углу с прогрессом (скомпилировано/всего, %), пока драйвер KosmicKrisp компилирует новые шейдеры (первый запуск, новые локации)."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "驱动 KosmicKrisp 编译新着色器（首次运行、新区域）时，在左上角显示“正在编译着色器…”卡片及其进度（已编译/总数、%）。"
+          }
+        }
+      }
+    },
     "%@ %lld%%" : {
       "localizations" : {
         "en" : {
@@ -19,6 +37,22 @@
           "stringUnit" : {
             "state" : "new",
             "value" : "%1$@ (%2$@)"
+          }
+        }
+      }
+    },
+    "%@ (Steam app %@) closed by itself after %lld min of play." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%1$@ (приложение Steam %2$@) закрылась сама после %3$lld мин игры."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%1$@（Steam 应用 %2$@）在游玩 %3$lld 分钟后自行关闭。"
           }
         }
       }
@@ -93,18 +127,18 @@
         }
       }
     },
-    "%@ GB free there; about 14 GB are needed (the disk is sparse) plus ~6 GB of download cache." : {
+    "%@ GB free there; about 27 GB are needed while the disk is created. The disk is sparse and grows as you install games." : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Здесь свободно %@ ГБ; потребуется около 14 ГБ (образ диска разреженный) и ещё ~6 ГБ для кэша загрузки."
+            "value" : "Здесь свободно %@ ГБ; на время создания диска нужно около 27 ГБ. Образ диска разреженный и растёт по мере установки игр."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "该位置有 %@ GB 可用空间；约需 14 GB（磁盘为稀疏文件），另需约 6 GB 下载缓存空间。"
+            "value" : "该位置有 %@ GB 可用空间；创建磁盘期间约需 27 GB。磁盘为稀疏文件，随安装游戏增长。"
           }
         }
       }
@@ -143,6 +177,22 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "%@ 已存在（不会覆盖；请删除该文件或选择其他路径）"
+          }
+        }
+      }
+    },
+    "%@ closed" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ закрылась"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ 已关闭"
           }
         }
       }
@@ -195,6 +245,22 @@
         }
       }
     },
+    "%@ may stutter or close. Quit other apps to free memory." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ может подтормаживать или закрыться. Закройте другие приложения, чтобы освободить память."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ 可能会卡顿或关闭。请退出其他应用以释放内存。"
+          }
+        }
+      }
+    },
     "%@ of %@" : {
       "localizations" : {
         "en" : {
@@ -235,6 +301,28 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "%1$@ / %2$@ Mbit/s，已发送 %3$lld 帧"
+          }
+        }
+      }
+    },
+    "%@ of %@ used by %llu shaders" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "%1$@ of %2$@ used by %3$llu shaders"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Занято %1$@ из %2$@, шейдеров: %3$llu"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已用 %1$@ / %2$@，共 %3$llu 个着色器"
           }
         }
       }
@@ -434,6 +522,22 @@
         }
       }
     },
+    "%@: home is not an ext4 filesystem" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@: раздел home не содержит файловую систему ext4"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@：home 不是 ext4 文件系统"
+          }
+        }
+      }
+    },
     "%@: not a SteamOS disk with home as its last partition" : {
       "localizations" : {
         "ru" : {
@@ -606,6 +710,22 @@
         }
       }
     },
+    "%lld/%lld · %lld%%" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld/%lld · %lld%%"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld/%lld · %lld%%"
+          }
+        }
+      }
+    },
     "A \"Loading…\" card over the picture after 2 s without GPU work from SteamOS." : {
       "localizations" : {
         "ru" : {
@@ -768,6 +888,38 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "随机生成的安装 ID（不关联你的身份），用于统计受影响的 Mac 数量。"
+          }
+        }
+      }
+    },
+    "A shader belongs to the game that used it last." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Шейдер относится к игре, которая использовала его последней."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "着色器归属于最后使用它的游戏。"
+          }
+        }
+      }
+    },
+    "About %lld min left" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Осталось около %lld мин"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "大约还剩 %lld 分钟"
           }
         }
       }
@@ -955,6 +1107,22 @@
         }
       }
     },
+    "App %lld" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Приложение %lld"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "应用 %lld"
+          }
+        }
+      }
+    },
     "App ID %@" : {
       "localizations" : {
         "ru" : {
@@ -1115,6 +1283,22 @@
         }
       }
     },
+    "Attach the SteamOS image as the first disk to run the shrink boot." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Подключите образ SteamOS первым диском, чтобы запустить уменьшение."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "请将 SteamOS 映像作为第一块磁盘连接，然后启动磁盘缩小。"
+          }
+        }
+      }
+    },
     "Auto" : {
       "localizations" : {
         "ru" : {
@@ -1259,6 +1443,22 @@
         }
       }
     },
+    "Back" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Назад"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "返回"
+          }
+        }
+      }
+    },
     "Bilinear" : {
       "localizations" : {
         "ru" : {
@@ -1387,6 +1587,54 @@
         }
       }
     },
+    "By game" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "По играм"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "按游戏"
+          }
+        }
+      }
+    },
+    "By graphics path" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "По графическим движкам"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "按图形路径"
+          }
+        }
+      }
+    },
+    "Cache" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Кеш"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "缓存"
+          }
+        }
+      }
+    },
     "Can't download SteamOS information from Valve's servers. The response was empty, incomplete, or invalid. Check your internet connection, sign in to the network if required, or try without a VPN, proxy, or network filter, then try again. Technical details are in the launcher log." : {
       "localizations" : {
         "ru" : {
@@ -1483,6 +1731,22 @@
         }
       }
     },
+    "Cannot create the VM's network socket %@: no space left on the Mac's startup disk. Free some space on the startup disk, then start FX Steam Launcher again." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Не удалось создать сетевой сокет ВМ %@: на загрузочном диске Mac не осталось места. Освободите место на загрузочном диске и снова запустите FX Steam Launcher."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无法创建虚拟机的网络套接字 %@：Mac 启动磁盘已没有剩余空间。请释放启动磁盘空间，然后重新启动 FX Steam Launcher。"
+          }
+        }
+      }
+    },
     "Cannot create the report folder: %@" : {
       "localizations" : {
         "ru" : {
@@ -1517,6 +1781,22 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "无法打开或锁定 SteamOS 磁盘 %@：权限不足。请在 Finder >“显示简介”中确认您对文件及其所在宗卷具有读写权限。在“系统设置”>“隐私与安全性”中允许 FX Steam Launcher 访问可移动宗卷（必要时授予完全磁盘访问权限），然后重试。您也可以将磁盘移到可写的本地文件夹，再在设置中重新选择。"
+          }
+        }
+      }
+    },
+    "Cannot read the SteamOS disk %@: its drive returned an input/output error. Check that the drive is connected (reconnect it if needed) and run First Aid on its volume in Disk Utility, then try again. Do not delete the disk image." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Не удалось прочитать диск SteamOS %@: накопитель сообщил об ошибке ввода-вывода. Проверьте, что накопитель подключён (при необходимости переподключите его), выполните «Первую помощь» для его тома в Дисковой утилите и повторите попытку. Не удаляйте образ диска."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无法读取 SteamOS 磁盘 %@：其所在驱动器报告了输入/输出错误。请检查驱动器是否已连接（必要时重新连接），并在“磁盘工具”中对其宗卷运行“急救”，然后重试。请勿删除磁盘映像。"
           }
         }
       }
@@ -1697,6 +1977,22 @@
         }
       }
     },
+    "Choose a SteamOS disk image you already have. It is used in place, never copied." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Выберите уже имеющийся образ диска SteamOS. Он используется на месте и никогда не копируется."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "选择你已有的 SteamOS 磁盘映像。它会被原地使用，不会被复制。"
+          }
+        }
+      }
+    },
     "Choose a folder to share with SteamOS" : {
       "localizations" : {
         "ru" : {
@@ -1779,6 +2075,70 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "由头显决定"
+          }
+        }
+      }
+    },
+    "Clear" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Очистить"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "清除"
+          }
+        }
+      }
+    },
+    "Clear Shader Cache…" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Очистить кеш шейдеров…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "清除着色器缓存…"
+          }
+        }
+      }
+    },
+    "Clear the shader cache?" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Очистить кеш шейдеров?"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "清除着色器缓存？"
+          }
+        }
+      }
+    },
+    "Clear the shaders of %@?" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Очистить шейдеры «%@»?"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "清除“%@”的着色器？"
           }
         }
       }
@@ -1892,6 +2252,38 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "命令"
+          }
+        }
+      }
+    },
+    "Compile shaders without stopping the game" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Компилировать шейдеры, не останавливая игру"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "编译着色器时不暂停游戏"
+          }
+        }
+      }
+    },
+    "Compiling shaders…" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Компиляция шейдеров…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在编译着色器…"
           }
         }
       }
@@ -2105,22 +2497,6 @@
         }
       }
     },
-    "Create" : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Создать"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "创建"
-          }
-        }
-      }
-    },
     "Create New Disk…" : {
       "localizations" : {
         "ru" : {
@@ -2149,22 +2525,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "创建 SteamOS 磁盘"
-          }
-        }
-      }
-    },
-    "Create a new one: the official SteamOS image is downloaded from Valve and verified (about 4.5 GB; the disk uses ~10 GB on your Mac at first). Or choose an existing image, which is used in place and never copied." : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Создайте новый образ: официальный образ SteamOS будет загружен с серверов Valve и проверен (около 4,5 ГБ; сначала диск занимает ~10 ГБ на Mac). Или выберите существующий образ — он используется на месте и никогда не копируется."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "创建新磁盘：从 Valve 下载并验证官方 SteamOS 映像（约 4.5 GB；磁盘起初在 Mac 上占用约 10 GB）。也可选择已有映像，直接在原位置使用，不会拷贝。"
           }
         }
       }
@@ -2521,6 +2881,22 @@
         }
       }
     },
+    "Did it close by itself? Report it with the logs of this session." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Закрылась сама? Сообщите об этом вместе с журналами этого сеанса."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "是自行关闭的吗？请附上本次会话的日志进行报告。"
+          }
+        }
+      }
+    },
     "Direct3D 11 games through DXMT, drawn by Metal on the Mac (games need the Proton-lean compatibility tool, chosen once per game in Steam)." : {
       "localizations" : {
         "ru" : {
@@ -2682,6 +3058,22 @@
         }
       }
     },
+    "Downloading" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Загрузка"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "下载"
+          }
+        }
+      }
+    },
     "Downloading FX Steam Launcher %@…" : {
       "localizations" : {
         "ru" : {
@@ -2762,18 +3154,18 @@
         }
       }
     },
-    "Downloads the official SteamOS image from Valve (signed bundle, ~4.5 GB of data), checks Valve's signature and the image checksum, and writes a new disk. The first start then finishes the setup inside the VM." : {
+    "Downloads the official image from Valve (about 4.5 GB) and checks its signature." : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Загружает официальный образ SteamOS с серверов Valve (подписанный пакет, ~4,5 ГБ данных), проверяет подпись Valve и контрольную сумму образа и записывает новый диск. При первом запуске настройка завершается внутри ВМ."
+            "value" : "Загружает официальный образ Valve (около 4,5 ГБ) и проверяет его подпись."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "从 Valve 下载官方 SteamOS 映像（已签名的软件包，约 4.5 GB 数据），验证 Valve 的签名和映像校验和，并写入新磁盘。首次启动时会在虚拟机内完成设置。"
+            "value" : "从 Valve 下载官方映像（约 4.5 GB）并校验其签名。"
           }
         }
       }
@@ -3234,22 +3626,6 @@
         }
       }
     },
-    "FX Steam Launcher needs a SteamOS disk image (steamos.img, ~87 GB sparse).\n\n" : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "FX Steam Launcher требуется образ диска SteamOS (steamos.img, ~87 ГБ, разреженный).\n\n"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "FX Steam Launcher 需要 SteamOS 磁盘映像（steamos.img，约 87 GB 稀疏文件）。\n\n"
-          }
-        }
-      }
-    },
     "FX Steam Launcher stopped unexpectedly" : {
       "localizations" : {
         "ru" : {
@@ -3310,6 +3686,38 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "失败：%@"
+          }
+        }
+      }
+    },
+    "Finishing" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Завершение"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "收尾"
+          }
+        }
+      }
+    },
+    "Finishing disk shrink…" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Завершение уменьшения диска…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在完成磁盘缩小…"
           }
         }
       }
@@ -3743,6 +4151,38 @@
         }
       }
     },
+    "Games compile their shaders again when they need them." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Игры скомпилируют шейдеры заново, когда они понадобятся."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "游戏会在需要时重新编译着色器。"
+          }
+        }
+      }
+    },
+    "Games currently have %@ GiB of capacity. Enter a smaller home size in GiB (at least 8). Shrink refuses when the data already on /home would not fit. This rewrites the disk image; keep a backup if the games matter." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Сейчас для игр доступно %@ GiB. Введите меньший размер home в GiB (не меньше 8). Если данные в /home не поместятся, уменьшение откажет. Операция переписывает образ диска; если игры важны, сделайте резервную копию."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "游戏当前有 %@ GiB 容量。请输入更小的 home 大小（GiB，至少 8）。如果 /home 中已有数据放不下，缩小会被拒绝。此操作会重写磁盘映像；如果游戏重要，请先备份。"
+          }
+        }
+      }
+    },
     "Games currently have %@ GiB. Enter a larger home capacity in GiB (up to 4096). This never shrinks or deletes your disk. APFS / Mac OS Extended use space only as SteamOS writes; exFAT takes the full added size immediately and needs that much free space." : {
       "localizations" : {
         "ru" : {
@@ -3803,6 +4243,22 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "生成密码"
+          }
+        }
+      }
+    },
+    "Get Recommendation" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Получить рекомендацию"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "获取推荐"
           }
         }
       }
@@ -3967,7 +4423,9 @@
         }
       }
     },
-    "H" : {},
+    "H" : {
+
+    },
     "Hardware virtualization is unavailable on this system. FX Steam Launcher needs the macOS Hypervisor framework to start SteamOS. Run the launcher directly on a supported Mac." : {
       "localizations" : {
         "ru" : {
@@ -4130,6 +4588,38 @@
         }
       }
     },
+    "Home capacity is now %lld GiB." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ёмкость home теперь %lld GiB."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "home 容量现为 %lld GiB。"
+          }
+        }
+      }
+    },
+    "Home is not clean or no longer fits the shrink target. The partition table and image size were not changed on this attempt." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Файловая система home требует проверки или больше не помещается в выбранный размер. В этой попытке таблица разделов и размер образа не изменялись."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "home 文件系统需要检查，或已经超出缩小目标。本次尝试未更改分区表或映像大小。"
+          }
+        }
+      }
+    },
     "Home partition (games, sparse)" : {
       "localizations" : {
         "ru" : {
@@ -4226,6 +4716,22 @@
         }
       }
     },
+    "Include background pre-compilation" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Учитывать фоновую предкомпиляцию"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "包括后台预编译"
+          }
+        }
+      }
+    },
     "Include concealed (password manager) items" : {
       "localizations" : {
         "ru" : {
@@ -4254,6 +4760,38 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "包含启动器日志"
+          }
+        }
+      }
+    },
+    "Install" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Установить"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "安装"
+          }
+        }
+      }
+    },
+    "Install SteamOS" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Установить SteamOS"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "安装 SteamOS"
           }
         }
       }
@@ -4338,6 +4876,22 @@
         }
       }
     },
+    "Installation" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Установка"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "安装"
+          }
+        }
+      }
+    },
     "Installing FX Steam Launcher %@…" : {
       "localizations" : {
         "ru" : {
@@ -4386,6 +4940,22 @@
         }
       }
     },
+    "It compiles them again when it needs them." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Игра скомпилирует их заново, когда они понадобятся."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "该游戏会在需要时重新编译它们。"
+          }
+        }
+      }
+    },
     "It was saved in %@. Try again later, or send that folder to the developers by email." : {
       "localizations" : {
         "ru" : {
@@ -4398,6 +4968,22 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "已保存在 %@。请稍后重试，或通过电子邮件将该文件夹发送给开发者。"
+          }
+        }
+      }
+    },
+    "Keep the launcher open. Quit, restart and updates are unavailable until the disk is ready." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Не закрывайте лаунчер. Выход, перезапуск и обновления недоступны, пока диск не будет готов."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "请保持启动器开启。在磁盘就绪之前，无法退出、重启或更新。"
           }
         }
       }
@@ -4430,6 +5016,38 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "关键帧间隔"
+          }
+        }
+      }
+    },
+    "KosmicKrisp: compiled Metal pipelines" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "KosmicKrisp: скомпилированные пайплайны Metal"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "KosmicKrisp：已编译的 Metal 管线"
+          }
+        }
+      }
+    },
+    "KosmicKrisp: translated shaders (MSL)" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "KosmicKrisp: переведённые шейдеры (MSL)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "KosmicKrisp：已转换的着色器（MSL）"
           }
         }
       }
@@ -4546,6 +5164,22 @@
         }
       }
     },
+    "Less than a minute left" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Осталось меньше минуты"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "剩余不到一分钟"
+          }
+        }
+      }
+    },
     "Let Steam Link discover this VM on the same subnet. Opens UDP 27031–27036 and TCP 27036–27037 on the Mac. Allow Local Network access; quit Mac Steam if it uses these ports." : {
       "localizations" : {
         "ru" : {
@@ -4574,6 +5208,22 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "允许新头显请求配对"
+          }
+        }
+      }
+    },
+    "License" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Лицензия"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "许可"
           }
         }
       }
@@ -4718,22 +5368,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "登录"
-          }
-        }
-      }
-    },
-    "Looked in:\n%@\n\n" : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Поиск выполнен в:\n%@\n\n"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "已在以下位置查找：\n%@\n\n"
           }
         }
       }
@@ -5256,22 +5890,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "新"
-          }
-        }
-      }
-    },
-    "No SteamOS disk image" : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Нет образа диска SteamOS"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "没有 SteamOS 磁盘映像"
           }
         }
       }
@@ -6259,6 +6877,22 @@
         }
       }
     },
+    "Play your Steam library on Valve's SteamOS, running in a lightweight virtual machine on your Mac. First, it needs a SteamOS disk." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Играйте в свою библиотеку Steam в SteamOS от Valve, работающей в лёгкой виртуальной машине на вашем Mac. Сначала нужен диск SteamOS."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "在 Mac 上的轻量虚拟机中运行 Valve 的 SteamOS，畅玩你的 Steam 游戏库。首先需要一个 SteamOS 磁盘。"
+          }
+        }
+      }
+    },
     "Playable with issues" : {
       "comment" : "Game rating",
       "localizations" : {
@@ -6304,6 +6938,22 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "已关机"
+          }
+        }
+      }
+    },
+    "Preparing" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Подготовка"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "准备"
           }
         }
       }
@@ -6420,18 +7070,18 @@
         }
       }
     },
-    "Ratings are optional and shared with the statistics. A game with Share off is kept only on this Mac." : {
+    "Ratings are optional. Sessions and ratings are uploaded only for games with sharing enabled." : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Оценки необязательны и отправляются вместе со статистикой. Данные игры с выключенным «Делиться» остаются только на этом Mac."
+            "value" : "Оценки необязательны. Сеансы и оценки отправляются только для игр, которыми вы делитесь."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "评分是可选的，会随统计一起共享。关闭“共享”的游戏的数据只保存在这台 Mac 上。"
+            "value" : "评分是可选的。仅上传已开启共享的游戏的会话和评分。"
           }
         }
       }
@@ -6544,6 +7194,38 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "正在回收磁盘空间…"
+          }
+        }
+      }
+    },
+    "Recommendations aren't fetched automatically. Get Recommendation and Retry send the game's Steam App ID and this Mac's RAM, GPU core count, and performance core count to the statistics service, even with sharing off." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Рекомендации не запрашиваются автоматически. Кнопки «Получить рекомендацию» и «Повторить попытку» отправляют в сервис статистики Steam App ID игры, объём ОЗУ, число ядер GPU и число производительных ядер этого Mac, даже если отправка статистики выключена."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "不会自动请求推荐。点击“获取推荐”或“重试”时，即使未开启共享，启动器也会将游戏的 Steam App ID 以及本机的内存大小、GPU 核心数和性能核心数发送给统计服务。"
+          }
+        }
+      }
+    },
+    "Recommended" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Рекомендуется"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "推荐"
           }
         }
       }
@@ -7454,6 +8136,38 @@
         }
       }
     },
+    "Set Up" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Настройка"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "配置"
+          }
+        }
+      }
+    },
+    "Set Up SteamOS" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Настройка SteamOS"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "配置 SteamOS"
+          }
+        }
+      }
+    },
     "Set in the WiVRn app on the headset (as are its resolution scale and microphone); the host encodes at that rate." : {
       "localizations" : {
         "ru" : {
@@ -7530,6 +8244,55 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "设置…"
+          }
+        }
+      }
+    },
+    "Shader cache size" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Размер кеша шейдеров"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "着色器缓存大小"
+          }
+        }
+      }
+    },
+    "Shaders" : {
+      "comment" : "Settings tab: shader compilation and cache",
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Шейдеры"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "着色器"
+          }
+        }
+      }
+    },
+    "Shaders every game and graphics path compiled, kept between starts so a game does not compile them again. When it is full, the ones used least recently go first." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Шейдеры, скомпилированные играми и графическими движками, сохраняются между запусками, чтобы игре не пришлось компилировать их снова. Когда кеш заполнен, первыми удаляются те, что давно не использовались."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "保存各游戏和图形路径编译的着色器，下次启动时无需重新编译。缓存已满时，最久未使用的会先被移除。"
           }
         }
       }
@@ -7759,6 +8522,22 @@
         }
       }
     },
+    "Show indicator while shaders compile" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Показывать индикатор компиляции шейдеров"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "编译着色器时显示提示"
+          }
+        }
+      }
+    },
     "Show live statistics" : {
       "localizations" : {
         "ru" : {
@@ -7771,6 +8550,102 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "显示实时统计"
+          }
+        }
+      }
+    },
+    "Shrink Disk" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Уменьшить диск"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "缩小磁盘"
+          }
+        }
+      }
+    },
+    "Shrink Disk…" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Уменьшить диск…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "缩小磁盘…"
+          }
+        }
+      }
+    },
+    "Shrink SteamOS Disk" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Уменьшить диск SteamOS"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "缩小 SteamOS 磁盘"
+          }
+        }
+      }
+    },
+    "Shrink and Restart" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Уменьшить и перезапустить"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "缩小并重启"
+          }
+        }
+      }
+    },
+    "Shrink boot queued" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Загрузка для уменьшения поставлена в очередь"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "缩小启动已排队"
+          }
+        }
+      }
+    },
+    "Shrinking SteamOS home…" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Уменьшение раздела home SteamOS…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在缩小 SteamOS 的 home…"
           }
         }
       }
@@ -7989,6 +8864,22 @@
         }
       }
     },
+    "Start SteamOS" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Запустить SteamOS"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "启动 SteamOS"
+          }
+        }
+      }
+    },
     "Start SteamOS to finish growing the home partition and filesystem." : {
       "localizations" : {
         "ru" : {
@@ -8001,6 +8892,22 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "启动 SteamOS 以完成 home 分区和文件系统的扩容。"
+          }
+        }
+      }
+    },
+    "Start SteamOS. It will shrink the filesystem in a one-shot boot and power off, then the launcher finishes the partition table. If anything interrupts it, the next start continues." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Запустите SteamOS. Она сожмёт файловую систему при одноразовой загрузке и выключится, затем лаунчер завершит работу с таблицей разделов. Если что-то прервёт процесс, следующий запуск продолжит его."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "请启动 SteamOS。它会在一次性启动中缩小文件系统并关机，然后启动器完成分区表。如果中途被打断，下次启动会继续。"
           }
         }
       }
@@ -8294,6 +9201,22 @@
         }
       }
     },
+    "Steam and SteamOS" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Steam и SteamOS"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Steam 和 SteamOS"
+          }
+        }
+      }
+    },
     "Steam app ID" : {
       "localizations" : {
         "ru" : {
@@ -8406,6 +9329,22 @@
         }
       }
     },
+    "SteamOS Is Ready" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "SteamOS готова"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "SteamOS 已就绪"
+          }
+        }
+      }
+    },
     "SteamOS and the Steam client are Valve's software. Valve licenses them for personal use only and forbids redistributing them; Steam itself is governed by the Steam Subscriber Agreement." : {
       "localizations" : {
         "ru" : {
@@ -8492,6 +9431,22 @@
         }
       }
     },
+    "SteamOS disk could not be shrunk" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Не удалось уменьшить диск SteamOS"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无法缩小 SteamOS 磁盘"
+          }
+        }
+      }
+    },
     "SteamOS disk enlarged" : {
       "localizations" : {
         "ru" : {
@@ -8504,6 +9459,22 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "SteamOS 磁盘已扩展"
+          }
+        }
+      }
+    },
+    "SteamOS disk shrunk" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Диск SteamOS уменьшен"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "SteamOS 磁盘已缩小"
           }
         }
       }
@@ -8685,6 +9656,22 @@
         }
       }
     },
+    "SteamOS must be stopped. A one-shot boot shrinks the filesystem when needed, then the image is truncated." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "SteamOS должна быть остановлена. При необходимости одноразовая загрузка сожмёт файловую систему, затем образ будет усечён."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "SteamOS 必须处于停止状态。必要时一次性启动会先缩小文件系统，然后截断映像。"
+          }
+        }
+      }
+    },
     "SteamOS must be stopped. The partition and filesystem grow on its next boot." : {
       "localizations" : {
         "ru" : {
@@ -8701,18 +9688,18 @@
         }
       }
     },
-    "SteamOS raw GPT disk, used in place (never copied). If Steam reports not enough space, Grow Disk… adds room for games without recreating it. After uninstalling games, Reclaim Disk Space… can reduce the image's allocated size only on APFS (capacity stays the same). Clones and snapshots may retain space on the Mac. Free space on the Mac does not automatically increase SteamOS's capacity." : {
+    "SteamOS raw GPT disk, used in place (never copied). If Steam reports not enough space, Grow Disk… adds room for games without recreating it. Shrink Disk… lowers home capacity when used space fits (one-shot boot to shrink ext4, then GPT/truncate). After uninstalling games, Reclaim Disk Space… can reduce the image's allocated size only on APFS (capacity stays the same). Clones and snapshots may retain space on the Mac. Free space on the Mac does not automatically increase SteamOS's capacity." : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Диск SteamOS (raw GPT), используется на месте, без копирования. Если Steam пишет, что не хватает места, «Увеличить диск…» добавит место для игр без пересоздания диска. После удаления игр «Освободить место на диске…» может уменьшить выделенный размер образа, но только на APFS (ёмкость не меняется). Клоны и снимки могут удерживать место на Mac. Свободное место на Mac само по себе не увеличивает ёмкость SteamOS."
+            "value" : "Диск SteamOS (raw GPT), используется на месте, без копирования. Если Steam пишет, что не хватает места, «Увеличить диск…» добавит место для игр без пересоздания диска. «Уменьшить диск…» снижает ёмкость home, если занятое место помещается (одноразовая загрузка сжимает ext4, затем перезаписывается GPT и образ усекается). После удаления игр «Освободить место на диске…» может уменьшить выделенный размер образа, но только на APFS (ёмкость не меняется). Клоны и снимки могут удерживать место на Mac. Свободное место на Mac само по себе не увеличивает ёмкость SteamOS."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "SteamOS 原始 GPT 磁盘，原地使用（不会复制）。如果 Steam 提示空间不足，“扩展磁盘…”可在不重建的情况下为游戏增加空间。卸载游戏后，“回收磁盘空间…”仅在 APFS 上可以减小映像的已分配大小（容量不变）。克隆和快照可能仍在 Mac 上占用空间。Mac 上的可用空间不会自动增加 SteamOS 的容量。"
+            "value" : "SteamOS 原始 GPT 磁盘，原地使用（不会复制）。如果 Steam 提示空间不足，“扩展磁盘…”可在不重建的情况下为游戏增加空间。已用空间能放下时，“缩小磁盘…”可降低 home 容量（一次性启动缩小 ext4，然后重写 GPT 并截断映像）。卸载游戏后，“回收磁盘空间…”仅在 APFS 上可以减小映像的已分配大小（容量不变）。克隆和快照可能仍在 Mac 上占用空间。Mac 上的可用空间不会自动增加 SteamOS 的容量。"
           }
         }
       }
@@ -8798,6 +9785,22 @@
         }
       }
     },
+    "SteamOS was not started because home still needs repair. The shrink journal was kept for recovery on the next launch." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "SteamOS не запущена: файловая система home всё ещё требует восстановления. Журнал уменьшения сохранён для восстановления при следующем запуске."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "SteamOS 未启动，因为 home 仍需修复。已保留缩小日志，以便在下次启动时恢复。"
+          }
+        }
+      }
+    },
     "SteamOS will shut down normally, the image will be enlarged while it is stopped, then restart." : {
       "localizations" : {
         "ru" : {
@@ -8810,6 +9813,22 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "SteamOS 会正常关机，在停止期间扩展映像，然后重新启动。"
+          }
+        }
+      }
+    },
+    "SteamOS will shut down, run a one-shot boot to shrink the filesystem if needed, then truncate the image and restart." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "SteamOS выключится, при необходимости выполнит одноразовую загрузку для сжатия файловой системы, затем образ будет усечён, и она перезапустится."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "SteamOS 将关机，必要时通过一次性启动缩小文件系统，然后截断映像并重启。"
           }
         }
       }
@@ -8878,18 +9897,18 @@
         }
       }
     },
-    "Stopped — Create continues where it left off" : {
+    "Stopped" : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Остановлено — «Создать» продолжит с места остановки"
+            "value" : "Остановлено"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "已停止 — 点按“创建”可从上次停止的位置继续"
+            "value" : "已停止"
           }
         }
       }
@@ -9323,6 +10342,38 @@
         }
       }
     },
+    "The card also counts shaders compiled ahead of time: Steam's shader pre-caching for installed games, and windows not on screen. Off: only shaders the screen is waiting for." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Карточка учитывает и шейдеры, которые компилируются заранее: предкомпиляцию Steam для установленных игр и окна, которых нет на экране. Если выключить — только шейдеры, которых ждёт экран."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "卡片也统计提前编译的着色器：Steam 为已安装游戏进行的着色器预缓存，以及不在屏幕上的窗口。关闭后：只统计屏幕正在等待的着色器。"
+          }
+        }
+      }
+    },
+    "The defaults suit most Macs. Everything except the location can be changed later in Settings." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Значения по умолчанию подходят для большинства Mac. Всё, кроме расположения, можно позже изменить в настройках."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "默认值适用于大多数 Mac。除位置外，其他选项稍后都可以在设置中更改。"
+          }
+        }
+      }
+    },
     "The device must pair again to connect. Its current stream will end." : {
       "localizations" : {
         "ru" : {
@@ -9335,6 +10386,22 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "此设备须重新配对才能连接。其当前串流将结束。"
+          }
+        }
+      }
+    },
+    "The disk's first partition overlaps the sectors Shrink Disk needs for its recovery journal." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Первый раздел диска занимает секторы, нужные для журнала восстановления операции уменьшения."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "磁盘的第一个分区与缩小操作用于保存恢复日志的扇区重叠。"
           }
         }
       }
@@ -9373,6 +10440,22 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "文件系统或其驱动程序无法创建与 SteamOS 磁盘一样大的文件。请选择 APFS、Mac OS 扩展或 exFAT 卷；推荐使用 APFS。"
+          }
+        }
+      }
+    },
+    "The first start finishes the setup inside the virtual machine and signs you in to Steam. It takes a few minutes." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "При первом запуске настройка завершается внутри виртуальной машины и выполняется вход в Steam. Это занимает несколько минут."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "首次启动会在虚拟机内完成设置并登录 Steam，需要几分钟。"
           }
         }
       }
@@ -9469,6 +10552,22 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "此位置为只读。请选择可写文件夹，不要选择已挂载的 FX Steam Launcher 安装映像。"
+          }
+        }
+      }
+    },
+    "The new disk is used from the next start." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Новый диск будет использоваться со следующего запуска."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "新磁盘将从下次启动开始使用。"
           }
         }
       }
@@ -9619,6 +10718,38 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "服务器繁忙（HTTP 429）；请稍后重试。"
+          }
+        }
+      }
+    },
+    "The shader cache opens with SteamOS." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Кеш шейдеров открывается вместе с SteamOS."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "着色器缓存随 SteamOS 一起打开。"
+          }
+        }
+      }
+    },
+    "The shrink boot finished without fitting the filesystem to the chosen size. Check the log, free space inside SteamOS, or try again." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Загрузка для уменьшения завершилась, но файловая система не вошла в выбранный размер. Проверьте журнал, освободите место внутри SteamOS или повторите попытку."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "缩小启动已结束，但文件系统没有缩到所选大小。请查看日志、释放 SteamOS 内部空间，或重试。"
           }
         }
       }
@@ -9815,6 +10946,28 @@
         }
       }
     },
+    "This session: %llu found in the cache, %llu not, %llu removed to make room" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "This session: %1$llu found in the cache, %2$llu not, %3$llu removed to make room"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "В этом сеансе: найдено в кеше %1$llu, не найдено %2$llu, удалено ради места %3$llu"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "本次会话：缓存命中 %1$llu 次，未命中 %2$llu 次，为腾出空间移除 %3$llu 个"
+          }
+        }
+      }
+    },
     "Toggle Full Screen (Ctrl+Cmd+F)" : {
       "localizations" : {
         "ru" : {
@@ -9895,18 +11048,34 @@
         }
       }
     },
-    "Turn on Share game statistics above to send anything" : {
+    "Try Again" : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Чтобы что-то отправлялось, включите «Делиться статистикой игр» выше"
+            "value" : "Повторить"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "需先开启上方的“共享游戏统计”才会发送"
+            "value" : "重试"
+          }
+        }
+      }
+    },
+    "Turn on Share game statistics above to upload sessions and ratings" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Чтобы отправлять сеансы и оценки, включите «Делиться статистикой игр» выше"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "开启上方的“共享游戏统计”才能上传会话和评分"
           }
         }
       }
@@ -10147,6 +11316,22 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "使用 Virtual Desktop"
+          }
+        }
+      }
+    },
+    "Use an Existing Disk" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Использовать имеющийся диск"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "使用现有磁盘"
           }
         }
       }
@@ -10407,6 +11592,22 @@
         }
       }
     },
+    "Valve's License" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Лицензия Valve"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Valve 的许可"
+          }
+        }
+      }
+    },
     "Verifying Steam installation" : {
       "localizations" : {
         "ru" : {
@@ -10500,6 +11701,22 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "虚拟 CPU"
+          }
+        }
+      }
+    },
+    "Virtual Machine" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Виртуальная машина"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "虚拟机"
           }
         }
       }
@@ -10616,7 +11833,25 @@
         }
       }
     },
-    "W" : {},
+    "W" : {
+
+    },
+    "Wait until the disk shrink is finished." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Дождитесь окончания уменьшения диска."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "请等待磁盘缩小完成。"
+          }
+        }
+      }
+    },
     "Waiting for SteamOS to draw…" : {
       "localizations" : {
         "ru" : {
@@ -10678,6 +11913,38 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "正在唤醒…"
+          }
+        }
+      }
+    },
+    "Welcome" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Приветствие"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "欢迎"
+          }
+        }
+      }
+    },
+    "Welcome to FX Steam Launcher" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Добро пожаловать в FX Steam Launcher"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "欢迎使用 FX Steam Launcher"
           }
         }
       }
@@ -10842,6 +12109,22 @@
         }
       }
     },
+    "Where FX Steam Launcher looked for a disk" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Где FX Steam Launcher искал диск"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "FX Steam Launcher 查找磁盘的位置"
+          }
+        }
+      }
+    },
     "While a game has focus, a click captures the pointer (relative motion for mouse-look)." : {
       "localizations" : {
         "ru" : {
@@ -10903,6 +12186,38 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "窗口"
+          }
+        }
+      }
+    },
+    "With KosmicKrisp, a draw whose shader is still compiling is left out of that frame instead of SteamOS waiting for it: no freezes, but an object or effect can be missing for a moment. Off: every draw waits, and a game's first run freezes while it compiles." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "С KosmicKrisp отрисовка, шейдер которой ещё компилируется, пропускается в этом кадре, а не ждёт его: игра не замирает, но объект или эффект может ненадолго пропасть. Если выключить, каждая отрисовка ждёт свой шейдер, и при первом запуске игра замирает на время компиляции."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "使用 KosmicKrisp 时，着色器仍在编译的绘制会在该帧中跳过，SteamOS 不会等待它：画面不会卡住，但物体或效果可能短暂缺失。关闭后，每次绘制都会等待，游戏首次运行时会在编译期间卡住。"
+          }
+        }
+      }
+    },
+    "Writing" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Запись"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "写入"
           }
         }
       }
@@ -10971,6 +12286,22 @@
         }
       }
     },
+    "Your Mac is low on memory" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "На Mac мало свободной памяти"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "你的 Mac 内存不足"
+          }
+        }
+      }
+    },
     "Your rating of a game, if you set one in Settings > Games." : {
       "localizations" : {
         "ru" : {
@@ -10983,6 +12314,22 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "你对游戏的评分（如果你在“设置 > 游戏”中设置了）。"
+          }
+        }
+      }
+    },
+    "an earlier Shrink Disk is unfinished; start SteamOS to finish it first" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "предыдущее уменьшение диска не завершено; сначала запустите SteamOS, чтобы завершить его"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "之前的缩小磁盘尚未完成；请先启动 SteamOS 完成它"
           }
         }
       }
@@ -11363,6 +12710,22 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "home 分区容量必须为 8 至 4096 GiB"
+          }
+        }
+      }
+    },
+    "home uses about %@ GiB; free space inside SteamOS or pick a larger size" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "home занимает около %@ GiB; освободите место внутри SteamOS или выберите размер больше"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "home 已使用约 %@ GiB；请释放 SteamOS 内部空间或选择更大的大小"
           }
         }
       }
@@ -11834,6 +13197,22 @@
         }
       }
     },
+    "the disk selected for shrink is no longer the next boot's writable disk" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "диск, выбранный для уменьшения, больше не является записываемым диском следующей загрузки"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "为缩小选定的磁盘已不是下次启动的可写磁盘"
+          }
+        }
+      }
+    },
     "the new home size must be larger than its current %@ GiB (disks cannot be shrunk)" : {
       "localizations" : {
         "ru" : {
@@ -11846,6 +13225,22 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "新的 home 分区容量必须大于当前的 %@ GiB（磁盘无法缩小）"
+          }
+        }
+      }
+    },
+    "the new home size must be smaller than its current %@ GiB (use Grow Disk to enlarge)" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "новый размер home должен быть меньше текущих %@ GiB (чтобы увеличить, используйте «Увеличить диск»)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "新的 home 大小必须小于当前的 %@ GiB（要扩大请使用“扩展磁盘”）"
           }
         }
       }

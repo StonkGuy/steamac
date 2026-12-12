@@ -7,7 +7,11 @@ import GameController
 /// GameController. The guest gets their own descriptors and reports, including output reports.
 ///
 /// GameController keeps the device too (it still picks the controller and wakes a sleeping
-/// guest): both read the same input reports; the IOHIDManager is opened without seizing it.
+/// guest): both read the same input reports. Devices are opened shared, except a USB Steam
+/// Controller (the cable, or a Puck slot) while it is passed through and the VM runs: it is
+/// then opened with SeizeDevice (`updateSeize`), because a shared open made feature report 1
+/// STALL and Steam's retries cut Desktop Mode input every 1-2 s. A paused VM, a released
+/// device, or an exclusive open that IOKit refuses go back to the shared open.
 /// Reports keep the HID convention on both sides: a numbered report starts with its ID.
 /// Callbacks run on the main run loop; Get/SetReport block, so they run on a serial queue and
 /// complete on the main queue.
@@ -91,6 +95,14 @@ final class HIDPassthrough {
         /// per-input allocation. Only read on the main thread, like the callback itself.
         fileprivate var lastInputLength = 0
         fileprivate var lastInputTime: TimeInterval = 0
+        /// Actual current open options; nil if the reopen failed and this device is being dropped.
+        fileprivate var openOptions: IOOptionBits? = IOOptionBits(kIOHIDOptionsTypeNone)
+        /// IOKit refused the exclusive open: this connection stays shared.
+        fileprivate var seizeRefused = false
+        fileprivate var seized: Bool { openOptions == IOOptionBits(kIOHIDOptionsTypeSeizeDevice) }
+        fileprivate var hostID: String {
+            String(format: "%04x:%04x", identity.vendor, puckSlot == nil ? Int(identity.product) : HIDPassthrough.puck.product)
+        }
 
         var live: Bool {
             guard puckSlot != nil else { return true }
@@ -115,9 +127,17 @@ final class HIDPassthrough {
 
         /// Only on the main thread (HIDPassthrough keeps devices there): its reports are
         /// delivered on the main run loop, which this unschedules before the buffer goes.
+        /// IOHIDDevice keeps input and removal callbacks in sets keyed by context, and neither
+        /// close nor unschedule empties them; the retained ref of a generic controller is opened
+        /// again with a new Device after a GameController handoff, so a stale entry would call
+        /// back into this freed object (STEAMAC-CV: crash loading `owner` at watch's input
+        /// callback). A nil callback with the same context removes the entry.
         deinit {
+            let ctx = Unmanaged.passUnretained(self).toOpaque()
+            IOHIDDeviceRegisterInputReportCallback(ref, inputBuffer, maxInput, nil, ctx)
+            IOHIDDeviceRegisterRemovalCallback(ref, nil, ctx)
             IOHIDDeviceUnscheduleFromRunLoop(ref, CFRunLoopGetMain(), CFRunLoopMode.defaultMode.rawValue)
-            IOHIDDeviceClose(ref, IOOptionBits(kIOHIDOptionsTypeNone))
+            if let openOptions { IOHIDDeviceClose(ref, openOptions) }
             inputBuffer.deallocate()
         }
     }
@@ -535,8 +555,8 @@ final class HIDPassthrough {
         var lines = ["HID routing: generic=\(matchGenericControllers), Valve=\(matchSteamControllers), desktopFocus=\(desktopFocus)"]
         for d in devices {
             let route = d.onInput == nil ? "not forwarding" : "forwarding"
-            var line = String(format: "HID %04x:%04x", d.identity.vendor, d.identity.product)
-                + " \(d.identity.name), registry=\(d.registryID), \(route)"
+            var line = "HID \(d.hostID)"
+                + " \(d.identity.name), registry=\(d.registryID), \(route), \(d.seized ? "exclusive" : "shared")"
             if let slot = d.puckSlot {
                 let age = d.lastState.map { String(format: "%.3fs", now - $0) } ?? "none"
                 line += ", Puck slot=\(slot) live=\(d.live) state age=\(age)"
@@ -713,6 +733,7 @@ final class HIDPassthrough {
     func activate(_ d: Device, owner: AnyObject, handler: @escaping (UnsafeBufferPointer<UInt8>) -> Void) {
         d.inputOwner = ObjectIdentifier(owner)
         d.onInput = handler
+        scheduleSeizeUpdate()
     }
 
     /// Stop passing `d` through for `owner` only: a later slot that already claimed the device
@@ -721,6 +742,97 @@ final class HIDPassthrough {
         guard d.inputOwner == ObjectIdentifier(owner) else { return }
         d.inputOwner = nil
         d.onInput = nil
+        scheduleSeizeUpdate()
+    }
+
+    /// The VM is paused (suspended, guest asleep): nothing is passed through, so the
+    /// controllers go back to the shared open and GameController sees them as it does without
+    /// passthrough. Exclusive again when the VM runs.
+    var vmPaused = false {
+        didSet { if vmPaused != oldValue { updateSeize() } }
+    }
+
+    private var guestStopping = false
+
+    /// BootProgress has observed a guest shutdown/reboot; do not acquire again on this VM.
+    func stopGuest() {
+        guestStopping = true
+        updateSeize()
+    }
+
+    private var seizeUpdatePending = false
+
+    /// Re-evaluate every device's open mode after the current main-queue turn: a Steam
+    /// Controller moving between players is deactivated and activated again in one reconcile
+    /// and must not be reopened in between.
+    private func scheduleSeizeUpdate() {
+        guard !seizeUpdatePending else { return }
+        seizeUpdatePending = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.seizeUpdatePending = false
+            self.updateSeize()
+        }
+    }
+
+    /// USB Steam Controllers: the cable (`28de:1302`) and the Puck's controller slots. The
+    /// GameController publishes both, so they are the ones a shared open competes with. A
+    /// BLE controller is not published by GameController and stays shared.
+    static func seizable(_ d: Device) -> Bool {
+        !d.generic && d.identity.bus == busUSB && isSteamController(d)
+    }
+
+    private func updateSeize() {
+        var dropped = false
+        for d in devices where HIDPassthrough.seizable(d) {
+            guard let oldOptions = d.openOptions else { continue }
+            let want = d.onInput != nil && !vmPaused && !guestStopping && !d.seizeRefused
+            guard want != d.seized else { continue }
+            let shared = IOOptionBits(kIOHIDOptionsTypeNone)
+            let exclusive = IOOptionBits(kIOHIDOptionsTypeSeizeDevice)
+            let ref = d.ref
+            let tag = "hid passthrough: \(d.hostID) \(d.identity.name)"
+            let slot = d.puckSlot.map { "; Puck slot \($0)" } ?? ""
+            var reason = guestStopping ? "guest stopping" : vmPaused ? "VM paused" : want ? "passing through" : "not passed through"
+
+            // No GET/SET can land between close and open. Keep the device and its callbacks on
+            // the main run loop; report completions dispatch there asynchronously, never sync.
+            let reopened: IOOptionBits? = io.sync {
+                IOHIDDeviceClose(ref, oldOptions)
+                if want {
+                    let result = IOHIDDeviceOpen(ref, exclusive)
+                    if result == kIOReturnSuccess { return exclusive }
+                    d.seizeRefused = true
+                    reason = "exclusive open refused"
+                    let page = (IOHIDDeviceGetProperty(ref, kIOHIDPrimaryUsagePageKey as CFString) as? NSNumber)?.stringValue ?? "?"
+                    let usage = (IOHIDDeviceGetProperty(ref, kIOHIDPrimaryUsageKey as CFString) as? NSNumber)?.stringValue ?? "?"
+                    log(tag + String(format: " cannot be opened exclusively (IOReturn 0x%08x, primary=%@/%@%@)",
+                                     UInt32(bitPattern: result), page, usage, slot))
+                }
+                var result = IOHIDDeviceOpen(ref, shared)
+                if result != kIOReturnSuccess {
+                    log("\(tag) did not reopen (\(HIDPassthrough.describe(result))\(slot)); retrying shared open")
+                    result = IOHIDDeviceOpen(ref, shared)
+                }
+                if result == kIOReturnSuccess { return shared }
+                log("\(tag) did not reopen after retry (\(HIDPassthrough.describe(result))\(slot)); dropping device")
+                return nil
+            }
+            d.openOptions = reopened
+            if reopened != nil {
+                watch(d)
+                log("\(tag) opened \(d.seized ? "exclusively" : "shared") (\(reason)\(slot))")
+            } else {
+                d.onInput = nil
+                d.inputOwner = nil
+                devices.removeAll { $0 === d }
+                dropped = true
+            }
+        }
+        if dropped {
+            if !devices.contains(where: { $0.puckSlot != nil }) { stopPuckTimer() }
+            onChange?()
+        }
     }
 
     enum ReportType: String {

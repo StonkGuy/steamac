@@ -27,17 +27,11 @@ Pin: `utmapp/virglrenderer` `5d26f605`. MR state from `.../projects/virgl%2Fvirg
 
 ## libkrun (`host/libkrun`)
 
-Pin: `v1.19.6`, the latest 1.x tag. `main` is 2.0 development; the `stable-1.19.x` branch has no commits past `v1.19.6`.
-The fixes below are on `main` only, so a 1.19.x tag retires them only if they are backported.
+Pin: `v1.19.8` (since the steamac 1.10.1 merge, 2026-12-12). It already contains the fixes this fork used to carry as
+BLOB_ALIGNMENT, the SME mask, the two virtio-input config fixes, the partial scanout read, imago 0.2.6 and macOS free
+page reporting, so those patches were dropped; `krun_vm_pause/resume` is still 2.0-only (`main`), so patch 0011 stays.
 
-| upstream commit (main) | our patch it would retire |
-|---|---|
-| `51367cfaf379` virtio/gpu: offer VIRTIO_GPU_F_BLOB_ALIGNMENT | 0001 |
-| `e328555a447d` virtio/input: keep select and subsel when a config query fails | 0004 |
-| `6a8c35347833` virtio/input: report the full size of VIRTIO_INPUT_CFG_ABS_INFO | 0005 |
-| `8b202e6e0e22` vmm,hvf,libkrun: add krun_vm_pause/resume (2.0 reworks it as `VmmHandle`, `a92e9b216df7`) | 0016, if the 1.x API matches ours |
-
-The audio patches (0014, 0017, 0018, 0020, 0022, 0023) have no upstream counterpart.
+The audio patches (0009, 0012, 0013, 0015, 0017, 0018, 0024, 0029) have no upstream counterpart.
 
 ## MoltenVK (`host/moltenvk`, fallback driver)
 

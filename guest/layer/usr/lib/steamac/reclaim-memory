@@ -1,0 +1,81 @@
+#!/bin/bash
+# The bash -c bodies below run as steamos and expand their own arguments.
+# shellcheck disable=SC2016
+# Give memory SteamOS no longer needs back to the Mac: write back dirty pages, drop the clean
+# page cache (a game's assets stay cached after it quits) and compact, so whole 2 MiB blocks
+# are free; free page reporting (virtio-balloon, the launcher's Replace mode) then hands them
+# to macOS. Invoked as root by fx-reclaim-memory.service when the session agent drops
+# reclaim-request. The launcher can ask automatically under host memory pressure while no
+# game runs (including after the last game quits), or manually via the control FIFO.
+set -euo pipefail
+DIR=/home/steamos/.local/share/steamac
+REQ=$DIR/reclaim-request
+RES=$DIR/reclaim-result
+# The directory is controlled by steamos. Never access it with root privileges,
+# including after a type check (the user can replace paths at any time).
+ID=$(runuser -u steamos -- bash -c '
+	req=$1
+	if [[ ! -f $req || -L $req ]]; then
+		rm -f -- "$req"
+		exit 1
+	fi
+	# O_NONBLOCK also handles a regular file replaced with a FIFO after the check.
+	id=$(dd if="$req" iflag=nonblock bs=128 count=1 status=none | tr -cd "A-Za-z0-9-" | head -c 32)
+	rm -f -- "$req"
+	printf "%s" "$id"
+' bash "$REQ") || exit 1
+write_result() {
+	printf '%s %s %s\n' "$1" "${ID:-unknown}" "$2" |
+		runuser -u steamos -- bash -c '
+			set -eu
+			tmp=$(mktemp "$1/reclaim-result.XXXXXXXX")
+			trap '\''rm -f -- "$tmp"'\'' EXIT
+			cat >"$tmp"
+			mv -fT -- "$tmp" "$2"
+		' bash "$DIR" "$RES"
+}
+if [[ -z $ID ]]; then
+	write_result failed empty-id
+	exit 1
+fi
+# A game started after the launcher asked (the request can wait behind a disk trim): keep its
+# assets cached. Match freeze.rs's game_scopes traversal from user@<uid>.service: descend
+# through .slice/.service up to depth 4. Only count live games, not app 0 or Steam's UI (769).
+game_running_in() {
+	local dir name id procs depth=$2
+	for dir in "$1"/*; do
+		[[ -d $dir && ! -L $dir ]] || continue
+		name=${dir##*/}
+		if [[ $name =~ ^app-steam-app0*([1-9][0-9]*)-.+\.scope$ ]]; then
+			id=${BASH_REMATCH[1]}
+			[[ $id == 769 || ${#id} -gt 10 || $id -gt 4294967295 ]] && continue
+			# cgroupfs files always report size 0: read the contents, -s would never match.
+			procs=$(cat "$dir/cgroup.procs" 2>/dev/null) || continue
+			[[ -n $procs ]] && return 0
+		elif (( depth < 4 )) && [[ $name == *.slice || $name == *.service ]]; then
+			game_running_in "$dir" "$((depth + 1))" && return 0
+		fi
+	done
+	return 1
+}
+game_running() (
+	shopt -s dotglob
+	local manager
+	for manager in "${CGROUP:-/sys/fs/cgroup}"/user.slice/user-*.slice/user@*.service; do
+		game_running_in "$manager" 0 && return 0
+	done
+	return 1
+)
+if game_running; then
+	write_result failed game-running
+	exit 0
+fi
+free_mib() { awk '/^MemFree:/ { print int($2 / 1024) }' /proc/meminfo; }
+before=$(free_mib)
+sync
+if echo 1 >/proc/sys/vm/drop_caches && echo 1 >/proc/sys/vm/compact_memory; then
+	write_result ok "MemFree $before -> $(free_mib) MiB"
+else
+	write_result failed proc-sys-vm-write-failed
+	exit 1
+fi

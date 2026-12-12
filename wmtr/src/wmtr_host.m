@@ -22,6 +22,7 @@
 #define WINEMETAL_API
 #include "winemetal_thunks.h"
 #include "airconv_thunks.h"
+#include "wmtr_store.h"
 #include "wmtr_wire.h"
 #include "wmtr_host.h"
 #include "wmtr_vr.h"
@@ -117,8 +118,8 @@ static void stream_capture_layer_changed(uint16_t call, uint8_t *params) {
 }
 
 struct pool_state;
-/* open_encoder: an encoder (calls 30/31/32/129) whose endEncoding (33) has not run yet */
-struct object_entry { uint64_t value; uint32_t refs, pool_refs; uint8_t plain, open_encoder; };
+/* open_encoder: an encoder (calls 30/31/32/129) whose endEncoding (33) has not run yet; queue: from call 9 */
+struct object_entry { uint64_t value; uint32_t refs, pool_refs; uint8_t plain, open_encoder, queue; };
 struct wmtr_host {
   struct wmtr_ring *ring;
   uint8_t *data;
@@ -146,6 +147,10 @@ struct wmtr_host {
   pthread_mutex_t view_lock;
   uint64_t *views;
   uint32_t n_views, cap_views;
+  /* parsed shaders (SM50Initialize) the client has not destroyed (SM50Destroy): destroyed with the
+   * client, so one that exits without SM50Destroy does not leave their IR behind */
+  pthread_mutex_t sm50_lock;
+  CFMutableSetRef sm50_live;
   _Atomic uint64_t n_req, n_sync, n_bytes, n_worker, n_sleep;
   _Atomic uint32_t missing_drawable_logs; /* nextDrawable runs on the blocking worker */
   uint32_t nil_present_logs; /* present calls run only on the executor */
@@ -163,6 +168,11 @@ struct wmtr_host {
   /* VR export (call 146); owned when created from the environment */
   struct wmtr_vr *_Atomic vr;
   int owns_vr;
+  /* queue recovery: client queue -> struct queue_recovery (NULL: off); under callbacks->lock, which keeps
+   * the host alive for completion handlers. The times of the last 3 recoveries (executor only) */
+  CFMutableDictionaryRef queues;
+  uint64_t recoveries[3];
+  int recovery_paused_logged;
 };
 
 static int log_level = 1;
@@ -874,6 +884,114 @@ keep_autoreleased(struct wmtr_host *h, uint32_t slot, uint16_t call, uint8_t *pa
   }
 }
 
+/* ------------------------------------------------------------------------------------------- *
+ * queue recovery. After a GPU page fault or hang macOS ignores every later command buffer of that
+ * queue ("SubmissionsIgnored"): the picture freezes for good. A new queue of the same device is not
+ * affected, so once a command buffer of a client's queue fails, its next commandBuffer call (11) is
+ * served by a replacement queue, with the residency sets the client added. Each client queue's state
+ * goes when the client releases its last reference (object_drop), so a later queue at that address
+ * starts clean. WMTR_QUEUE_RECOVERY=0 turns it off. */
+struct queue_recovery {
+  id<MTLCommandQueue> client, current; /* current: the queue serving client's calls, retained if a replacement */
+  uint64_t max_cbs;
+  CFMutableArrayRef sets; /* residency sets the client added (retained) */
+  int failed;
+};
+
+static void
+qr_free(const void *key, const void *value, void *ctx) {
+  struct queue_recovery *q = (void *)value;
+  if (q->current != q->client) [q->current release];
+  CFRelease(q->sets);
+  free(q);
+}
+
+static void
+qr_add_set(id<MTLCommandQueue> queue, const void *set) { /* as DXMT's call 137 */
+  struct unixcall_generic_obj_obj_noret p = {(obj_handle_t)queue, (obj_handle_t)set};
+  ((impl_fn)wmtr_impl_funcs[137])(&p);
+}
+
+/* the client released its last reference to the queue (executor) */
+static void
+qr_forget(struct wmtr_host *h, uint64_t queue) {
+  if (!h->queues) return;
+  pthread_mutex_lock(&h->callbacks->lock);
+  struct queue_recovery *q = (void *)CFDictionaryGetValue(h->queues, (void *)(uintptr_t)queue);
+  if (q) CFDictionaryRemoveValue(h->queues, (void *)(uintptr_t)queue);
+  pthread_mutex_unlock(&h->callbacks->lock);
+  if (q) qr_free(NULL, q, NULL); /* outside the lock: releasing a set may free NoCopy buffers (push_free) */
+}
+
+/* after call 9 (executor) */
+static void
+qr_created(struct wmtr_host *h, uint64_t queue, uint64_t max_cbs) {
+  if (!h->queues || !queue) return;
+  qr_forget(h, queue); /* only if the registry missed the release of an earlier queue at this address */
+  struct queue_recovery *q = calloc(1, sizeof *q);
+  if (!q) return;
+  q->client = q->current = (id<MTLCommandQueue>)(uintptr_t)queue;
+  q->max_cbs = max_cbs;
+  q->sets = CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks);
+  pthread_mutex_lock(&h->callbacks->lock);
+  CFDictionarySetValue(h->queues, (void *)(uintptr_t)queue, q);
+  pthread_mutex_unlock(&h->callbacks->lock);
+}
+
+/* call 137 (executor, the only writer: reads need no lock here) */
+static void
+qr_residency_set(struct wmtr_host *h, uint64_t queue, uint64_t set) {
+  struct queue_recovery *q = h->queues ? (void *)CFDictionaryGetValue(h->queues, (void *)(uintptr_t)queue) : NULL;
+  if (!q || !set) return;
+  CFArrayAppendValue(q->sets, (void *)(uintptr_t)set);
+  if (q->current != q->client) qr_add_set(q->current, (void *)(uintptr_t)set);
+}
+
+/* completion handler of a command buffer of `client`'s, taken from `serving` (any thread) */
+static void
+qr_failed(WMTRCallbackState *state, id client, id serving, NSInteger code) {
+  if (code != MTLCommandBufferErrorTimeout && code != MTLCommandBufferErrorPageFault &&
+      code != MTLCommandBufferErrorAccessRevoked /* 4: submissions ignored */)
+    return;
+  pthread_mutex_lock(&state->lock);
+  struct wmtr_host *h = state->host;
+  struct queue_recovery *q = h && h->queues ? (void *)CFDictionaryGetValue(h->queues, client) : NULL;
+  if (q && q->current == serving) q->failed = 1; /* not again for a queue already replaced */
+  pthread_mutex_unlock(&state->lock);
+}
+
+/* call 11 (executor): the queue serving `client` now, a new one if it failed; nil: no recovery state */
+static id<MTLCommandQueue>
+qr_serving(struct wmtr_host *h, id<MTLCommandQueue> client) {
+  struct queue_recovery *q = h->queues ? (void *)CFDictionaryGetValue(h->queues, client) : NULL;
+  if (!q) return nil;
+  pthread_mutex_lock(&h->callbacks->lock);
+  int failed = q->failed;
+  pthread_mutex_unlock(&h->callbacks->lock);
+  if (!failed) return q->current;
+  /* at most 3 recoveries per 30 s per client: a fault in every frame piled up queues of failing work, which
+   * wedged the GPU driver (the process could not exit); past that the queue stays blocked until time passes */
+  uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW), *oldest = &h->recoveries[0];
+  for (int i = 1; i < 3; i++) if (h->recoveries[i] < *oldest) oldest = &h->recoveries[i];
+  if (*oldest && now - *oldest < 30 * NSEC_PER_SEC) {
+    if (!h->recovery_paused_logged) LOG(0, "queue recovery: 4 GPU errors within 30 s, pausing recovery\n");
+    h->recovery_paused_logged = 1;
+    return q->current;
+  }
+  h->recovery_paused_logged = 0;
+  id<MTLCommandQueue> fresh = [client.device newCommandQueueWithMaxCommandBufferCount:q->max_cbs], old = q->current;
+  if (!fresh) return old;
+  *oldest = now;
+  for (CFIndex i = 0; i < CFArrayGetCount(q->sets); i++) qr_add_set(fresh, CFArrayGetValueAtIndex(q->sets, i));
+  pthread_mutex_lock(&h->callbacks->lock);
+  q->current = fresh;
+  q->failed = 0;
+  pthread_mutex_unlock(&h->callbacks->lock);
+  if (old != client) [old release];
+  LOG(0, "queue recovery: queue %p blocked by a GPU error, continuing on a new queue\n", (void *)client);
+  return fresh;
+}
+
 #include "wmtr_objects.h"
 
 /* ------------------------------------------------------------------------------------------- *
@@ -1003,6 +1121,32 @@ host_call(struct wmtr_host *h, uint16_t call, uint8_t *params, const struct wmtr
   case 1: /* NSObject_release: a virtual pool drains */
     if (is_vpool(h, *(uint64_t *)params)) { vpool_pop(h, (struct vpool *)(uintptr_t)*(uint64_t *)params); return STATUS_SUCCESS; }
     break;
+  case 11: { /* MTLCommandQueue_commandBuffer: from a replacement queue once the client's queue failed */
+    struct unixcall_generic_obj_obj_ret *p = (void *)params;
+    id<MTLCommandQueue> client = (id<MTLCommandQueue>)(uintptr_t)p->handle, serving = qr_serving(h, client);
+    if (!serving) break;
+    impl_fn command_buffer = (impl_fn)wmtr_impl_funcs[11];
+    NTSTATUS st;
+    if (serving == client) {
+      st = command_buffer(p);
+    } else {
+      /* Keep the leased handle in params even if the implementation faults. */
+      struct unixcall_generic_obj_obj_ret replacement = {(obj_handle_t)serving, p->ret};
+      st = command_buffer(&replacement);
+      p->ret = replacement.ret;
+    }
+    WMTRCallbackState *state = h->callbacks;
+    if (st == STATUS_SUCCESS && p->ret)
+      [(id<MTLCommandBuffer>)(uintptr_t)p->ret addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+        if (cb.error) qr_failed(state, client, serving, cb.error.code);
+      }];
+    keep_autoreleased(h, r->h.slot, call, params);
+    return st;
+  }
+  case 137: /* MTLCommandQueue_addResidencySet: kept for (and added to) replacement queues */
+    qr_residency_set(h, ((struct unixcall_generic_obj_obj_noret *)params)->handle,
+                     ((struct unixcall_generic_obj_obj_noret *)params)->arg);
+    break;
   case 10: /* NSAutoreleasePool_alloc_init */
     ((struct unixcall_generic_obj_ret *)params)->ret =
         vpool_push(h, r->h.slot, r->h.flags & WMTR_F_CLIENT_HANDLE ? ((struct unixcall_generic_obj_ret *)params)->ret : 0);
@@ -1099,7 +1243,11 @@ host_call(struct wmtr_host *h, uint16_t call, uint8_t *params, const struct wmtr
     break;
   case 146: /* WMTVRSubmit: the executor's VR exporter (not DXMT's unix side, which has no VR host) */
     return wmtr_vr_submit(atomic_load(&h->vr), &((struct unixcall_wmtvr_submit *)params)->info);
-  case 112: case 113: case 115: case 117: case 119: if (h->ops->map_path) {
+  case 115: case 116: case 117: case 118: /* DXMT's shader cache: the launcher's shader store, when open */
+    if (wmtr_store_cache_call(call, params)) return STATUS_SUCCESS;
+    if (call == 116 || call == 118) break;
+    /* fallthrough: without the store, CacheReader/CacheWriter_alloc_init take a guest path */
+  case 112: case 113: case 119: if (h->ops->map_path) {
     /* the path is the first relocated field of these calls */
     for (int i = 0; i < r->n_reloc; i++) {
       if (relocs[i] >= r->h.params_size) continue;
@@ -1146,6 +1294,8 @@ host_call(struct wmtr_host *h, uint16_t call, uint8_t *params, const struct wmtr
         size.width, size.height, layer.hidden, layer.superlayer != nil, layer.allowsNextDrawableTimeout);
   }
   if (st == STATUS_SUCCESS && (call == 70 || call == 93)) stream_capture_layer_changed(call, params);
+  if (st == STATUS_SUCCESS && call == 9)
+    qr_created(h, ((struct unixcall_generic_obj_uint64_obj_ret *)params)->ret, ((struct unixcall_generic_obj_uint64_obj_ret *)params)->arg);
   keep_autoreleased(h, r->h.slot, call, params);
   return st;
 }
@@ -1219,6 +1369,21 @@ handle_created(struct wmtr_host *h, const struct wmtr_req_ext *r, uint8_t *paylo
 /* ------------------------------------------------------------------------------------------- */
 struct job { struct wmtr_host *h; uint8_t *copy; uint32_t len; };
 
+/* 74 is tracked after it succeeds, 75 before it runs: once SM50Destroy has freed the shader, a concurrent
+ * SM50Initialize (compile queue) can get the same address back */
+static void
+track_sm50(struct wmtr_host *h, uint16_t call, uint8_t *params) {
+  if (call != 74 && call != 75) return;
+  pthread_mutex_lock(&h->sm50_lock);
+  if (call == 74) {
+    struct sm50_initialize_params *p = (void *)params;
+    if (!p->ret && p->shader && *p->shader) CFSetAddValue(h->sm50_live, *p->shader);
+  } else {
+    CFSetRemoveValue(h->sm50_live, ((struct sm50_destroy_params *)params)->shader);
+  }
+  pthread_mutex_unlock(&h->sm50_lock);
+}
+
 static void
 execute(struct wmtr_host *h, uint8_t *rec, uint32_t len) {
   if (atomic_load_explicit(&h->n_free_ovf_hint, memory_order_relaxed)) {
@@ -1282,7 +1447,9 @@ execute(struct wmtr_host *h, uint8_t *rec, uint32_t len) {
           uint64_t t0 = cs ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
           @autoreleasepool {
             @try {
+              if (r->h.call == 75) track_sm50(h, 75, payload);
               st = host_call(h, r->h.call, payload, r, relocs, orig);
+              if (st == STATUS_SUCCESS && r->h.call == 74) track_sm50(h, 74, payload);
               if (object_checks(h) && st == STATUS_SUCCESS) {
                 walk.mode = OBJECT_EXPORT;
                 pthread_mutex_lock(&h->object_lock);
@@ -1493,7 +1660,11 @@ wmtr_host_create(void *ring, const struct wmtr_host_ops *ops, void *ctx) {
   wmtr_host_set_spin(h, (uint64_t)(sp && *sp ? atoll(sp) : WMTR_HOST_SPIN_US_DEFAULT) * 1000);
   h->callbacks = [[WMTRCallbackState alloc] init];
   h->callbacks->host = h;
+  const char *qr = getenv("WMTR_QUEUE_RECOVERY");
+  if (!(qr && qr[0] == '0')) h->queues = CFDictionaryCreateMutable(NULL, 0, NULL, NULL);
   pthread_mutex_init(&h->view_lock, NULL);
+  pthread_mutex_init(&h->sm50_lock, NULL);
+  h->sm50_live = CFSetCreateMutable(NULL, 0, NULL);
   h->compile_q = dispatch_queue_create("wmtr.compile", DISPATCH_QUEUE_CONCURRENT);
   h->block_q = dispatch_queue_create("wmtr.block", DISPATCH_QUEUE_CONCURRENT);
   pthread_attr_t a;
@@ -1549,6 +1720,11 @@ wmtr_host_destroy(struct wmtr_host *h) {
   /* let queued compile/blocking jobs finish: they call back into the embedder */
   dispatch_barrier_sync(h->compile_q, ^{});
   dispatch_barrier_sync(h->block_q, ^{});
+  if (h->queues) { /* before callbacks goes: object_drop below finds no queue state */
+    CFDictionaryApplyFunction(h->queues, qr_free, NULL);
+    CFRelease(h->queues);
+    h->queues = NULL;
+  }
   /* overflow frees are of no use to a client that is gone; no deallocator can add one now
    * (push_free saw host == NULL above and the executor has been joined) */
   pthread_mutex_lock(&h->callbacks->lock);
@@ -1565,6 +1741,17 @@ wmtr_host_destroy(struct wmtr_host *h) {
   h->n_views = 0;
   free(h->views); h->views = NULL; h->cap_views = 0;
   pthread_mutex_unlock(&h->view_lock);
+  /* and the parsed shaders it never destroyed, as its SM50Destroy calls would (the queues are drained) */
+  CFIndex n_sm50 = CFSetGetCount(h->sm50_live);
+  const void **sm50 = n_sm50 ? malloc(n_sm50 * sizeof *sm50) : NULL;
+  if (sm50) CFSetGetValues(h->sm50_live, sm50);
+  for (CFIndex i = 0; sm50 && i < n_sm50; i++) {
+    struct sm50_destroy_params dp = {.shader = (sm50_shader_t)sm50[i]};
+    ((impl_fn)wmtr_impl_funcs[75])(&dp);
+  }
+  free(sm50);
+  CFRelease(h->sm50_live);
+  pthread_mutex_destroy(&h->sm50_lock);
   shared_release(h);
   if (h->owns_vr) {
     struct wmtr_vr *vr = atomic_exchange(&h->vr, NULL);

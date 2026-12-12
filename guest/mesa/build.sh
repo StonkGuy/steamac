@@ -5,6 +5,13 @@
 #   0002 Venus: 386f3238, zero external image handleType behaves as absent (#58).
 #   0003 Venus: ask KosmicKrisp about external legacy tiling (#58); requires KK 0088
 #        and virglrenderer 0020, not a native dma-buf tiling workaround.
+#   0004 Venus: a blocking acquire no longer holds acquire_mutex while the async
+#        present thread needs it (Noita froze in swap buffers when casting a spell).
+#   0005 Venus: swapchain creation waits for an async present on oldSwapchain (a
+#        Wayland roundtrip lost its reply to the present thread; Noita hung on recreate).
+#   0006 zink: a swap interval change selects the present mode per present
+#        (VK_EXT_swapchain_maintenance1) instead of recreating the swapchain (Noita
+#        switches vsync off and on at runtime; its cursor jumped under gamescope).
 #   aarch64 (native: Steam, Proton ARM64EC/WoW64 unix side, gamescope, zink)
 #   x86_64 + i386 (FEX-emulated x86 apps; installed into the fex-mesa pressure-vessel provider),
 #   plus the x86_64 fault reporter for emulated games (/usr/lib/steamac/x86_64/fault-report.so)

@@ -7,12 +7,14 @@ import Foundation
 /// the real fx.progress pipe (the fd libkrun would write) and read back by ProgressPort's thread.
 /// At each step it captures the presented drawable with the overlay composited at 2x, writes a
 /// PNG and checks state + pixels (overlay visible/hidden, bar fill position).
+/// Fixed-time intro captures also check the wordmark against the settled picture.
 enum OverlaySelfTest {
     struct Step {
         let name: String
         let console: String
         let guest: String
         let wait: Double
+        var startsShrink = false
         let check: (BootProgress, OverlayView) -> String?
     }
 
@@ -29,10 +31,10 @@ enum OverlaySelfTest {
         wc.view.metalLayer.framebufferOnly = false
         presenter.onScanoutResize = { w, h in wc.scanoutResized(width: w, height: h) }
         wc.onCloseRequest = { exit(2) }
-        let outDir = o.selftestOut ?? FileManager.default.currentDirectoryPath
+        let outDir = o.selftestOut ?? "\(FileManager.default.currentDirectoryPath)/work/overlay-captures"
         try? FileManager.default.createDirectory(atPath: outDir, withIntermediateDirectories: true)
 
-        let progress = BootProgress()
+        var progress = BootProgress()
         var rebootIntents = 0
         progress.onRebootIntent = { rebootIntents += 1 }
         wc.attach(progress: progress)
@@ -56,6 +58,7 @@ enum OverlaySelfTest {
         let startedLines = (1...40).map { "\(ok)Started Example Service \($0).\r\n" }.joined()
         let stoppedLines = (1...30).map { "\(ok)Stopped Example Service \($0).\r\n" }.joined()
         func near(_ a: Double, _ b: Double) -> Bool { abs(a - b) < 0.005 }
+        let shrinkFailure = "resize2fs could not shrink the SteamOS home filesystem; e2fsck reported errors that could not be repaired."
         let steps: [Step] = [
             Step(name: "01-vm", console: "", guest: "", wait: 0.8) { p, ov in
                 p.state.stageId == "vm" && ov.shown ? nil : "expected vm stage, overlay shown" },
@@ -88,6 +91,11 @@ enum OverlaySelfTest {
                     ? nil : "expected Restarting… + one reboot intent, got \(p.state) intents=\(rebootIntents)" },
             Step(name: "10-power-down", console: "[  123.456789] reboot: Restarting system\r\n", guest: "", wait: 0.6) { p, _ in
                 near(p.state.fraction, 1) ? nil : "expected 100%, got \(p.state)" },
+            Step(name: "11-shrink-boot", console: "", guest: "", wait: 0.6, startsShrink: true) { p, ov in
+                p.state.stageId == "shrink" && p.state.indeterminate && ov.shown
+                    ? nil : "expected shrink warning with an indeterminate bar, got \(p.state)" },
+            Step(name: "12-shrink-failure", console: "", guest: "shrink failed needs-repair: \(shrinkFailure)\n", wait: 0.6) { p, _ in
+                p.state.detail == shrinkFailure ? nil : "expected the full shrink failure reason, got \(p.state)" },
         ]
 
         let driver = Thread {
@@ -104,9 +112,14 @@ enum OverlaySelfTest {
             SelfTest.fill(ptr!, width: W, height: H, format: fmt, square: true)
             _ = fb.present_frame!(inst, 0, UInt32(id), nil)
 
-            var failures: [String] = []
+            var failures = DispatchQueue.main.sync { captureIntro(wc.overlay, in: outDir) }
             for step in steps {
                 DispatchQueue.main.sync {
+                    if step.startsShrink {
+                        progress = BootProgress(shrinking: true)
+                        wc.attach(progress: progress)
+                        wc.overlay.show(animated: false)
+                    }
                     if !step.console.isEmpty { console(step.console) }
                     if !step.guest.isEmpty { guest(step.guest) }
                 }
@@ -155,6 +168,74 @@ enum OverlaySelfTest {
 
     static let windowTitleForTest = "FX Steam Launcher"
 
+    private static func captureIntro(_ overlay: OverlayView, in outDir: String) -> [String] {
+        guard let capture = overlay.makeIntroCapture() else { return ["intro: no GPU launch effect"] }
+        let scale: CGFloat = 2
+        let logo = overlay.wordmarkFrame
+        let pixelRect = CGRect(x: logo.minX * scale, y: (overlay.bounds.maxY - logo.maxY) * scale,
+                               width: logo.width * scale, height: logo.height * scale).integral
+        let times: [(String, Double)] = [
+            ("030", 0.3), ("080", 0.8), ("140", 1.4), ("220", 2.2), ("255-merge", 2.55),
+            ("end", BootLaunchLogo.duration), ("crossfade", BootLaunchLogo.duration + 0.3),
+            ("settled", BootLaunchLogo.end)
+        ]
+        var merged: [UInt8]?
+        var failures: [String] = []
+        for (name, time) in times {
+            guard let img = overlay.renderImage(scale: scale, under: nil, intro: (capture, time)) else {
+                failures.append("intro \(name): capture failed")
+                break
+            }
+            let path = "\(outDir)/overlay-intro-\(name).png"
+            do { try PNG.write(img, to: path) } catch { failures.append("intro \(name): \(error)") }
+            log("overlay selftest: intro t=\(String(format: "%.2f", time)) -> \(path)")
+            if name == "end" || name == "settled" {
+                guard let crop = img.cropping(to: pixelRect), let rgba = pixels(crop) else {
+                    failures.append("intro \(name): cannot read the wordmark pixels")
+                    continue
+                }
+                let brightness = stride(from: 0, to: rgba.count, by: 4).map { min(rgba[$0], rgba[$0 + 1], rgba[$0 + 2]) }
+                if name == "end" {
+                    merged = brightness
+                } else if let merged {
+                    let core: UInt8 = 170
+                    var letters = 0, changed = 0
+                    for (a, b) in zip(merged, brightness) where a >= core || b >= core {
+                        letters += 1
+                        if abs(Int(a) - Int(b)) > 12 { changed += 1 }
+                    }
+                    if letters < brightness.count / 8 {
+                        failures.append("intro: missing wordmark at the expected position")
+                    } else if changed > letters / 30 {
+                        failures.append("intro: \(changed) of \(letters) wordmark pixels jumped at the crossfade")
+                    }
+                }
+            }
+        }
+        if capture.frames > 0 {
+            let n = Double(capture.frames)
+            log(String(format: "overlay selftest: intro %d frames, CPU encode %.2f ms avg / %.2f ms peak,"
+                       + " GPU %.2f ms avg / %.2f ms peak", capture.frames,
+                       1000 * capture.cpuTotal / n, 1000 * capture.cpuPeak,
+                       1000 * capture.gpuTotal / n, 1000 * capture.gpuPeak))
+        }
+        // The gravity sparks (--overlay-preview's comparison style) run and render too.
+        let style = BootLaunchLogo.sparkStyle
+        BootLaunchLogo.sparkStyle = .gravity
+        defer { BootLaunchLogo.sparkStyle = style }
+        guard let gravity = overlay.makeIntroCapture() else { return failures + ["intro: no gravity capture"] }
+        for (name, time) in [("080", 0.8), ("140", 1.4), ("220", 2.2)] {
+            guard let img = overlay.renderImage(scale: scale, under: nil, intro: (gravity, time)) else {
+                failures.append("intro gravity \(name): capture failed")
+                break
+            }
+            do { try PNG.write(img, to: "\(outDir)/overlay-intro-gravity-\(name).png") } catch {
+                failures.append("intro gravity \(name): \(error)")
+            }
+        }
+        return failures
+    }
+
     /// Overlay visible → background is the dark gradient where the guest frame is red;
     /// hidden → the guest frame shows. Determinate bar: blue fill left of the fraction, track right of it.
     static func pixelChecks(_ name: String, _ img: CGImage, _ wc: WindowController, _ s: ProgressState) -> [String] {
@@ -170,6 +251,7 @@ enum OverlaySelfTest {
         let probe = at(CGPoint(x: b.width * 0.08, y: b.height * 0.85))   // guest frame: red quadrant
         if wc.overlay.shown {
             if probe.0 > 60 { f.append("\(name): overlay should cover the guest frame, got \(probe)") }
+            if !wc.overlay.fillClippedToTrack { f.append("\(name): bar fill is not clipped to the track") }
             if !s.indeterminate && s.fraction > 0.1 && s.fraction < 0.9 {
                 let bar = wc.overlay.barFrame
                 let filled = at(CGPoint(x: bar.minX + bar.width * CGFloat(s.fraction) * 0.5, y: bar.midY))

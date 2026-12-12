@@ -4,6 +4,7 @@ import QuartzCore
 
 /// --selftest-game-layers: game layers cover the guest picture only while a game has focus.
 /// The picture and non-Metal sublayers are untouched; the HUD follows the game/picture policy.
+/// DXMT frame reporting and live log limits are checked without booting a guest.
 enum GameLayerSelfTest {
     static func run() -> Never {
         let parent = CAMetalLayer()
@@ -15,6 +16,7 @@ enum GameLayerSelfTest {
             if !ok { failures += 1; log("selftest-game-layers: FAIL \(what)") }
         }
         for failure in MetalHUD.selfCheck() { check(false, failure) }
+        for failure in FrameMeter.selfCheck() { check(false, failure) }
         VMView.applyGameLayers(visible: false, in: parent)
         check(game.isHidden, "game layer visible while the guest shows Steam")
         check(!other.isHidden && !parent.isHidden, "non-game layers hidden")

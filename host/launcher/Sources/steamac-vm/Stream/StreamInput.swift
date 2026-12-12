@@ -114,8 +114,10 @@ final class StreamInput {
                 guard b.count == 16, b[8] < 16 else { return }
                 let n = UInt16(b[8])
                 var pad = pads[n] ?? GamepadBridge.RemotePad(number: n)
-                pad.kind = b[9] == 2 ? .dualShock4 : .xbox360
                 pad.capabilities = u16(10)
+                // Moonlight uses LI_CTYPE_PS for PS3, PS4 and PS5 without a reliable model ID.
+                // Prefer PS5 identity and glyphs for the whole family, not a button-mask heuristic.
+                pad.kind = b[9] == 2 ? .dualSense : .xbox360
                 pad.supportedButtons = u32(12)
                 pads[n] = pad
                 deliverPads()
@@ -294,10 +296,15 @@ final class StreamInput {
               && has(.mouse, EV.REL, REL.HWHEEL, -1), "high-resolution vertical/horizontal wheel")
         input.handle(packet(0x17, Array("Az!?".utf8)))
         check(has(.keyboard, EV.KEY, KEY.Z, 1) && has(.keyboard, EV.KEY, KEY.SLASH, 1), "ASCII text")
-        input.handle(packet(0x55000004, [2, 2] + le(3) + [0xff, 0xff, 0xff, 0xff]))
-        check(remote[2]?.kind == .dualShock4 && remote[2]?.capabilities == 3, "controller arrival")
-        let stateBody = le(0x1a) + le(2) + le(4) + le(0x14) + le(0x5405) + [128, 255]
-            + le(32767) + le(32767) + le(0x8000) + le(0x8000) + le(0x9c) + le(0) + le(0x55)
+        input.handle(packet(0x55000004, [2, 2] + le(3) + [0xff, 0xff, 0x10, 0]))
+        check(remote[2]?.kind == .dualSense && remote[2]?.capabilities == 3
+              && remote[2]?.supportedButtons == 0x10ffff, "PlayStation controller arrival without MISC")
+        input.handle(packet(0x55000004, [2, 2] + le(3) + [0xff, 0xff, 0x30, 0]))
+        check(remote[2]?.kind == .dualSense, "PlayStation controller arrival with MISC")
+        // Built in parts: Swift 6.3 (Xcode 26.3) fails to type-check the single concatenation in time.
+        let stateHead: [UInt8] = le(0x1a) + le(2) + le(4) + le(0x14) + le(0x5405) + [128, 255]
+        let sticks: [UInt8] = le(32767) + le(32767) + le(0x8000) + le(0x8000)
+        let stateBody: [UInt8] = stateHead + sticks + le(0x9c) + le(0) + le(0x55)
         input.handle(packet(0x0c, stateBody))
         if let pad = remote[2] {
             let s = GamepadBridge.read(pad, as: pad.kind, swapABXY: false, deadzone: 0)

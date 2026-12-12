@@ -19,7 +19,7 @@ import Foundation
 ///   guest LINE            handle LINE as if the guest had sent it on fx.progress
 ///   dump PATH             frame + window dump (as SIGUSR1, to PATH)
 ///   settings TAB|close    open the Settings window at TAB (general, display, mouse, controller,
-///                         sound, streaming, games, advanced) or close it
+///                         sound, streaming, games, shaders, advanced) or close it
 ///   settings-dump PATH    PNG of the Settings window
 ///   restart               Restart VM (as the menu / Settings button)
 ///   activate              bring the app to the front (tests of the background mute / pause)
@@ -44,6 +44,9 @@ import Foundation
 ///                         given) without a controller (as --input-selftest) / follow the
 ///                         controller again; press A + push the left stick; log the guest pads
 ///                         and the guest's last rumble
+///   reclaim-memory        ask SteamOS to drop its page cache and compact memory now (MemoryReclaim)
+///   memory-pressure LEVEL apply macOS memory pressure LEVEL (normal, warning, critical) to MemoryReclaim
+///                         as if macOS had reported it
 ///   stats …               game statistics (GameStatsStore.control: state, flush, ask, press
 ///                         share|decline, dump PATH, reset-question)
 ///   stream-pin PIN        submit the four-digit PIN for a pending Moonlight pairing
@@ -51,6 +54,7 @@ import Foundation
 enum DebugControl {
     nonisolated(unsafe) private static var settingsWindow: SettingsWindowController?
     nonisolated(unsafe) static var gameStats: GameSessionTracker?
+    nonisolated(unsafe) static var memoryReclaim: MemoryReclaim?
     nonisolated(unsafe) private static var gamepad: GamepadBridge?
 
     static func start(path: String, window wc: WindowController, progress: BootProgress,
@@ -234,6 +238,15 @@ enum DebugControl {
         case "report": MainActor.assumeIsolated { ReportControl.handle(args) }
         case "update": UpdateChecker.shared.control(args)
         case "stats": GameStatsStore.shared.control(args, tracker: gameStats)
+        case "reclaim-memory":
+            guard let memoryReclaim else { log("control: no memory reclaim"); break }
+            memoryReclaim.control()
+        case "memory-pressure":
+            guard let memoryReclaim else { log("control: no memory reclaim"); break }
+            guard let level = args.first, ["normal", "warning", "critical"].contains(level) else {
+                log("control: memory-pressure normal|warning|critical"); break
+            }
+            memoryReclaim.hostPressure(level)
         case "pad":
             guard let gamepad else { log("control: no gamepad bridge (--no-gamepad)"); break }
             gamepad.control(args)
