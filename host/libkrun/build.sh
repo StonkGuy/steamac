@@ -151,9 +151,13 @@ done
 	# reclaimer). The macOS VMM tests map guest memory, so the test binary needs the hypervisor
 	# entitlement: built, signed, then run. Built with gpu like the shipped library: without it the
 	# pause handle in resources.rs (patch 0011) has no Arc import and the test target does not compile.
+	# gpu links libvirglrenderer, which only $out/lib has: the same -L as the device tests above.
 	cd "$src"
-	cargo test -q -p krun-vmm --features gpu --lib --no-run # compiler errors readable in the log
-	bin=$(cargo test -q -p krun-vmm --features gpu --lib --no-run --message-format=json |
+	vmm_rustflags="-L native=$out/lib -C link-args=-Wl,-rpath,$out/lib"
+	RUSTFLAGS="$vmm_rustflags" \
+		cargo test -q -p krun-vmm --features gpu --lib --no-run # compiler errors readable in the log
+	bin=$(RUSTFLAGS="$vmm_rustflags" \
+		cargo test -q -p krun-vmm --features gpu --lib --no-run --message-format=json |
 		sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' | tail -1)
 	codesign --force -s - --entitlements "$here/test/hypervisor.entitlements" "$bin"
 	# A Mac without Hypervisor.framework support (GitHub's macOS runners are VMs without nested
