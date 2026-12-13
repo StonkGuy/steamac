@@ -152,6 +152,7 @@ done
 	# entitlement: built, signed, then run. Built with gpu like the shipped library: without it the
 	# pause handle in resources.rs (patch 0011) has no Arc import and the test target does not compile.
 	cd "$src"
+	cargo test -q -p krun-vmm --features gpu --lib --no-run # compiler errors readable in the log
 	bin=$(cargo test -q -p krun-vmm --features gpu --lib --no-run --message-format=json |
 		sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' | tail -1)
 	codesign --force -s - --entitlements "$here/test/hypervisor.entitlements" "$bin"
