@@ -352,6 +352,8 @@ struct LogLimit {
     private var lastAt = -CFTimeInterval.infinity
     private var dropped = 0
 
+    init(every: CFTimeInterval) { self.every = every }
+
     mutating func allow(at now: CFTimeInterval) -> Int? {
         guard now - lastAt >= every else { dropped += 1; return nil }
         defer { lastAt = now; dropped = 0 }
