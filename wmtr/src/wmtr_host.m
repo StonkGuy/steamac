@@ -203,7 +203,12 @@ static struct sigaction prev_segv, prev_bus;
 
 static void
 fault_handler(int sig, siginfo_t *si, void *uc) {
-  if (fault_jmp) { fault_addr = si ? si->si_addr : NULL; siglongjmp(*fault_jmp, sig); }
+  if (fault_jmp) {
+    sigjmp_buf *jb = fault_jmp;
+    fault_jmp = NULL;
+    fault_addr = si ? si->si_addr : NULL;
+    siglongjmp(*jb, sig);
+  }
   struct sigaction *prev = sig == SIGBUS ? &prev_bus : &prev_segv;
   if (prev->sa_flags & SA_SIGINFO) { prev->sa_sigaction(sig, si, uc); return; }
   if (prev->sa_handler != SIG_DFL && prev->sa_handler != SIG_IGN) { prev->sa_handler(sig); return; }
@@ -214,7 +219,10 @@ static void
 fault_install(void) {
   struct sigaction sa = {0};
   sa.sa_sigaction = fault_handler;
-  sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+  /* SA_NODEFER keeps SIGSEGV/SIGBUS unmasked across siglongjmp so execute() can use sigsetjmp(jb, 0)
+   * without paying sigprocmask + sigaltstack syscalls on every request (~50k/s). fault_handler clears
+   * fault_jmp before jumping so a fault inside the handler falls through to the previous action. */
+  sa.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_NODEFER;
   sigemptyset(&sa.sa_mask);
   sigaction(SIGSEGV, &sa, &prev_segv);
   sigaction(SIGBUS, &sa, &prev_bus);
@@ -1539,7 +1547,7 @@ execute(struct wmtr_host *h, uint8_t *rec, uint32_t len) {
           if (!valid) { st = STATUS_INVALID_HANDLE; goto call_done; }
         }
         sigjmp_buf jb;
-        if (sigsetjmp(jb, 1) == 0) {
+        if (sigsetjmp(jb, 0) == 0) {
           fault_jmp = &jb;
           int cs = callstats_on();
           uint64_t t0 = cs ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
