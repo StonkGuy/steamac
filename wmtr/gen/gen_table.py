@@ -37,7 +37,7 @@ for line in out.splitlines():
     rows[idx] = (name, ptype)
 A = {146,0,1,12,17,33,36,37,38,45,46,47,48,55,58,59,64,65,70,73,86,87,100,102,103,104,107,110,118,133,134,135,136,137}
 B = {13,67,109,126}
-C = {25,26,29,34,35,98,112,131,144}
+C = {25,26,29,34,35,98,112,116,131,144}
 for i, t in enumerate(table):
     if t in ('thunk_SM50Initialize','thunk_SM50Compile','thunk_SM50CompileTessellationPipelineHull',
              'thunk_SM50CompileTessellationPipelineDomain','thunk_SM50CompileGeometryPipelineVertex',

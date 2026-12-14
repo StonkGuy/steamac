@@ -115,7 +115,7 @@ X(112, MTLDevice_newBinaryArchive, struct unixcall_mtldevice_newbinaryarchive, C
 X(113, MTLBinaryArchive_serialize, struct unixcall_mtlbinaryarchive_serialize, S)
 X(114, DispatchData_alloc_init, struct unixcall_generic_obj_uint64_obj_ret, S)
 X(115, CacheReader_alloc_init, struct unixcall_cache_alloc_init, S)
-X(116, CacheReader_get, struct unixcall_cache_get, S)
+X(116, CacheReader_get, struct unixcall_cache_get, C)
 X(117, CacheWriter_alloc_init, struct unixcall_cache_alloc_init, S)
 X(118, CacheWriter_set, struct unixcall_cache_set, A)
 X(119, WMTSetMetalShaderCachePath, struct unixcall_setmetalcachepath, S)
