@@ -146,6 +146,13 @@ static NTSTATUS f_sm50compile(void *a) {
   return 0;
 }
 static NTSTATUS f_pixelformat(void *a) { ((struct unixcall_generic_obj_uint64_ret *)a)->ret = 70; return 0; } /* RGBA8 */
+/* values the client may cache (calls 24, 40, 41): the fakes count how often the host is asked */
+static uint64_t align_asked, dim_asked[2], tex_w = 640, tex_h = 480, new_tex_handle;
+static NTSTATUS f_align(void *a) { struct unixcall_generic_obj_uint64_uint64_ret *p = a; align_asked++; p->ret = 16 * (p->arg + 1) + p->handle; return 0; }
+static NTSTATUS f_dim(void *a, int h) { dim_asked[h]++; ((struct unixcall_generic_obj_uint64_ret *)a)->ret = h ? tex_h : tex_w; return 0; }
+static NTSTATUS f_width(void *a) { return f_dim(a, 0); }
+static NTSTATUS f_height(void *a) { return f_dim(a, 1); }
+static NTSTATUS f_newtexture(void *a) { ((struct unixcall_mtldevice_newtexture *)a)->ret = new_tex_handle; return 0; }
 static NTSTATUS f_release(void *a) { [(id)*(obj_handle_t *)a release]; return 0; }
 static NTSTATUS f_newfunction(void *a) {
   struct unixcall_generic_obj_uint64_obj_ret *p = a;
@@ -192,7 +199,7 @@ static NTSTATUS f_end_encoding(void *a) { enc_note(33, ((struct unixcall_generic
 static NTSTATUS f_compute_encode(void *a) { enc_note(37, ((struct unixcall_generic_obj_cmd_noret *)a)->encoder); return 0; }
 const void *wmtr_impl_funcs[WMTR_NCALLS] = {[120] = f_newshared, [123] = f_eventport, [124] = f_eventwithport, [12] = f_commit, [1] = f_release, [17] = f_signal, [25] = f_newlibrary, [76] = f_sm50compile, [30] = f_blit_enc, [31] = f_compute_enc, [32] = f_render_enc,
                                     [33] = f_end_encoding, [37] = f_compute_encode, [8] = f_getcstring, [26] = f_newfunction, [38] = f_render_encode,
-                                    [39] = f_pixelformat, [47] = f_noop, [53] = f_autoreleased, [5] = f_fault, [88] = f_argsinfo, [45] = f_replace, [145] = f_getbytes};
+                                    [21] = f_newtexture, [24] = f_align, [40] = f_width, [41] = f_height, [39] = f_pixelformat, [47] = f_noop, [53] = f_autoreleased, [5] = f_fault, [88] = f_argsinfo, [45] = f_replace, [145] = f_getbytes};
 
 /* ---------------- loopback transport ---------------- */
 static struct wmtr_host *H;
@@ -1015,6 +1022,51 @@ int main(void) {
            enc_log[4][1] == enc_log[2][1] && enc_log[6][1] == enc_log[5][1] && enc_log[7][1] == 0;
       CHECK(ok, "encoder order/objects: %d log entries", n_enc_log);
       CHECK(end.handle == bad.ret, "the caller's receiver handle was changed to %llx", end.handle);
+    }
+    { /* 24, 40, 41: answers that cannot change are asked of the host once (a sync call each time without the cache) */
+      struct wmtr_host_stats s0, s1;
+      wmtr_host_get_stats(H, &s0);
+      align_asked = 0; dim_asked[0] = dim_asked[1] = 0;
+      struct unixcall_generic_obj_uint64_uint64_ret a1 = {0x77, 70, 0}, a2 = a1, a3 = {0x77, 80, 0}, a4 = {0x78, 70, 0};
+      remote(24, &a1); remote(24, &a2); remote(24, &a3); remote(24, &a4);
+      CHECK(a1.ret == 16 * 71 + 0x77 && a2.ret == a1.ret && a3.ret == 16 * 81 + 0x77 && a4.ret == 16 * 71 + 0x78,
+            "alignment %llu %llu %llu %llu", a1.ret, a2.ret, a3.ret, a4.ret);
+      CHECK(align_asked == 3, "alignment asked of the host %llu times, want 3 (device, format pairs)", align_asked);
+      NSObject *tex = [[NSObject alloc] init]; [tex retain]; /* two references: the release below drops one */
+      new_tex_handle = (uint64_t)(uintptr_t)tex;
+      struct WMTTextureInfo ti; memset(&ti, 0, sizeof ti); ti.pixel_format = 70; ti.width = 640; ti.height = 480;
+      struct unixcall_mtldevice_newtexture nt = {.device = 0x77, .info = {&ti}};
+      remote(21, &nt);
+      struct unixcall_generic_obj_uint64_ret w = {nt.ret, 0}, h = {nt.ret, 0}, w2 = w, h2 = h;
+      remote(40, &w); remote(41, &h); remote(40, &w2); remote(41, &h2);
+      CHECK(nt.ret == new_tex_handle && w.ret == 640 && h.ret == 480 && w2.ret == 640 && h2.ret == 480, "texture size %llu x %llu, %llu x %llu", w.ret, h.ret, w2.ret, h2.ret);
+      CHECK(dim_asked[0] == 1 && dim_asked[1] == 1, "texture size asked %llu/%llu times, want 1/1", dim_asked[0], dim_asked[1]);
+      /* the handle is released: the next object at that address has another size */
+      tex_w = 1280; tex_h = 720;
+      obj_handle_t th = nt.ret;
+      remote(1, &th);
+      struct unixcall_generic_obj_uint64_ret w3 = {nt.ret, 0}, h3 = {nt.ret, 0};
+      remote(40, &w3); remote(41, &h3);
+      CHECK(w3.ret == 1280 && h3.ret == 720 && dim_asked[0] == 2 && dim_asked[1] == 2, "after release: %llu x %llu (asked %llu/%llu)", w3.ret, h3.ret, dim_asked[0], dim_asked[1]);
+      /* a creation that returns the handle again is a new texture */
+      tex_w = 320; tex_h = 200;
+      remote(21, &nt);
+      struct unixcall_generic_obj_uint64_ret w4 = {nt.ret, 0}, h4 = {nt.ret, 0};
+      remote(40, &w4); remote(41, &h4);
+      CHECK(w4.ret == 320 && h4.ret == 200, "after re-creation: %llu x %llu", w4.ret, h4.ret);
+      /* a released device forgets its alignments */
+      NSObject *dev = [[NSObject alloc] init]; [dev retain];
+      struct unixcall_generic_obj_uint64_uint64_ret d1 = {(uint64_t)(uintptr_t)dev, 70, 0}, d2 = d1, d3 = d1;
+      uint64_t before = align_asked;
+      remote(24, &d1); remote(24, &d2);
+      obj_handle_t dh = (uint64_t)(uintptr_t)dev;
+      remote(1, &dh);
+      remote(24, &d3);
+      CHECK(align_asked - before == 2 && d3.ret == d1.ret, "alignment after the device's release: asked %llu times, want 2", align_asked - before);
+      wmtr_host_get_stats(H, &s1);
+      [tex release]; [dev release];
+      CHECK(s1.sync_requests - s0.sync_requests == align_asked + dim_asked[0] + dim_asked[1] + 2, "sync requests %llu, host asked %llu + %llu + %llu + 2 creations",
+            s1.sync_requests - s0.sync_requests, align_asked, dim_asked[0], dim_asked[1]);
     }
     struct wmtr_host_stats st; wmtr_host_get_stats(H, &st);
     printf("requests=%llu sync=%llu bytes=%llu\n", st.requests, st.sync_requests, st.bytes);
