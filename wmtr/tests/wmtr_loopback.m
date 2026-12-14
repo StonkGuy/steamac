@@ -53,6 +53,7 @@ burst_watchdog(void *arg) {
 }
 
 /* ---------------- fake implementations (the "host Metal") ---------------- */
+static NTSTATUS remote_call(int call, void *p);
 static NTSTATUS f_getcstring(void *a) {
   struct unixcall_nsstring_getcstring *p = a;
   const char *s = (const char *)p->str; /* the fake NSString handle is a C string */
@@ -146,6 +147,25 @@ static NTSTATUS f_sm50compile(void *a) {
   return 0;
 }
 static NTSTATUS f_pixelformat(void *a) { ((struct unixcall_generic_obj_uint64_ret *)a)->ret = 70; return 0; } /* RGBA8 */
+/* values the client may cache (calls 24, 40, 41): the fakes count how often the host is asked */
+static uint64_t align_asked, dim_asked[2], tex_w = 640, tex_h = 480, new_tex_handle;
+static NTSTATUS f_align(void *a) { struct unixcall_generic_obj_uint64_uint64_ret *p = a; align_asked++; p->ret = 16 * (p->arg + 1) + p->handle; return 0; }
+static NTSTATUS f_dim(void *a, int h) { dim_asked[h]++; ((struct unixcall_generic_obj_uint64_ret *)a)->ret = h ? tex_h : tex_w; return 0; }
+static NTSTATUS f_width(void *a) { return f_dim(a, 0); }
+static NTSTATUS f_height(void *a) { return f_dim(a, 1); }
+static NTSTATUS f_newtexture(void *a) { ((struct unixcall_mtldevice_newtexture *)a)->ret = new_tex_handle; return 0; }
+/* WMTR_FRAMES counters: a slow synchronous call (42) and a compile job (29, class C) that can be held */
+static _Atomic int compile_hold, compile_running;
+static NTSTATUS f_slow(void *a) { usleep(20000); ((struct unixcall_generic_obj_uint64_ret *)a)->ret = 1; return 0; }
+static NTSTATUS f_compile(void *a) {
+  atomic_fetch_add(&compile_running, 1);
+  while (atomic_load(&compile_hold)) usleep(1000);
+  ((struct unixcall_mtldevice_newcomputepso *)a)->ret_pso = 0;
+  atomic_fetch_sub(&compile_running, 1);
+  return 0;
+}
+static struct WMTComputePipelineInfo pso_info;
+static void *compile_thread(void *arg) { struct unixcall_mtldevice_newcomputepso pso = {.info = {&pso_info}}; (void)arg; return (void *)(intptr_t)remote_call(29, &pso); }
 static NTSTATUS f_release(void *a) { [(id)*(obj_handle_t *)a release]; return 0; }
 static NTSTATUS f_newfunction(void *a) {
   struct unixcall_generic_obj_uint64_obj_ret *p = a;
@@ -181,6 +201,10 @@ static NTSTATUS f_new_encoder(uint64_t *ret, uint64_t call, int fail) {
   enc_note(call, *ret);
   return 0;
 }
+static NTSTATUS f_command_buffer(void *a) { /* queue 0x98 fails */
+  struct unixcall_generic_obj_obj_ret *p = a;
+  return f_new_encoder(&p->ret, 11, p->handle == 0x98);
+}
 static NTSTATUS f_blit_enc(void *a) { return f_new_encoder(&((struct unixcall_generic_obj_obj_ret *)a)->ret, 30, 0); }
 static NTSTATUS f_compute_enc(void *a) { struct unixcall_generic_obj_uint64_obj_ret *p = a; return f_new_encoder(&p->ret, 31, p->arg == 99); }
 static NTSTATUS f_render_enc(void *a) {
@@ -190,9 +214,9 @@ static NTSTATUS f_render_enc(void *a) {
 }
 static NTSTATUS f_end_encoding(void *a) { enc_note(33, ((struct unixcall_generic_obj_noret *)a)->handle); return 0; }
 static NTSTATUS f_compute_encode(void *a) { enc_note(37, ((struct unixcall_generic_obj_cmd_noret *)a)->encoder); return 0; }
-const void *wmtr_impl_funcs[WMTR_NCALLS] = {[120] = f_newshared, [123] = f_eventport, [124] = f_eventwithport, [12] = f_commit, [1] = f_release, [17] = f_signal, [25] = f_newlibrary, [76] = f_sm50compile, [30] = f_blit_enc, [31] = f_compute_enc, [32] = f_render_enc,
+const void *wmtr_impl_funcs[WMTR_NCALLS] = {[120] = f_newshared, [123] = f_eventport, [124] = f_eventwithport, [12] = f_commit, [1] = f_release, [17] = f_signal, [25] = f_newlibrary, [76] = f_sm50compile, [11] = f_command_buffer, [30] = f_blit_enc, [31] = f_compute_enc, [32] = f_render_enc,
                                     [33] = f_end_encoding, [37] = f_compute_encode, [8] = f_getcstring, [26] = f_newfunction, [38] = f_render_encode,
-                                    [39] = f_pixelformat, [47] = f_noop, [53] = f_autoreleased, [5] = f_fault, [88] = f_argsinfo, [45] = f_replace, [145] = f_getbytes};
+                                    [21] = f_newtexture, [24] = f_align, [40] = f_width, [41] = f_height, [29] = f_compile, [42] = f_slow, [39] = f_pixelformat, [47] = f_noop, [53] = f_autoreleased, [5] = f_fault, [88] = f_argsinfo, [45] = f_replace, [145] = f_getbytes};
 
 /* ---------------- loopback transport ---------------- */
 static struct wmtr_host *H;
@@ -233,6 +257,7 @@ struct wmtr_transport *wmtr_transport_create(void) {
   return t;
 }
 static NTSTATUS remote(int call, void *p) { return ((fn_t)__wine_unix_call_funcs[call])(p); }
+static NTSTATUS remote_call(int call, void *p) { return remote(call, p); }
 static NTSTATUS native(int call, void *p) { return ((fn_t)wmtr_impl_funcs[call])(p); }
 
 
@@ -1016,6 +1041,74 @@ int main(void) {
       CHECK(ok, "encoder order/objects: %d log entries", n_enc_log);
       CHECK(end.handle == bad.ret, "the caller's receiver handle was changed to %llx", end.handle);
     }
+    { /* 24, 40, 41: answers that cannot change are asked of the host once (a sync call each time without the cache) */
+      struct wmtr_host_stats s0, s1;
+      wmtr_host_get_stats(H, &s0);
+      align_asked = 0; dim_asked[0] = dim_asked[1] = 0;
+      struct unixcall_generic_obj_uint64_uint64_ret a1 = {0x77, 70, 0}, a2 = a1, a3 = {0x77, 80, 0}, a4 = {0x78, 70, 0};
+      remote(24, &a1); remote(24, &a2); remote(24, &a3); remote(24, &a4);
+      CHECK(a1.ret == 16 * 71 + 0x77 && a2.ret == a1.ret && a3.ret == 16 * 81 + 0x77 && a4.ret == 16 * 71 + 0x78,
+            "alignment %llu %llu %llu %llu", a1.ret, a2.ret, a3.ret, a4.ret);
+      CHECK(align_asked == 3, "alignment asked of the host %llu times, want 3 (device, format pairs)", align_asked);
+      NSObject *tex = [[NSObject alloc] init]; [tex retain]; /* two references: the release below drops one */
+      new_tex_handle = (uint64_t)(uintptr_t)tex;
+      struct WMTTextureInfo ti; memset(&ti, 0, sizeof ti); ti.pixel_format = 70; ti.width = 640; ti.height = 480;
+      struct unixcall_mtldevice_newtexture nt = {.device = 0x77, .info = {&ti}};
+      remote(21, &nt);
+      struct unixcall_generic_obj_uint64_ret w = {nt.ret, 0}, h = {nt.ret, 0}, w2 = w, h2 = h;
+      remote(40, &w); remote(41, &h); remote(40, &w2); remote(41, &h2);
+      CHECK(nt.ret == new_tex_handle && w.ret == 640 && h.ret == 480 && w2.ret == 640 && h2.ret == 480, "texture size %llu x %llu, %llu x %llu", w.ret, h.ret, w2.ret, h2.ret);
+      CHECK(dim_asked[0] == 1 && dim_asked[1] == 1, "texture size asked %llu/%llu times, want 1/1", dim_asked[0], dim_asked[1]);
+      /* the handle is released: the next object at that address has another size */
+      tex_w = 1280; tex_h = 720;
+      obj_handle_t th = nt.ret;
+      remote(1, &th);
+      struct unixcall_generic_obj_uint64_ret w3 = {nt.ret, 0}, h3 = {nt.ret, 0};
+      remote(40, &w3); remote(41, &h3);
+      CHECK(w3.ret == 1280 && h3.ret == 720 && dim_asked[0] == 2 && dim_asked[1] == 2, "after release: %llu x %llu (asked %llu/%llu)", w3.ret, h3.ret, dim_asked[0], dim_asked[1]);
+      /* a creation that returns the handle again is a new texture */
+      tex_w = 320; tex_h = 200;
+      remote(21, &nt);
+      struct unixcall_generic_obj_uint64_ret w4 = {nt.ret, 0}, h4 = {nt.ret, 0};
+      remote(40, &w4); remote(41, &h4);
+      CHECK(w4.ret == 320 && h4.ret == 200, "after re-creation: %llu x %llu", w4.ret, h4.ret);
+      /* a released device forgets its alignments */
+      NSObject *dev = [[NSObject alloc] init]; [dev retain];
+      struct unixcall_generic_obj_uint64_uint64_ret d1 = {(uint64_t)(uintptr_t)dev, 70, 0}, d2 = d1, d3 = d1;
+      uint64_t before = align_asked;
+      remote(24, &d1); remote(24, &d2);
+      obj_handle_t dh = (uint64_t)(uintptr_t)dev;
+      remote(1, &dh);
+      remote(24, &d3);
+      CHECK(align_asked - before == 2 && d3.ret == d1.ret, "alignment after the device's release: asked %llu times, want 2", align_asked - before);
+      wmtr_host_get_stats(H, &s1);
+      [tex release]; [dev release];
+      CHECK(s1.sync_requests - s0.sync_requests == align_asked + dim_asked[0] + dim_asked[1] + 2, "sync requests %llu, host asked %llu + %llu + %llu + 2 creations",
+            s1.sync_requests - s0.sync_requests, align_asked, dim_asked[0], dim_asked[1]);
+    }
+    { /* 11: a command buffer's creation does not wait either; its uses reach the host after it and get the object, a failed
+          creation makes its uses no-ops. WMTR_CLIENT_HANDLES=0: the creation waits. */
+      int on = !getenv("WMTR_CLIENT_HANDLES") || atoi(getenv("WMTR_CLIENT_HANDLES"));
+      struct wmtr_host_stats s0, s1;
+      wmtr_host_get_stats(H, &s0);
+      n_enc_log = 0;
+      struct unixcall_generic_obj_obj_ret cb = {0x97, 0}, bad = {0x98, 0};
+      remote(11, &cb);
+      struct unixcall_generic_obj_noret end = {cb.ret}; remote(33, &end); /* any call with the buffer as receiver */
+      remote(11, &bad);
+      end.handle = bad.ret; remote(33, &end);
+      struct unixcall_generic_obj_uint64_ret q = {0}; remote(39, &q); /* sync: all of the above has executed */
+      wmtr_host_get_stats(H, &s1);
+      CHECK(s1.sync_requests - s0.sync_requests == (on ? 1u : 3u), "command buffers: %llu sync requests (want %d)",
+            s1.sync_requests - s0.sync_requests, on ? 1 : 3);
+      CHECK(cb.ret && (on ? bad.ret != 0 : bad.ret == 0), "command buffer handles %llx %llx", cb.ret, bad.ret);
+      /* host order: 11 ok, 33 on it, 11 fails (its use is skipped) */
+      int ok = n_enc_log == (on ? 3 : 4) && enc_log[0][0] == 11 && enc_log[0][1] && enc_log[1][0] == 33 && enc_log[1][1] == enc_log[0][1] &&
+               enc_log[2][0] == 11 && enc_log[2][1] == 0;
+      if (!on) ok = n_enc_log == 4 && enc_log[3][0] == 33 && enc_log[3][1] == 0;
+      CHECK(ok, "command buffer order/objects: %d log entries", n_enc_log);
+      CHECK(end.handle == bad.ret, "the caller's receiver handle was changed to %llx", end.handle);
+    }
     struct wmtr_host_stats st; wmtr_host_get_stats(H, &st);
     printf("requests=%llu sync=%llu bytes=%llu\n", st.requests, st.sync_requests, st.bytes);
     { /* an autoreleased result outside any client pool must outlive the request (DXMT reads it next) */
@@ -1046,22 +1139,50 @@ int main(void) {
       remote(39, &pf4);
       CHECK(!err_alive, "out-error still alive after its owner released it (kept by wmtr)");
     }
-    { /* WMTR_FRAMES: count a presenting command buffer, not a skipped nil-drawable frame. */
+    { /* WMTR_FRAMES: count a presenting command buffer, not a skipped nil-drawable frame; the columns after the time
+         are what the executor did since the previous present (sync requests, compiles started, compiles running,
+         executor sleeps, longest synchronous request in us) */
       id<MTLCommandQueue> q = [MTLCreateSystemDefaultDevice() newCommandQueue];
-      id<MTLCommandBuffer> skipped = [q commandBuffer], cb = [q commandBuffer];
+      NSObject *drawable = [[NSObject alloc] init]; /* the loopback present implementation is a no-op */
+      id<MTLCommandBuffer> skipped = [q commandBuffer];
       struct unixcall_generic_obj_obj_noret pd = {.handle = (obj_handle_t)skipped, .arg = 0};
       remote(47, &pd);
       [skipped commit]; [skipped waitUntilCompleted];
-      NSObject *drawable = [[NSObject alloc] init]; /* the loopback present implementation is a no-op */
-      pd.handle = (obj_handle_t)cb; pd.arg = (obj_handle_t)drawable;
-      remote(47, &pd);
-      struct unixcall_generic_obj_uint64_ret pf2 = {0}; remote(39, &pf2); /* the async present is done */
-      [cb commit]; [cb waitUntilCompleted];
-      usleep(100000); /* completion handlers run after waitUntilCompleted returns */
-      FILE *f = fopen(frames_path, "r"); char line[128] = ""; int n = 0; unsigned long long t = 0;
-      while (f && fgets(line, sizeof line, f)) { n++; sscanf(line, "%llu,", &t); }
+      void (^present)(void) = ^{
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        struct unixcall_generic_obj_obj_noret p = {.handle = (obj_handle_t)cb, .arg = (obj_handle_t)drawable};
+        remote(47, &p);
+        struct unixcall_generic_obj_uint64_ret pf2 = {0}; remote(39, &pf2); /* the async present is done */
+        [cb commit]; [cb waitUntilCompleted];
+        usleep(100000); /* completion handlers run after waitUntilCompleted returns */
+      };
+      present(); /* frame 1: its counters hold everything before it */
+      /* frame 2: 3 + 1 + 1 synchronous requests (the compile is one) and the one that ended frame 1's present; 1 compile
+         started and done, one slow */
+      struct unixcall_generic_obj_uint64_ret v = {0};
+      remote(39, &v); remote(39, &v); remote(39, &v); remote(42, &v);
+      struct unixcall_mtldevice_newcomputepso pso = {.info = {&pso_info}}; remote(29, &pso);
+      present(); /* frame 2; the sync request that ends its present belongs to frame 3 */
+      /* frame 3: a compile still running at its present */
+      atomic_store(&compile_hold, 1);
+      pthread_t ct; pthread_create(&ct, NULL, compile_thread, NULL);
+      for (int i = 0; i < 2000 && !atomic_load(&compile_running); i++) usleep(1000);
+      present();
+      atomic_store(&compile_hold, 0);
+      pthread_join(ct, NULL);
+      FILE *f = fopen(frames_path, "r"); char line[3][160] = {"", "", ""}; int n = 0; unsigned long long t[3] = {0}, c[3][5] = {{0}};
+      while (f && fgets(line[n < 3 ? n : 2], sizeof line[0], f)) {
+        if (n < 3) sscanf(line[n], "%llu,%llu,%llu,%llu,%llu,%llu", &t[n], &c[n][0], &c[n][1], &c[n][2], &c[n][3], &c[n][4]);
+        n++;
+      }
       if (f) fclose(f);
-      CHECK(n == 1 && t > 0 && strstr(line, ",0,0,0,0,0"), "WMTR_FRAMES: %d lines, last '%s'", n, line);
+      CHECK(n == 3 && t[0] > 0 && t[1] > t[0] && t[2] > t[1], "WMTR_FRAMES: %d lines, times %llu %llu %llu", n, t[0], t[1], t[2]);
+      CHECK(c[1][0] == 6 && c[1][1] == 1 && c[1][2] == 0 && c[1][4] >= 20000 && c[1][4] < 2000000,
+            "WMTR_FRAMES frame 2: sync %llu compiles %llu compiling %llu sleeps %llu longest %llu us (want 6 1 0 - >=20000)",
+            c[1][0], c[1][1], c[1][2], c[1][3], c[1][4]);
+      CHECK(c[2][0] == 2 && c[2][1] == 1 && c[2][2] == 1 && c[2][4] < 20000,
+            "WMTR_FRAMES frame 3: sync %llu compiles %llu compiling %llu sleeps %llu longest %llu us (want 2 1 1 - <20000)",
+            c[2][0], c[2][1], c[2][2], c[2][3], c[2][4]);
       [drawable release];
       unlink(frames_path);
     }

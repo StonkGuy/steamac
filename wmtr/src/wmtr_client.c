@@ -522,6 +522,95 @@ map_del(struct kv *m, uint32_t n, uint64_t k) {
   pthread_mutex_unlock(&map_lock);
 }
 
+/* Answers that never change while the object lives, kept so the call does not wait for the host:
+ * - MTLTexture width/height (calls 40, 41): DXMT's presenter asks for the backbuffer's size every frame. Direct-mapped by
+ *   handle; an entry is dropped when the handle is released (call 1) or handed out again by a creation (or 66), because
+ *   the host reuses addresses.
+ * - minimumLinearTextureAlignmentForPixelFormat (call 24): a function of (device, pixel format). Dropped with the
+ *   device (call 1). */
+#define DIMS_N 1024
+struct dims_ent { _Atomic uint64_t h; uint32_t w, ht; /* dimension + 1, 0: not known yet */ };
+static struct dims_ent tex_dims[DIMS_N];
+#define ALIGN_N 32
+#define ALIGN_DEVS 4
+struct align_ent { uint64_t dev, fmt, val; };
+static struct align_ent align_cache[ALIGN_N];
+static _Atomic uint64_t align_dev[ALIGN_DEVS]; /* devices with entries in align_cache */
+static pthread_mutex_t cache_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static inline struct dims_ent *
+dims_slot(obj_handle_t h) {
+  return &tex_dims[(uint32_t)((h >> 4) * 0x9E3779B1u) & (DIMS_N - 1)];
+}
+
+static int
+dims_get(obj_handle_t tex, int height, uint64_t *v) {
+  struct dims_ent *e = dims_slot(tex);
+  uint32_t d = 0;
+  pthread_mutex_lock(&cache_lock);
+  if (atomic_load_explicit(&e->h, memory_order_relaxed) == tex) d = height ? e->ht : e->w;
+  pthread_mutex_unlock(&cache_lock);
+  if (d) *v = d - 1;
+  return d != 0;
+}
+
+static void
+dims_put(obj_handle_t tex, int height, uint64_t v) {
+  if (!tex || v >= 0xffffffffull) return;
+  struct dims_ent *e = dims_slot(tex);
+  pthread_mutex_lock(&cache_lock);
+  if (atomic_load_explicit(&e->h, memory_order_relaxed) != tex) {
+    atomic_store_explicit(&e->h, tex, memory_order_relaxed);
+    e->w = e->ht = 0;
+  }
+  if (height) e->ht = (uint32_t)v + 1; else e->w = (uint32_t)v + 1;
+  pthread_mutex_unlock(&cache_lock);
+}
+
+/* the handle is dead or new: forget what was known about it. One relaxed compare per slot on the release path. */
+static void
+cache_forget(obj_handle_t h) {
+  if (!h) return;
+  struct dims_ent *e = dims_slot(h);
+  int dev = 0;
+  for (int i = 0; i < ALIGN_DEVS; i++) dev |= atomic_load_explicit(&align_dev[i], memory_order_relaxed) == h;
+  if (atomic_load_explicit(&e->h, memory_order_relaxed) != h && !dev) return;
+  pthread_mutex_lock(&cache_lock);
+  if (atomic_load_explicit(&e->h, memory_order_relaxed) == h) { atomic_store_explicit(&e->h, 0, memory_order_relaxed); e->w = e->ht = 0; }
+  if (dev) {
+    for (int i = 0; i < ALIGN_N; i++) if (align_cache[i].dev == h) align_cache[i].dev = 0;
+    for (int i = 0; i < ALIGN_DEVS; i++) if (atomic_load_explicit(&align_dev[i], memory_order_relaxed) == h) atomic_store_explicit(&align_dev[i], 0, memory_order_relaxed);
+  }
+  pthread_mutex_unlock(&cache_lock);
+}
+
+static int
+align_get(uint64_t dev, uint64_t fmt, uint64_t *v) {
+  int found = 0;
+  pthread_mutex_lock(&cache_lock);
+  for (int i = 0; i < ALIGN_N; i++)
+    if (align_cache[i].dev == dev && align_cache[i].fmt == fmt) { *v = align_cache[i].val; found = 1; break; }
+  pthread_mutex_unlock(&cache_lock);
+  return found;
+}
+
+static void
+align_put(uint64_t dev, uint64_t fmt, uint64_t v) {
+  static unsigned next;
+  if (!dev) return;
+  pthread_mutex_lock(&cache_lock);
+  int slot = -1;
+  for (int i = 0; i < ALIGN_DEVS && slot < 0; i++)
+    if (atomic_load_explicit(&align_dev[i], memory_order_relaxed) == dev) slot = i;
+  for (int i = 0; i < ALIGN_DEVS && slot < 0; i++)
+    if (!atomic_load_explicit(&align_dev[i], memory_order_relaxed)) { atomic_store_explicit(&align_dev[i], dev, memory_order_relaxed); slot = i; }
+  if (slot >= 0) { /* more devices than ALIGN_DEVS: not cached */
+    struct align_ent *e = &align_cache[next++ % ALIGN_N];
+    *e = (struct align_ent){dev, fmt, v};
+  }
+  pthread_mutex_unlock(&cache_lock);
+}
+
 static int
 is_block_compressed(uint32_t fmt) {
   uint32_t base = fmt & 0xfff;
@@ -742,7 +831,7 @@ texture_format(obj_handle_t tex) {
   return (uint32_t)p.ret;
 }
 
-/* NSAutoreleasePool_alloc_init and the command encoder creations: the client assigns the handle and does not
+/* NSAutoreleasePool_alloc_init, MTLCommandQueue_commandBuffer and the command encoder creations: the client assigns the handle and does not
  * wait (WMTR_F_CLIENT_HANDLE). DXMT only passes these results back to later calls, which the ring orders after
  * the creation; a failed creation is reported by the host and the calls using its handle fail there. */
 static _Atomic uint64_t next_handle;
@@ -758,7 +847,7 @@ send_client_handle(uint16_t call, void *params, uint32_t size) {
     ret_off = OFF(struct unixcall_generic_obj_ret, ret);
   } else {
     handle = WMTR_HANDLE_TAG | ((atomic_fetch_add_explicit(&next_handle, 1, memory_order_relaxed) + 1) & (WMTR_HANDLE_POOL - 1));
-    ret_off = call == 30 ? OFF(struct unixcall_generic_obj_obj_ret, ret) : OFF(struct unixcall_generic_obj_uint64_obj_ret, ret);
+    ret_off = call == 30 || call == 11 ? OFF(struct unixcall_generic_obj_obj_ret, ret) : OFF(struct unixcall_generic_obj_uint64_obj_ret, ret);
     if (call == 32)
       b_in(OFF(struct unixcall_generic_obj_uint64_obj_ret, arg),
            (const void *)(uintptr_t)((struct unixcall_generic_obj_uint64_obj_ret *)params)->arg, sizeof(struct WMTRenderPassInfo));
@@ -770,7 +859,7 @@ send_client_handle(uint16_t call, void *params, uint32_t size) {
 
 static NTSTATUS
 dispatch(uint16_t call, void *params, uint32_t size, int sync) {
-  if (client_handles && (call == 10 || (call >= 30 && call <= 32))) return send_client_handle(call, params, size);
+  if (client_handles && (call == 10 || call == 11 || (call >= 30 && call <= 32))) return send_client_handle(call, params, size);
   switch (call) {
   case 8: { /* NSString_getCString */
     struct unixcall_nsstring_getcstring *p = params;
@@ -810,6 +899,7 @@ dispatch(uint16_t call, void *params, uint32_t size, int sync) {
     b_begin(p, size);
     b_out(OFF(struct unixcall_mtldevice_newtexture, info), info, sizeof *info, 1);
     NTSTATUS st = send_built(call, 1, p, size);
+    cache_forget(p->ret);
     map_put(tex_fmt, MAPN, p->ret, info->pixel_format);
     return st;
   }
@@ -819,6 +909,7 @@ dispatch(uint16_t call, void *params, uint32_t size, int sync) {
     b_begin(p, size);
     b_out(OFF(struct unixcall_mtlbuffer_newtexture, info), info, sizeof *info, 1);
     NTSTATUS st = send_built(call, 1, p, size);
+    cache_forget(p->ret);
     map_put(tex_fmt, MAPN, p->ret, info->pixel_format);
     return st;
   }
@@ -826,7 +917,33 @@ dispatch(uint16_t call, void *params, uint32_t size, int sync) {
     struct unixcall_mtltexture_newtextureview *p = params;
     b_begin(p, size);
     NTSTATUS st = send_built(call, 1, p, size);
+    cache_forget(p->ret);
     map_put(tex_fmt, MAPN, p->ret, p->format);
+    return st;
+  }
+  case 24: { /* minimumLinearTextureAlignmentForPixelFormat: asked once per (device, format) */
+    struct unixcall_generic_obj_uint64_uint64_ret *p = params;
+    uint64_t v;
+    if (align_get(p->handle, p->arg, &v)) { p->ret = v; return STATUS_SUCCESS; }
+    b_begin(p, size);
+    NTSTATUS st = send_built(call, 1, p, size);
+    if (st == STATUS_SUCCESS) align_put(p->handle, p->arg, p->ret);
+    return st;
+  }
+  case 40: case 41: { /* MTLTexture_width / height: fixed for the life of the texture */
+    struct unixcall_generic_obj_uint64_ret *p = params;
+    uint64_t v;
+    if (dims_get(p->handle, call == 41, &v)) { p->ret = v; return STATUS_SUCCESS; }
+    b_begin(p, size);
+    NTSTATUS st = send_built(call, 1, p, size);
+    if (st == STATUS_SUCCESS) dims_put(p->handle, call == 41, p->ret);
+    return st;
+  }
+  case 66: { /* MetalDrawable_texture: the layer recycles drawable textures; this one may reuse a freed address */
+    struct unixcall_generic_obj_obj_ret *p = params;
+    b_begin(p, size);
+    NTSTATUS st = send_built(call, 1, p, size);
+    if (st == STATUS_SUCCESS) cache_forget(p->ret);
     return st;
   }
   case 26: { struct unixcall_generic_obj_uint64_obj_ret *p = params; b_begin(p, size); b_cstr(OFF(struct unixcall_generic_obj_uint64_obj_ret, arg), (const char *)(uintptr_t)p->arg); break; }
@@ -945,6 +1062,7 @@ dispatch(uint16_t call, void *params, uint32_t size, int sync) {
   case 142: { struct unixcall_mtlheap_newtexture *p = params; struct WMTTextureInfo *i = p->info.ptr; b_begin(p, size);
     b_out(OFF(struct unixcall_mtlheap_newtexture, info), i, sizeof *i, 1);
     NTSTATUS st = send_built(call, 1, p, size);
+    cache_forget(p->ret);
     map_put(tex_fmt, MAPN, p->ret, i->pixel_format);
     return st; }
   case 143: b_begin(params, size); b_out(OFF(struct unixcall_mtldevice_newicb, info), ((struct unixcall_mtldevice_newicb *)params)->info.ptr, sizeof(struct WMTIndirectCommandBufferInfo), 1); break;
@@ -981,6 +1099,7 @@ static const uint32_t call_size[WMTR_NCALLS] = {
 static NTSTATUS
 entry_untraced(uint16_t call, void *params) {
   if (call == 0 || call == 1) { /* retain / release take the handle itself */
+    if (call == 1) cache_forget(*(obj_handle_t *)params);
     b_begin(params, 8);
     return send_built(call, 0, params, 8);
   }

@@ -64,14 +64,15 @@ static struct wmtr_host *new_host(void) {
   return wmtr_host_create(ring, &ops, ring);
 }
 static void destroy_host(struct wmtr_host *h) { void *ring = h->ring; wmtr_host_destroy(h); free(ring); }
-static NTSTATUS call(struct wmtr_host *h, uint16_t n, void *params, uint32_t size) {
+static NTSTATUS call_flags(struct wmtr_host *h, uint16_t n, uint16_t flags, void *params, uint32_t size) {
   uint8_t record[8192] = {0};
   struct wmtr_req_ext *r = (void *)record;
-  r->h.call=n; r->h.flags=WMTR_F_SYNC; r->h.slot=0; r->h.params_size=size;
+  r->h.call=n; r->h.flags=WMTR_F_SYNC|flags; r->h.slot=0; r->h.params_size=size;
   r->payload_size=size; uint32_t off=wmtr_req_payload_offset(r); r->h.size=off+size;
   memcpy(record+off, params, size); execute(h, record, off+size);
   memcpy(params, h->slots[0].data, size); return h->slots[0].status;
 }
+static NTSTATUS call(struct wmtr_host *h, uint16_t n, void *params, uint32_t size) { return call_flags(h, n, 0, params, size); }
 int main(void) { @autoreleasepool {
   setenv("WMTR_TEST_STRICT_OBJECTS", "1", 1);
   setenv("WMTR_QUEUE_RECOVERY", "1", 1);
@@ -173,6 +174,17 @@ int main(void) { @autoreleasepool {
   qr_failed(a->callbacks, (id)nq.ret, (id)nq.ret, MTLCommandBufferErrorAccessRevoked);
   cb = (struct unixcall_generic_obj_obj_ret){nq.ret,0}; CHECK(call(a,11,&cb,sizeof cb)==0);
   CHECK([(id<MTLCommandBuffer>)cb.ret commandQueue] == repl);
+  /* a command buffer with a client-assigned handle (WMTR_F_CLIENT_HANDLE) is served by the replacement queue too,
+   * and the handle is the receiver of later calls, with object validation on */
+  uint64_t cbh = WMTR_HANDLE_TAG | 0x1234;
+  cb = (struct unixcall_generic_obj_obj_ret){nq.ret,cbh};
+  CHECK(call_flags(a,11,WMTR_F_CLIENT_HANDLE,&cb,sizeof cb)==0 && cb.ret && cb.ret != cbh);
+  CHECK([(id<MTLCommandBuffer>)cb.ret commandQueue] == repl);
+  enc = (struct unixcall_generic_obj_obj_ret){cbh,0};
+  CHECK(call(a,30,&enc,sizeof enc)==0 && enc.ret && enc.handle==cbh);
+  if (enc.ret) [(id<MTLCommandEncoder>)enc.ret endEncoding];
+  enc = (struct unixcall_generic_obj_obj_ret){WMTR_HANDLE_TAG | 0x4321,0};
+  CHECK(call(a,30,&enc,sizeof enc)==STATUS_INVALID_HANDLE); /* a handle no creation made */
   /* The client's last release removes the recovery state and drops its residency sets. */
   pool = pa.ret; CHECK(call(a,1,&pool,8)==0);
   id<MTLCommandQueue> old_queue = [(id)nq.ret retain]; /* kept, so that call 9 can return its address again */
