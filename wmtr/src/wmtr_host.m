@@ -1312,7 +1312,7 @@ static int
 handle_ret_off(uint16_t call) {
   switch (call) {
   case 10: return offsetof(struct unixcall_generic_obj_ret, ret);
-  case 30: return offsetof(struct unixcall_generic_obj_obj_ret, ret);
+  case 11: case 30: return offsetof(struct unixcall_generic_obj_obj_ret, ret);
   case 31: case 32: return offsetof(struct unixcall_generic_obj_uint64_obj_ret, ret);
   default: return -1;
   }

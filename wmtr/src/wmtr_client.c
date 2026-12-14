@@ -831,7 +831,7 @@ texture_format(obj_handle_t tex) {
   return (uint32_t)p.ret;
 }
 
-/* NSAutoreleasePool_alloc_init and the command encoder creations: the client assigns the handle and does not
+/* NSAutoreleasePool_alloc_init, MTLCommandQueue_commandBuffer and the command encoder creations: the client assigns the handle and does not
  * wait (WMTR_F_CLIENT_HANDLE). DXMT only passes these results back to later calls, which the ring orders after
  * the creation; a failed creation is reported by the host and the calls using its handle fail there. */
 static _Atomic uint64_t next_handle;
@@ -847,7 +847,7 @@ send_client_handle(uint16_t call, void *params, uint32_t size) {
     ret_off = OFF(struct unixcall_generic_obj_ret, ret);
   } else {
     handle = WMTR_HANDLE_TAG | ((atomic_fetch_add_explicit(&next_handle, 1, memory_order_relaxed) + 1) & (WMTR_HANDLE_POOL - 1));
-    ret_off = call == 30 ? OFF(struct unixcall_generic_obj_obj_ret, ret) : OFF(struct unixcall_generic_obj_uint64_obj_ret, ret);
+    ret_off = call == 30 || call == 11 ? OFF(struct unixcall_generic_obj_obj_ret, ret) : OFF(struct unixcall_generic_obj_uint64_obj_ret, ret);
     if (call == 32)
       b_in(OFF(struct unixcall_generic_obj_uint64_obj_ret, arg),
            (const void *)(uintptr_t)((struct unixcall_generic_obj_uint64_obj_ret *)params)->arg, sizeof(struct WMTRenderPassInfo));
@@ -859,7 +859,7 @@ send_client_handle(uint16_t call, void *params, uint32_t size) {
 
 static NTSTATUS
 dispatch(uint16_t call, void *params, uint32_t size, int sync) {
-  if (client_handles && (call == 10 || (call >= 30 && call <= 32))) return send_client_handle(call, params, size);
+  if (client_handles && (call == 10 || call == 11 || (call >= 30 && call <= 32))) return send_client_handle(call, params, size);
   switch (call) {
   case 8: { /* NSString_getCString */
     struct unixcall_nsstring_getcstring *p = params;

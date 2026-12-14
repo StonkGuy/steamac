@@ -188,6 +188,10 @@ static NTSTATUS f_new_encoder(uint64_t *ret, uint64_t call, int fail) {
   enc_note(call, *ret);
   return 0;
 }
+static NTSTATUS f_command_buffer(void *a) { /* queue 0x98 fails */
+  struct unixcall_generic_obj_obj_ret *p = a;
+  return f_new_encoder(&p->ret, 11, p->handle == 0x98);
+}
 static NTSTATUS f_blit_enc(void *a) { return f_new_encoder(&((struct unixcall_generic_obj_obj_ret *)a)->ret, 30, 0); }
 static NTSTATUS f_compute_enc(void *a) { struct unixcall_generic_obj_uint64_obj_ret *p = a; return f_new_encoder(&p->ret, 31, p->arg == 99); }
 static NTSTATUS f_render_enc(void *a) {
@@ -197,7 +201,7 @@ static NTSTATUS f_render_enc(void *a) {
 }
 static NTSTATUS f_end_encoding(void *a) { enc_note(33, ((struct unixcall_generic_obj_noret *)a)->handle); return 0; }
 static NTSTATUS f_compute_encode(void *a) { enc_note(37, ((struct unixcall_generic_obj_cmd_noret *)a)->encoder); return 0; }
-const void *wmtr_impl_funcs[WMTR_NCALLS] = {[120] = f_newshared, [123] = f_eventport, [124] = f_eventwithport, [12] = f_commit, [1] = f_release, [17] = f_signal, [25] = f_newlibrary, [76] = f_sm50compile, [30] = f_blit_enc, [31] = f_compute_enc, [32] = f_render_enc,
+const void *wmtr_impl_funcs[WMTR_NCALLS] = {[120] = f_newshared, [123] = f_eventport, [124] = f_eventwithport, [12] = f_commit, [1] = f_release, [17] = f_signal, [25] = f_newlibrary, [76] = f_sm50compile, [11] = f_command_buffer, [30] = f_blit_enc, [31] = f_compute_enc, [32] = f_render_enc,
                                     [33] = f_end_encoding, [37] = f_compute_encode, [8] = f_getcstring, [26] = f_newfunction, [38] = f_render_encode,
                                     [21] = f_newtexture, [24] = f_align, [40] = f_width, [41] = f_height, [39] = f_pixelformat, [47] = f_noop, [53] = f_autoreleased, [5] = f_fault, [88] = f_argsinfo, [45] = f_replace, [145] = f_getbytes};
 
@@ -1067,6 +1071,29 @@ int main(void) {
       [tex release]; [dev release];
       CHECK(s1.sync_requests - s0.sync_requests == align_asked + dim_asked[0] + dim_asked[1] + 2, "sync requests %llu, host asked %llu + %llu + %llu + 2 creations",
             s1.sync_requests - s0.sync_requests, align_asked, dim_asked[0], dim_asked[1]);
+    }
+    { /* 11: a command buffer's creation does not wait either; its uses reach the host after it and get the object, a failed
+          creation makes its uses no-ops. WMTR_CLIENT_HANDLES=0: the creation waits. */
+      int on = !getenv("WMTR_CLIENT_HANDLES") || atoi(getenv("WMTR_CLIENT_HANDLES"));
+      struct wmtr_host_stats s0, s1;
+      wmtr_host_get_stats(H, &s0);
+      n_enc_log = 0;
+      struct unixcall_generic_obj_obj_ret cb = {0x97, 0}, bad = {0x98, 0};
+      remote(11, &cb);
+      struct unixcall_generic_obj_noret end = {cb.ret}; remote(33, &end); /* any call with the buffer as receiver */
+      remote(11, &bad);
+      end.handle = bad.ret; remote(33, &end);
+      struct unixcall_generic_obj_uint64_ret q = {0}; remote(39, &q); /* sync: all of the above has executed */
+      wmtr_host_get_stats(H, &s1);
+      CHECK(s1.sync_requests - s0.sync_requests == (on ? 1u : 3u), "command buffers: %llu sync requests (want %d)",
+            s1.sync_requests - s0.sync_requests, on ? 1 : 3);
+      CHECK(cb.ret && (on ? bad.ret != 0 : bad.ret == 0), "command buffer handles %llx %llx", cb.ret, bad.ret);
+      /* host order: 11 ok, 33 on it, 11 fails (its use is skipped) */
+      int ok = n_enc_log == (on ? 3 : 4) && enc_log[0][0] == 11 && enc_log[0][1] && enc_log[1][0] == 33 && enc_log[1][1] == enc_log[0][1] &&
+               enc_log[2][0] == 11 && enc_log[2][1] == 0;
+      if (!on) ok = n_enc_log == 4 && enc_log[3][0] == 33 && enc_log[3][1] == 0;
+      CHECK(ok, "command buffer order/objects: %d log entries", n_enc_log);
+      CHECK(end.handle == bad.ret, "the caller's receiver handle was changed to %llx", end.handle);
     }
     struct wmtr_host_stats st; wmtr_host_get_stats(H, &st);
     printf("requests=%llu sync=%llu bytes=%llu\n", st.requests, st.sync_requests, st.bytes);
