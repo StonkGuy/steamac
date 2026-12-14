@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
 Date: Mon, 14 Dec 2026 19:07:09 +0100
-Subject: [PATCH 29/30] airconv: keep upstream's AIRCONV_VERSION, version the
+Subject: [PATCH 29/35] airconv: keep upstream's AIRCONV_VERSION, version the
  cache with a fork revision
 
 This fork raised AIRCONV_VERSION from upstream's 32 to 34 (39b4fea,

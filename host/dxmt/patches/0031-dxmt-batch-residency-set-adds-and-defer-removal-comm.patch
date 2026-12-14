@@ -1,0 +1,222 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 21:06:17 +0100
+Subject: [PATCH 31/35] dxmt: batch residency set adds and defer removal
+ commits
+
+ResidencySetTracker::add() previously sent a single-element addAllocations call per resource, and remove() called set_.commit() synchronously on every freed allocation. Under wmtr, freeing a burst of allocations after a command chunk stalled the host executor on dozens of consecutive MTLResidencySet_commit calls (~530 us each).
+
+Batch pending additions into a single addAllocations call at commit(), cancel allocations removed before commit without calling Metal, keep removeAllocations immediate while the Metal object is still live, and defer commit() until the next command buffer, the queue going idle, or a 64-removal threshold.
+
+Co-Authored-By: Gemini <noreply@google.com>
+---
+ src/dxmt/dxmt_command_queue.cpp          |  4 +-
+ src/dxmt/dxmt_residency.hpp              | 40 ++++++++---
+ tests/regression/meson.build             |  2 +
+ tests/regression/residency_set_batch.cpp | 86 ++++++++++++++++++++++++
+ 4 files changed, 121 insertions(+), 11 deletions(-)
+ create mode 100644 tests/regression/residency_set_batch.cpp
+
+diff --git a/src/dxmt/dxmt_command_queue.cpp b/src/dxmt/dxmt_command_queue.cpp
+index ee84e780ed7c8cb143c8372fe571f446c6104fd8..03bd627a9b429fe690955fe308f215b3bfbb338d 100644
+--- a/src/dxmt/dxmt_command_queue.cpp
++++ b/src/dxmt/dxmt_command_queue.cpp
+@@ -243,8 +243,10 @@ CommandQueue::WaitForFinishThread() {
+ 
+     chunk.reset();
+     cpu_coherent.signal(internal_seq);
+-    chunk_ongoing.fetch_sub(1, std::memory_order_release);
++    auto remaining = chunk_ongoing.fetch_sub(1, std::memory_order_release) - 1;
+     chunk_ongoing.notify_one();
++    if (remaining == 0 && residency_set.ptr())
++      residency_set->commit();
+ 
+     staging_allocator.free_blocks(internal_seq);
+     copy_temp_allocator.free_blocks(internal_seq);
+diff --git a/src/dxmt/dxmt_residency.hpp b/src/dxmt/dxmt_residency.hpp
+index c97d2bc0be48873d662a44e03dc07477bd926e97..f6c36a0fc1d1985641b336abde43c13bac2a8960 100644
+--- a/src/dxmt/dxmt_residency.hpp
++++ b/src/dxmt/dxmt_residency.hpp
+@@ -5,17 +5,21 @@
+ #include <atomic>
+ #include <cstdint>
+ #include <mutex>
++#include <vector>
+ #include "ftl.hpp"
+ 
+ namespace dxmt {
+ 
+ /**
+ An `MTLResidencySet` attached to the command queue, which replaces per-encoder
+-`useResource`. Allocations are added on first use, and committed right before
+-the command buffer that uses them. Removal (once freed) is committed immediately.
++`useResource`. Allocations are batched and added right before the command buffer
++that uses them; removals unlink immediately (while the Metal object is still live)
++and defer `commit()` until the next command buffer or batch threshold.
+ */
+ class ResidencySetTracker {
+ public:
++  static constexpr uint32_t kMaxDeferredRemovals = 64;
++
+   ResidencySetTracker(WMT::Reference<WMT::ResidencySet> &&set) : set_(std::move(set)) {}
+ 
+   void
+@@ -32,32 +36,48 @@ public:
+   void
+   add(WMT::Allocation allocation) {
+     std::lock_guard<dxmt::mutex> lock(mutex_);
+-    set_.addAllocations(&allocation, 1);
+-    dirty_ = true;
++    pending_add_.push_back(allocation);
+   }
+ 
+   void
+   remove(WMT::Allocation allocation) {
+     std::lock_guard<dxmt::mutex> lock(mutex_);
++    for (size_t i = pending_add_.size(); i > 0; i--) {
++      if (pending_add_[i - 1] == allocation) {
++        pending_add_[i - 1] = pending_add_.back();
++        pending_add_.pop_back();
++        return;
++      }
++    }
+     set_.removeAllocations(&allocation, 1);
+-    set_.commit();
+-    dirty_ = false;
++    if (++pending_removals_ >= kMaxDeferredRemovals)
++      commitLocked();
+   }
+ 
+   void
+   commit() {
+     std::lock_guard<dxmt::mutex> lock(mutex_);
+-    if (!dirty_)
++    commitLocked();
++  }
++
++private:
++  void
++  commitLocked() {
++    if (pending_add_.empty() && pending_removals_ == 0)
+       return;
++    if (!pending_add_.empty()) {
++      set_.addAllocations(pending_add_.data(), pending_add_.size());
++      pending_add_.clear();
++    }
+     set_.commit();
+-    dirty_ = false;
++    pending_removals_ = 0;
+   }
+ 
+-private:
+   std::atomic<uint32_t> refcount_ = {0u};
+   dxmt::mutex mutex_;
+   WMT::Reference<WMT::ResidencySet> set_;
+-  bool dirty_ = false;
++  std::vector<WMT::Allocation> pending_add_;
++  uint32_t pending_removals_ = 0;
+ };
+ 
+ enum DXMT_RESOURCE_RESIDENCY : uint32_t {
+diff --git a/tests/regression/meson.build b/tests/regression/meson.build
+index 077b614e119e7aa086f634fd9992ff962075cf57..1786d4d0f6fe96ef321c3f17f74446781fce9f59 100644
+--- a/tests/regression/meson.build
++++ b/tests/regression/meson.build
+@@ -15,3 +15,5 @@ test('airconv-cache-version', executable('airconv-cache-version', 'airconv_cache
+      include_directories: [inc, include_directories('../../src/airconv')]))
+ test('scheduler-thread-limit', executable('scheduler-thread-limit', 'scheduler_thread_limit.cpp',
+      include_directories: inc, dependencies: threads), timeout: 30)
++test('residency-set-batch', executable('residency-set-batch', 'residency_set_batch.cpp',
++     include_directories: [inc, include_directories('../../include')]))
+diff --git a/tests/regression/residency_set_batch.cpp b/tests/regression/residency_set_batch.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..a1c0d34c027e2056d2af79a6c44d01694f40863b
+--- /dev/null
++++ b/tests/regression/residency_set_batch.cpp
+@@ -0,0 +1,86 @@
++#include "../../src/dxmt/dxmt_residency.hpp"
++#include <cassert>
++#include <unordered_set>
++#include <vector>
++
++static unsigned add_calls = 0;
++static unsigned remove_calls = 0;
++static unsigned commit_calls = 0;
++static std::unordered_set<obj_handle_t> staged_set;
++static std::unordered_set<obj_handle_t> committed_set;
++
++extern "C" void NSObject_retain(obj_handle_t) {}
++extern "C" void NSObject_release(obj_handle_t) {}
++
++extern "C" void
++MTLResidencySet_addAllocations(obj_handle_t, const obj_handle_t *allocations, uint64_t count) {
++  ++add_calls;
++  assert(count > 0);
++  for (uint64_t i = 0; i < count; ++i)
++    staged_set.insert(allocations[i]);
++}
++
++extern "C" void
++MTLResidencySet_removeAllocations(obj_handle_t, const obj_handle_t *allocations, uint64_t count) {
++  ++remove_calls;
++  assert(count > 0);
++  for (uint64_t i = 0; i < count; ++i)
++    staged_set.erase(allocations[i]);
++}
++
++extern "C" void
++MTLResidencySet_removeAllAllocations(obj_handle_t) {
++  staged_set.clear();
++}
++
++extern "C" void
++MTLResidencySet_commit(obj_handle_t) {
++  ++commit_calls;
++  committed_set = staged_set;
++}
++
++int main() {
++  dxmt::ResidencySetTracker tracker(WMT::Reference<WMT::ResidencySet>(obj_handle_t(1)));
++
++  // Batch multiple adds into a single addAllocations + commit.
++  for (obj_handle_t h = 10; h < 20; ++h)
++    tracker.add(WMT::Allocation(h));
++  assert(add_calls == 0 && commit_calls == 0);
++
++  tracker.commit();
++  assert(add_calls == 1 && commit_calls == 1);
++  assert(committed_set.size() == 10);
++
++  // Repeated commit when clean is a no-op.
++  tracker.commit();
++  assert(commit_calls == 1);
++
++  // Removing a burst of committed allocations removes immediately (before object release)
++  // but defers commit until the next commit() call instead of committing on every removal.
++  for (obj_handle_t h = 10; h < 18; ++h)
++    tracker.remove(WMT::Allocation(h));
++  assert(remove_calls == 8);
++  assert(commit_calls == 1);
++  assert(staged_set.size() == 2);
++
++  tracker.commit();
++  assert(commit_calls == 2);
++  assert(committed_set.size() == 2 && committed_set.contains(18) && committed_set.contains(19));
++
++  // Adding then removing before commit cancels out without touching Metal.
++  tracker.add(WMT::Allocation(99));
++  tracker.remove(WMT::Allocation(99));
++  tracker.commit();
++  assert(add_calls == 1 && remove_calls == 8 && commit_calls == 2);
++
++  // Large bursts of removals while idle still flush periodically to bound retained memory.
++  for (obj_handle_t h = 100; h < 200; ++h)
++    tracker.add(WMT::Allocation(h));
++  tracker.commit();
++  assert(add_calls == 2 && commit_calls == 3);
++  for (obj_handle_t h = 100; h < 200; ++h)
++    tracker.remove(WMT::Allocation(h));
++  assert(commit_calls >= 4 && commit_calls <= 5);
++  tracker.commit();
++  assert(committed_set.size() == 2);
++}
