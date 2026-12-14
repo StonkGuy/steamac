@@ -59,7 +59,7 @@ static void pinned_constants()
 	      quest3_stream[1].height == 1216 and quest3_stream[2].width == 1408 and quest3_stream[8].height == 3584);
 	// VD-FACT(bitrate), user decision OS = Windows, VD-FACT(version)
 	CHECK(max_bitrate_bps == 200'000'000 and std::string(os_windows) == "Windows");
-	CHECK(streamer_version[0] == 1 and streamer_version[1] == 34 and streamer_version[2] == 22 and streamer_version[3] == 0);
+	CHECK(streamer_version[0] == 1 and streamer_version[1] == 34 and streamer_version[2] == 25 and streamer_version[3] == 0);
 	// VD-FACT(audio-format)
 	CHECK(audio_rate == 48000 and speaker_channels == 2 and mic_channels == 1 and speaker_packet_bytes == 1152);
 	// VD-FACT(connect-now, offer-layout, rsa-padding, framedata-prefix)
@@ -92,7 +92,8 @@ static void pinned_layouts()
 	f.frame_rate = 72;
 	f.stream_count = 2;
 	auto vf = video_format_message(f);
-	CHECK(vf.size() == 89 and vf[0] == 2 and vf[1] == 1 and vf[5] == 2 and vf[9] == 72 and vf[21] == 2);
+	// 1.34.25: the full 112-byte VideoFormat under tag 4 (STEAMAC_VD_OLD_FORMAT=1 sends the 88-byte tag-2 form)
+	CHECK(vf.size() == 113 and vf[0] == tag_video_format and vf[1] == 1 and vf[5] == 2 and vf[9] == 72 and vf[21] == 2);
 
 	// VD-FACT(framedata-layout): tracking sample at fixed offsets
 	TrackingSample s;
