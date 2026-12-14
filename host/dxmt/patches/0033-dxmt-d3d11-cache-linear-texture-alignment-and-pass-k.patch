@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
 Date: Mon, 14 Dec 2026 21:08:18 +0100
-Subject: [PATCH 33/36] dxmt,d3d11: cache linear texture alignment and pass
+Subject: [PATCH 33/39] dxmt,d3d11: cache linear texture alignment and pass
  known backbuffer size to Presenter
 
 Two per-frame synchronous wmtr round trips queried immutable CPU-known state from Metal:
