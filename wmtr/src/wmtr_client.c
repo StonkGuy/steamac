@@ -30,6 +30,8 @@ static int wmtr_log_level = 1;
 /* WMTR_CLIENT_HANDLES=0 turns off client-assigned handles (wmtr_proto.h): pool and encoder creations wait for
  * the host's result again */
 static int client_handles = 1;
+/* WMTR_CB_STATE=0 turns off the published command buffer state (wmtr_proto.h) */
+static int cb_state_on = 1;
 
 /* small decimal parser: libc's atoi binds to a glibc 2.38 symbol in new headers (see wmtr_glibc_compat.h) */
 static int
@@ -98,6 +100,8 @@ wmtr_init(void) {
   if (l) wmtr_log_level = env_int(l);
   const char *ch = getenv("WMTR_CLIENT_HANDLES");
   if (ch && *ch) client_handles = env_int(ch) != 0;
+  const char *cbs = getenv("WMTR_CB_STATE");
+  if (cbs && *cbs) cb_state_on = env_int(cbs) != 0;
   const char *tp = getenv("WMTR_TRACE");
   if (tp && *tp) {
     char path[512];
@@ -857,10 +861,59 @@ send_client_handle(uint16_t call, void *params, uint32_t size) {
   return send_built_flags(call, WMTR_F_CLIENT_HANDLE, params, size); /* sync only if the request needs a reply */
 }
 
+/* Published command buffer state (wmtr_proto.h): MTLCommandBuffer_status and waitUntilCompleted of a command buffer
+ * the host has reported finished are answered from the ring. A buffer this client committed and the host has not
+ * reported yet is "committed" (the host could only say committed or scheduled: not finished either way), so DXMT's
+ * status / wait / status for each command chunk costs one round trip, the wait, and none once the buffer is done.
+ * WMTR_CB_STATE=0 asks the host every time again. */
+static _Atomic uint64_t cb_committed[WMTR_CB_STATES]; /* handle number of the buffer last committed per entry */
+
+static int
+cb_is_client(uint64_t handle) {
+  return cb_state_on && (handle & WMTR_REF_MASK) == WMTR_HANDLE_TAG && !(handle & WMTR_HANDLE_POOL);
+}
+
+/* the final status the host published for `handle`, 0 when it has not (or the entry is another buffer's) */
+static uint32_t
+cb_published(uint64_t handle) {
+  uint64_t w = __atomic_load_n(&R->cb_state[WMTR_CB_INDEX(handle)], __ATOMIC_ACQUIRE);
+  return w >> 8 == WMTR_CB_NUMBER(handle) ? (uint32_t)(w & 0xff) : 0;
+}
+
 static NTSTATUS
 dispatch(uint16_t call, void *params, uint32_t size, int sync) {
   if (client_handles && (call == 10 || call == 11 || (call >= 30 && call <= 32))) return send_client_handle(call, params, size);
   switch (call) {
+  case 12: { /* MTLCommandBuffer_commit */
+    uint64_t handle = ((struct unixcall_generic_obj_noret *)params)->handle;
+    if (cb_is_client(handle))
+      atomic_store_explicit(&cb_committed[WMTR_CB_INDEX(handle)], WMTR_CB_NUMBER(handle), memory_order_release);
+    b_begin(params, size);
+    break;
+  }
+  case 13: { /* MTLCommandBuffer_waitUntilCompleted */
+    uint64_t handle = ((struct unixcall_generic_obj_noret *)params)->handle;
+    if (!cb_is_client(handle)) { b_begin(params, size); break; }
+    if (cb_published(handle)) return STATUS_SUCCESS;
+    b_begin(params, size);
+    NTSTATUS st = send_built(call, sync, params, size);
+    /* the host has waited and published what it found: if that is nothing (the wait failed, the buffer was
+     * never committed there), stop answering "committed" for it */
+    uint64_t number = WMTR_CB_NUMBER(handle);
+    atomic_compare_exchange_strong_explicit(&cb_committed[WMTR_CB_INDEX(handle)], &number, 0, memory_order_release, memory_order_relaxed);
+    return st;
+  }
+  case 14: { /* MTLCommandBuffer_status */
+    struct unixcall_generic_obj_uint64_ret *p = params;
+    if (cb_is_client(p->handle)) {
+      uint32_t status = cb_published(p->handle);
+      if (!status && atomic_load_explicit(&cb_committed[WMTR_CB_INDEX(p->handle)], memory_order_acquire) == WMTR_CB_NUMBER(p->handle))
+        status = WMTR_CB_STATUS_COMMITTED;
+      if (status) { p->ret = status; return STATUS_SUCCESS; }
+    }
+    b_begin(params, size);
+    break;
+  }
   case 8: { /* NSString_getCString */
     struct unixcall_nsstring_getcstring *p = params;
     b_begin(p, size);

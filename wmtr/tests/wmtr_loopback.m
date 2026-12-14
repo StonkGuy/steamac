@@ -201,10 +201,26 @@ static NTSTATUS f_new_encoder(uint64_t *ret, uint64_t call, int fail) {
   enc_note(call, *ret);
   return 0;
 }
-static NTSTATUS f_command_buffer(void *a) { /* queue 0x98 fails */
+static NTSTATUS f_command_buffer(void *a) { /* queue 0x98 fails; a real queue gives a real buffer */
   struct unixcall_generic_obj_obj_ret *p = a;
+  if (p->handle > 0x10000) { p->ret = (obj_handle_t)[(id<MTLCommandQueue>)p->handle commandBuffer]; return 0; }
   return f_new_encoder(&p->ret, 11, p->handle == 0x98);
 }
+/* waitUntilCompleted and status as DXMT's unix side, counting what reaches the host */
+static _Atomic int cb_waits, cb_status_asked;
+static NTSTATUS f_cb_wait(void *a) { atomic_fetch_add(&cb_waits, 1); [(id<MTLCommandBuffer>)((struct unixcall_generic_obj_noret *)a)->handle waitUntilCompleted]; return 0; }
+static NTSTATUS f_cb_status(void *a) {
+  struct unixcall_generic_obj_uint64_ret *p = a;
+  atomic_fetch_add(&cb_status_asked, 1);
+  p->ret = (uint64_t)[(id<MTLCommandBuffer>)p->handle status];
+  return 0;
+}
+static NTSTATUS f_cb_wait_event(void *p) {
+  struct unixcall_generic_obj_obj_uint64_noret *a = p;
+  [(id<MTLCommandBuffer>)a->handle encodeWaitForEvent:(id<MTLSharedEvent>)a->arg0 value:a->arg1];
+  return 0;
+}
+static void *signal_later(void *ev) { usleep(100000); ((id<MTLSharedEvent>)ev).signaledValue += 1; return NULL; }
 static NTSTATUS f_blit_enc(void *a) { return f_new_encoder(&((struct unixcall_generic_obj_obj_ret *)a)->ret, 30, 0); }
 static NTSTATUS f_compute_enc(void *a) { struct unixcall_generic_obj_uint64_obj_ret *p = a; return f_new_encoder(&p->ret, 31, p->arg == 99); }
 static NTSTATUS f_render_enc(void *a) {
@@ -214,7 +230,7 @@ static NTSTATUS f_render_enc(void *a) {
 }
 static NTSTATUS f_end_encoding(void *a) { enc_note(33, ((struct unixcall_generic_obj_noret *)a)->handle); return 0; }
 static NTSTATUS f_compute_encode(void *a) { enc_note(37, ((struct unixcall_generic_obj_cmd_noret *)a)->encoder); return 0; }
-const void *wmtr_impl_funcs[WMTR_NCALLS] = {[120] = f_newshared, [123] = f_eventport, [124] = f_eventwithport, [12] = f_commit, [1] = f_release, [17] = f_signal, [25] = f_newlibrary, [76] = f_sm50compile, [11] = f_command_buffer, [30] = f_blit_enc, [31] = f_compute_enc, [32] = f_render_enc,
+const void *wmtr_impl_funcs[WMTR_NCALLS] = {[120] = f_newshared, [123] = f_eventport, [124] = f_eventwithport, [12] = f_commit, [1] = f_release, [17] = f_signal, [25] = f_newlibrary, [76] = f_sm50compile, [11] = f_command_buffer, [13] = f_cb_wait, [14] = f_cb_status, [102] = f_cb_wait_event, [30] = f_blit_enc, [31] = f_compute_enc, [32] = f_render_enc,
                                     [33] = f_end_encoding, [37] = f_compute_encode, [8] = f_getcstring, [26] = f_newfunction, [38] = f_render_encode,
                                     [21] = f_newtexture, [24] = f_align, [40] = f_width, [41] = f_height, [29] = f_compile, [42] = f_slow, [39] = f_pixelformat, [47] = f_noop, [53] = f_autoreleased, [5] = f_fault, [88] = f_argsinfo, [45] = f_replace, [145] = f_getbytes};
 
@@ -1108,6 +1124,63 @@ int main(void) {
       if (!on) ok = n_enc_log == 4 && enc_log[3][0] == 33 && enc_log[3][1] == 0;
       CHECK(ok, "command buffer order/objects: %d log entries", n_enc_log);
       CHECK(end.handle == bad.ret, "the caller's receiver handle was changed to %llx", end.handle);
+    }
+    { /* published command buffer state (WMTR_VERSION 4): what DXMT asks about each command chunk -- status, wait,
+         status -- is one round trip (the wait) while the buffer runs and none once the host has reported it
+         finished. WMTR_CB_STATE=0 or WMTR_CLIENT_HANDLES=0: every question reaches the host. */
+      int on = (!getenv("WMTR_CLIENT_HANDLES") || atoi(getenv("WMTR_CLIENT_HANDLES"))) && (!getenv("WMTR_CB_STATE") || atoi(getenv("WMTR_CB_STATE")));
+      id<MTLCommandQueue> q = [dev newCommandQueue];
+      id<MTLSharedEvent> ev = [dev newSharedEvent];
+      struct wmtr_host_stats s0, s1;
+      struct unixcall_generic_obj_uint64_ret flush = {0};
+      for (int round = 0; round < 2; round++) { /* 0: the buffer finishes before it is waited for; 1: while */
+        struct unixcall_generic_obj_obj_ret cb = {(obj_handle_t)q, 0};
+        remote(11, &cb);
+        struct unixcall_generic_obj_uint64_ret status = {cb.ret, 99};
+        atomic_store(&cb_status_asked, 0); atomic_store(&cb_waits, 0);
+        /* not committed: only the host knows */
+        CHECK(remote(14, &status) == 0 && status.ret == MTLCommandBufferStatusNotEnqueued && atomic_load(&cb_status_asked) == 1,
+              "status before commit %llu, asked %d", status.ret, atomic_load(&cb_status_asked));
+        struct unixcall_generic_obj_obj_uint64_noret wait_ev = {cb.ret, (obj_handle_t)ev, ev.signaledValue + 1};
+        remote(102, &wait_ev); /* MTLCommandBuffer_encodeWaitForEvent: the buffer cannot finish before the signal */
+        struct unixcall_generic_obj_noret commit = {cb.ret};
+        remote(12, &commit);
+        remote(39, &flush); /* sync: the commit has executed */
+        wmtr_host_get_stats(H, &s0);
+        atomic_store(&cb_status_asked, 0);
+        status.ret = 99;
+        CHECK(remote(14, &status) == 0 && status.ret == (on ? MTLCommandBufferStatusCommitted : status.ret) && status.ret < MTLCommandBufferStatusCompleted,
+              "status of a running buffer %llu", status.ret);
+        CHECK(atomic_load(&cb_status_asked) == (on ? 0 : 1), "status of a running buffer asked the host %d times", atomic_load(&cb_status_asked));
+        struct unixcall_generic_obj_noret wait = {cb.ret};
+        if (round == 0) {
+          ev.signaledValue += 1;
+          if (on) { /* the completed handler publishes the final status: no request involved */
+            for (int i = 0; i < 5000 && status.ret < MTLCommandBufferStatusCompleted; i++) { usleep(1000); remote(14, &status); }
+            CHECK(status.ret == MTLCommandBufferStatusCompleted && atomic_load(&cb_status_asked) == 0,
+                  "finished buffer: status %llu, host asked %d times", status.ret, atomic_load(&cb_status_asked));
+          }
+          remote(13, &wait);
+          if (on) CHECK(atomic_load(&cb_waits) == 0, "waiting for a finished buffer reached the host %d times", atomic_load(&cb_waits));
+        } else {
+          pthread_t th; pthread_create(&th, NULL, signal_later, ev);
+          remote(13, &wait); /* blocks in the host until the signal */
+          pthread_join(th, NULL);
+          CHECK(atomic_load(&cb_waits) == 1, "waiting for a running buffer reached the host %d times", atomic_load(&cb_waits));
+        }
+        status.ret = 99;
+        remote(14, &status);
+        CHECK(status.ret == MTLCommandBufferStatusCompleted, "status after the wait %llu", status.ret);
+        wmtr_host_get_stats(H, &s1);
+        if (on) {
+          CHECK(atomic_load(&cb_status_asked) == 0, "status after the wait asked the host %d times", atomic_load(&cb_status_asked));
+          CHECK(s1.sync_requests - s0.sync_requests == (uint64_t)round, "command chunk %d: %llu round trips (want %d)", round,
+                s1.sync_requests - s0.sync_requests, round);
+        } else
+          CHECK(s1.sync_requests - s0.sync_requests >= 3, "state off: %llu round trips (want status, wait, status)", s1.sync_requests - s0.sync_requests);
+        CHECK(wait.handle == cb.ret && status.handle == cb.ret, "the caller's receiver handle was changed");
+      }
+      [ev release]; [q release];
     }
     struct wmtr_host_stats st; wmtr_host_get_stats(H, &st);
     printf("requests=%llu sync=%llu bytes=%llu\n", st.requests, st.sync_requests, st.bytes);

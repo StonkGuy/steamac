@@ -1394,6 +1394,31 @@ handle_created(struct wmtr_host *h, const struct wmtr_req_ext *r, uint8_t *paylo
                 (unsigned long long)cid);
 }
 
+/* Published command buffer state (wmtr_proto.h). The completed handler of a buffer can run after the client is
+ * gone: like the other Metal blocks it goes through the callback state, which then holds no host. */
+static void
+cb_publish(WMTRCallbackState *state, uint64_t handle, uint64_t status) {
+  if (status < WMTR_CB_STATUS_COMPLETED) return;
+  pthread_mutex_lock(&state->lock);
+  struct wmtr_host *h = state->host;
+  if (h) __atomic_store_n(&h->ring->cb_state[WMTR_CB_INDEX(handle)], WMTR_CB_WORD(handle, status), __ATOMIC_RELEASE);
+  pthread_mutex_unlock(&state->lock);
+}
+
+/* the receiver of this call is a command buffer with client handle `handle`: before MTLCommandBuffer_commit (12),
+ * ask Metal for its final status; after MTLCommandBuffer_waitUntilCompleted (13), publish it without relying on
+ * the handler having run before the wait returned */
+static void
+cb_watch(struct wmtr_host *h, uint16_t call, uint64_t handle, const uint8_t *payload, int after) {
+  if ((handle & WMTR_REF_MASK) != WMTR_HANDLE_TAG || (handle & WMTR_HANDLE_POOL)) return;
+  id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)(uintptr_t)*(const uint64_t *)payload;
+  WMTRCallbackState *state = h->callbacks;
+  if (call == 12 && !after)
+    [cb addCompletedHandler:^(id<MTLCommandBuffer> done) { cb_publish(state, handle, (uint64_t)done.status); }];
+  else if (call == 13 && after)
+    cb_publish(state, handle, (uint64_t)cb.status);
+}
+
 /* ------------------------------------------------------------------------------------------- */
 struct job { struct wmtr_host *h; uint8_t *copy; uint32_t len; int compile; };
 
@@ -1476,7 +1501,9 @@ execute(struct wmtr_host *h, uint8_t *rec, uint32_t len) {
           @autoreleasepool {
             @try {
               if (r->h.call == 75) track_sm50(h, 75, payload);
+              if (w0 && r->h.call == 12) cb_watch(h, 12, w0, payload, 0);
               st = host_call(h, r->h.call, payload, r, relocs, orig);
+              if (w0 && r->h.call == 13) cb_watch(h, 13, w0, payload, 1);
               if (st == STATUS_SUCCESS && r->h.call == 74) track_sm50(h, 74, payload);
               if (object_checks(h) && st == STATUS_SUCCESS) {
                 walk.mode = OBJECT_EXPORT;

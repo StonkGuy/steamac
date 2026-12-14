@@ -52,7 +52,9 @@ static NTSTATUS bad_string(void *p) { char buffer[8]; [(id)((struct unixcall_nss
 static uintptr_t sm50_next; static int sm50_destroyed[4];
 static NTSTATUS sm50_init(void *p) { *((struct sm50_initialize_params *)p)->shader = (sm50_shader_t)++sm50_next; return 0; }
 static NTSTATUS sm50_destroy(void *p) { sm50_destroyed[(uintptr_t)((struct sm50_destroy_params *)p)->shader]++; return 0; }
-const void *wmtr_impl_funcs[WMTR_NCALLS] = {[74]=sm50_init, [75]=sm50_destroy, [0]=retain_object, [1]=release_object, [4]=make_owned, [5]=query, [53]=make_probe, [62]=queue, [11]=command_buffer, [9]=new_queue, [137]=add_residency_set, [30]=blit_encoder, [38]=noop, [8]=bad_string, [92]=query};
+static NTSTATUS commit_buffer(void *p) { [(id<MTLCommandBuffer>)((struct unixcall_generic_obj_noret *)p)->handle commit]; return 0; }
+static NTSTATUS wait_buffer(void *p) { [(id<MTLCommandBuffer>)((struct unixcall_generic_obj_noret *)p)->handle waitUntilCompleted]; return 0; }
+const void *wmtr_impl_funcs[WMTR_NCALLS] = {[12]=commit_buffer, [13]=wait_buffer, [74]=sm50_init, [75]=sm50_destroy, [0]=retain_object, [1]=release_object, [4]=make_owned, [5]=query, [53]=make_probe, [62]=queue, [11]=command_buffer, [9]=new_queue, [137]=add_residency_set, [30]=blit_encoder, [38]=noop, [8]=bad_string, [92]=query};
 uint64_t wmtr_test_present_create_view(void *c, uint64_t hwnd, void *dev, uint64_t *layer) { return 0; }
 void wmtr_test_present_release_view(void *c, uint64_t v) {}
 static void *blob(void *ctx, uint32_t n, uint64_t *size) { *size = WMTR_RING_BLOB_BYTES; return n ? NULL : ctx; }
@@ -239,6 +241,49 @@ int main(void) { @autoreleasepool {
   CHECK(call(a,11,&cb,sizeof cb)==0 && [(id<MTLCommandBuffer>)cb.ret commandQueue] == (id)made[0]);
   destroy_host(a);
   CHECK(alive==0);
+  { /* published command buffer state (wmtr_proto.h): the host reports a client-handle buffer's final status in the
+       ring from Metal's completed handler; a handler that runs after the host is gone writes nothing */
+    struct wmtr_host *b = new_host();
+    struct wmtr_ring *ring = b->ring;
+    id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+    id<MTLCommandQueue> q = [dev newCommandQueue];
+    id<MTLSharedEvent> ev = [dev newSharedEvent];
+    uint64_t h1 = WMTR_HANDLE_TAG | 0x2001, h2 = WMTR_HANDLE_TAG | 0x2002, h3 = WMTR_HANDLE_TAG | (0x2001 + WMTR_CB_STATES);
+    id<MTLCommandQueue> q2 = [dev newCommandQueue]; /* its own queue: the buffer that waits for the event holds it up */
+    struct unixcall_generic_obj_obj_ret c1 = {(uint64_t)q, h1}, c2 = {(uint64_t)q2, h2}, c3 = {(uint64_t)q, h3};
+    CHECK(call_flags(b,11,WMTR_F_CLIENT_HANDLE,&c1,sizeof c1)==0 && c1.ret);
+    CHECK(call_flags(b,11,WMTR_F_CLIENT_HANDLE,&c2,sizeof c2)==0 && c2.ret);
+    id<MTLCommandBuffer> b1 = [(id)c1.ret retain], b2 = [(id)c2.ret retain];
+    [b2 encodeWaitForEvent:ev value:1];
+    struct unixcall_generic_obj_noret r1 = {h1}, r2 = {h2}, r3 = {h3};
+    CHECK(ring->cb_state[WMTR_CB_INDEX(h1)] == 0);
+    CHECK(call(b,12,&r1,sizeof r1)==0 && r1.handle == h1);
+    for (int i = 0; i < 5000 && !ring->cb_state[WMTR_CB_INDEX(h1)]; i++) usleep(1000);
+    CHECK(ring->cb_state[WMTR_CB_INDEX(h1)] == WMTR_CB_WORD(h1, MTLCommandBufferStatusCompleted));
+    /* a buffer that is still running is not reported; waiting for one reports it before the reply */
+    CHECK(call(b,12,&r2,sizeof r2)==0);
+    usleep(20000);
+    CHECK(ring->cb_state[WMTR_CB_INDEX(h2)] == 0);
+    /* another buffer takes the first one's entry: the entry names its handle, the first is no longer told */
+    CHECK(call_flags(b,11,WMTR_F_CLIENT_HANDLE,&c3,sizeof c3)==0 && c3.ret);
+    CHECK(call(b,12,&r3,sizeof r3)==0 && call(b,13,&r3,sizeof r3)==0);
+    CHECK(ring->cb_state[WMTR_CB_INDEX(h1)] == WMTR_CB_WORD(h3, MTLCommandBufferStatusCompleted));
+    CHECK(WMTR_CB_WORD(h3, 4) != WMTR_CB_WORD(h1, 4) && WMTR_CB_INDEX(h3) == WMTR_CB_INDEX(h1));
+    /* a receiver that is not a client handle is not watched */
+    struct unixcall_generic_obj_obj_ret c4 = {(uint64_t)q, 0};
+    CHECK(call(b,11,&c4,sizeof c4)==0 && c4.ret);
+    struct unixcall_generic_obj_noret r4 = {c4.ret};
+    uint64_t before[3] = {ring->cb_state[WMTR_CB_INDEX(h1)], ring->cb_state[WMTR_CB_INDEX(h2)], 0};
+    CHECK(call(b,12,&r4,sizeof r4)==0 && call(b,13,&r4,sizeof r4)==0);
+    CHECK(ring->cb_state[WMTR_CB_INDEX(h1)] == before[0] && ring->cb_state[WMTR_CB_INDEX(h2)] == before[1]);
+    wmtr_host_destroy(b); /* the ring stays mapped here to see that nothing is written */
+    ev.signaledValue = 1;
+    [b2 waitUntilCompleted];
+    usleep(50000);
+    CHECK(b2.status == MTLCommandBufferStatusCompleted && ring->cb_state[WMTR_CB_INDEX(h2)] == 0);
+    free(ring);
+    [b1 release]; [b2 release]; [ev release]; [q release]; [q2 release];
+  }
   printf("wmtr_lifetime_test: %s\n", failures ? "FAILED" : "all passed");
   return failures != 0;
 } }
