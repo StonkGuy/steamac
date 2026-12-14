@@ -1,0 +1,89 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 19:07:09 +0100
+Subject: [PATCH 29/29] airconv: keep upstream's AIRCONV_VERSION, version the
+ cache with a fork revision
+
+This fork raised AIRCONV_VERSION from upstream's 32 to 34 (39b4fea,
+c6ed006) because the number keys the shader cache. Upstream numbers it on
+its own, so its next two bumps would have shared a cache version with
+different code generation, and a cache kept across an update would hand
+back shaders from the wrong compiler.
+
+AIRCONV_VERSION is upstream's again. AIRCONV_FORK_REVISION counts this
+fork's codegen changes, and only the cache version mixes it in, above the
+range upstream uses. Existing caches are rebuilt once.
+tests/regression/airconv-cache-version checks the range and that either
+input changes the version.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/airconv/airconv_public.h               |  7 ++++++-
+ src/dxmt/dxmt_shader_cache.hpp             |  2 +-
+ tests/regression/airconv_cache_version.cpp | 15 +++++++++++++++
+ tests/regression/meson.build               |  2 ++
+ 4 files changed, 24 insertions(+), 2 deletions(-)
+ create mode 100644 tests/regression/airconv_cache_version.cpp
+
+diff --git a/src/airconv/airconv_public.h b/src/airconv/airconv_public.h
+index 05a8ce44cd75538d1c2e1f674d0d9ad5eec28de8..ba450cf7f9c1db62056c64c5848d53f1c027ea93 100644
+--- a/src/airconv/airconv_public.h
++++ b/src/airconv/airconv_public.h
+@@ -5,7 +5,12 @@
+ #ifndef __AIRCONV_H
+ #define __AIRCONV_H
+ 
+-#define AIRCONV_VERSION 34
++#define AIRCONV_VERSION 32
++/* Codegen revisions of this fork on top of upstream's AIRCONV_VERSION (bump with each fork change to airconv's
++   output). Only the shader cache version mixes it in, above upstream's range, so a cache written by this fork never
++   shares a version with an upstream build: upstream keeps numbering AIRCONV_VERSION on its own. */
++#define AIRCONV_FORK_REVISION 2
++#define AIRCONV_CACHE_VERSION (AIRCONV_VERSION | (AIRCONV_FORK_REVISION << 16))
+ 
+ #ifdef __cplusplus
+ #include <string>
+diff --git a/src/dxmt/dxmt_shader_cache.hpp b/src/dxmt/dxmt_shader_cache.hpp
+index c65fbd328d4ab9d7fc48ad57ed7042cf7d37f3af..456c08029b271ba37b3ae09396785a7be503330f 100644
+--- a/src/dxmt/dxmt_shader_cache.hpp
++++ b/src/dxmt/dxmt_shader_cache.hpp
+@@ -5,7 +5,7 @@
+ 
+ namespace dxmt {
+ 
+-constexpr int kDXMTShaderCacheVersion = AIRCONV_VERSION;
++constexpr int kDXMTShaderCacheVersion = AIRCONV_CACHE_VERSION;
+ 
+ class ShaderCache {
+ public:
+diff --git a/tests/regression/airconv_cache_version.cpp b/tests/regression/airconv_cache_version.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..3fc45bed2ffd51943893601be547e4c8c2ea92ca
+--- /dev/null
++++ b/tests/regression/airconv_cache_version.cpp
+@@ -0,0 +1,15 @@
++#include "airconv_public.h"
++#include <cassert>
++
++// The fork's shader cache version stays out of upstream's range (upstream numbers AIRCONV_VERSION from 1 upwards),
++// keeps upstream's number in its low bits, and changes with either input.
++#define CACHE_VERSION(version, revision) ((version) | ((revision) << 16))
++static_assert(AIRCONV_CACHE_VERSION == CACHE_VERSION(AIRCONV_VERSION, AIRCONV_FORK_REVISION));
++static_assert(AIRCONV_FORK_REVISION > 0 && AIRCONV_VERSION < (1 << 16));
++
++int main() {
++  for (int upstream = 1; upstream < 1 << 16; ++upstream)
++    assert(AIRCONV_CACHE_VERSION != upstream);
++  assert(CACHE_VERSION(AIRCONV_VERSION + 1, AIRCONV_FORK_REVISION) != AIRCONV_CACHE_VERSION);
++  assert(CACHE_VERSION(AIRCONV_VERSION, AIRCONV_FORK_REVISION + 1) != AIRCONV_CACHE_VERSION);
++}
+diff --git a/tests/regression/meson.build b/tests/regression/meson.build
+index ebf1b34bf2c542592e01d27145b0323c00e7bc0e..f24e5549dd10ff9c8f6dfac050b585d1cc6bdf98 100644
+--- a/tests/regression/meson.build
++++ b/tests/regression/meson.build
+@@ -11,3 +11,5 @@ test('shader-bitcode-cleanup', executable('shader-bitcode-cleanup', 'shader_bitc
+      include_directories: [inc, include_directories('../../src/airconv')]))
+ test('command-buffer-finish', executable('command-buffer-finish', 'command_buffer_finish.cpp',
+      include_directories: inc))
++test('airconv-cache-version', executable('airconv-cache-version', 'airconv_cache_version.cpp',
++     include_directories: [inc, include_directories('../../src/airconv')]))
