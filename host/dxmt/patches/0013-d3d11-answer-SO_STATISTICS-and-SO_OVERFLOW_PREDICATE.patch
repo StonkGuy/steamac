@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Mybono <81219764+Mybono@users.noreply.github.com>
 Date: Mon, 5 Oct 2026 20:50:10 +0300
-Subject: [PATCH 15/28] d3d11: answer SO_STATISTICS and SO_OVERFLOW_PREDICATE
+Subject: [PATCH 13/28] d3d11: answer SO_STATISTICS and SO_OVERFLOW_PREDICATE
  queries with a dummy
 
 World of Tanks (Lesta client 1.45) creates a D3D11_QUERY_SO_STATISTICS query while it loads
@@ -23,10 +23,10 @@ Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
  2 files changed, 28 insertions(+), 2 deletions(-)
 
 diff --git a/src/d3d11/d3d11_context_imm.cpp b/src/d3d11/d3d11_context_imm.cpp
-index fbb59d8879a36f95351c3143da460233f47df518..0f4ffbd6dbc54575f0c789cf702859c441a8618d 100644
+index 90e070382a9f9c7f24fb1f40f97a6c9cb033a477..0657dced24d78c03b06b9634ece863fea9ec981e 100644
 --- a/src/d3d11/d3d11_context_imm.cpp
 +++ b/src/d3d11/d3d11_context_imm.cpp
-@@ -328,7 +328,9 @@ public:
+@@ -343,7 +343,9 @@ public:
          });
        break;
      }
@@ -37,7 +37,7 @@ index fbb59d8879a36f95351c3143da460233f47df518..0f4ffbd6dbc54575f0c789cf702859c4
        // ignore
        break;
      }
-@@ -385,7 +387,9 @@ public:
+@@ -400,7 +402,9 @@ public:
        promote_flush = true;
        break;
      }
@@ -48,7 +48,7 @@ index fbb59d8879a36f95351c3143da460233f47df518..0f4ffbd6dbc54575f0c789cf702859c4
        // ignore
        break;
      }
-@@ -465,6 +469,18 @@ public:
+@@ -480,6 +484,18 @@ public:
        }
        return S_OK;
      }
@@ -68,10 +68,10 @@ index fbb59d8879a36f95351c3143da460233f47df518..0f4ffbd6dbc54575f0c789cf702859c4
        ERR("Unknown query type ", desc.Query);
        return E_FAIL;
 diff --git a/src/d3d11/d3d11_device.cpp b/src/d3d11/d3d11_device.cpp
-index ef1665652318ad976519a44f6aa04ecc8e7ee1bc..2817aeaaeb57ac43b1d97d99b1ee08dca6edb9ce 100644
+index f203e1dc3da6cbaee3d4c5f51fdb92435ecb0642..a2d00efc49e173b1e865206ebe1ca469327a0854 100644
 --- a/src/d3d11/d3d11_device.cpp
 +++ b/src/d3d11/d3d11_device.cpp
-@@ -976,6 +976,16 @@ public:
+@@ -979,6 +979,16 @@ public:
        *ppQuery = ref(new MTLD3D11DummyQuery<D3D11_QUERY_DATA_PIPELINE_STATISTICS>(this, pQueryDesc));
        return S_OK;
      }

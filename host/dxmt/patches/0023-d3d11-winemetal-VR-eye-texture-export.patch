@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
 Date: Sun, 11 Oct 2026 21:11:54 +0300
-Subject: [PATCH 25/28] d3d11, winemetal: VR eye-texture export
+Subject: [PATCH 23/28] d3d11, winemetal: VR eye-texture export
 
 IMTLD3D11ExportableTexture (private, Texture2D resources) returns the
 winemetal handle of the resource's MTLTexture and the immediate
@@ -13,21 +13,21 @@ the plain unix side returns STATUS_NOT_SUPPORTED.
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
  src/d3d11/d3d11_context_def.cpp     |  4 +++
- src/d3d11/d3d11_context_imm.cpp     | 14 ++++++++++
+ src/d3d11/d3d11_context_imm.cpp     | 14 +++++++++
  src/d3d11/d3d11_device.hpp          |  2 ++
  src/d3d11/d3d11_interfaces.hpp      | 12 ++++++++
- src/d3d11/d3d11_resource.hpp        | 43 +++++++++++++++++++++++++++++
+ src/d3d11/d3d11_resource.hpp        | 44 +++++++++++++++++++++++++++++
  src/winemetal/unix/winemetal_unix.c |  8 ++++++
- src/winemetal/winemetal.h           | 25 +++++++++++++++++
+ src/winemetal/winemetal.h           | 25 ++++++++++++++++
  src/winemetal/winemetal_thunks.c    |  7 +++++
  src/winemetal/winemetal_thunks.h    |  4 +++
- 9 files changed, 119 insertions(+)
+ 9 files changed, 120 insertions(+)
 
 diff --git a/src/d3d11/d3d11_context_def.cpp b/src/d3d11/d3d11_context_def.cpp
-index 554912dccd5d86ea0e1e219058e9f4035b1f4060..fd9b905418cbc6c17fe6b276461eb19c800275db 100644
+index a49dd1643478eee62dd759a725a67a7d87d95204..4edec7b5fc4a911c3b33b9a9a3753def7325165a 100644
 --- a/src/d3d11/d3d11_context_def.cpp
 +++ b/src/d3d11/d3d11_context_def.cpp
-@@ -436,6 +436,10 @@ public:
+@@ -443,6 +443,10 @@ public:
        // nop
    };
  
@@ -39,10 +39,10 @@ index 554912dccd5d86ea0e1e219058e9f4035b1f4060..fd9b905418cbc6c17fe6b276461eb19c
        // nop
    };
 diff --git a/src/d3d11/d3d11_context_imm.cpp b/src/d3d11/d3d11_context_imm.cpp
-index 0f4ffbd6dbc54575f0c789cf702859c441a8618d..3ff3fe6361df90e909c30bb5fb1fa555ac4ccf50 100644
+index 0657dced24d78c03b06b9634ece863fea9ec981e..39deb3521b94f186693338c70bd2c70ae4192bbb 100644
 --- a/src/d3d11/d3d11_context_imm.cpp
 +++ b/src/d3d11/d3d11_context_imm.cpp
-@@ -519,6 +519,20 @@ public:
+@@ -534,6 +534,20 @@ public:
      InvalidateCurrentPass(true);
    }
  
@@ -97,18 +97,18 @@ index ff4bb2bd0f46d615c5b43041b6f678fd97ac9535..661c2049b620680afe82bf273e8f066b
 +  virtual HRESULT STDMETHODCALLTYPE GetMetalTexture(UINT64 *pTexture, UINT64 *pSharedEvent, UINT64 *pSignalValue) = 0;
 +};
 diff --git a/src/d3d11/d3d11_resource.hpp b/src/d3d11/d3d11_resource.hpp
-index 2147deaefc7f8b8adcddb192bc4ee91731fd64ed..c0e670d0d416631e8ee983fb6d02d5ffeee477d9 100644
+index a45f1eab44e1e437fcbffcebc47fc5c80bc2ddd4..c647d4c694d6bb60131d3092dbbe3c9c52edceac 100644
 --- a/src/d3d11/d3d11_resource.hpp
 +++ b/src/d3d11/d3d11_resource.hpp
-@@ -9,6 +9,7 @@
- #include "com/com_pointer.hpp"
+@@ -10,6 +10,7 @@
  #include "com/com_guid.hpp"
  #include "d3d11_view.hpp"
+ #include "d3d11_surface.hpp"
 +#include "d3d11_interfaces.hpp"
  #include "dxgi_resource.hpp"
- #include "d3d11_dxgi_surface.hpp"
  #include "log/log.hpp"
-@@ -194,6 +195,38 @@ GetTexture(ID3D11Resource *pResource) {
+ #include "../d3d10/d3d10_buffer.hpp"
+@@ -195,6 +196,38 @@ GetTexture(ID3D11Resource *pResource) {
    return static_cast<D3D11ResourceCommon *>(pResource)->texture();
  }
  
@@ -147,16 +147,19 @@ index 2147deaefc7f8b8adcddb192bc4ee91731fd64ed..c0e670d0d416631e8ee983fb6d02d5ff
  template <typename tag, typename... Base>
  class TResourceBase : public MTLD3D11DeviceChild<D3D11ResourceCommon, Base...> {
  public:
-@@ -203,6 +236,7 @@ public:
+@@ -203,8 +236,10 @@ public:
+       desc(desc),
        dxgi_resource(this),
-       dxgi_surface(this),
        keyed_mutex(this, device->GetImmediateContextPrivate()),
 +      exportable(this, device->GetImmediateContextPrivate()),
-       d3d10(reinterpret_cast<tag::COM *>(this), device->GetImmediateContextPrivate()) {
-     // D3D11ResourceCommonß::bind_flags_
+       d3d10(reinterpret_cast<tag::COM *>(this), device->GetImmediateContextPrivate()),
+       dxgi_surface(this) {
++    // D3D11ResourceCommonß::bind_flags_
      this->bind_flags_ = desc.BindFlags;
-@@ -265,6 +299,14 @@ public:
-       return E_NOINTERFACE;
+   }
+ 
+@@ -264,6 +299,14 @@ public:
+       }
      }
  
 +    if (riid == __uuidof(IMTLD3D11ExportableTexture)) {
@@ -170,19 +173,19 @@ index 2147deaefc7f8b8adcddb192bc4ee91731fd64ed..c0e670d0d416631e8ee983fb6d02d5ff
      if (riid == __uuidof(IDXGIKeyedMutex)) {
        if (!(this->desc.MiscFlags & D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX))
          return E_NOINTERFACE;
-@@ -343,6 +385,7 @@ protected:
+@@ -355,6 +398,7 @@ protected:
+   tag::DESC1 desc;
    MTLDXGIResource<TResourceBase<tag, Base...>> dxgi_resource;
-   MTLDXGISurface<TResourceBase<tag, Base...>> dxgi_surface;
    MTLDXGIKeyedMutex<TResourceBase<tag, Base...>, IMTLD3D11DeviceContext> keyed_mutex;
 +  MTLD3D11ExportableTexture<TResourceBase<tag, Base...>> exportable;
    tag::D3D10_IMPL d3d10;
+   D3D11DXGISurface dxgi_surface;
  };
- 
 diff --git a/src/winemetal/unix/winemetal_unix.c b/src/winemetal/unix/winemetal_unix.c
-index accd84e9ca2e3eae60c15d99234a60b6b5a57722..9be8312c941efa8213c65dd93dca3c209693af69 100644
+index 74ac9d180e8cf2a3edcbe73c7e3d8b930b8bf7d5..9adc4db1a46e0066f7bfaaa3c1dd67ec5292747f 100644
 --- a/src/winemetal/unix/winemetal_unix.c
 +++ b/src/winemetal/unix/winemetal_unix.c
-@@ -3189,6 +3189,12 @@ _MTLDevice_newLibraryWithSource(void *obj) {
+@@ -3207,6 +3207,12 @@ _MTLDevice_newLibraryWithSource(void *obj) {
    return STATUS_SUCCESS;
  }
  
@@ -195,7 +198,7 @@ index accd84e9ca2e3eae60c15d99234a60b6b5a57722..9be8312c941efa8213c65dd93dca3c20
  static NTSTATUS
  _MTLTexture_getBytes(void *obj) {
    struct unixcall_mtltexture_replaceregion *params = obj;
-@@ -3361,6 +3367,7 @@ const void *__wine_unix_call_funcs[] = {
+@@ -3379,6 +3385,7 @@ const void *__wine_unix_call_funcs[] = {
      &_MTLDevice_newIndirectCommandBuffer,
      &_MTLDevice_newLibraryWithSource,
      &_MTLTexture_getBytes,
@@ -203,7 +206,7 @@ index accd84e9ca2e3eae60c15d99234a60b6b5a57722..9be8312c941efa8213c65dd93dca3c20
  };
  
  #ifndef DXMT_NATIVE
-@@ -3511,5 +3518,6 @@ const void *__wine_unix_call_wow64_funcs[] = {
+@@ -3529,5 +3536,6 @@ const void *__wine_unix_call_wow64_funcs[] = {
      &_MTLDevice_newIndirectCommandBuffer,
      &_MTLDevice_newLibraryWithSource,
      &_MTLTexture_getBytes,

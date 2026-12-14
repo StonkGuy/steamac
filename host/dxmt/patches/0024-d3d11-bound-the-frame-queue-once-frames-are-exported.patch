@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
 Date: Mon, 12 Oct 2026 19:12:12 +0300
-Subject: [PATCH 26/28] d3d11: bound the frame queue once frames are exported
+Subject: [PATCH 24/28] d3d11: bound the frame queue once frames are exported
 
 An exported eye texture (IMTLD3D11ExportableTexture) is taken by its
 consumer only when the frame's rendering completed. With the default
@@ -45,15 +45,15 @@ index b9f0a05643b34d130f8392f07b4c2edca2e5d947..7375cd14801d0d9fd35ee8b4c9b38184
  # while the present waits for a drawable (the present then goes out in a command buffer of its own).
  #
 diff --git a/src/d3d11/d3d11_context_imm.cpp b/src/d3d11/d3d11_context_imm.cpp
-index 3ff3fe6361df90e909c30bb5fb1fa555ac4ccf50..0ce6a9a3606bf81505a34b1f21c4afeaaabbef8f 100644
+index 39deb3521b94f186693338c70bd2c70ae4192bbb..649cf18f47b41bd75c6bf19809a867b4a49d5a87 100644
 --- a/src/d3d11/d3d11_context_imm.cpp
 +++ b/src/d3d11/d3d11_context_imm.cpp
 @@ -1,3 +1,4 @@
 +#include <algorithm>
  #include "config/config.hpp"
+ #include "d3d11_context_state.hpp"
  #include "d3d11_fence.hpp"
- #include "d3d11_private.h"
-@@ -78,6 +79,9 @@ public:
+@@ -79,6 +80,9 @@ public:
        ctx_state({cmd_queue}),
        d3dmt_(this, mutex) {
          ignore_map_flag_no_wait_ = Config::getInstance().getOption<bool>("d3d11.ignoreMapFlagNoWait", false);
@@ -63,7 +63,7 @@ index 3ff3fe6361df90e909c30bb5fb1fa555ac4ccf50..0ce6a9a3606bf81505a34b1f21c4afea
        }
  
    HRESULT
-@@ -528,6 +532,13 @@ public:
+@@ -543,6 +547,13 @@ public:
        InvalidateCurrentPass(true);
        Commit();
      }
@@ -77,10 +77,10 @@ index 3ff3fe6361df90e909c30bb5fb1fa555ac4ccf50..0ce6a9a3606bf81505a34b1f21c4afea
      *pSharedEvent = cmd_queue.event.handle;
      *pSignalValue = cmd_queue.GetCurrentEventSeqId();
      return S_OK;
-@@ -695,6 +706,7 @@ private:
-   std::atomic<uint32_t> refcount = 0;
+@@ -738,6 +749,7 @@ private:
    D3D11Multithread d3dmt_;
    bool ignore_map_flag_no_wait_;
+   Com<MTLD3D11DeviceContextState, false> state_object_;
 +  uint32_t export_max_frame_latency_ = 0;
  };
  

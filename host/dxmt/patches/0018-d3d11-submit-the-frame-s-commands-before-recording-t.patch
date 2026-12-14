@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
 Date: Sun, 11 Oct 2026 19:07:54 +0300
-Subject: [PATCH 20/28] d3d11: submit the frame's commands before recording the
+Subject: [PATCH 18/28] d3d11: submit the frame's commands before recording the
  present
 
 The present is recorded into the same command chunk as the frame's last
@@ -37,7 +37,7 @@ index 8851554abcea31a50360fcfa7f830ec58d50bbef..1b45d82e0e6e1fc22c7e9800f61a0b53
 +# Supported values: True, False
 +# d3d11.submitBeforePresent = True
 diff --git a/src/d3d11/d3d11_swapchain.cpp b/src/d3d11/d3d11_swapchain.cpp
-index 86cf4666f1b64c252c73a06aebf8e716092981dc..4aba50eead22d9aa4b56df521a73f9f41d1dc3cd 100644
+index e32145f08ae3b2e4fbb4974368875fa5874abb87..102bfa1f4f436563975c94543591aafa4b919866 100644
 --- a/src/d3d11/d3d11_swapchain.cpp
 +++ b/src/d3d11/d3d11_swapchain.cpp
 @@ -147,6 +147,8 @@ public:
@@ -49,7 +49,7 @@ index 86cf4666f1b64c252c73a06aebf8e716092981dc..4aba50eead22d9aa4b56df521a73f9f4
      frame_latency = kSwapchainLatency;
      present_semaphore_ = CreateSemaphore(nullptr, frame_latency,
                                           DXGI_MAX_SWAP_CHAIN_BUFFERS, nullptr);
-@@ -759,6 +761,13 @@ public:
+@@ -768,6 +770,13 @@ public:
  
      std::unique_lock<d3d11_device_mutex> lock(device_->mutex);
  
@@ -63,7 +63,7 @@ index 86cf4666f1b64c252c73a06aebf8e716092981dc..4aba50eead22d9aa4b56df521a73f9f4
      device_context_->PrepareFlush();
      if (hr == DXGI_STATUS_OCCLUDED) {
        // flush commands without presenting
-@@ -1066,6 +1075,7 @@ private:
+@@ -1075,6 +1084,7 @@ private:
    WMT::Object native_view_;
    WMT::MetalLayer layer_weak_;
    ULONG presentation_count_;

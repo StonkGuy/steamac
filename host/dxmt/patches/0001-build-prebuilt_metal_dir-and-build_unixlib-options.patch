@@ -64,10 +64,10 @@ index 715b17658d4a6c917bd6ec933042b42a0671fea8..edcf082f520ac7ff4e500e289a13cb55
 +option('prebuilt_metal_dir', type : 'string', value : '', description : 'Directory with dxmt_command.metallib and air_{msad,samplepos,tessellation}.air built by the same DXMT revision; used instead of xcrun metal when the Metal toolchain is not installed')
 +option('build_unixlib', type : 'boolean', value : true, description : 'Build the macOS unixlib (winemetal.so) and the native airconv library; false builds only the Windows PE dlls')
 diff --git a/src/airconv/meson.build b/src/airconv/meson.build
-index 8e0c8bedbe5fe672c45ddd83a40868da1b9af11e..cbb9013ba7c08286c635466572d0a4c0a5d74349 100644
+index 6133d856b7583c3f7f22cab9b49137efa640c90a..94c88e7e8383a4fc7e4a0628dcb3d7f32e34d7d8 100644
 --- a/src/airconv/meson.build
 +++ b/src/airconv/meson.build
-@@ -68,10 +68,18 @@ airconv_shaders = [
+@@ -73,10 +73,18 @@ airconv_shaders = [
    'shaders/air_tessellation.metal',
  ]
  
@@ -90,7 +90,7 @@ index 8e0c8bedbe5fe672c45ddd83a40868da1b9af11e..cbb9013ba7c08286c635466572d0a4c0
  airconv_shaders_header = hexdump_generator.process(airconv_shaders_ir)
  
  airconv_src += airconv_shaders_header
-@@ -106,6 +114,6 @@ executable('airconv', airconv_src + airconv_cli_src,
+@@ -111,6 +119,6 @@ executable('airconv', airconv_src + airconv_cli_src,
  
  endif
  

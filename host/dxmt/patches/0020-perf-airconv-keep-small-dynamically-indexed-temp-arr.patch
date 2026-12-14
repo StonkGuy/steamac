@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hanzpo <hanznathanpo@gmail.com>
 Date: Sat, 3 Oct 2026 03:38:27 -0400
-Subject: [PATCH 22/28] perf(airconv): keep small dynamically indexed temp
+Subject: [PATCH 20/28] perf(airconv): keep small dynamically indexed temp
  arrays in registers
 
 A single dynamically indexed access to an indexable temp (x#[r#.x]) kept the
@@ -22,20 +22,20 @@ no allocas or stack stores. Bump AIRCONV_VERSION to invalidate cached shaders.
  2 files changed, 51 insertions(+), 17 deletions(-)
 
 diff --git a/src/airconv/airconv_public.h b/src/airconv/airconv_public.h
-index 671641423281f990f2af64d7f73119dd757bb891..59fba60a1b8694a45217c19e1e2873e077eea378 100644
+index 7780191bd7407d5c3da62cd772d8ea5547b26e65..05a8ce44cd75538d1c2e1f674d0d9ad5eec28de8 100644
 --- a/src/airconv/airconv_public.h
 +++ b/src/airconv/airconv_public.h
 @@ -5,7 +5,7 @@
  #ifndef __AIRCONV_H
  #define __AIRCONV_H
  
--#define AIRCONV_VERSION 27
-+#define AIRCONV_VERSION 28
+-#define AIRCONV_VERSION 33
++#define AIRCONV_VERSION 34
  
  #ifdef __cplusplus
  #include <string>
 diff --git a/src/airconv/nt/dxbc_converter_base.cpp b/src/airconv/nt/dxbc_converter_base.cpp
-index 051d82b9d3e39ed04863e1eebf21e1dc1020a6f2..cb3d3a8a4b383e403dc62e0b73fdf4a4ef0615ba 100644
+index d8c04d324bc1ed605f437990dba10375a4e8b8fa..8104ba79fa9af790e5fa9dc4a4fb97c9bf6dbcc0 100644
 --- a/src/airconv/nt/dxbc_converter_base.cpp
 +++ b/src/airconv/nt/dxbc_converter_base.cpp
 @@ -35,6 +35,17 @@ GetArrayType(llvm::Value *Array) {
@@ -56,7 +56,7 @@ index 051d82b9d3e39ed04863e1eebf21e1dc1020a6f2..cb3d3a8a4b383e403dc62e0b73fdf4a4
  llvm::Value *
  Converter::LoadOperandIndex(const IndexByTempComponent &SrcOpIndex) {
    auto Comp = SrcOpIndex.component;
-@@ -288,24 +299,31 @@ Converter::LoadOperand(const SrcOperandIndexableTemp &SrcOp, mask_t Mask) {
+@@ -294,24 +305,31 @@ Converter::LoadOperand(const SrcOperandIndexableTemp &SrcOp, mask_t Mask) {
    auto TyHandle = GetArrayType(Handle);
    auto Index = LoadOperandIndex(SrcOp.regindex);
    auto TyInt = air.getIntTy();
@@ -99,7 +99,7 @@ index 051d82b9d3e39ed04863e1eebf21e1dc1020a6f2..cb3d3a8a4b383e403dc62e0b73fdf4a4
    }
    return ApplySrcModifier(SrcOp._, ValueIntVec, Mask);
  }
-@@ -710,13 +728,29 @@ Converter::StoreOperand(const DstOperandIndexableTemp &DstOp, llvm::Value *Value
+@@ -716,13 +734,29 @@ Converter::StoreOperand(const DstOperandIndexableTemp &DstOp, llvm::Value *Value
    auto Handle = regfile.ptr_int_vec;
    auto TyHandle = GetArrayType(Handle);
    auto Index = LoadOperandIndex(DstOp.regindex);

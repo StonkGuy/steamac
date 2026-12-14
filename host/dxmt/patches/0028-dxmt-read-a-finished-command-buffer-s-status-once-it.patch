@@ -1,0 +1,159 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 17:27:55 +0100
+Subject: [PATCH 28/28] dxmt: read a finished command buffer's status once, its
+ logs only when useful
+
+The finish thread queried status twice and fetched the logs of every
+command buffer, even a completed one at the default log level, where
+nothing is printed. Each query is a synchronous round trip when Metal is
+remoted (wmtr): about 8 per frame in VRChat, on the thread that signals
+the frame-latency fence.
+
+Status is now read once (again after a wait), and the logs only after an
+error or at log level debug, where shader validation messages on
+completed buffers are wanted. tests/regression/command-buffer-finish
+counts the queries.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/dxmt/dxmt_command_buffer_finish.hpp    | 33 +++++++++++++++++
+ src/dxmt/dxmt_command_queue.cpp            | 18 ++++------
+ tests/regression/command_buffer_finish.cpp | 41 ++++++++++++++++++++++
+ tests/regression/meson.build               |  2 ++
+ 4 files changed, 83 insertions(+), 11 deletions(-)
+ create mode 100644 src/dxmt/dxmt_command_buffer_finish.hpp
+ create mode 100644 tests/regression/command_buffer_finish.cpp
+
+diff --git a/src/dxmt/dxmt_command_buffer_finish.hpp b/src/dxmt/dxmt_command_buffer_finish.hpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..2b40affffdc4246cf61440a27a2914a06ea154af
+--- /dev/null
++++ b/src/dxmt/dxmt_command_buffer_finish.hpp
+@@ -0,0 +1,33 @@
++#pragma once
++
++#include "winemetal.h"
++
++namespace dxmt {
++
++/**
++ * Waits for a committed command buffer, then reports a device error and its logs.
++ *
++ * Each query is a round trip to Metal when the driver is remoted (wmtr), and this runs for every
++ * command chunk, so the status is read once (twice when the buffer was still scheduled) and the
++ * logs only when they can hold something worth printing: after an error, or when the log level
++ * asks for debug output (Metal also attaches shader validation messages to buffers that completed).
++ */
++template <typename CommandBuffer, typename OnError, typename OnLog>
++void
++FinishCommandBuffer(CommandBuffer &cmdbuf, bool want_logs, OnError &&on_error, OnLog &&on_log) {
++  auto status = cmdbuf.status();
++  if (status <= WMTCommandBufferStatusScheduled) {
++    cmdbuf.waitUntilCompleted();
++    status = cmdbuf.status();
++  }
++  if (status == WMTCommandBufferStatusError)
++    on_error(cmdbuf);
++  else if (!want_logs)
++    return;
++  if (auto logs = cmdbuf.logs()) {
++    for (auto &log : logs.elements())
++      on_log(log);
++  }
++}
++
++} // namespace dxmt
+diff --git a/src/dxmt/dxmt_command_queue.cpp b/src/dxmt/dxmt_command_queue.cpp
+index 8ab0ff7c660cf73e5a4992c645e18c3f5c91cc77..ee84e780ed7c8cb143c8372fe571f446c6104fd8 100644
+--- a/src/dxmt/dxmt_command_queue.cpp
++++ b/src/dxmt/dxmt_command_queue.cpp
+@@ -18,6 +18,7 @@
+  */
+ 
+ #include "dxmt_command_queue.hpp"
++#include "dxmt_command_buffer_finish.hpp"
+ #include "Metal.hpp"
+ #include "dxmt_statistics.hpp"
+ #include "util_env.hpp"
+@@ -230,17 +231,12 @@ CommandQueue::WaitForFinishThread() {
+     if (stopped.load())
+       break;
+     auto &chunk = chunks[internal_seq % kCommandChunkCount];
+-    if (chunk.attached_cmdbuf.status() <= WMTCommandBufferStatusScheduled) {
+-      chunk.attached_cmdbuf.waitUntilCompleted();
+-    }
+-    if (chunk.attached_cmdbuf.status() == WMTCommandBufferStatusError) {
+-      ERR("Device error at frame ", chunk.frame_, ": ", chunk.attached_cmdbuf.error().description().getUTF8String());
+-    }
+-    if (auto logs = chunk.attached_cmdbuf.logs()) {
+-      for (auto &log : logs.elements()) {
+-        ERR("Frame ", chunk.frame_, ": ", log.description().getUTF8String());
+-      }
+-    }
++    FinishCommandBuffer(
++        chunk.attached_cmdbuf, Logger::logLevel() <= LogLevel::Debug,
++        [&](auto &cmdbuf) {
++          ERR("Device error at frame ", chunk.frame_, ": ", cmdbuf.error().description().getUTF8String());
++        },
++        [&](auto &log) { ERR("Frame ", chunk.frame_, ": ", log.description().getUTF8String()); });
+ 
+     if (chunk.signal_frame_latency_fence_ != ~0ull)
+       frame_latency_fence_.signal(chunk.signal_frame_latency_fence_);
+diff --git a/tests/regression/command_buffer_finish.cpp b/tests/regression/command_buffer_finish.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..f615ed8474da64680645289b4a2e5629fcf5084a
+--- /dev/null
++++ b/tests/regression/command_buffer_finish.cpp
+@@ -0,0 +1,41 @@
++#include "../../src/dxmt/dxmt_command_buffer_finish.hpp"
++#include <cassert>
++#include <vector>
++
++// A command buffer that counts the queries FinishCommandBuffer makes (each one is a wmtr round trip).
++struct Log {};
++struct Logs {
++  std::vector<Log> entries;
++  explicit operator bool() const { return !entries.empty(); }
++  std::vector<Log> &elements() { return entries; }
++};
++struct FakeCommandBuffer {
++  WMTCommandBufferStatus initial, completed;
++  unsigned status_calls = 0, waits = 0, log_calls = 0;
++  WMTCommandBufferStatus status() { return ++status_calls == 1 && !waits ? initial : completed; }
++  void waitUntilCompleted() { ++waits; }
++  Logs logs() { ++log_calls; return Logs{{Log{}, Log{}}}; }
++};
++
++static FakeCommandBuffer finish(WMTCommandBufferStatus initial, WMTCommandBufferStatus completed, bool want_logs,
++                                unsigned &errors, unsigned &logs) {
++  FakeCommandBuffer cmdbuf{initial, completed};
++  dxmt::FinishCommandBuffer(cmdbuf, want_logs, [&](auto &) { ++errors; }, [&](auto &) { ++logs; });
++  return cmdbuf;
++}
++
++int main() {
++  unsigned errors = 0, logs = 0;
++  // a completed buffer at the default log level: one status query, no log queries
++  auto c = finish(WMTCommandBufferStatusCompleted, WMTCommandBufferStatusCompleted, false, errors, logs);
++  assert(c.status_calls == 1 && c.waits == 0 && c.log_calls == 0 && errors == 0 && logs == 0);
++  // still scheduled: waits, then reads the final status once more
++  c = finish(WMTCommandBufferStatusScheduled, WMTCommandBufferStatusCompleted, false, errors, logs);
++  assert(c.status_calls == 2 && c.waits == 1 && c.log_calls == 0 && errors == 0);
++  // an error is reported with its logs at any log level
++  c = finish(WMTCommandBufferStatusScheduled, WMTCommandBufferStatusError, false, errors, logs);
++  assert(c.waits == 1 && c.log_calls == 1 && errors == 1 && logs == 2);
++  // debug logging: logs of a completed buffer are read too (shader validation messages)
++  c = finish(WMTCommandBufferStatusCompleted, WMTCommandBufferStatusCompleted, true, errors, logs);
++  assert(c.status_calls == 1 && c.log_calls == 1 && errors == 1 && logs == 4);
++}
+diff --git a/tests/regression/meson.build b/tests/regression/meson.build
+index 07be3cd63f1de132c7f31df0ff7391c60e2816cb..ebf1b34bf2c542592e01d27145b0323c00e7bc0e 100644
+--- a/tests/regression/meson.build
++++ b/tests/regression/meson.build
+@@ -9,3 +9,5 @@ test('reference-ownership', executable('reference-ownership', 'reference_ownersh
+      include_directories: inc))
+ test('shader-bitcode-cleanup', executable('shader-bitcode-cleanup', 'shader_bitcode_cleanup.cpp',
+      include_directories: [inc, include_directories('../../src/airconv')]))
++test('command-buffer-finish', executable('command-buffer-finish', 'command_buffer_finish.cpp',
++     include_directories: inc))

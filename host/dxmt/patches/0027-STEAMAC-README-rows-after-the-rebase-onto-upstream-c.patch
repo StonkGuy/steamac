@@ -1,0 +1,121 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 21:39:05 +0100
+Subject: [PATCH 27/28] STEAMAC-README: rows after the rebase onto upstream
+ ca4f7fb
+
+hanzpo's IDXGISurface and SwapDeviceContextState are upstream's own now
+(a148782, e186434); the unix-side out-error retains are upstream 5cafc43,
+so #8 keeps the PE half. Rows renumbered, AIRCONV_VERSION values follow
+upstream's 32, and row 24 records 0028 (queue-thread wake at exit).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ STEAMAC-README.md | 51 +++++++++++++++++++++++------------------------
+ 1 file changed, 25 insertions(+), 26 deletions(-)
+
+diff --git a/STEAMAC-README.md b/STEAMAC-README.md
+index 251c2a043400aa117def45c46f0a64e581588c83..3458e2ab19041d710cdf7b5a5f7e64a607c1e3b8 100644
+--- a/STEAMAC-README.md
++++ b/STEAMAC-README.md
+@@ -6,7 +6,7 @@ steamac's `wmtr` transport. The branch is upstream `3Shain/dxmt` `main` plus the
+ change. Commits adopted from other DXMT forks are cherry-picked with `git cherry-pick -x`, so each keeps its
+ original author and names its source commit; a follow-up commit of ours adapts it where needed.
+ 
+-* Base: 3Shain/dxmt `e94c312` (2026-10-09).
++* Base: 3Shain/dxmt `ca4f7fb` (2026-12-08); rebased from `e94c312` (2026-10-09) on 2026-12-12.
+ * steamac pins a commit of this branch (`host/dxmt/pin.env`) and ships it as generated patches
+   (`scripts/export-dxmt-patches.sh`); there are no tags or releases here.
+ * Licence: LGPL-2.1-or-later, as upstream (`COPYING.LIB`, `LICENSE`). Nothing from GPL-only forks is included;
+@@ -36,24 +36,23 @@ original author and names its source commit; a follow-up commit of ours adapts i
+ | 5 | d3d11: UpdateSubresource into STAGING buffers and textures | osy | utmapp/dxmt 917b721c | aborted before |
+ | 6 | winemetal: skip compute dispatches encoded without a pipeline state | Holly Hamilton | hollyhamilton/dxmt 44bf134b | |
+ | 7 | d3d11,dxmt,winemetal: drop draws and dispatches whose pipeline failed to compile | Holly Hamilton | hollyhamilton/dxmt 717f7822 | conflict resolved for upstream's tessellation cases |
+-| 8 | winemetal: retain out-errors crossing the boundary | osy | utmapp/dxmt cc080d00 | over-release of NSError; also needed by wmtr |
+-| 9 | winemetal: retain the newLibraryWithSource out-error too | StonkGuy | adaptation of 8 | call added upstream after 8's base |
++| 8 | winemetal: retain out-errors crossing the boundary | osy | utmapp/dxmt cc080d00 | PE half only since the rebase: `Error::out_handle()` releases a reused slot; the unix-side retains are upstream's 5cafc43 |
++| 9 | winemetal: retain the newLibraryWithSource out-error too | StonkGuy | adaptation of 8 | `out_handle()` for the call added upstream after 8's base |
+ | 10 | fix(d3d11): join compiler workers before destroying cached tasks | SteveTanSaMa | SteveTanSaMa/DXMT def87758 | + regression test |
+ | 11 | fix(winemetal): preserve ownership during reference assignment | SteveTanSaMa | SteveTanSaMa/DXMT 8b3a6d08 | + regression test |
+ | 12 | fix(d3d11): release compiled bitcode on all shader failure paths | SteveTanSaMa | SteveTanSaMa/DXMT 4689d1bb | + regression test |
+-| 13 | feat(d3d11): expose IDXGISurface on single-subresource 2D textures | hanzpo | hanzpo/dxmt 1b1aa5b5 | Direct2D interop |
+-| 14 | feat(d3d11): implement SwapDeviceContextState | hanzpo | hanzpo/dxmt 7b22c83d | aborted before (Direct2D) |
+-| 15 | d3d11: answer SO_STATISTICS and SO_OVERFLOW_PREDICATE queries with a dummy | Mybono | Mybono/dxmt 126b53f6 | CreateQuery failed (World of Tanks) |
+-| 16 | feat(dxgi): add dxgi.customVideoMemory option to cap reported VRAM | NerRobDog | NerRobDog/dxmt dbcc2318 | off by default |
+-| 17 | d3d11: give airconv the integer render-target formats of a pixel pipeline | StonkGuy | steamac | instead of utmapp a2eff1bf/b2252bb7, using upstream's existing pixel_formats |
+-| 18 | airconv,d3d11: bounds-clamp buffer atomics (airconv part) | Holly Hamilton | hollyhamilton/dxmt 69695f43 | airconv half only, AIRCONV_VERSION 27 |
+-| 19 | fix(dxmt): reserve command slots before publishing chunks | 时雨 | gamesir-labs/dxmt a350b20 | chunk counter race |
+-| 20 | d3d11: submit the frame's commands before recording the present | StonkGuy | idea seen in willfaust/dxmt (GPL-3.0), own implementation | `d3d11.submitBeforePresent`, PERF |
+-| 21 | d3d11: d3d11.cpuCachedDynamicResources option | StonkGuy | idea seen in willfaust/dxmt (GPL-3.0), own implementation | PERF |
+-| 22 | perf(airconv): keep small dynamically indexed temp arrays in registers | hanzpo | hanzpo/dxmt 48259b2c | AIRCONV_VERSION 28, PERF |
+-| 23 | feat(dxmt): use residency set instead of useResource | Jakey-Jakey | Jakey-Jakey/dxmt c4fe91ec | `DXMT_RESIDENCY_SET=0` disables, PERF |
+-| 24 | d3d11, winemetal: VR eye-texture export | StonkGuy | steamac (vr-export 507834a) | steamac VR: eye textures to the Mac's VR host (WMTVRSubmit); unused without a VR runtime |
+-| 25 | d3d11: bound the frame queue once frames are exported | StonkGuy | steamac (vr-export 6b9fb22) | only after the first export |
++| 13 | d3d11: answer SO_STATISTICS and SO_OVERFLOW_PREDICATE queries with a dummy | Mybono | Mybono/dxmt 126b53f6 | CreateQuery failed (World of Tanks) |
++| 14 | feat(dxgi): add dxgi.customVideoMemory option to cap reported VRAM | NerRobDog | NerRobDog/dxmt dbcc2318 | off by default |
++| 15 | d3d11: give airconv the integer render-target formats of a pixel pipeline | StonkGuy | steamac | instead of utmapp a2eff1bf/b2252bb7, using upstream's existing pixel_formats |
++| 16 | airconv,d3d11: bounds-clamp buffer atomics (airconv part) | Holly Hamilton | hollyhamilton/dxmt 69695f43 | airconv half only, AIRCONV_VERSION upstream + 1 (33) |
++| 17 | fix(dxmt): reserve command slots before publishing chunks | 时雨 | gamesir-labs/dxmt a350b20 | chunk counter race |
++| 18 | d3d11: submit the frame's commands before recording the present | StonkGuy | idea seen in willfaust/dxmt (GPL-3.0), own implementation | `d3d11.submitBeforePresent`, PERF |
++| 19 | d3d11: d3d11.cpuCachedDynamicResources option | StonkGuy | idea seen in willfaust/dxmt (GPL-3.0), own implementation | PERF |
++| 20 | perf(airconv): keep small dynamically indexed temp arrays in registers | hanzpo | hanzpo/dxmt 48259b2c | AIRCONV_VERSION upstream + 2 (34), PERF |
++| 21 | feat(dxmt): use residency set instead of useResource | Jakey-Jakey | Jakey-Jakey/dxmt c4fe91ec | `DXMT_RESIDENCY_SET=0` disables, PERF |
++| 22 | d3d11, winemetal: VR eye-texture export | StonkGuy | steamac (vr-export 507834a) | steamac VR: eye textures to the Mac's VR host (WMTVRSubmit); unused without a VR runtime |
++| 23 | d3d11: bound the frame queue once frames are exported | StonkGuy | steamac (vr-export 6b9fb22) | only after the first export |
++| 24 | dxmt: wake the queue threads until they exit | steamac | fxgl/steamac host/dxmt 0028 | exit hang: a lost notify left the encode/finish threads asleep in ~CommandQueue; notify until both leave |
+ 
+ PERF rows: kept or dropped on the measurement in "Performance" below.
+ 
+@@ -98,9 +97,9 @@ whether the fork tracks upstream. Verdicts: adopted (row above), rejected (reaso
+ **utmapp/dxmt**
+ - 75628987 occlusion query in a draw-less chunk: adopted (#4); smaller than gamesir f2e6993/4253efe's version of the same fix, same finish-thread ordering.
+ - 917b721c UpdateSubresource into STAGING: adopted (#5); its native-suite test needs utmapp's native build, not carried.
+-- cc080d00 retain out-errors: adopted (#8, #9); retaining on the unix side is the only correct fix across a serialised boundary (SteveTanSaMa 8c111da7 retains after the call returns).
++- cc080d00 retain out-errors: adopted (#8, #9; since the rebase the unix-side retains come from upstream 5cafc43 and #8 keeps the PE half); retaining on the unix side is the only correct fix across a serialised boundary (SteveTanSaMa 8c111da7 retains after the call returns).
+ - c719d4c3 skip nil-pipeline draws: rejected; hollyhamilton 717f7822 + 44bf134b cover render and compute (this one render only).
+-- b2252bb7, a2eff1bf integer-RTV PSO retry / typed outputs: rejected in favour of #17 (upstream 8d8afb09 already types outputs from pixel_formats; d3d11 passed zeros). a2eff1bf would also change airconv_public.h.
++- b2252bb7, a2eff1bf integer-RTV PSO retry / typed outputs: rejected in favour of #15 (upstream 8d8afb09 already types outputs from pixel_formats; d3d11 passed zeros). a2eff1bf would also change airconv_public.h.
+ - 1d239b9c BC emulation, 822ae637 pre-3.1 AIR, 8a2d534a Metal 3.0 target, be80e14c deployment floor: rejected (no benefit on an M2 / macOS 27 host).
+ - 6fee0a60, 8edbec63, b601860c, bcdcf6da, 70aa109c, f05e963e, 2a2eca8f, accc881a, 20d9679a: rejected (native/iOS embedding, App Sandbox, its native test suite).
+ 
+@@ -112,27 +111,27 @@ whether the fork tracks upstream. Verdicts: adopted (row above), rejected (reaso
+ 
+ **hollyhamilton/dxmt**
+ - 44bf134b, 717f7822: adopted (#6, #7).
+-- 69695f43: airconv buffer-atomic bounds check adopted (#18); GS payload slack (non-Apple GPUs) and compile-gate routing dropped.
++- 69695f43: airconv buffer-atomic bounds check adopted (#16); GS payload slack (non-Apple GPUs) and compile-gate routing dropped.
+ - 5675c273 compile gate (cap 4 concurrent Metal compiles, retry): rejected; works around MTLCompilerService crashes on AMD Macs, and the cap would serialise pipeline compiles (more hitches) on Apple GPUs.
+ - 8c79383d missing header: already upstream. 3cdc6b8c CI: rejected.
+ 
+ **hanzpo/dxmt**
+-- 1b1aa5b5, 7b22c83d: adopted (#13, #14); most complete of five forks' versions (gauthierpiarrette 7421db20/04e84ac6, EricSpencer00 03605356/58ff5f96, VitekCZE/WIndFate 3498fd44/dd8c2d19): tracks the active state object, ends the pass before swapping, Map forwards with Windows' single-subresource rule.
+-- 48259b2c temp arrays in registers: PERF (#22).
++- 1b1aa5b5, 7b22c83d: adopted until the 2026-12-12 rebase, now dropped for upstream's own a148782 (IDXGISurface) and e186434 (SwapDeviceContextState); were the most complete of five forks' versions (gauthierpiarrette 7421db20/04e84ac6, EricSpencer00 03605356/58ff5f96, VitekCZE/WIndFate 3498fd44/dd8c2d19): tracks the active state object, ends the pass before swapping, Map forwards with Windows' single-subresource rule.
++- 48259b2c temp arrays in registers: PERF (#20).
+ - a2f7929c keep render pass across state swaps: rejected (only Direct2D-style swap loops benefit; no workload to measure).
+ - 2bbac86a, d7c0f3d8, c7f4b3de, a4fe1a91 diagnostics/live flags: rejected (debug tooling).
+ 
+-**Jakey-Jakey/dxmt**: c4fe91ec residency set: PERF (#23).
++**Jakey-Jakey/dxmt**: c4fe91ec residency set: PERF (#21).
+ 
+-**Mybono/dxmt**: 126b53f6 adopted (#15). df01dbbe, 792d2927 CI: rejected.
++**Mybono/dxmt**: 126b53f6 adopted (#13). df01dbbe, 792d2927 CI: rejected.
+ 
+ **NerRobDog/dxmt**
+-- dbcc2318 dxgi.customVideoMemory: adopted (#16), off by default.
++- dbcc2318 dxgi.customVideoMemory: adopted (#14), off by default.
+ - ad95248b, a3b44706, 41a90a00, 82858922, 68f423f4 (+ merge e9d202d9) releaseShaderIR: rejected for now (5-commit series, opt-in memory saving with no observed memory pressure here; revisit if guest memory becomes the limit).
+ - 9cfc88a1, 8a9f4b74 frame CSV log: rejected (steamac measures frames on the host). Docs/CI/funding commits: rejected.
+ 
+ **gamesir-labs/dxmt** (dev-main; 2153 commits ahead, 1093 patch-equivalent to upstream after their history rewrite)
+-- a350b20 command-slot reservation: adopted (#19).
++- a350b20 command-slot reservation: adopted (#17).
+ - f2e6993 empty-chunk occlusion: rejected (same fix as #4). 4253efe 64-bit occlusion sums: rejected (D3D9-motivated; no D3D10/11 consumer exceeds 2^32 samples in one query).
+ - 0ff0b5c keep an unabsorbed clear: rejected; a matched attachment already set to Clear carries a later clear of the same view (encoders are folded back to front), which supersedes this one, so dropping it is correct and the change only adds a pass.
+ - 9c6da09 typed-buffer UAV atomics as texture ops: rejected (D3D11 allows typed UAV atomics only on R32 formats, where the buffer path addresses the same memory; no reproducer).
+@@ -155,4 +154,4 @@ whether the fork tracks upstream. Verdicts: adopted (row above), rejected (reaso
+ - sse2 14eda343 back buffer SRV only on request: rejected (upstream sets it deliberately; games bind the back buffer without the flag). sse2 SDL2/native commits: rejected.
+ - qRoC b6b5b851 operand index representation mask: rejected (matches Microsoft's reference header; the 64-bit index forms are never emitted by fxc).
+ - YupItzAfi 5285a71e MetalFX SDK guard: rejected (old-SDK build fix). monofunc fb416ddd Metal interop for OpenXR: rejected (no consumer). Jakey-Jakey/Mybono CI, marzent native-dll/CI, JuneStepp/oscarbg/sunshinewithmoonlight/LeaveNhA CI, open-sources-port sync: rejected (CI/merges only).
+-- willfaust/dxmt: GPL-3.0 additions, code not read. Two ideas from its description were implemented independently (#20, #21).
++- willfaust/dxmt: GPL-3.0 additions, code not read. Two ideas from its description were implemented independently (#18, #19).

@@ -30,7 +30,7 @@ index f283aa4c0241b086d388d0045bd617a20c7fedfc..1e7f20000a709144938e8136cb371d19
 +# Supported values: 0 - 16
 +# dxgi.maxFrameLatency = 0
 diff --git a/src/d3d11/d3d11_device.cpp b/src/d3d11/d3d11_device.cpp
-index 62efc674808a4a453401288fb9a6d5f89d916e19..ef1665652318ad976519a44f6aa04ecc8e7ee1bc 100644
+index 15118d91f6bff1f2fdcd617a0896d4cd9bda8625..f203e1dc3da6cbaee3d4c5f51fdb92435ecb0642 100644
 --- a/src/d3d11/d3d11_device.cpp
 +++ b/src/d3d11/d3d11_device.cpp
 @@ -1,4 +1,5 @@
@@ -39,7 +39,7 @@ index 62efc674808a4a453401288fb9a6d5f89d916e19..ef1665652318ad976519a44f6aa04ecc
  #include "d3d11_fence.hpp"
  #include "d3d11_input_layout.hpp"
  #include "d3d11_interfaces.hpp"
-@@ -1148,6 +1149,11 @@ public:
+@@ -1153,6 +1154,11 @@ public:
        else
          local_kmt_ = create.hDevice;
      }
@@ -51,7 +51,7 @@ index 62efc674808a4a453401288fb9a6d5f89d916e19..ef1665652318ad976519a44f6aa04ecc
    }
  
    ~MTLD3D11DXGIDevice() {
-@@ -1258,7 +1264,11 @@ public:
+@@ -1266,7 +1272,11 @@ public:
    }
  
    HRESULT STDMETHODCALLTYPE SetMaximumFrameLatency(UINT MaxLatency) override {
@@ -64,7 +64,7 @@ index 62efc674808a4a453401288fb9a6d5f89d916e19..ef1665652318ad976519a44f6aa04ecc
      return S_OK;
    }
  
-@@ -1309,6 +1319,8 @@ private:
+@@ -1317,6 +1327,8 @@ private:
    D3DKMT_HANDLE local_kmt_ = 0;
    std::unique_ptr<Device> device;
    CommandQueue &cmd_queue_;

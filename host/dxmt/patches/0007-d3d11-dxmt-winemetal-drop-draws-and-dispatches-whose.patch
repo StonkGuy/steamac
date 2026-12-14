@@ -31,10 +31,10 @@ Co-Authored-By: Claude Fable 5 <noreply@anthropic.com>
  3 files changed, 54 insertions(+), 14 deletions(-)
 
 diff --git a/src/d3d11/d3d11_context_impl.cpp b/src/d3d11/d3d11_context_impl.cpp
-index 6a5bafbaeb4fd99adba3dee4d651988e3166e2a1..18bcbcad31b6059a9bc9cd7334233fcf41b97ac1 100644
+index ffa96e0a2dc77f7cba3fe928f38bfba36fed56f3..a0a302b5dd209c423d7b5b3bc802e90e2bd6b2b3 100644
 --- a/src/d3d11/d3d11_context_impl.cpp
 +++ b/src/d3d11/d3d11_context_impl.cpp
-@@ -4781,8 +4781,9 @@ public:
+@@ -4775,8 +4775,9 @@ public:
        pso->GetPipeline(&GraphicsPipeline); // may block
        enc.tess_num_output_control_point_element = GraphicsPipeline.NumControlPointOutputElement;
        enc.tess_threads_per_patch = GraphicsPipeline.ThreadsPerPatch;
@@ -46,7 +46,7 @@ index 6a5bafbaeb4fd99adba3dee4d651988e3166e2a1..18bcbcad31b6059a9bc9cd7334233fcf
        auto &cmd = enc.encodeRenderCommand<wmtcmd_render_setpso>();
        cmd.type = WMTRenderCommandSetPSO;
        cmd.pso = GraphicsPipeline.PipelineState;
-@@ -4827,8 +4828,6 @@ public:
+@@ -4821,8 +4822,6 @@ public:
        render_encoder->use_geometry = 1;
        MTL_COMPILED_GRAPHICS_PIPELINE GraphicsPipeline{};
        pso->GetPipeline(&GraphicsPipeline); // may block
@@ -55,7 +55,7 @@ index 6a5bafbaeb4fd99adba3dee4d651988e3166e2a1..18bcbcad31b6059a9bc9cd7334233fcf
        auto &cmd = enc.encodeRenderCommand<wmtcmd_render_setpso>();
        cmd.type = WMTRenderCommandSetPSO;
        cmd.pso = GraphicsPipeline.PipelineState;
-@@ -4883,8 +4882,6 @@ public:
+@@ -4877,8 +4876,6 @@ public:
      EmitST([pso = std::move(pipeline)](ArgumentEncodingContext& enc) {
        MTL_COMPILED_GRAPHICS_PIPELINE GraphicsPipeline{};
        pso->GetPipeline(&GraphicsPipeline); // may block
@@ -64,7 +64,7 @@ index 6a5bafbaeb4fd99adba3dee4d651988e3166e2a1..18bcbcad31b6059a9bc9cd7334233fcf
        auto &cmd = enc.encodeRenderCommand<wmtcmd_render_setpso>();
        cmd.type = WMTRenderCommandSetPSO;
        cmd.pso = GraphicsPipeline.PipelineState;
-@@ -5043,12 +5040,13 @@ public:
+@@ -5037,12 +5034,13 @@ public:
                 ArgumentEncodingContext &enc) {
        MTL_COMPILED_COMPUTE_PIPELINE ComputePipeline;
        pso->GetPipeline(&ComputePipeline); // may block
@@ -104,7 +104,7 @@ index 6498ae14df5982a232fc3b37149ba7794ee6fea1..19bb2ed4138dccf7cf3f52a9eba98d1e
  }
  
 diff --git a/src/winemetal/unix/winemetal_unix.c b/src/winemetal/unix/winemetal_unix.c
-index 84abec298a031d04916b769b85c76a5aab4e59fe..9e5f77a6f7c7bdcda0ade377d98831dbf597fd7e 100644
+index 1b7dd63e9781505743b84dbd46e5614b6818c9a7..74ac9d180e8cf2a3edcbe73c7e3d8b930b8bf7d5 100644
 --- a/src/winemetal/unix/winemetal_unix.c
 +++ b/src/winemetal/unix/winemetal_unix.c
 @@ -835,6 +835,13 @@ _MTLComputeCommandEncoder_encodeCommands(void *obj) {

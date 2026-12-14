@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
 Date: Sun, 11 Oct 2026 19:08:18 +0300
-Subject: [PATCH 21/28] d3d11: d3d11.cpuCachedDynamicResources option
+Subject: [PATCH 19/28] d3d11: d3d11.cpuCachedDynamicResources option
 
 DYNAMIC buffers and textures are allocated write-combined. The CPU only
 writes them, but some titles also read back what they wrote (partial
@@ -48,7 +48,7 @@ index c354db3515083a0a849af9749214154cbe574222..9c355d10bca5f151ee3664f918f914b7
      // if (pDesc->Usage != D3D11_USAGE_DEFAULT)
      if (pDesc->Usage == D3D11_USAGE_IMMUTABLE)
 diff --git a/src/d3d11/d3d11_resource.hpp b/src/d3d11/d3d11_resource.hpp
-index 6b547f2a080011c85fe792125fc69b0ca393f956..2147deaefc7f8b8adcddb192bc4ee91731fd64ed 100644
+index 2a86ff5d14d19a60155076807fb1363c80f9f7b1..a45f1eab44e1e437fcbffcebc47fc5c80bc2ddd4 100644
 --- a/src/d3d11/d3d11_resource.hpp
 +++ b/src/d3d11/d3d11_resource.hpp
 @@ -1,4 +1,5 @@
@@ -57,7 +57,7 @@ index 6b547f2a080011c85fe792125fc69b0ca393f956..2147deaefc7f8b8adcddb192bc4ee917
  #include "dxmt_buffer.hpp"
  #include "dxmt_dynamic.hpp"
  #include "dxmt_staging.hpp"
-@@ -160,6 +161,13 @@ struct D3D11ResourceCommon : ID3D11Resource {
+@@ -161,6 +162,13 @@ struct D3D11ResourceCommon : ID3D11Resource {
    }
  };
  
@@ -72,10 +72,10 @@ index 6b547f2a080011c85fe792125fc69b0ca393f956..2147deaefc7f8b8adcddb192bc4ee917
    return static_cast<D3D11ResourceCommon *>(pResource);
  }
 diff --git a/src/d3d11/d3d11_texture_dynamic.cpp b/src/d3d11/d3d11_texture_dynamic.cpp
-index da9a7cc9aced43706318e94c38884859aee3390e..d08f5bed91ded137f5fdc6c7553382e02ce05b58 100644
+index 12479e87f0f03e390ccdafdbf4de248144e88c58..09342b1cf08a213af42a08aed2ae5863ca74968f 100644
 --- a/src/d3d11/d3d11_texture_dynamic.cpp
 +++ b/src/d3d11/d3d11_texture_dynamic.cpp
-@@ -117,7 +117,9 @@ HRESULT CreateDynamicTextureInternal(MTLD3D11Device *pDevice,
+@@ -129,7 +129,9 @@ HRESULT CreateDynamicTextureInternal(MTLD3D11Device *pDevice,
        return E_FAIL;
      }
      Flags<BufferAllocationFlag> buffer_flags;
@@ -87,7 +87,7 @@ index da9a7cc9aced43706318e94c38884859aee3390e..d08f5bed91ded137f5fdc6c7553382e0
      buffer_flags.set(BufferAllocationFlag::CpuPlaced);
  #endif
 diff --git a/src/d3d11/d3d11_texture_linear.cpp b/src/d3d11/d3d11_texture_linear.cpp
-index e250d6e0541b549c77405c5a2dcce65b32a7577a..0d152c510964f7b9250ff2770463a636a036b4e0 100644
+index 15c6d15df11c2da6c5a9ffea6a6f5e6018547882..4f3cb8e617c3bd8c4899bc1f77d268e0332b48e4 100644
 --- a/src/d3d11/d3d11_texture_linear.cpp
 +++ b/src/d3d11/d3d11_texture_linear.cpp
 @@ -48,7 +48,7 @@ TDynamicLinearTexture(

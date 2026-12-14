@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Holly Hamilton <hollyvhamilton@gmail.com>
 Date: Thu, 27 Aug 2026 16:58:03 -0400
-Subject: [PATCH 18/28] airconv,d3d11: bounds-clamp buffer atomics; harden GS
+Subject: [PATCH 16/28] airconv,d3d11: bounds-clamp buffer atomics; harden GS
  mesh pipeline on non-Apple GPUs
 MIME-Version: 1.0
 Content-Type: text/plain; charset=UTF-8
@@ -44,23 +44,23 @@ kDXMTShaderCacheVersion.]
  2 files changed, 3 insertions(+), 3 deletions(-)
 
 diff --git a/src/airconv/airconv_public.h b/src/airconv/airconv_public.h
-index e167ae4403e543940d04439ea74cb17859aa3f8d..671641423281f990f2af64d7f73119dd757bb891 100644
+index 9c4b6f32c8306954cef53327d6a73f09e0bf529f..7780191bd7407d5c3da62cd772d8ea5547b26e65 100644
 --- a/src/airconv/airconv_public.h
 +++ b/src/airconv/airconv_public.h
 @@ -5,7 +5,7 @@
  #ifndef __AIRCONV_H
  #define __AIRCONV_H
  
--#define AIRCONV_VERSION 26
-+#define AIRCONV_VERSION 27
+-#define AIRCONV_VERSION 32
++#define AIRCONV_VERSION 33
  
  #ifdef __cplusplus
  #include <string>
 diff --git a/src/airconv/nt/dxbc_converter_base.cpp b/src/airconv/nt/dxbc_converter_base.cpp
-index 58a101c011ae83af7e5186790f323aabba32ed93..051d82b9d3e39ed04863e1eebf21e1dc1020a6f2 100644
+index abd86215303bdb21c7a38152ddcfb952dd49ecc9..d8c04d324bc1ed605f437990dba10375a4e8b8fa 100644
 --- a/src/airconv/nt/dxbc_converter_base.cpp
 +++ b/src/airconv/nt/dxbc_converter_base.cpp
-@@ -2421,7 +2421,7 @@ Converter::operator()(const InstAtomicBinOp &atomic) {
+@@ -2432,7 +2432,7 @@ Converter::operator()(const InstAtomicBinOp &atomic) {
  
    if (Buf) {
      auto IntPtrOffset = LoadAtomicOpAddress(Buf.getValue(), atomic.dst_address);
@@ -69,7 +69,7 @@ index 58a101c011ae83af7e5186790f323aabba32ed93..051d82b9d3e39ed04863e1eebf21e1dc
      auto Value = air.CreateAtomicRMW(Op, Ptr, LoadOperand(atomic.src, kMaskComponentX));
      StoreOperand(atomic.dst_original, Value);
      return;
-@@ -2480,7 +2480,7 @@ Converter::operator()(const InstAtomicImmCmpExchange &atomic) {
+@@ -2491,7 +2491,7 @@ Converter::operator()(const InstAtomicImmCmpExchange &atomic) {
  
    if (Buf) {
      auto IntPtrOffset = LoadAtomicOpAddress(Buf.getValue(), atomic.dst_address);

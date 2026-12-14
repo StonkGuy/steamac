@@ -23,7 +23,7 @@ Co-Authored-By: Claude Fable 5 <noreply@anthropic.com>
  1 file changed, 10 insertions(+)
 
 diff --git a/src/winemetal/unix/winemetal_unix.c b/src/winemetal/unix/winemetal_unix.c
-index 3327b2902a9598d612cfa8b2a776f84f3b669265..84abec298a031d04916b769b85c76a5aab4e59fe 100644
+index 2776e47fc7517ae9cb136943c72c6b28c4a78e7d..1b7dd63e9781505743b84dbd46e5614b6818c9a7 100644
 --- a/src/winemetal/unix/winemetal_unix.c
 +++ b/src/winemetal/unix/winemetal_unix.c
 @@ -806,18 +806,28 @@ _MTLComputeCommandEncoder_encodeCommands(void *obj) {

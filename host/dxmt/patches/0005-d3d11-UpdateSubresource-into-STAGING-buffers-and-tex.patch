@@ -32,7 +32,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  1 file changed, 51 insertions(+), 7 deletions(-)
 
 diff --git a/src/d3d11/d3d11_context_impl.cpp b/src/d3d11/d3d11_context_impl.cpp
-index c3db7c2ed08aa7d6225e271c3c096cef44734347..6a5bafbaeb4fd99adba3dee4d651988e3166e2a1 100644
+index d2ef5d47659e26be790b9e89f17370b47fe68656..ffa96e0a2dc77f7cba3fe928f38bfba36fed56f3 100644
 --- a/src/d3d11/d3d11_context_impl.cpp
 +++ b/src/d3d11/d3d11_context_impl.cpp
 @@ -1235,11 +1235,25 @@ public:
@@ -66,7 +66,7 @@ index c3db7c2ed08aa7d6225e271c3c096cef44734347..6a5bafbaeb4fd99adba3dee4d651988e
        } else if (auto bindable = GetResourceCommon(pDstResource)) {
          auto [staging_buffer, offset] = AllocateStagingBuffer(copy_len, 16);
          staging_buffer.updateContents(offset, pSrcData, copy_len);
-@@ -4251,8 +4265,38 @@ public:
+@@ -4245,8 +4259,38 @@ public:
          cmd_cptex.origin = cmd.DstOrigin;
        });
      } else if (auto staging_dst = GetStagingResource(cmd.pDst, cmd.DstSubresource)) {
