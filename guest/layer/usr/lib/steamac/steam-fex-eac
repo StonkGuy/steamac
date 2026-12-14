@@ -23,9 +23,13 @@ FILES += [Path(name) for name in ("FEXCompatTool", "VERSIONS.txt", "ConfigTempla
 OPTIONS = "/usr/lib/steamac/eac-launch 438100 %command%"
 
 
-def enabled():
+def cmdline_value(name, default):
     words = Path(os.environ.get("STEAMAC_CMDLINE", "/proc/cmdline")).read_text().split()
-    return next((word.split("=", 1)[1] for word in reversed(words) if word.startswith("steamac.fex_eac=")), "0") == "1"
+    return next((word.split("=", 1)[1] for word in reversed(words) if word.startswith(name + "=")), default)
+
+
+def enabled():
+    return cmdline_value("steamac.fex_eac", "0") == "1"
 
 
 def source():
@@ -90,11 +94,30 @@ def configure_vrchat():
     if not config.is_file():
         return
     key = ("InstallConfigStore", "Software", "Valve", "Steam", "CompatToolMapping", "438100")
-    if not set_missing(config, (*key, "name"), "proton_experimental"):
-        print("steam-fex-eac: Keeping the user's VRChat compatibility tool.")
-        return
-    set_missing(config, (*key, "config"), "")
-    set_missing(config, (*key, "priority"), "250")
+    # The Proton Experimental mapping this hook wrote, so that a later DXMT profile can take it back.
+    ours = STATE / "vrchat-compat-tool"
+    values, _, _ = vdf["vdf_entries"](config.read_bytes().decode("utf-8"))
+    current = (values.get(tuple(part.lower() for part in (*key, "name"))) or [""])[0]
+    # Older versions of this hook did not record their mapping; their config backup marks it.
+    written = ours.exists() or Path(str(config) + ".steamac-fex-backup").exists()
+    compat = runpy.run_path(str(Path(__file__).with_name("steam-compat-default"))) \
+        if cmdline_value("steamac.gfx", "vulkan") == "dxmt" else None
+    if compat and "438100" in compat["profile_dxmt"]():
+        # steam-compat-default (a later ExecStartPre) maps games whose profile selects DXMT, but only
+        # when they have no mapping: hand ours back, keep one the user chose in Steam.
+        if current == "proton_experimental" and written:
+            vdf["atomic_write"](config, compat["set_mapping"](config.read_text(), "438100", None))
+            print("steam-fex-eac: VRChat's profile selects DXMT; its compatibility tool is left to the DXMT setup.")
+        ours.unlink(missing_ok=True)
+    else:
+        if not set_missing(config, (*key, "name"), "proton_experimental"):
+            print("steam-fex-eac: Keeping the user's VRChat compatibility tool.")
+            return
+        if not current:
+            ours.parent.mkdir(parents=True, exist_ok=True)
+            ours.write_text("proton_experimental\n")
+        set_missing(config, (*key, "config"), "")
+        set_missing(config, (*key, "priority"), "250")
     for account in sorted((STEAM / "userdata").glob("*/config/localconfig.vdf")):
         set_missing(account, ("UserLocalConfigStore", "Software", "Valve", "Steam", "apps", "438100", "LaunchOptions"), OPTIONS)
 

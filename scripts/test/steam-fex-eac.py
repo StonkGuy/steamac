@@ -168,6 +168,55 @@ class GameSetupTests(unittest.TestCase):
         self.hook()
         self.assertIn("proton_experimental", config.read_text())
 
+    def vrchat_installed(self, mapping=""):
+        (self.steam / "steamapps/appmanifest_438100.acf").write_text('"AppState" { "appid" "438100" }')
+        for name in ("Proton - Experimental", "Proton EasyAntiCheat Runtime"):
+            (self.steam / "steamapps/common" / name).mkdir()
+        config = self.steam / "config/config.vdf"
+        config.parent.mkdir()
+        config.write_text('"InstallConfigStore" { "Software" { "Valve" { "Steam" { "CompatToolMapping" { '
+                          + mapping + '"7" { "name" "proton_10" "config" "" "priority" "250" } } } } } }\n')
+        return config
+
+    def dxmt_profile(self, *appids):
+        profiles = self.home / ".config/steamac/game-profiles.json"
+        profiles.parent.mkdir(parents=True, exist_ok=True)
+        profiles.write_text(json.dumps({"v": 1, "games": {a: {"gfx": "dxmt"} for a in appids}}))
+        self.env["XDG_RUNTIME_DIR"] = str(self.home / "run")
+
+    def test_dxmt_profile_hands_our_vrchat_mapping_to_the_dxmt_setup(self):
+        config = self.vrchat_installed()
+        self.hook()
+        self.assertIn("proton_experimental", config.read_text())
+        self.cmdline.write_text("steamac.fex_eac=1 steamac.gfx=dxmt")
+        self.dxmt_profile("438100")
+        self.assertIn("left to the DXMT setup", self.hook())
+        text = config.read_text()
+        self.assertNotIn("proton_experimental", text)
+        self.assertNotIn('"438100"', text)
+        self.assertIn('"proton_10"', text)
+        self.hook()
+        self.assertNotIn("proton_experimental", config.read_text())
+
+    def test_dxmt_profile_keeps_a_tool_the_user_chose(self):
+        config = self.vrchat_installed('"438100" { "name" "proton_experimental" "config" "" "priority" "250" } ')
+        self.cmdline.write_text("steamac.fex_eac=1 steamac.gfx=dxmt")
+        self.dxmt_profile("438100")
+        before = config.read_bytes()
+        self.hook()
+        self.assertEqual(config.read_bytes(), before)
+
+    def test_vulkan_boot_or_other_profile_keeps_proton_experimental(self):
+        config = self.vrchat_installed()
+        self.dxmt_profile("7")
+        self.cmdline.write_text("steamac.fex_eac=1 steamac.gfx=dxmt")
+        self.hook()
+        self.assertIn("proton_experimental", config.read_text())
+        self.dxmt_profile("438100")
+        self.cmdline.write_text("steamac.fex_eac=1 steamac.gfx=vulkan")
+        self.hook()
+        self.assertIn("proton_experimental", config.read_text())
+
     def test_wrapper_preserves_command_arguments_and_exit_status(self):
         runtime = self.steam / "steamapps/common/Proton EasyAntiCheat Runtime"
         runtime.mkdir()
