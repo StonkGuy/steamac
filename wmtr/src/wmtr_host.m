@@ -1480,14 +1480,14 @@ execute(struct wmtr_host *h, uint8_t *rec, uint32_t len) {
       } else if (!handles_in(h, r, payload, &w0, &cid)) {
         st = STATUS_INVALID_HANDLE; /* a client handle whose creation failed (logged) */
       } else {
-        struct object_walk walk = {h, payload, r->payload_size, OBJECT_VALIDATE, r->h.call};
-        int leased = 0;
+        id leased_inline[OBJECT_LEASE_INLINE];
+        struct object_walk walk = {h, payload, r->payload_size, OBJECT_VALIDATE_LEASE, r->h.call,
+                                   leased_inline, 0, OBJECT_LEASE_INLINE, 0};
         if (object_checks(h)) {
           pthread_mutex_lock(&h->object_lock);
           int valid = objects_walk(&walk, payload, 0);
-          if (valid) { walk.mode = OBJECT_LEASE; valid = objects_walk(&walk, payload, 0); leased = valid; }
           pthread_mutex_unlock(&h->object_lock);
-          if (!valid) { st = STATUS_INVALID_HANDLE; goto call_done; }
+          if (!valid) { object_unlease_all(&walk, leased_inline); st = STATUS_INVALID_HANDLE; goto call_done; }
         }
         sigjmp_buf jb;
         if (sigsetjmp(jb, 0) == 0) {
@@ -1499,7 +1499,7 @@ execute(struct wmtr_host *h, uint8_t *rec, uint32_t len) {
               if (r->h.call == 75) track_sm50(h, 75, payload);
               st = host_call(h, r->h.call, payload, r, relocs, orig);
               if (st == STATUS_SUCCESS && r->h.call == 74) track_sm50(h, 74, payload);
-              if (object_checks(h) && st == STATUS_SUCCESS) {
+              if (object_checks(h) && st == STATUS_SUCCESS && call_has_object_export[r->h.call]) {
                 walk.mode = OBJECT_EXPORT;
                 pthread_mutex_lock(&h->object_lock);
                 if (r->h.call == 0 && !is_vpool(h, *(uint64_t *)payload))
@@ -1546,7 +1546,7 @@ execute(struct wmtr_host *h, uint8_t *rec, uint32_t len) {
           }
           st = STATUS_ACCESS_VIOLATION;
         }
-        if (leased) { walk.mode = OBJECT_UNLEASE; objects_walk(&walk, payload, 0); }
+        if (walk.n_leased) object_unlease_all(&walk, leased_inline);
 call_done:;
       }
     } else st = STATUS_INVALID_PARAMETER;
@@ -1571,6 +1571,7 @@ executor(void *arg) {
   struct wmtr_ring *R = h->ring;
   uint32_t scratch_cap = 1 << 20;
   uint8_t *scratch = calloc(1, scratch_cap + WMTR_COPY_SLACK);
+  uint32_t scratch_dirty = 0; /* invariant: scratch[scratch_dirty .. scratch_cap + WMTR_COPY_SLACK) is zero */
   pthread_setname_np("wmtr-executor");
   for (;;) {
     uint64_t tail = R->tail;
@@ -1610,9 +1611,20 @@ executor(void *arg) {
       LOG(0, "ring corrupt at %llu (size %u); stopping\n", (unsigned long long)tail, hdr.size);
       break;
     }
-    if (hdr.size > scratch_cap) { scratch_cap = hdr.size; scratch = realloc(scratch, scratch_cap + WMTR_COPY_SLACK); }
+    if (hdr.size > scratch_cap) {
+      uint32_t old_cap = scratch_cap;
+      scratch_cap = hdr.size;
+      scratch = realloc(scratch, scratch_cap + WMTR_COPY_SLACK);
+      memset(scratch + old_cap + WMTR_COPY_SLACK, 0, scratch_cap - old_cap);
+    }
     memcpy(scratch, h->data + pos, hdr.size);
-    memset(scratch + hdr.size, 0, WMTR_COPY_SLACK);
+    if (scratch_dirty > hdr.size) {
+      uint32_t end = scratch_dirty < hdr.size + WMTR_COPY_SLACK ? scratch_dirty : hdr.size + WMTR_COPY_SLACK;
+      memset(scratch + hdr.size, 0, end - hdr.size);
+      if (end == scratch_dirty) scratch_dirty = hdr.size;
+    } else {
+      scratch_dirty = hdr.size;
+    }
     __atomic_store_n(&R->tail, tail + hdr.size, __ATOMIC_RELEASE);
     atomic_fetch_add(&h->n_req, 1);
     atomic_fetch_add(&h->n_bytes, hdr.size);
@@ -1627,6 +1639,9 @@ executor(void *arg) {
       dispatch_async_f(cls == WMTR_CLASS_B ? h->block_q : h->compile_q, j, job_run);
       continue;
     }
+    /* sync calls may write through relocated output pointers into the slack region on a short request */
+    if ((hdr.flags & WMTR_F_SYNC) && hdr.size + WMTR_COPY_SLACK > scratch_dirty)
+      scratch_dirty = hdr.size + WMTR_COPY_SLACK;
     if (h->frames_on && (hdr.flags & WMTR_F_SYNC)) {
       uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
       execute(h, scratch, hdr.size);

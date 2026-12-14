@@ -52,8 +52,31 @@ static void object_drop(struct wmtr_host *h, uint64_t obj, int pool) {
   }
   pthread_mutex_unlock(&h->object_lock);
 }
-struct object_walk { struct wmtr_host *h; uint8_t *base; uint32_t size; int mode; uint16_t call; };
-enum { OBJECT_VALIDATE, OBJECT_LEASE, OBJECT_UNLEASE, OBJECT_EXPORT };
+#define OBJECT_LEASE_INLINE 64
+struct object_walk {
+  struct wmtr_host *h; uint8_t *base; uint32_t size; int mode; uint16_t call;
+  id *leased; uint32_t n_leased, cap_leased; uint64_t last_leased;
+};
+enum { OBJECT_VALIDATE, OBJECT_LEASE, OBJECT_UNLEASE, OBJECT_EXPORT, OBJECT_VALIDATE_LEASE };
+static inline int object_validating(int mode) { return mode == OBJECT_VALIDATE || mode == OBJECT_VALIDATE_LEASE; }
+static int object_lease_push(struct object_walk *w, uint64_t value) {
+  if (w->n_leased == w->cap_leased) {
+    uint32_t nc = w->cap_leased ? w->cap_leased * 2 : OBJECT_LEASE_INLINE;
+    id *p = w->cap_leased == OBJECT_LEASE_INLINE && w->leased ? malloc(nc * sizeof *p) : realloc(w->leased, nc * sizeof *p);
+    if (!p) return 0;
+    if (w->cap_leased == OBJECT_LEASE_INLINE && w->leased) memcpy(p, w->leased, w->n_leased * sizeof *p);
+    w->leased = p;
+    w->cap_leased = nc;
+  }
+  w->leased[w->n_leased++] = [(id)value retain];
+  w->last_leased = value;
+  return 1;
+}
+static void object_unlease_all(struct object_walk *w, id *inline_buf) {
+  for (uint32_t i = 0; i < w->n_leased; i++) [w->leased[i] release];
+  if (w->leased && w->leased != inline_buf) free(w->leased);
+  w->leased = NULL; w->n_leased = w->cap_leased = 0; w->last_leased = 0;
+}
 /* listener handles of calls 104 (field), 109 and 110 are plain C structs: never retained or released */
 static int object_plain_field(struct object_walk *w, obj_handle_t *field) {
   return (w->call == 104 && field == &((struct unixcall_mtlsharedevent_setevent *)w->base)->shared_event_listener) ||
@@ -74,6 +97,19 @@ static int object_unknown_ok(struct object_walk *w, uint64_t value) {
 static int object_field(struct object_walk *w, obj_handle_t *field) {
   uint64_t value = *field;
   if (!value) return 1;
+  if (w->mode == OBJECT_VALIDATE_LEASE) {
+    if (value == w->last_leased) return 1;
+    struct object_entry *e = object_find(w->h, value, 0);
+    if (!e || !e->refs) {
+      if (!object_unknown_ok(w, value)) return 0;
+      return object_plain_field(w, field) ? 1 : object_lease_push(w, value);
+    }
+    if (w->call == 1 && e->refs == e->pool_refs) {
+      LOG(0, "call 1: release of borrowed object %llx without retain; refusing call\n", (unsigned long long)value);
+      return 0;
+    }
+    return e->plain ? 1 : object_lease_push(w, value);
+  }
   if (w->mode == OBJECT_UNLEASE) {
     if (!object_plain_field(w, field)) [(id)value release];
     return 1;
@@ -134,6 +170,9 @@ static void objects_end_open_encoders(struct wmtr_host *h) {
 #define WMTR_OBJECT_STRUCTS
 #include "wmtr_objects.inc"
 #undef WMTR_OBJECT_STRUCTS
+#define WMTR_OBJECT_EXPORT_TABLE
+#include "wmtr_objects.inc"
+#undef WMTR_OBJECT_EXPORT_TABLE
 static int object_range(struct object_walk *w, const void *ptr, uint64_t count, uint64_t stride) {
   uintptr_t p = (uintptr_t)ptr, b = (uintptr_t)w->base;
   return !count || (ptr && p >= b && p - b <= w->size && count <= (w->size - (p - b)) / stride);
@@ -149,7 +188,7 @@ static int objects_walk(struct object_walk *w, uint8_t *payload, int output) {
     if (output) return 1;
     uint64_t value = *(uint64_t *)payload;
     if (is_vpool(w->h, value))
-      return w->mode != OBJECT_VALIDATE || ((struct vpool *)(uintptr_t)value)->used;
+      return !object_validating(w->mode) || ((struct vpool *)(uintptr_t)value)->used;
     return object_field(w, (void *)payload);
   }
   if (!output) switch (call) {
@@ -158,7 +197,7 @@ static int objects_walk(struct object_walk *w, uint8_t *payload, int output) {
     PIPELINE(WMTRenderPipelineInfo);
     /* Metal aborts the process on a nil vertex function; a nil pipeline only drops draws */
     struct WMTRenderPipelineInfo *ri = (void *)((struct unixcall_mtldevice_newrenderpso *)payload)->info.ptr;
-    if (w->mode == OBJECT_VALIDATE && !ri->vertex_function) {
+    if (object_validating(w->mode) && !ri->vertex_function) {
       LOG(0, "call 34: render pipeline without a vertex function; refusing call\n");
       return 0;
     }
