@@ -32,6 +32,8 @@ static int wmtr_log_level = 1;
 static int client_handles = 1;
 /* WMTR_PUBLISHED_STATE=0 turns off shared-memory command-buffer completion and display-setting caching */
 static int published_state = 1;
+/* WMTR_ASYNC_DRAWABLE=0 turns off client-assigned handles for MetalLayer_nextDrawable / MetalDrawable_texture */
+static int async_drawable = 1;
 
 /* small decimal parser: libc's atoi binds to a glibc 2.38 symbol in new headers (see wmtr_glibc_compat.h) */
 static int
@@ -102,6 +104,8 @@ wmtr_init(void) {
   if (ch && *ch) client_handles = env_int(ch) != 0;
   const char *ps = getenv("WMTR_PUBLISHED_STATE");
   if (ps && *ps) published_state = env_int(ps) != 0;
+  const char *ad = getenv("WMTR_ASYNC_DRAWABLE");
+  if (ad && *ad) async_drawable = env_int(ad) != 0;
   const char *tp = getenv("WMTR_TRACE");
   if (tp && *tp) {
     char path[512];
@@ -849,6 +853,15 @@ struct cb_local_entry {
 };
 static struct cb_local_entry cb_local[WMTR_CB_SLOTS];
 static _Atomic uint64_t display_gen, display_clean_gen;
+static _Atomic uint64_t layer_gen, layer_clean_gen;
+
+static int
+layer_is_ready(uint64_t layer) {
+  if (!layer) return 0;
+  for (uint32_t i = 0; i < WMTR_READY_LAYERS; i++)
+    if (__atomic_load_n(&R->ready_layers[i], __ATOMIC_ACQUIRE) == layer) return 1;
+  return 0;
+}
 
 _Static_assert(sizeof(struct WMTHDRMetadata) <= 64, "WMTHDRMetadata exceeds wmtr_display_entry buffer");
 
@@ -892,7 +905,9 @@ send_client_handle(uint16_t call, void *params, uint32_t size) {
     ret_off = OFF(struct unixcall_generic_obj_ret, ret);
   } else {
     handle = WMTR_HANDLE_TAG | ((atomic_fetch_add_explicit(&next_handle, 1, memory_order_relaxed) + 1) & (WMTR_HANDLE_POOL - 1));
-    ret_off = call == 30 || call == 11 ? OFF(struct unixcall_generic_obj_obj_ret, ret) : OFF(struct unixcall_generic_obj_uint64_obj_ret, ret);
+    ret_off = (call == 30 || call == 11 || call == 66 || call == 67)
+                  ? OFF(struct unixcall_generic_obj_obj_ret, ret)
+                  : OFF(struct unixcall_generic_obj_uint64_obj_ret, ret);
     if (call == 32)
       b_in(OFF(struct unixcall_generic_obj_uint64_obj_ret, arg),
            (const void *)(uintptr_t)((struct unixcall_generic_obj_uint64_obj_ret *)params)->arg, sizeof(struct WMTRenderPassInfo));
@@ -1050,8 +1065,11 @@ dispatch(uint16_t call, void *params, uint32_t size, int sync) {
     if (st == STATUS_SUCCESS) dims_put(p->handle, call == 41, p->ret);
     return st;
   }
-  case 66: { /* MetalDrawable_texture: the layer recycles drawable textures; this one may reuse a freed address */
+  case 66: { /* MetalDrawable_texture: nil drawable -> 0 locally; client handle avoids sync RPC and handle reuse;
+              * sync fallback forgets cached dims because the layer recycles drawable texture addresses */
     struct unixcall_generic_obj_obj_ret *p = params;
+    if (!p->handle) { p->ret = 0; return STATUS_SUCCESS; }
+    if (client_handles && async_drawable) return send_client_handle(call, params, size);
     b_begin(p, size);
     NTSTATUS st = send_built(call, 1, p, size);
     if (st == STATUS_SUCCESS) cache_forget(p->ret);
@@ -1093,11 +1111,29 @@ dispatch(uint16_t call, void *params, uint32_t size, int sync) {
   case 57: b_begin(params, size); b_in(OFF(struct unixcall_mtldevice_newfxspatialscaler, info), ((struct unixcall_mtldevice_newfxspatialscaler *)params)->info.ptr, sizeof(struct WMTFXSpatialScalerInfo)); break;
   case 58: b_begin(params, size); b_in(OFF(struct unixcall_mtlcommandbuffer_temporal_scale, props), ((struct unixcall_mtlcommandbuffer_temporal_scale *)params)->props.ptr, sizeof(struct WMTFXTemporalScalerProps)); break;
   case 60: case 61: b_begin(params, size); b_cstr(OFF(struct unixcall_nsstring_string, buffer_ptr), ((struct unixcall_nsstring_string *)params)->buffer_ptr.ptr); break;
+  case 67: { /* MetalLayer_nextDrawable: async client handle once host confirms layer is ready */
+    struct unixcall_generic_obj_obj_ret *p = params;
+    uint64_t lgen = atomic_load_explicit(&layer_gen, memory_order_acquire);
+    if (client_handles && async_drawable && published_state &&
+        lgen == atomic_load_explicit(&layer_clean_gen, memory_order_acquire) &&
+        layer_is_ready(p->handle)) {
+      return send_client_handle(call, params, size);
+    }
+    b_begin(params, size);
+    NTSTATUS st = send_built(call, 1, params, size);
+    if (st == STATUS_SUCCESS) {
+      uint64_t cur = atomic_load_explicit(&layer_clean_gen, memory_order_relaxed);
+      while (cur < lgen && !atomic_compare_exchange_weak_explicit(&layer_clean_gen, &cur, lgen, memory_order_release, memory_order_relaxed)) {}
+    }
+    return st;
+  }
   case 70:
     atomic_fetch_add_explicit(&display_gen, 1, memory_order_release);
+    atomic_fetch_add_explicit(&layer_gen, 1, memory_order_release);
     b_begin(params, size); b_in(OFF(struct unixcall_generic_obj_constptr_noret, arg), ((struct unixcall_generic_obj_constptr_noret *)params)->arg.ptr, sizeof(struct WMTLayerProps)); break;
   case 73:
     atomic_fetch_add_explicit(&display_gen, 1, memory_order_release);
+    atomic_fetch_add_explicit(&layer_gen, 1, memory_order_release);
     b_begin(params, size); break;
   case 71: b_begin(params, size); b_out(OFF(struct unixcall_generic_obj_ptr_noret, arg), ((struct unixcall_generic_obj_ptr_noret *)params)->arg.ptr, sizeof(struct WMTLayerProps), 0); break;
   case 74: { struct sm50_initialize_params *p = params; b_begin(p, size);

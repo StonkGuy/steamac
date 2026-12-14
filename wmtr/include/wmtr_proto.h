@@ -90,6 +90,7 @@ struct wmtr_cb_state {
 };
 
 #define WMTR_DISPLAY_SLOTS 4u
+#define WMTR_READY_LAYERS 8u
 struct wmtr_display_entry {
   volatile uint32_t seq;      /* seqlock: odd while host writes, even when stable */
   uint32_t colorspace;
@@ -125,6 +126,8 @@ struct wmtr_ring {
   struct wmtr_cb_state cb_state[WMTR_CB_SLOTS];
   /* host -> client: cached WMTQueryDisplaySettingForLayer entries (seqlock-protected) */
   struct wmtr_display_entry display_cache[WMTR_DISPLAY_SLOTS];
+  /* host -> client: CAMetalLayers whose latest nextDrawable succeeded (gates async call 67) */
+  volatile uint64_t ready_layers[WMTR_READY_LAYERS];
 };
 
 #define WMTR_RING_MAGIC 0x52544d57u /* "WMTR" */

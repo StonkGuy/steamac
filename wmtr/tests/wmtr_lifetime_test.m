@@ -53,7 +53,18 @@ static NTSTATUS fault_call(void *p) { (void)p; return *(volatile int *)(uintptr_
 static uintptr_t sm50_next; static int sm50_destroyed[4];
 static NTSTATUS sm50_init(void *p) { *((struct sm50_initialize_params *)p)->shader = (sm50_shader_t)++sm50_next; return 0; }
 static NTSTATUS sm50_destroy(void *p) { sm50_destroyed[(uintptr_t)((struct sm50_destroy_params *)p)->shader]++; return 0; }
-const void *wmtr_impl_funcs[WMTR_NCALLS] = {[74]=sm50_init, [75]=sm50_destroy, [0]=retain_object, [1]=release_object, [4]=make_owned, [5]=query, [6]=fault_call, [53]=make_probe, [62]=queue, [11]=command_buffer, [9]=new_queue, [137]=add_residency_set, [30]=blit_encoder, [38]=noop, [8]=bad_string, [92]=query};
+static int drawable_force_nil;
+static NTSTATUS next_drawable_probe(void *p) {
+  struct unixcall_generic_obj_obj_ret *a = p;
+  a->ret = drawable_force_nil ? 0 : (uint64_t)[[[LifetimeProbe alloc] init] autorelease];
+  return 0;
+}
+static NTSTATUS drawable_texture_probe(void *p) {
+  struct unixcall_generic_obj_obj_ret *a = p;
+  a->ret = a->handle ? (uint64_t)[[[LifetimeProbe alloc] init] autorelease] : 0;
+  return 0;
+}
+const void *wmtr_impl_funcs[WMTR_NCALLS] = {[74]=sm50_init, [75]=sm50_destroy, [0]=retain_object, [1]=release_object, [4]=make_owned, [5]=query, [6]=fault_call, [53]=make_probe, [62]=queue, [11]=command_buffer, [9]=new_queue, [137]=add_residency_set, [30]=blit_encoder, [38]=noop, [47]=noop, [66]=drawable_texture_probe, [67]=next_drawable_probe, [8]=bad_string, [92]=query};
 uint64_t wmtr_test_present_create_view(void *c, uint64_t hwnd, void *dev, uint64_t *layer) { return 0; }
 void wmtr_test_present_release_view(void *c, uint64_t v) {}
 static void *blob(void *ctx, uint32_t n, uint64_t *size) { *size = WMTR_RING_BLOB_BYTES; return n ? NULL : ctx; }
@@ -326,6 +337,40 @@ int main(void) { @autoreleasepool {
           call_has_object_export[32] && call_has_object_export[33] && call_has_object_export[71] &&
           call_has_object_export[73] && call_has_object_export[91] && call_has_object_export[114] &&
           call_has_object_export[116]);
+  }
+  /* Strict-objects validation of client-assigned drawable/texture handles (calls 67 -> 66 -> 47, valid & nil). */
+  {
+    a = new_host();
+    CAMetalLayer *layer = [[CAMetalLayer layer] retain];
+    struct unixcall_generic_obj_ret vp = {0};
+    CHECK(call(a, 10, &vp, sizeof vp) == 0 && vp.ret);
+    /* valid client-handle drawable + texture + presentDrawable under strict object checks */
+    uint64_t cid_d = WMTR_HANDLE_TAG | 0x901, cid_t = WMTR_HANDLE_TAG | 0x902;
+    struct unixcall_generic_obj_obj_ret nd = {(uint64_t)layer, cid_d};
+    CHECK(call_flags(a, 67, WMTR_F_CLIENT_HANDLE, &nd, sizeof nd) == 0 && alive == 1);
+    struct unixcall_generic_obj_obj_ret dt = {cid_d, cid_t};
+    CHECK(call_flags(a, 66, WMTR_F_CLIENT_HANDLE, &dt, sizeof dt) == 0 && alive == 2);
+    struct unixcall_generic_obj_ret cb_probe = {0};
+    CHECK(call(a, 4, &cb_probe, sizeof cb_probe) == 0 && alive == 3);
+    struct unixcall_generic_obj_obj_noret pres = {cb_probe.ret, cid_d};
+    CHECK(call(a, 47, &pres, sizeof pres) == 0);
+    /* nil client-handle drawable propagates cleanly through 66 and 47 without faulting */
+    drawable_force_nil = 1;
+    uint64_t cid_dn = WMTR_HANDLE_TAG | 0x903, cid_tn = WMTR_HANDLE_TAG | 0x904;
+    struct unixcall_generic_obj_obj_ret ndn = {(uint64_t)layer, cid_dn};
+    CHECK(call_flags(a, 67, WMTR_F_CLIENT_HANDLE, &ndn, sizeof ndn) == 0 && !a->faulted);
+    struct unixcall_generic_obj_obj_ret dtn = {cid_dn, cid_tn};
+    CHECK(call_flags(a, 66, WMTR_F_CLIENT_HANDLE, &dtn, sizeof dtn) == 0 && !a->faulted);
+    struct unixcall_generic_obj_obj_noret presn = {cb_probe.ret, cid_dn};
+    CHECK(call(a, 47, &presn, sizeof presn) == 0 && !a->faulted);
+    drawable_force_nil = 0;
+    /* drain vpool + release owned cb_probe: all LifetimeProbes must balance to 0 */
+    uint64_t vph = vp.ret;
+    CHECK(call(a, 1, &vph, 8) == 0);
+    CHECK(call(a, 1, &cb_probe.ret, 8) == 0);
+    CHECK(alive == 0);
+    destroy_host(a);
+    [layer release];
   }
   printf("wmtr_lifetime_test: %s\n", failures ? "FAILED" : "all passed");
   return failures != 0;
