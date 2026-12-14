@@ -151,6 +151,9 @@ struct wmtr_host {
    * client, so one that exits without SM50Destroy does not leave their IR behind */
   pthread_mutex_t sm50_lock;
   CFMutableSetRef sm50_live;
+  /* serializes DXMT's fallback sqlite3 CacheReader (unix/cache.c, SQLITE_OPEN_NOMUTEX) when the
+   * launcher's concurrent shader store is absent and call 116 runs on compile_q */
+  pthread_mutex_t cache_lock;
   _Atomic uint64_t n_req, n_sync, n_bytes, n_worker, n_sleep;
   /* WMTR_FRAMES attribution: compile jobs (class C) started / running; the rest is read at each present by the
    * executor, which also times the synchronous requests it runs (only while frames are exported) */
@@ -195,6 +198,7 @@ static int log_level = 1;
 #endif
 static __thread sigjmp_buf *fault_jmp;
 static __thread void *fault_addr;
+static __thread pthread_mutex_t *fault_unlock;
 static struct sigaction prev_segv, prev_bus;
 
 static void
@@ -1281,7 +1285,16 @@ host_call(struct wmtr_host *h, uint16_t call, uint8_t *params, const struct wmtr
     return wmtr_vr_submit(atomic_load(&h->vr), &((struct unixcall_wmtvr_submit *)params)->info);
   case 115: case 116: case 117: case 118: /* DXMT's shader cache: the launcher's shader store, when open */
     if (wmtr_store_cache_call(call, params)) return STATUS_SUCCESS;
-    if (call == 116 || call == 118) break;
+    if (call == 116) {
+      impl_fn f = (impl_fn)wmtr_impl_funcs[116];
+      if (!f) return STATUS_UNSUCCESSFUL;
+      pthread_mutex_lock(&h->cache_lock);
+      fault_unlock = &h->cache_lock;
+      NTSTATUS st = STATUS_UNSUCCESSFUL;
+      @try { st = f(params); } @finally { fault_unlock = NULL; pthread_mutex_unlock(&h->cache_lock); }
+      return st;
+    }
+    if (call == 118) break;
     /* fallthrough: without the store, CacheReader/CacheWriter_alloc_init take a guest path */
   case 112: case 113: case 119: if (h->ops->map_path) {
     /* the path is the first relocated field of these calls */
@@ -1582,6 +1595,7 @@ execute(struct wmtr_host *h, uint8_t *rec, uint32_t len) {
           for (int k = 0; k < 4; k++) h->trace[ti].q[k] = r->h.params_size >= 8u * (k + 1) ? ((const uint64_t *)payload)[k] : 0;
         } else {
           fault_jmp = NULL;
+          if (fault_unlock) { pthread_mutex_t *m = fault_unlock; fault_unlock = NULL; pthread_mutex_unlock(m); }
           __atomic_store_n(&h->faulted, 1, __ATOMIC_RELEASE);
           const uint64_t *q = (const uint64_t *)payload;
           LOG(0, "call %u faulted at %p (bad handle from the client?); params %llx %llx %llx %llx; failing this "
@@ -1781,6 +1795,7 @@ wmtr_host_create(void *ring, const struct wmtr_host_ops *ops, void *ctx) {
   if (!(qr && qr[0] == '0')) h->queues = CFDictionaryCreateMutable(NULL, 0, NULL, NULL);
   pthread_mutex_init(&h->view_lock, NULL);
   pthread_mutex_init(&h->sm50_lock, NULL);
+  pthread_mutex_init(&h->cache_lock, NULL);
   h->sm50_live = CFSetCreateMutable(NULL, 0, NULL);
   h->compile_q = dispatch_queue_create("wmtr.compile", DISPATCH_QUEUE_CONCURRENT);
   h->block_q = dispatch_queue_create("wmtr.block", DISPATCH_QUEUE_CONCURRENT);
@@ -1869,6 +1884,7 @@ wmtr_host_destroy(struct wmtr_host *h) {
   free(sm50);
   CFRelease(h->sm50_live);
   pthread_mutex_destroy(&h->sm50_lock);
+  pthread_mutex_destroy(&h->cache_lock);
   shared_release(h);
   if (h->owns_vr) {
     struct wmtr_vr *vr = atomic_exchange(&h->vr, NULL);

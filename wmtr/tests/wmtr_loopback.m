@@ -166,6 +166,20 @@ static NTSTATUS f_compile(void *a) {
 }
 static struct WMTComputePipelineInfo pso_info;
 static void *compile_thread(void *arg) { struct unixcall_mtldevice_newcomputepso pso = {.info = {&pso_info}}; (void)arg; return (void *)(intptr_t)remote_call(29, &pso); }
+static _Atomic int cache_get_hold, cache_get_running;
+static NTSTATUS f_cache_get(void *a) {
+  atomic_fetch_add(&cache_get_running, 1);
+  while (atomic_load(&cache_get_hold)) usleep(1000);
+  ((struct unixcall_cache_get *)a)->ret_data = 0;
+  atomic_fetch_sub(&cache_get_running, 1);
+  return 0;
+}
+static void *cache_get_thread(void *arg) {
+  static const uint8_t key[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+  struct unixcall_cache_get g = {.cache = 0x55, .key = {(void *)key}, .key_length = sizeof key, .ret_data = 0};
+  (void)arg;
+  return (void *)(intptr_t)remote_call(116, &g);
+}
 static NTSTATUS f_release(void *a) { [(id)*(obj_handle_t *)a release]; return 0; }
 static NTSTATUS f_newfunction(void *a) {
   struct unixcall_generic_obj_uint64_obj_ret *p = a;
@@ -262,7 +276,7 @@ static NTSTATUS f_end_encoding(void *a) { enc_note(33, ((struct unixcall_generic
 static NTSTATUS f_compute_encode(void *a) { enc_note(37, ((struct unixcall_generic_obj_cmd_noret *)a)->encoder); return 0; }
 const void *wmtr_impl_funcs[WMTR_NCALLS] = {[120] = f_newshared, [123] = f_eventport, [124] = f_eventwithport, [12] = f_commit, [1] = f_release, [17] = f_signal, [25] = f_newlibrary, [76] = f_sm50compile, [11] = f_command_buffer, [101] = f_display, [13] = f_cb_wait, [14] = f_cb_status, [102] = f_cb_wait_event, [30] = f_blit_enc, [31] = f_compute_enc, [32] = f_render_enc,
                                     [33] = f_end_encoding, [37] = f_compute_encode, [8] = f_getcstring, [26] = f_newfunction, [38] = f_render_encode,
-                                    [21] = f_newtexture, [24] = f_align, [40] = f_width, [41] = f_height, [29] = f_compile, [42] = f_slow, [39] = f_pixelformat, [47] = f_noop, [48] = f_noop, [53] = f_autoreleased, [5] = f_fault, [66] = f_drawable_tex, [67] = f_next_drawable, [88] = f_argsinfo, [45] = f_replace, [145] = f_getbytes};
+                                    [21] = f_newtexture, [24] = f_align, [40] = f_width, [41] = f_height, [29] = f_compile, [116] = f_cache_get, [42] = f_slow, [39] = f_pixelformat, [47] = f_noop, [48] = f_noop, [53] = f_autoreleased, [5] = f_fault, [66] = f_drawable_tex, [67] = f_next_drawable, [88] = f_argsinfo, [45] = f_replace, [145] = f_getbytes};
 
 /* ---------------- loopback transport ---------------- */
 static struct wmtr_host *H;
@@ -1450,6 +1464,21 @@ int main(void) {
         CHECK(remote(124, &ef) != 0, "newSharedEventWithMachPort of a foreign port");
         CHECK(wmtr_host_shared_names() == 2, "%u shared names registered, want 2", wmtr_host_shared_names());
         mach_port_mod_refs(mach_task_self(), foreign, MACH_PORT_RIGHT_RECEIVE, -1);
+      }
+      /* CacheReader_get (116) runs on compile_q so SQLite/CRC reads do not stall the executor. */
+      {
+        atomic_store(&cache_get_hold, 1);
+        pthread_t ct;
+        pthread_create(&ct, NULL, cache_get_thread, NULL);
+        for (int i = 0; i < 2000 && !atomic_load(&cache_get_running); i++) usleep(1000);
+        CHECK(atomic_load(&cache_get_running) == 1, "CacheReader_get did not enter handler");
+        struct unixcall_generic_obj_uint64_ret q = {0};
+        NTSTATUS qst = remote(39, &q);
+        CHECK(qst == 0 && q.ret == 70, "executor stalled while CacheReader_get was in flight");
+        atomic_store(&cache_get_hold, 0);
+        void *cret = NULL;
+        pthread_join(ct, &cret);
+        CHECK((NTSTATUS)(intptr_t)cret == 0, "CacheReader_get returned %d", (int)(intptr_t)cret);
       }
       /* a call that faults (bad handle) fails, the process lives, and the client is refused from then on */
       struct unixcall_generic_obj_uint64_ret fz = {0};
