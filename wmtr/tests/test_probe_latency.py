@@ -14,5 +14,11 @@ fails = 0
 want = (ts[ts.index(256 * ms + 93 * ms)] - inp - 60 * ms) / ms
 if lat[0] is None or abs(lat[0] - want) > 0.01: fails += 1; print("FAIL latency", lat, "want", want)
 if p.latencies(sorted(range(0, 2000 * ms, 16 * ms)), [500 * ms], 60) != [None]: fails += 1; print("FAIL: found a response without a gap")
+# a WMTR_FRAMES export: the columns after the time carry host counters (wmtr_host.m), the time stays column 0
+import tempfile
+with tempfile.NamedTemporaryFile("w", suffix=".csv", delete=False) as tf:
+    tf.write("%d,6,1,0,3,24847\n%d,2,0,1,0,153\n" % (32 * ms, 48 * ms))
+if p.frames(tf.name) != [32 * ms, 48 * ms]: fails += 1; print("FAIL: frames() with host counter columns")
+os.unlink(tf.name)
 print("test_probe_latency:", "FAILED" if fails else "passed")
 sys.exit(1 if fails else 0)

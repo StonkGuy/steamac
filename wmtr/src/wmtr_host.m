@@ -152,6 +152,12 @@ struct wmtr_host {
   pthread_mutex_t sm50_lock;
   CFMutableSetRef sm50_live;
   _Atomic uint64_t n_req, n_sync, n_bytes, n_worker, n_sleep;
+  /* WMTR_FRAMES attribution: compile jobs (class C) started / running; the rest is read at each present by the
+   * executor, which also times the synchronous requests it runs (only while frames are exported) */
+  _Atomic uint64_t n_compile;
+  _Atomic uint32_t compile_inflight;
+  uint64_t fr_sync, fr_compile, fr_sleep, fr_sync_max_ns;
+  int frames_on;
   _Atomic uint32_t missing_drawable_logs; /* nextDrawable runs on the blocking worker */
   uint32_t nil_present_logs; /* present calls run only on the executor */
   /* client-assigned encoder handles (WMTR_F_CLIENT_HANDLE): entry (handle % WMTR_HANDLE_SLOTS) */
@@ -211,12 +217,20 @@ fault_install(void) {
 }
 
 /* ------------------------------------------------------------------------------------------- *
- * per-frame export (WMTR_FRAMES=<path>): one line per presented frame, in the steamac launcher's
- * STEAMAC_PERF_FRAMES format (t_ns,flush_ms,shown_ms,copy_ms,upload_ms,vsyncs) so its frame_stats.py
- * reads it unchanged. t_ns = completion of the command buffer that presents the drawable, on the mach
- * clock (CLOCK_UPTIME_RAW, the base of CACurrentMediaTime and of Python's time.monotonic_ns on macOS);
- * the other columns are 0 (they describe the scanout copy path, which wmtr frames do not take). Off
- * (one getenv) unless set. */
+ * per-frame export (WMTR_FRAMES=<path>): one line per presented frame, six numeric columns like the steamac
+ * launcher's STEAMAC_PERF_FRAMES (t_ns,flush_ms,shown_ms,copy_ms,upload_ms,vsyncs), so its frame_stats.py,
+ * hitches.py and probe_latency.py, which read column 0, read it unchanged. t_ns = completion of the command buffer
+ * that presents the drawable, on the mach clock (CLOCK_UPTIME_RAW, the base of CACurrentMediaTime and of Python's
+ * time.monotonic_ns on macOS). The launcher's other columns describe the scanout copy path, which wmtr frames do
+ * not take, so here they carry what this host's executor did since the previous presenting call (the frame's
+ * share of work, taken when the present is executed), to attribute a slow frame:
+ *   1  sync       synchronous requests (guest round trips), all classes
+ *   2  compiles   class C jobs (shader / pipeline compiles) started
+ *   3  compiling  class C jobs still running at the present
+ *   4  sleeps     executor sleeps (the ring ran empty past the spin budget: the next request pays a kick)
+ *   5  sync_max   longest host execution of a synchronous request run by the executor (us); not the guest's wait,
+ *                 and without the class B calls that block by design (nextDrawable, waitUntilCompleted)
+ * Off (one getenv) unless set; the executor reads the clock around synchronous requests only while on. */
 static pthread_mutex_t frames_lock = PTHREAD_MUTEX_INITIALIZER;
 static FILE *
 frames_out(void) {
@@ -546,13 +560,27 @@ wmtr_debug_layer_policy_frames(void *layer, int frames) {
   return n;
 }
 
+struct frame_counters { uint64_t sync, compiles, compiling, sleeps, sync_max_us; };
+
+/* executor, at a presenting call: what happened since the last one */
+static struct frame_counters
+frame_counters_take(struct wmtr_host *h) {
+  uint64_t sync = atomic_load(&h->n_sync), compile = atomic_load(&h->n_compile), sleep = atomic_load(&h->n_sleep);
+  struct frame_counters c = {sync - h->fr_sync, compile - h->fr_compile, atomic_load(&h->compile_inflight), sleep - h->fr_sleep,
+                             h->fr_sync_max_ns / 1000};
+  h->fr_sync = sync; h->fr_compile = compile; h->fr_sleep = sleep; h->fr_sync_max_ns = 0;
+  return c;
+}
+
 static void
-frame_record_on_completion(id<MTLCommandBuffer> cb) {
+frame_record_on_completion(id<MTLCommandBuffer> cb, struct frame_counters c) {
   [cb addCompletedHandler:^(id<MTLCommandBuffer> b) {
     (void)b;
     uint64_t t = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     pthread_mutex_lock(&frames_lock);
-    fprintf(frames_out(), "%llu,0,0,0,0,0\n", (unsigned long long)t);
+    fprintf(frames_out(), "%llu,%llu,%llu,%llu,%llu,%llu\n", (unsigned long long)t, (unsigned long long)c.sync,
+            (unsigned long long)c.compiles, (unsigned long long)c.compiling, (unsigned long long)c.sleeps,
+            (unsigned long long)c.sync_max_us);
     pthread_mutex_unlock(&frames_lock);
   }];
 }
@@ -1277,7 +1305,7 @@ host_call(struct wmtr_host *h, uint16_t call, uint8_t *params, const struct wmtr
   }
   if (call == 47 || call == 48) { /* presentDrawable (both param structs start with buffer, drawable) */
     id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)((struct unixcall_generic_obj_obj_noret *)params)->handle;
-    if (frames_out()) frame_record_on_completion(cb); /* record when the frame is done */
+    if (h->frames_on) frame_record_on_completion(cb, frame_counters_take(h)); /* record when the frame is done */
     layer_policy_on_present(cb, (id)((struct unixcall_generic_obj_obj_noret *)params)->arg);
     stream_capture_present(cb, (id)((struct unixcall_generic_obj_obj_noret *)params)->arg);
     double duration = call == 48 ? ((struct unixcall_generic_obj_obj_double_noret *)params)->arg1 : 0;
@@ -1367,7 +1395,7 @@ handle_created(struct wmtr_host *h, const struct wmtr_req_ext *r, uint8_t *paylo
 }
 
 /* ------------------------------------------------------------------------------------------- */
-struct job { struct wmtr_host *h; uint8_t *copy; uint32_t len; };
+struct job { struct wmtr_host *h; uint8_t *copy; uint32_t len; int compile; };
 
 /* 74 is tracked after it succeeds, 75 before it runs: once SM50Destroy has freed the shader, a concurrent
  * SM50Initialize (compile queue) can get the same address back */
@@ -1510,6 +1538,7 @@ static void
 job_run(void *arg) {
   struct job *j = arg;
   execute(j->h, j->copy, j->len);
+  if (j->compile) atomic_fetch_sub(&j->h->compile_inflight, 1);
   free(j->copy);
   free(j);
 }
@@ -1569,10 +1598,18 @@ executor(void *arg) {
     uint8_t cls = hdr.call < WMTR_NCALLS && !(hdr.flags & WMTR_F_CONTROL) ? call_class[hdr.call] : WMTR_CLASS_S;
     if (cls == WMTR_CLASS_B || cls == WMTR_CLASS_C) {
       struct job *j = malloc(sizeof *j);
-      j->h = h; j->len = hdr.size; j->copy = calloc(1, hdr.size + WMTR_COPY_SLACK);
+      j->h = h; j->len = hdr.size; j->compile = cls == WMTR_CLASS_C; j->copy = calloc(1, hdr.size + WMTR_COPY_SLACK);
       memcpy(j->copy, scratch, hdr.size);
       atomic_fetch_add(&h->n_worker, 1);
+      if (j->compile) { atomic_fetch_add(&h->n_compile, 1); atomic_fetch_add(&h->compile_inflight, 1); }
       dispatch_async_f(cls == WMTR_CLASS_B ? h->block_q : h->compile_q, j, job_run);
+      continue;
+    }
+    if (h->frames_on && (hdr.flags & WMTR_F_SYNC)) {
+      uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+      execute(h, scratch, hdr.size);
+      uint64_t dt = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0;
+      if (dt > h->fr_sync_max_ns) h->fr_sync_max_ns = dt;
       continue;
     }
     execute(h, scratch, hdr.size);
@@ -1652,6 +1689,7 @@ wmtr_host_create(void *ring, const struct wmtr_host_ops *ops, void *ctx) {
   pthread_mutexattr_settype(&recursive, PTHREAD_MUTEX_RECURSIVE);
   pthread_mutex_init(&h->object_lock, &recursive);
   pthread_mutexattr_destroy(&recursive);
+  h->frames_on = frames_out() != NULL;
 #ifdef WMTR_TESTING
   h->strict_objects = getenv("WMTR_TEST_STRICT_OBJECTS") != NULL;
 #endif
