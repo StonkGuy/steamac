@@ -314,13 +314,29 @@ int main(void) { @autoreleasepool {
     CHECK(alive == 0);
     destroy_host(a);
   }
-  /* Consecutive hardware faults on the same thread must both be caught (SA_NODEFER with sigsetjmp(jb, 0)). */
-  for (int i = 0; i < 2; i++) {
-    a = new_host();
-    struct unixcall_generic_obj_uint64_ret f = {0, 0};
-    CHECK(call(a, 6, &f, sizeof f) == STATUS_ACCESS_VIOLATION && a->faulted);
-    CHECK(call(a, 6, &f, sizeof f) == STATUS_ACCESS_VIOLATION);
-    destroy_host(a);
+  /* Consecutive hardware faults on the same thread (even with an active sigaltstack) must all be caught,
+   * leave SIGSEGV unblocked, and leave SS_ONSTACK cleared (via sigreturn -> fault_trampoline). */
+  {
+    void *altmem = malloc(SIGSTKSZ);
+    stack_t alt = { .ss_sp = altmem, .ss_size = SIGSTKSZ, .ss_flags = 0 }, prev_alt = {0};
+    int installed_alt = (sigaltstack(NULL, &prev_alt) == 0 && (prev_alt.ss_flags & SS_DISABLE) &&
+                         sigaltstack(&alt, NULL) == 0);
+    for (int i = 0; i < 2; i++) {
+      a = new_host();
+      struct unixcall_generic_obj_uint64_ret f = {0, 0};
+      CHECK(call(a, 6, &f, sizeof f) == STATUS_ACCESS_VIOLATION && a->faulted);
+      CHECK(call(a, 6, &f, sizeof f) == STATUS_ACCESS_VIOLATION);
+      stack_t cur_alt = {0};
+      CHECK(sigaltstack(NULL, &cur_alt) == 0 && (cur_alt.ss_flags & SS_ONSTACK) == 0);
+      sigset_t mask;
+      CHECK(sigprocmask(SIG_SETMASK, NULL, &mask) == 0 && !sigismember(&mask, SIGSEGV));
+      destroy_host(a);
+    }
+    if (installed_alt) {
+      stack_t dis = { .ss_sp = altmem, .ss_size = SIGSTKSZ, .ss_flags = SS_DISABLE };
+      CHECK(sigaltstack(&dis, NULL) == 0);
+    }
+    free(altmem);
   }
   /* Single-pass OBJECT_VALIDATE_LEASE: partial validation failure must unlease earlier handles (no leak),
    * and lists exceeding OBJECT_LEASE_INLINE (64) + heap realloc (128) with duplicates must balance retains. */
