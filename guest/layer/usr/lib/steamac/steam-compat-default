@@ -7,6 +7,7 @@ user sets to any stock Proton keeps DXVK. Without either tool and without Proton
 to Proton 10.0 (proton_10, appid 3658110) itself so that Steam downloads it: that run has DXVK,
 and the next Steam start builds the x86-64 tool and moves the games to it. With Proton 10.0 in
 place but no tool (one rejected or in use), DXMT games stay on Steam's default tool.
+Games in X86_ONLY (anti-cheat that needs the patched x86-64 FEX) take only the x86-64 tool.
 Stock Proton 11 ARM64 stays on DXVK/Venus for all other games. Selection runs
 before Steam starts, only on a steamac.gfx=dxmt boot, using priority 250 (the
 priority of a tool chosen in Steam's Properties). Eligible appinfo entries are
@@ -37,6 +38,9 @@ from steam_vdf import atomic_write, vdf_entries, vdf_quote
 
 # Thin DXMT tools (steam-dxmt-tool variant, Steam tool name), best first.
 TOOLS = (("arm64ec", "steamac_dxmt_arm64ec"), ("x86_64", "steamac_dxmt_x86_64"))
+# Games whose anti-cheat runs only under steamac's patched x86-64 FEX (Experimental game support):
+# never the ARM64EC tool, whose emulator is Valve's. They go to the x86-64 tool or stay unmapped.
+X86_ONLY = {"438100"}  # VRChat (Easy Anti-Cheat)
 # Proton 10.0: mapped only for Steam to download the x86-64 tool's source.
 BOOTSTRAP = "proton_10"
 BOOTSTRAP_DIR = "Proton 10.0"
@@ -196,10 +200,12 @@ def profile_dxmt():
     return {appid for appid, profile in profiles["games"].items() if profile.get("gfx") == "dxmt"}
 
 
-def dxmt_tool(steam):
+def dxmt_tool(steam, variants=None):
     """The tool DXMT games go to now, or None (they stay on Steam's default tool)."""
     builder = Path(__file__).with_name("steam-dxmt-tool")
     for variant, name in TOOLS:
+        if variants is not None and variant not in variants:
+            continue
         if subprocess.run([sys.executable, str(builder), "--check", variant]).returncode == 0:
             return name
     payload = Path(os.environ.get("STEAMAC_DXMT_DIR") or "/usr/lib/steamac/dxmt")
@@ -216,9 +222,17 @@ def main(mode):
     marker = state_dir / "compat-default.json"
     previous = json.loads(marker.read_text()) if marker.exists() else {}
     mapped = set(previous.get("mapped", []))
-    previous_mapping = {**OURS, "name": previous.get("tool", BOOTSTRAP)}
+    previous_tools = previous.get("tools", {})
+
+    def previous_mapping(appid):
+        return {**OURS, "name": previous_tools.get(appid, previous.get("tool", BOOTSTRAP))}
+
     tool = dxmt_tool(steam) if mode == "dxmt" else None
-    desired = {**OURS, "name": tool}
+    # An X86_ONLY game keeps a bootstrap mapping (Proton 10.0, x86-64) but never takes the ARM64EC tool.
+    x86_tool = tool if tool in (None, BOOTSTRAP, dict(TOOLS)["x86_64"]) else dxmt_tool(steam, ("x86_64",))
+
+    def tool_for(appid):
+        return x86_tool if appid in X86_ONLY else tool
     if not config.exists():
         if mode == "dxmt":
             log("no " + str(config) + " yet; games are mapped at the next start")
@@ -227,33 +241,34 @@ def main(mode):
     current = mappings(text)
     # Entries changed in Steam since we wrote them belong to the user now.
     for appid in sorted(mapped):
-        if current.get(appid) != previous_mapping:
+        if current.get(appid) != previous_mapping(appid):
             log("compatibility tool of " + appid + " changed in Steam; leaving it")
             mapped.discard(appid)
 
     if mode == "dxmt" and tool is None:
         log("no DXMT compatibility tool available; DXMT games stay on Steam's default tool")
-    wanted = windows_games(steam) & profile_dxmt() if tool else set()
+    wanted = {appid for appid in windows_games(steam) & profile_dxmt() if tool_for(appid)} if tool else set()
     removed = sorted(mapped - wanted)
     for appid in removed:
         text = set_mapping(text, appid, None)
         mapped.remove(appid)
     if removed:
         log("Steam's own compatibility tool again for " + " ".join(removed))
-    migrated = sorted(mapped & wanted) if previous_mapping != desired else []
+    migrated = sorted(appid for appid in mapped & wanted if previous_mapping(appid)["name"] != tool_for(appid))
     for appid in migrated:
-        text = set_mapping(text, appid, desired)
+        text = set_mapping(text, appid, {**OURS, "name": tool_for(appid)})
     added = sorted(wanted - set(current))
     for appid in added:
-        text = set_mapping(text, appid, desired)
+        text = set_mapping(text, appid, {**OURS, "name": tool_for(appid)})
         mapped.add(appid)
-    if added or migrated:
-        log(tool + " for " + " ".join(added + migrated))
+    for name in sorted({tool_for(appid) for appid in added + migrated}):
+        log(name + " for " + " ".join(a for a in added + migrated if tool_for(a) == name))
     changed = added + removed + migrated
     if changed:
         atomic_write(config, text)
     if mapped:
-        atomic_write(marker, json.dumps({"mapped": sorted(mapped), "tool": tool}) + "\n")
+        tools = {appid: tool_for(appid) for appid in sorted(mapped) if tool_for(appid) != tool}
+        atomic_write(marker, json.dumps({"mapped": sorted(mapped), "tool": tool, **({"tools": tools} if tools else {})}) + "\n")
     elif marker.exists():
         marker.unlink()
 

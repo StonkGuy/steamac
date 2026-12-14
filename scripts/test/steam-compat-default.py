@@ -318,6 +318,33 @@ class CompatDefaultTests(unittest.TestCase):
         self.run_mode("vulkan")
         self.assertEqual(set(self.mapped()), {"883710"})
 
+    def test_eac_game_takes_the_x86_tool_never_arm64ec(self):
+        apps = {**APPS, "438100": ("Game", "windows")}
+        (self.steam / "appcache/appinfo.vdf").write_bytes(appinfo_v29(apps))
+        rows = "".join('\t\t\t"%s"\t\t"1"\n' % a for a in apps)
+        (self.steam / "steamapps/libraryfolders.vdf").write_text(
+            '"libraryfolders"\n{\n\t"0"\n\t{\n\t\t"path"\t\t"/x"\n\t\t"apps"\n\t\t{\n' + rows + '\t\t}\n\t}\n}\n')
+        self.profiles.write_text(json.dumps({"v": 1, "games": {a: {"gfx": "dxmt"} for a in apps}}))
+        self.write(CONFIG % USER_TOOL)
+        # only the ARM64EC tool: other games take it, VRChat goes to Proton 10.0 so the x86-64 tool can be built
+        self.thin_tool("arm64ec")
+        self.run_mode("dxmt")
+        self.assertEqual(self.mapped()["894020"]["name"], NATIVE)
+        self.assertEqual(self.mapped()["438100"], compat.OURS)
+        # with the x86-64 tool too, VRChat takes that one and the marker remembers it
+        self.thin_tool("x86_64")
+        self.run_mode("dxmt")
+        self.assertEqual(self.mapped()["894020"]["name"], NATIVE)
+        self.assertEqual(self.mapped()["438100"]["name"], X86)
+        self.assertEqual(json.loads(self.marker.read_text())["tools"], {"438100": X86})
+        # an old marker that mapped VRChat to the ARM64EC tool moves it to the x86-64 tool
+        self.write(self.config.read_text().replace('"' + X86 + '"', '"' + NATIVE + '"'))
+        self.marker.write_text(json.dumps({"mapped": ["3564860", "438100", "894020"], "tool": NATIVE}))
+        self.run_mode("dxmt")
+        self.assertEqual(self.mapped()["438100"]["name"], X86)
+        self.run_mode("vulkan")
+        self.assertEqual(set(self.mapped()), {"883710"})
+
     def test_never_stock_proton_10_once_it_is_installed(self):
         # Proton 10.0 is installed but its x86-64 tool is unavailable (rejected, or an update in use):
         # DXMT games go back to Steam's default tool instead of a stock Proton with DXVK
