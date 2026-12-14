@@ -228,6 +228,22 @@ class GameSetupTests(unittest.TestCase):
         self.assertEqual(data[1], str(self.steam / "steamapps/compatdata/438100/pfx/drive_c/users/steamuser/AppData/Roaming/EasyAntiCheat"))
         self.assertEqual(data[2], str(runtime))
 
+    def test_wrapper_bounds_dxmt_compile_workers_with_the_reported_topology(self):
+        (self.steam / "steamapps/common/Proton EasyAntiCheat Runtime").mkdir()
+        show = ["python3", "-c", "import os; print(os.environ.get('WINE_CPU_TOPOLOGY', '')); print(os.environ.get('DXMT_CONFIG', ''))"]
+        env = dict(self.env, DXMT_CONFIG="d3d11.metalSpatialUpscaleFactor = 1.5")
+        env.pop("WINE_CPU_TOPOLOGY", None)
+        result = subprocess.run(["bash", str(RUN), "438100", *show], env=env, text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        topology, config = result.stdout.splitlines()
+        cpus = int(subprocess.run(["getconf", "_NPROCESSORS_ONLN"], text=True, capture_output=True).stdout)
+        self.assertTrue(topology.startswith("16:"))
+        self.assertEqual(config, "d3d11.metalSpatialUpscaleFactor = 1.5;d3d11.compilerThreads = %d" % (cpus * 2))
+        # a topology the user set is theirs: neither it nor DXMT's pool is touched
+        env["WINE_CPU_TOPOLOGY"] = "4:0,1,2,3"
+        result = subprocess.run(["bash", str(RUN), "438100", *show], env=env, text=True, capture_output=True)
+        self.assertEqual(result.stdout.splitlines(), ["4:0,1,2,3", "d3d11.metalSpatialUpscaleFactor = 1.5"])
+
     def test_wrapper_disabled_leaves_environment_and_command_intact(self):
         self.cmdline.write_text("steamac.fex_eac=0")
         result = subprocess.run(["bash", str(RUN), "438100", "python3", "-c", "import os; print(os.environ.get('EAC_LAUNCHERDIR', 'unset'))"],

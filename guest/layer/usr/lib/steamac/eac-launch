@@ -20,6 +20,9 @@ if [[ $enabled == 1 ]]; then
         topology=16:
         for ((i=0; i<16; i++)); do topology+="$((i % cpus)),"; done
         export WINE_CPU_TOPOLOGY=${topology%,}
+        # DXMT sizes its time-critical compile pool from the CPUs Windows reports (twice that): keep it at what the
+        # machine has instead of 2 x 16, so shader bursts do not crowd out the game's own threads.
+        export DXMT_CONFIG="${DXMT_CONFIG:+$DXMT_CONFIG;}d3d11.compilerThreads = $((cpus * 2))"
     fi
 fi
 exec "$@"

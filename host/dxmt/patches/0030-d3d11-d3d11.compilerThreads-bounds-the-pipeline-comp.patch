@@ -1,0 +1,155 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 20:33:20 +0100
+Subject: [PATCH 30/30] d3d11: d3d11.compilerThreads bounds the pipeline
+ compile workers
+
+The compile scheduler grows to twice the CPUs the process sees, at
+THREAD_PRIORITY_TIME_CRITICAL. A title started with WINE_CPU_TOPOLOGY
+reporting more CPUs than the machine has (VRChat under steamac: 16 on 4
+vCPUs, for IL2CPP's thread pool) then gets up to 32 such workers, which
+preempt the game's own threads during shader bursts.
+
+d3d11.compilerThreads (default 0 = unchanged: twice the CPU count) sets
+the most workers. tests/regression/scheduler-thread-limit checks the
+bound and the default.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/d3d11/d3d11_pipeline_cache.cpp          |  4 ++
+ src/dxmt/dxmt_tasks.hpp                     | 18 ++++++--
+ tests/regression/meson.build                |  2 +
+ tests/regression/scheduler_thread_limit.cpp | 46 +++++++++++++++++++++
+ 4 files changed, 66 insertions(+), 4 deletions(-)
+ create mode 100644 tests/regression/scheduler_thread_limit.cpp
+
+diff --git a/src/d3d11/d3d11_pipeline_cache.cpp b/src/d3d11/d3d11_pipeline_cache.cpp
+index 74417f6998979dd534bd8da275250f570bfcbb14..5e60c9c328cd995ff60684b1f0c2de226aa8afa2 100644
+--- a/src/d3d11/d3d11_pipeline_cache.cpp
++++ b/src/d3d11/d3d11_pipeline_cache.cpp
+@@ -1,4 +1,5 @@
+ #include "d3d11_pipeline_cache.hpp"
++#include "config/config.hpp"
+ #include "airconv_public.h"
+ #include "d3d11_device.hpp"
+ #include "d3d11_shader.hpp"
+@@ -456,6 +457,9 @@ public:
+ 
+   PipelineCache(MTLD3D11Device *pDevice) :
+       scache_(ShaderCache::getInstance(pDevice->GetDXMTDevice().metalVersion())),
++      // A title that reports more CPUs than the machine has (Wine's WINE_CPU_TOPOLOGY) would otherwise get twice that
++      // many time-critical compile workers; d3d11.compilerThreads bounds them (0: upstream's twice the CPU count).
++      scheduler_(std::max(0, Config::getInstance().getOption<int>("d3d11.compilerThreads", 0))),
+       device(pDevice),
+       blend_states(pDevice),
+       so_layouts(pDevice) {};
+diff --git a/src/dxmt/dxmt_tasks.hpp b/src/dxmt/dxmt_tasks.hpp
+index 78f3cd6051abaffbb6c21055e2b43de03564f19b..32ce128f514678c6c7545157412263741244c345 100644
+--- a/src/dxmt/dxmt_tasks.hpp
++++ b/src/dxmt/dxmt_tasks.hpp
+@@ -1,4 +1,5 @@
+ #pragma once
++#include <algorithm>
+ 
+ #include "thread.hpp"
+ #include "util_win32_compat.h"
+@@ -18,7 +19,11 @@ template <typename Task> class task_scheduler {
+ public:
+   void submit(Task task);
+ 
+-  task_scheduler();
++  /* thread_limit: most compile workers; 0 = twice the CPUs the process sees (upstream's choice) */
++
++  explicit task_scheduler(uint64_t thread_limit = 0);
++
++  uint64_t thread_count();
+   ~task_scheduler();
+   // Called by the owner before destroying the objects referenced by tasks.
+   // Queued work may be abandoned; running work is joined before returning.
+@@ -48,16 +53,21 @@ private:
+   uint64_t max_threads;
+ };
+ 
+-template <typename Task> task_scheduler<Task>::task_scheduler() {
+-  max_threads = dxmt::thread::hardware_concurrency() * 2;
++template <typename Task> task_scheduler<Task>::task_scheduler(uint64_t thread_limit) {
++  max_threads = thread_limit ? thread_limit : dxmt::thread::hardware_concurrency() * 2;
+   workers_.reserve(max_threads);
+-  threads = 2;
++  threads = std::min<uint64_t>(2, max_threads);
+ 
+   for (unsigned i = 0; i < threads; i++) {
+     workers_.emplace_back([this]() { worker_func(); });
+   }
+ }
+ 
++template <typename Task> uint64_t task_scheduler<Task>::thread_count() {
++  std::lock_guard<dxmt::mutex> lock(worker_mutex_);
++  return threads;
++}
++
+ template <typename Task> task_scheduler<Task>::~task_scheduler() {
+   shutdown();
+ }
+diff --git a/tests/regression/meson.build b/tests/regression/meson.build
+index f24e5549dd10ff9c8f6dfac050b585d1cc6bdf98..077b614e119e7aa086f634fd9992ff962075cf57 100644
+--- a/tests/regression/meson.build
++++ b/tests/regression/meson.build
+@@ -13,3 +13,5 @@ test('command-buffer-finish', executable('command-buffer-finish', 'command_buffe
+      include_directories: inc))
+ test('airconv-cache-version', executable('airconv-cache-version', 'airconv_cache_version.cpp',
+      include_directories: [inc, include_directories('../../src/airconv')]))
++test('scheduler-thread-limit', executable('scheduler-thread-limit', 'scheduler_thread_limit.cpp',
++     include_directories: inc, dependencies: threads), timeout: 30)
+diff --git a/tests/regression/scheduler_thread_limit.cpp b/tests/regression/scheduler_thread_limit.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..bbba98f16963135d9ca7c550a7e5b12090ec06b2
+--- /dev/null
++++ b/tests/regression/scheduler_thread_limit.cpp
+@@ -0,0 +1,46 @@
++#include "../../src/dxmt/dxmt_tasks.hpp"
++#include <cassert>
++#include <chrono>
++#include <future>
++#include <thread>
++#include <vector>
++
++void dxmt::Logger::warn(const std::string &) {}
++
++// Tasks that block until released, so every submit finds all workers busy and asks for another one.
++struct Task {
++  std::shared_future<void> release;
++  bool done = false;
++};
++template <> struct dxmt::task_trait<Task *> {
++  Task *run_task(Task *task) {
++    task->release.wait();
++    return task;
++  }
++  bool get_done(Task *task) { return task->done; }
++  void set_done(Task *task) { task->done = true; }
++};
++
++static uint64_t workers_after_burst(uint64_t limit) {
++  std::promise<void> release;
++  std::shared_future<void> released = release.get_future().share();
++  std::vector<Task> tasks(16);
++  dxmt::task_scheduler<Task *> scheduler(limit);
++  for (auto &task : tasks) {
++    task.release = released;
++    scheduler.submit(&task);
++    std::this_thread::sleep_for(std::chrono::milliseconds(5)); // let a worker pick it up
++  }
++  uint64_t threads = scheduler.thread_count();
++  release.set_value();
++  scheduler.shutdown();
++  return threads;
++}
++
++int main() {
++  // a limit bounds the workers however many CPUs the process is told about
++  assert(workers_after_burst(3) == 3);
++  assert(workers_after_burst(1) == 1);
++  // 0 keeps upstream's choice: twice the CPU count, so a burst grows past the small limits above
++  assert(workers_after_burst(0) == std::min<uint64_t>(16, dxmt::thread::hardware_concurrency() * 2));
++}
