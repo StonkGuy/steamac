@@ -13,6 +13,7 @@
 #include <time.h>
 #include <setjmp.h>
 #include <signal.h>
+#include <sys/ucontext.h>
 #include <stdatomic.h>
 #include <unistd.h>
 #include <stdlib.h>
@@ -197,9 +198,19 @@ static int log_level = 1;
 #define STATUS_ACCESS_VIOLATION ((NTSTATUS)0xC0000005)
 #endif
 static __thread sigjmp_buf *fault_jmp;
+static __thread sigjmp_buf *fault_resume_jmp;
+static __thread int fault_resume_sig;
 static __thread void *fault_addr;
 static __thread pthread_mutex_t *fault_unlock;
 static struct sigaction prev_segv, prev_bus;
+
+static void __attribute__((noreturn))
+fault_trampoline(void) {
+  sigjmp_buf *jb = fault_resume_jmp;
+  int sig = fault_resume_sig;
+  fault_resume_jmp = NULL;
+  siglongjmp(*jb, sig);
+}
 
 static void
 fault_handler(int sig, siginfo_t *si, void *uc) {
@@ -207,6 +218,24 @@ fault_handler(int sig, siginfo_t *si, void *uc) {
     sigjmp_buf *jb = fault_jmp;
     fault_jmp = NULL;
     fault_addr = si ? si->si_addr : NULL;
+#if defined(__APPLE__) && defined(__aarch64__)
+    if (uc) {
+      ucontext_t *uctx = (ucontext_t *)uc;
+      fault_resume_jmp = jb;
+      fault_resume_sig = sig;
+      __darwin_arm_thread_state64_set_pc_fptr(uctx->uc_mcontext->__ss, (void *)fault_trampoline);
+      return; /* let kernel sigreturn restore signal mask and clear SS_ONSTACK */
+    }
+#elif defined(__APPLE__) && defined(__x86_64__)
+    if (uc) {
+      ucontext_t *uctx = (ucontext_t *)uc;
+      fault_resume_jmp = jb;
+      fault_resume_sig = sig;
+      uctx->uc_mcontext->__ss.__rsp = (uctx->uc_mcontext->__ss.__rsp & ~15ULL) - 8;
+      uctx->uc_mcontext->__ss.__rip = (uint64_t)(uintptr_t)fault_trampoline;
+      return;
+    }
+#endif
     siglongjmp(*jb, sig);
   }
   struct sigaction *prev = sig == SIGBUS ? &prev_bus : &prev_segv;
@@ -219,10 +248,10 @@ static void
 fault_install(void) {
   struct sigaction sa = {0};
   sa.sa_sigaction = fault_handler;
-  /* SA_NODEFER keeps SIGSEGV/SIGBUS unmasked across siglongjmp so execute() can use sigsetjmp(jb, 0)
-   * without paying sigprocmask + sigaltstack syscalls on every request (~50k/s). fault_handler clears
-   * fault_jmp before jumping so a fault inside the handler falls through to the previous action. */
-  sa.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_NODEFER;
+  /* execute() uses sigsetjmp(jb, 0) to avoid sigprocmask + sigaltstack syscalls (~50k/s). On the rare
+   * fault path, fault_handler redirects the signal return PC to fault_trampoline so the kernel's
+   * sigreturn cleanly restores the signal mask and clears SS_ONSTACK before siglongjmp runs. */
+  sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
   sigemptyset(&sa.sa_mask);
   sigaction(SIGSEGV, &sa, &prev_segv);
   sigaction(SIGBUS, &sa, &prev_bus);
