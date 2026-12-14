@@ -30,8 +30,9 @@ static int wmtr_log_level = 1;
 /* WMTR_CLIENT_HANDLES=0 turns off client-assigned handles (wmtr_proto.h): pool and encoder creations wait for
  * the host's result again */
 static int client_handles = 1;
-/* WMTR_CB_STATE=0 turns off the published command buffer state (wmtr_proto.h) */
-static int cb_state_on = 1;
+/* WMTR_PUBLISHED_STATE=0 turns off the use of the state the host publishes in the ring (wmtr_proto.h: command
+ * buffer state, display setting): every question is a request again */
+static int published_on = 1;
 
 /* small decimal parser: libc's atoi binds to a glibc 2.38 symbol in new headers (see wmtr_glibc_compat.h) */
 static int
@@ -100,8 +101,8 @@ wmtr_init(void) {
   if (l) wmtr_log_level = env_int(l);
   const char *ch = getenv("WMTR_CLIENT_HANDLES");
   if (ch && *ch) client_handles = env_int(ch) != 0;
-  const char *cbs = getenv("WMTR_CB_STATE");
-  if (cbs && *cbs) cb_state_on = env_int(cbs) != 0;
+  const char *ps = getenv("WMTR_PUBLISHED_STATE");
+  if (ps && *ps) published_on = env_int(ps) != 0;
   const char *tp = getenv("WMTR_TRACE");
   if (tp && *tp) {
     char path[512];
@@ -865,12 +866,12 @@ send_client_handle(uint16_t call, void *params, uint32_t size) {
  * the host has reported finished are answered from the ring. A buffer this client committed and the host has not
  * reported yet is "committed" (the host could only say committed or scheduled: not finished either way), so DXMT's
  * status / wait / status for each command chunk costs one round trip, the wait, and none once the buffer is done.
- * WMTR_CB_STATE=0 asks the host every time again. */
+ * WMTR_PUBLISHED_STATE=0 asks the host every time again. */
 static _Atomic uint64_t cb_committed[WMTR_CB_STATES]; /* handle number of the buffer last committed per entry */
 
 static int
 cb_is_client(uint64_t handle) {
-  return cb_state_on && (handle & WMTR_REF_MASK) == WMTR_HANDLE_TAG && !(handle & WMTR_HANDLE_POOL);
+  return published_on && (handle & WMTR_REF_MASK) == WMTR_HANDLE_TAG && !(handle & WMTR_HANDLE_POOL);
 }
 
 /* the final status the host published for `handle`, 0 when it has not (or the entry is another buffer's) */
@@ -1088,7 +1089,29 @@ dispatch(uint16_t call, void *params, uint32_t size, int sync) {
     break; }
   case 99: b_begin(params, size); b_out(OFF(struct unixcall_query_display_setting, hdr_metadata), ((struct unixcall_query_display_setting *)params)->hdr_metadata.ptr, sizeof(struct WMTHDRMetadata), 0); break;
   case 100: b_begin(params, size); b_in(OFF(struct unixcall_update_display_setting, hdr_metadata), ((struct unixcall_update_display_setting *)params)->hdr_metadata.ptr, sizeof(struct WMTHDRMetadata)); break;
-  case 101: b_begin(params, size); b_out(OFF(struct unixcall_query_display_setting_for_layer, hdr_metadata), ((struct unixcall_query_display_setting_for_layer *)params)->hdr_metadata.ptr, sizeof(struct WMTHDRMetadata), 0); break;
+  case 101: { /* WMTQueryDisplaySettingForLayer: from the published display setting when it is this layer's */
+    struct unixcall_query_display_setting_for_layer *p = params;
+    const struct wmtr_display_state *d = &R->display;
+    uint64_t seq = __atomic_load_n(&d->seq, __ATOMIC_SEQ_CST);
+    if (published_on && p->layer && p->hdr_metadata.ptr && !(seq & 1) && d->layer == p->layer) {
+      struct WMTHDRMetadata hdr;
+      uint64_t version = d->version;
+      uint32_t colorspace = d->colorspace;
+      float edr[2] = {d->edr[0], d->edr[1]};
+      memcpy(&hdr, (const void *)d->hdr_metadata, sizeof hdr);
+      if (__atomic_load_n(&d->seq, __ATOMIC_SEQ_CST) == seq) {
+        p->version = version;
+        p->colorspace = (enum WMTColorSpace)colorspace;
+        p->edr_value.maximum_edr_color_component_value = edr[0];
+        p->edr_value.maximum_potential_edr_color_component_value = edr[1];
+        memcpy(p->hdr_metadata.ptr, &hdr, sizeof hdr);
+        return STATUS_SUCCESS;
+      }
+    }
+    b_begin(params, size);
+    b_out(OFF(struct unixcall_query_display_setting_for_layer, hdr_metadata), p->hdr_metadata.ptr, sizeof(struct WMTHDRMetadata), 0);
+    break;
+  }
   case 107: { struct unixcall_mtlbuffer_updatecontents *p = params; b_begin(p, size); b_in(OFF(struct unixcall_mtlbuffer_updatecontents, data), p->data.ptr, p->length); break; }
   case 112: { struct unixcall_mtldevice_newbinaryarchive *p = params; b_begin(p, size); b_cstr(OFF(struct unixcall_mtldevice_newbinaryarchive, url), p->url.ptr); break; }
   case 113: { struct unixcall_mtlbinaryarchive_serialize *p = params; b_begin(p, size); b_cstr(OFF(struct unixcall_mtlbinaryarchive_serialize, url), p->url.ptr); break; }

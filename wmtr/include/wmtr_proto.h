@@ -17,7 +17,7 @@
 #include <stdint.h>
 
 /* 2: client-assigned handles (WMTR_F_CLIENT_HANDLE); 3: also for MTLCommandQueue_commandBuffer; 4: published
- * command buffer state (struct wmtr_ring cb_state) */
+ * state (struct wmtr_ring cb_state, display) */
 #define WMTR_VERSION 4
 #define WMTR_PAGE 16384u                 /* host page size on Apple silicon */
 #define WMTR_RING_BYTES (8u << 20)       /* request ring */
@@ -97,6 +97,19 @@ struct wmtr_event { uint64_t listener, event_handle; };
 #define WMTR_CB_STATUS_COMMITTED 2u /* MTLCommandBufferStatusCommitted */
 #define WMTR_CB_STATUS_COMPLETED 4u /* MTLCommandBufferStatusCompleted; 5 is MTLCommandBufferStatusError */
 
+/* Published display setting: what WMTQueryDisplaySettingForLayer answers for the layer that presented last. DXMT
+ * asks before every present; the host's executor stores the answer here each time it has executed a present, so the
+ * question is a memory read from the second frame on and a change shows one frame later. `seq` is odd while the
+ * host writes; a reader that sees it odd or changed, or another layer, asks the host as before. */
+struct wmtr_display_state {
+  volatile uint64_t seq;
+  volatile uint64_t layer; /* 0: nothing published yet */
+  volatile uint64_t version;
+  volatile uint32_t colorspace, reserved;
+  volatile uint8_t hdr_metadata[32]; /* struct WMTHDRMetadata */
+  volatile float edr[2];             /* struct WMTEDRValue */
+};
+
 struct wmtr_ring {
   uint32_t magic, version;
   volatile uint64_t head;      /* client: bytes produced (monotonic) */
@@ -116,6 +129,8 @@ struct wmtr_ring {
   struct wmtr_event event_ring[WMTR_EVENT_RING];
   /* host -> client: published command buffer state (WMTR_CB_WORD) */
   volatile uint64_t cb_state[WMTR_CB_STATES];
+  /* host -> client: published display setting */
+  struct wmtr_display_state display;
 };
 
 #define WMTR_RING_MAGIC 0x52544d57u /* "WMTR" */

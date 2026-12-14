@@ -1419,6 +1419,30 @@ cb_watch(struct wmtr_host *h, uint16_t call, uint64_t handle, const uint8_t *pay
     cb_publish(state, handle, (uint64_t)cb.status);
 }
 
+/* Published display setting (wmtr_proto.h), after a present: executor only, so one writer. */
+_Static_assert(sizeof(struct WMTHDRMetadata) <= sizeof(((struct wmtr_display_state *)0)->hdr_metadata), "hdr metadata");
+static void
+display_publish(struct wmtr_host *h, id drawable) {
+  if (![drawable respondsToSelector:@selector(layer)]) return;
+  struct WMTHDRMetadata hdr;
+  memset(&hdr, 0, sizeof hdr);
+  struct unixcall_query_display_setting_for_layer q;
+  memset(&q, 0, sizeof q);
+  q.layer = (obj_handle_t)[(id<CAMetalDrawable>)drawable layer];
+  q.hdr_metadata.ptr = &hdr;
+  if (!q.layer || ((impl_fn)wmtr_impl_funcs[101])(&q) != STATUS_SUCCESS) return;
+  struct wmtr_display_state *d = &h->ring->display;
+  uint64_t seq = d->seq;
+  __atomic_store_n(&d->seq, seq + 1, __ATOMIC_SEQ_CST);
+  d->layer = q.layer;
+  d->version = q.version;
+  d->colorspace = (uint32_t)q.colorspace;
+  memcpy((void *)d->hdr_metadata, &hdr, sizeof hdr);
+  d->edr[0] = q.edr_value.maximum_edr_color_component_value;
+  d->edr[1] = q.edr_value.maximum_potential_edr_color_component_value;
+  __atomic_store_n(&d->seq, seq + 2, __ATOMIC_SEQ_CST);
+}
+
 /* ------------------------------------------------------------------------------------------- */
 struct job { struct wmtr_host *h; uint8_t *copy; uint32_t len; int compile; };
 
@@ -1504,6 +1528,8 @@ execute(struct wmtr_host *h, uint8_t *rec, uint32_t len) {
               if (w0 && r->h.call == 12) cb_watch(h, 12, w0, payload, 0);
               st = host_call(h, r->h.call, payload, r, relocs, orig);
               if (w0 && r->h.call == 13) cb_watch(h, 13, w0, payload, 1);
+              if ((r->h.call == 47 || r->h.call == 48) && st == STATUS_SUCCESS)
+                display_publish(h, (id)(uintptr_t)((struct unixcall_generic_obj_obj_noret *)payload)->arg);
               if (st == STATUS_SUCCESS && r->h.call == 74) track_sm50(h, 74, payload);
               if (object_checks(h) && st == STATUS_SUCCESS) {
                 walk.mode = OBJECT_EXPORT;
