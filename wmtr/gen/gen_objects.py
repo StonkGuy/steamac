@@ -44,12 +44,21 @@ print('#endif\n#ifdef WMTR_OBJECT_CALLS')
 table = pathlib.Path(__file__).parents[1] / 'src/wmtr_calls.inc'
 # Display IDs and color-space enums use generic object structs, but are scalars, not ObjC objects.
 skip = {0, 1, 10, 92, 94, 95, 96, 114}
+export_calls = {0, 1, 33, 71, 73, 91, 114}
 for call, name, typ in re.findall(r'X\((\d+), (\w+), (.*?), \w\)', table.read_text()):
     call = int(call)
     if call in skip:
         continue
-    if typ.startswith('struct ') and objects(typ[7:]):
-        print(f'case {call}: return objects_{typ[7:]}(w, (void *)payload, output);')
+    if typ.startswith('struct '):
+        f = objects(typ[7:])
+        if f:
+            print(f'case {call}: return objects_{typ[7:]}(w, (void *)payload, output);')
+            if any(x.startswith('ret') for x in f):
+                export_calls.add(call)
+print('#endif\n#ifdef WMTR_OBJECT_EXPORT_TABLE')
+print('static const uint8_t call_has_object_export[WMTR_NCALLS] = {')
+print('  ' + ', '.join(f'[{c}] = 1' for c in sorted(export_calls)) + ',')
+print('};')
 print('#endif')
 cmds = []
 for kind, value, typ in re.findall(r'CMD\((\w+), (\w+), (\w+)\)', (table.parent / 'wmtr_cmds.inc').read_text()):

@@ -742,3 +742,8 @@ case 144: return objects_unixcall_mtldevice_newlibrarywithsource(w, (void *)payl
 case 145: return objects_unixcall_mtltexture_replaceregion(w, (void *)payload, output);
 case 146: return objects_unixcall_wmtvr_submit(w, (void *)payload, output);
 #endif
+#ifdef WMTR_OBJECT_EXPORT_TABLE
+static const uint8_t call_has_object_export[WMTR_NCALLS] = {
+  [0] = 1, [1] = 1, [2] = 1, [4] = 1, [7] = 1, [9] = 1, [11] = 1, [15] = 1, [18] = 1, [19] = 1, [20] = 1, [21] = 1, [22] = 1, [23] = 1, [25] = 1, [26] = 1, [28] = 1, [29] = 1, [30] = 1, [31] = 1, [32] = 1, [33] = 1, [34] = 1, [35] = 1, [53] = 1, [56] = 1, [57] = 1, [60] = 1, [61] = 1, [62] = 1, [66] = 1, [67] = 1, [71] = 1, [72] = 1, [73] = 1, [89] = 1, [90] = 1, [91] = 1, [98] = 1, [105] = 1, [106] = 1, [108] = 1, [112] = 1, [113] = 1, [114] = 1, [115] = 1, [116] = 1, [117] = 1, [120] = 1, [124] = 1, [127] = 1, [129] = 1, [131] = 1, [132] = 1, [138] = 1, [141] = 1, [142] = 1, [143] = 1, [144] = 1,
+};
+#endif
