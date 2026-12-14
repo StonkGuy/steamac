@@ -30,6 +30,8 @@ static int wmtr_log_level = 1;
 /* WMTR_CLIENT_HANDLES=0 turns off client-assigned handles (wmtr_proto.h): pool and encoder creations wait for
  * the host's result again */
 static int client_handles = 1;
+/* WMTR_PUBLISHED_STATE=0 turns off shared-memory command-buffer completion and display-setting caching */
+static int published_state = 1;
 
 /* small decimal parser: libc's atoi binds to a glibc 2.38 symbol in new headers (see wmtr_glibc_compat.h) */
 static int
@@ -98,6 +100,8 @@ wmtr_init(void) {
   if (l) wmtr_log_level = env_int(l);
   const char *ch = getenv("WMTR_CLIENT_HANDLES");
   if (ch && *ch) client_handles = env_int(ch) != 0;
+  const char *ps = getenv("WMTR_PUBLISHED_STATE");
+  if (ps && *ps) published_state = env_int(ps) != 0;
   const char *tp = getenv("WMTR_TRACE");
   if (tp && *tp) {
     char path[512];
@@ -837,6 +841,47 @@ texture_format(obj_handle_t tex) {
 static _Atomic uint64_t next_handle;
 static __thread uint32_t next_pool;
 
+/* Client-side lifecycle of client-assigned command buffers (call 11 -> call 12):
+ * state 1 = created (NotEnqueued), 2 = committed (in flight until host publishes completion in R->cb_state). */
+struct cb_local_entry {
+  _Atomic uint64_t handle;
+  _Atomic uint8_t state;
+};
+static struct cb_local_entry cb_local[WMTR_CB_SLOTS];
+static _Atomic uint64_t display_gen, display_clean_gen;
+
+_Static_assert(sizeof(struct WMTHDRMetadata) <= 64, "WMTHDRMetadata exceeds wmtr_display_entry buffer");
+
+static int
+display_cache_lookup(uint64_t layer, struct unixcall_query_display_setting_for_layer *p) {
+  if (!published_state || !layer || !p->hdr_metadata.ptr) return 0;
+  for (uint32_t i = 0; i < WMTR_DISPLAY_SLOTS; i++) {
+    struct wmtr_display_entry *e = &R->display_cache[i];
+    for (int tries = 0; tries < 4; tries++) {
+      uint32_t s0 = __atomic_load_n(&e->seq, __ATOMIC_ACQUIRE);
+      if (s0 & 1u) continue;
+      if (e->layer != layer) break;
+      uint64_t ver = e->version;
+      uint32_t cs = e->colorspace;
+      double max_edr = e->max_edr;
+      double max_pot = e->max_potential_edr;
+      struct WMTHDRMetadata hdr;
+      memcpy(&hdr, (const void *)e->hdr_metadata, sizeof hdr);
+      __atomic_thread_fence(__ATOMIC_ACQUIRE);
+      uint32_t s1 = __atomic_load_n(&e->seq, __ATOMIC_ACQUIRE);
+      if (s0 == s1) {
+        p->version = ver;
+        p->colorspace = cs;
+        p->edr_value.maximum_edr_color_component_value = max_edr;
+        p->edr_value.maximum_potential_edr_color_component_value = max_pot;
+        memcpy(p->hdr_metadata.ptr, &hdr, sizeof hdr);
+        return 1;
+      }
+    }
+  }
+  return 0;
+}
+
 static NTSTATUS
 send_client_handle(uint16_t call, void *params, uint32_t size) {
   uint64_t handle;
@@ -851,6 +896,11 @@ send_client_handle(uint16_t call, void *params, uint32_t size) {
     if (call == 32)
       b_in(OFF(struct unixcall_generic_obj_uint64_obj_ret, arg),
            (const void *)(uintptr_t)((struct unixcall_generic_obj_uint64_obj_ret *)params)->arg, sizeof(struct WMTRenderPassInfo));
+    if (call == 11) {
+      struct cb_local_entry *ce = &cb_local[handle % WMTR_CB_SLOTS];
+      atomic_store_explicit(&ce->state, 1, memory_order_relaxed);
+      atomic_store_explicit(&ce->handle, handle, memory_order_release);
+    }
   }
   memcpy(B.buf + ret_off, &handle, 8);
   memcpy((uint8_t *)params + ret_off, &handle, 8);
@@ -861,6 +911,67 @@ static NTSTATUS
 dispatch(uint16_t call, void *params, uint32_t size, int sync) {
   if (client_handles && (call == 10 || call == 11 || (call >= 30 && call <= 32))) return send_client_handle(call, params, size);
   switch (call) {
+  case 12: { /* MTLCommandBuffer_commit: mark client-handle CB committed so status/wait can use shm */
+    uint64_t h = ((struct unixcall_generic_obj_noret *)params)->handle;
+    b_begin(params, size);
+    NTSTATUS st = send_built(call, 0, params, size);
+    if (st == STATUS_SUCCESS && (h & WMTR_REF_MASK) == WMTR_HANDLE_TAG) {
+      struct cb_local_entry *ce = &cb_local[h % WMTR_CB_SLOTS];
+      if (atomic_load_explicit(&ce->handle, memory_order_acquire) == h)
+        atomic_store_explicit(&ce->state, 2, memory_order_release);
+    }
+    return st;
+  }
+  case 13: { /* MTLCommandBuffer_waitUntilCompleted: wait on host-published completion in shm (0 sync RPCs) */
+    uint64_t h = ((struct unixcall_generic_obj_noret *)params)->handle;
+    if (published_state && client_handles && (h & WMTR_REF_MASK) == WMTR_HANDLE_TAG) {
+      uint32_t idx = (uint32_t)(h % WMTR_CB_SLOTS);
+      struct wmtr_cb_state *cs = &R->cb_state[idx];
+      if (__atomic_load_n(&cs->handle, __ATOMIC_ACQUIRE) == h) {
+        arena_maintain();
+        return STATUS_SUCCESS;
+      }
+      struct cb_local_entry *ce = &cb_local[idx];
+      if (atomic_load_explicit(&ce->handle, memory_order_acquire) == h &&
+          atomic_load_explicit(&ce->state, memory_order_acquire) == 2) {
+        __atomic_fetch_add(&R->cb_waiters, 1, __ATOMIC_SEQ_CST);
+        while (__atomic_load_n(&cs->handle, __ATOMIC_ACQUIRE) != h) {
+          if (atomic_load_explicit(&ce->handle, memory_order_acquire) != h) break;
+          uint64_t seq = __atomic_load_n(&R->cb_seq, __ATOMIC_ACQUIRE);
+          if (__atomic_load_n(&cs->handle, __ATOMIC_ACQUIRE) == h) break;
+          T->wait(T, &R->cb_seq, seq + 1, WMTR_CB_SLOT, 0);
+        }
+        __atomic_fetch_sub(&R->cb_waiters, 1, __ATOMIC_RELEASE);
+        if (__atomic_load_n(&cs->handle, __ATOMIC_ACQUIRE) == h) {
+          arena_maintain();
+          return STATUS_SUCCESS;
+        }
+      }
+    }
+    b_begin(params, size);
+    break;
+  }
+  case 14: { /* MTLCommandBuffer_status: serve directly from host-published shm (0 sync RPCs) */
+    struct unixcall_generic_obj_uint64_ret *p = params;
+    uint64_t h = p->handle;
+    if (published_state && client_handles && (h & WMTR_REF_MASK) == WMTR_HANDLE_TAG) {
+      uint32_t idx = (uint32_t)(h % WMTR_CB_SLOTS);
+      struct wmtr_cb_state *cs = &R->cb_state[idx];
+      if (__atomic_load_n(&cs->handle, __ATOMIC_ACQUIRE) == h) {
+        p->ret = cs->status;
+        arena_maintain();
+        return STATUS_SUCCESS;
+      }
+      struct cb_local_entry *ce = &cb_local[idx];
+      if (atomic_load_explicit(&ce->handle, memory_order_acquire) == h) {
+        uint8_t st = atomic_load_explicit(&ce->state, memory_order_acquire);
+        p->ret = st == 2 ? 2 /* WMTCommandBufferStatusCommitted */ : 0 /* WMTCommandBufferStatusNotEnqueued */;
+        return STATUS_SUCCESS;
+      }
+    }
+    b_begin(params, size);
+    break;
+  }
   case 8: { /* NSString_getCString */
     struct unixcall_nsstring_getcstring *p = params;
     b_begin(p, size);
@@ -982,7 +1093,12 @@ dispatch(uint16_t call, void *params, uint32_t size, int sync) {
   case 57: b_begin(params, size); b_in(OFF(struct unixcall_mtldevice_newfxspatialscaler, info), ((struct unixcall_mtldevice_newfxspatialscaler *)params)->info.ptr, sizeof(struct WMTFXSpatialScalerInfo)); break;
   case 58: b_begin(params, size); b_in(OFF(struct unixcall_mtlcommandbuffer_temporal_scale, props), ((struct unixcall_mtlcommandbuffer_temporal_scale *)params)->props.ptr, sizeof(struct WMTFXTemporalScalerProps)); break;
   case 60: case 61: b_begin(params, size); b_cstr(OFF(struct unixcall_nsstring_string, buffer_ptr), ((struct unixcall_nsstring_string *)params)->buffer_ptr.ptr); break;
-  case 70: b_begin(params, size); b_in(OFF(struct unixcall_generic_obj_constptr_noret, arg), ((struct unixcall_generic_obj_constptr_noret *)params)->arg.ptr, sizeof(struct WMTLayerProps)); break;
+  case 70:
+    atomic_fetch_add_explicit(&display_gen, 1, memory_order_release);
+    b_begin(params, size); b_in(OFF(struct unixcall_generic_obj_constptr_noret, arg), ((struct unixcall_generic_obj_constptr_noret *)params)->arg.ptr, sizeof(struct WMTLayerProps)); break;
+  case 73:
+    atomic_fetch_add_explicit(&display_gen, 1, memory_order_release);
+    b_begin(params, size); break;
   case 71: b_begin(params, size); b_out(OFF(struct unixcall_generic_obj_ptr_noret, arg), ((struct unixcall_generic_obj_ptr_noret *)params)->arg.ptr, sizeof(struct WMTLayerProps), 0); break;
   case 74: { struct sm50_initialize_params *p = params; b_begin(p, size);
     b_in(OFF(struct sm50_initialize_params, bytecode), p->bytecode, p->bytecode_size);
@@ -1023,6 +1139,9 @@ dispatch(uint16_t call, void *params, uint32_t size, int sync) {
     b_out(OFF(struct sm50_get_arguments_info_params, arguments), p->arguments, (c >> 32) * sizeof(struct MTL_SM50_SHADER_ARGUMENT), 0);
     break; }
   case 91: { struct unixcall_enumerate *p = params; b_begin(p, size); b_out(OFF(struct unixcall_enumerate, buffer), p->buffer.ptr, p->buffer_size * 8, 0); break; }
+  case 93:
+    atomic_fetch_add_explicit(&display_gen, 1, memory_order_release);
+    b_begin(params, size); break;
   case 96: b_begin(params, size); b_out(OFF(struct unixcall_generic_obj_ptr_noret, arg), ((struct unixcall_generic_obj_ptr_noret *)params)->arg.ptr, sizeof(struct WMTDisplayDescription), 0); break;
   case 97: b_begin(params, size); b_out(OFF(struct unixcall_generic_obj_constptr_noret, arg), (void *)((struct unixcall_generic_obj_constptr_noret *)params)->arg.ptr, sizeof(struct WMTEDRValue), 0); break;
   case 98: { struct unixcall_mtllibrary_newfunction_with_constants *p = params; b_begin(p, size);
@@ -1034,8 +1153,23 @@ dispatch(uint16_t call, void *params, uint32_t size, int sync) {
         b_in(o + (uint32_t)(i * sizeof *cs) + OFF(struct WMTFunctionConstant, data), cs[i].data.ptr, data_type_size(cs[i].type));
     break; }
   case 99: b_begin(params, size); b_out(OFF(struct unixcall_query_display_setting, hdr_metadata), ((struct unixcall_query_display_setting *)params)->hdr_metadata.ptr, sizeof(struct WMTHDRMetadata), 0); break;
-  case 100: b_begin(params, size); b_in(OFF(struct unixcall_update_display_setting, hdr_metadata), ((struct unixcall_update_display_setting *)params)->hdr_metadata.ptr, sizeof(struct WMTHDRMetadata)); break;
-  case 101: b_begin(params, size); b_out(OFF(struct unixcall_query_display_setting_for_layer, hdr_metadata), ((struct unixcall_query_display_setting_for_layer *)params)->hdr_metadata.ptr, sizeof(struct WMTHDRMetadata), 0); break;
+  case 100:
+    atomic_fetch_add_explicit(&display_gen, 1, memory_order_release);
+    b_begin(params, size); b_in(OFF(struct unixcall_update_display_setting, hdr_metadata), ((struct unixcall_update_display_setting *)params)->hdr_metadata.ptr, sizeof(struct WMTHDRMetadata)); break;
+  case 101: {
+    struct unixcall_query_display_setting_for_layer *p = params;
+    uint64_t gen = atomic_load_explicit(&display_gen, memory_order_acquire);
+    if (gen == atomic_load_explicit(&display_clean_gen, memory_order_acquire) && display_cache_lookup(p->layer, p))
+      return STATUS_SUCCESS;
+    b_begin(params, size);
+    b_out(OFF(struct unixcall_query_display_setting_for_layer, hdr_metadata), p->hdr_metadata.ptr, sizeof(struct WMTHDRMetadata), 0);
+    NTSTATUS st = send_built(call, 1, params, size);
+    if (st == STATUS_SUCCESS) {
+      uint64_t cur = atomic_load_explicit(&display_clean_gen, memory_order_relaxed);
+      while (cur < gen && !atomic_compare_exchange_weak_explicit(&display_clean_gen, &cur, gen, memory_order_release, memory_order_relaxed)) {}
+    }
+    return st;
+  }
   case 107: { struct unixcall_mtlbuffer_updatecontents *p = params; b_begin(p, size); b_in(OFF(struct unixcall_mtlbuffer_updatecontents, data), p->data.ptr, p->length); break; }
   case 112: { struct unixcall_mtldevice_newbinaryarchive *p = params; b_begin(p, size); b_cstr(OFF(struct unixcall_mtldevice_newbinaryarchive, url), p->url.ptr); break; }
   case 113: { struct unixcall_mtlbinaryarchive_serialize *p = params; b_begin(p, size); b_cstr(OFF(struct unixcall_mtlbinaryarchive_serialize, url), p->url.ptr); break; }

@@ -183,6 +183,11 @@ struct wmtr_host {
   CFMutableDictionaryRef queues;
   uint64_t recoveries[3];
   int recovery_paused_logged;
+  /* host-published display-setting cache (R->display_cache) */
+  pthread_mutex_t display_lock;
+  _Atomic uint32_t display_cached;
+  uint32_t display_next;
+  uint64_t last_display_refresh_ns;
 };
 
 static int log_level = 1;
@@ -1164,9 +1169,120 @@ push_event(WMTRCallbackState *state, uint64_t listener, uint64_t event_handle) {
   pthread_mutex_unlock(&state->lock);
 }
 
+static void
+cb_publish_complete(WMTRCallbackState *state, uint64_t cid, uint32_t final_status) {
+  if (!cid) return;
+  pthread_mutex_lock(&state->lock);
+  struct wmtr_host *h = state->host;
+  if (h && h->ring) {
+    struct wmtr_ring *R = h->ring;
+    struct wmtr_cb_state *cs = &R->cb_state[cid % WMTR_CB_SLOTS];
+    cs->status = final_status;
+    __atomic_store_n(&cs->handle, cid, __ATOMIC_RELEASE);
+    __atomic_fetch_add(&R->cb_seq, 1, __ATOMIC_RELEASE);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&R->cb_waiters, __ATOMIC_SEQ_CST))
+      h->ops->wake(h->ctx, WMTR_CB_SLOT);
+  }
+  pthread_mutex_unlock(&state->lock);
+}
+
+_Static_assert(sizeof(struct WMTHDRMetadata) <= 64, "WMTHDRMetadata exceeds wmtr_display_entry buffer");
+
+static void
+display_cache_store_locked(struct wmtr_host *h, uint64_t layer, const struct unixcall_query_display_setting_for_layer *p) {
+  if (!h || !h->ring || !layer || !p || !p->hdr_metadata.ptr) return;
+  struct wmtr_display_entry *entries = h->ring->display_cache;
+  struct wmtr_display_entry *slot = NULL;
+  for (uint32_t i = 0; i < WMTR_DISPLAY_SLOTS; i++) {
+    if (entries[i].layer == layer) { slot = &entries[i]; break; }
+    if (!slot && entries[i].layer == 0) slot = &entries[i];
+  }
+  if (!slot) slot = &entries[h->display_next++ % WMTR_DISPLAY_SLOTS];
+  uint32_t s = __atomic_load_n(&slot->seq, __ATOMIC_RELAXED);
+  __atomic_store_n(&slot->seq, s + 1, __ATOMIC_RELEASE);
+  __atomic_thread_fence(__ATOMIC_SEQ_CST);
+  slot->layer = layer;
+  slot->version = p->version;
+  slot->colorspace = (uint32_t)p->colorspace;
+  slot->max_edr = p->edr_value.maximum_edr_color_component_value;
+  slot->max_potential_edr = p->edr_value.maximum_potential_edr_color_component_value;
+  memcpy((void *)slot->hdr_metadata, p->hdr_metadata.ptr, sizeof(struct WMTHDRMetadata));
+  __atomic_store_n(&slot->seq, s + 2, __ATOMIC_RELEASE);
+  uint32_t cnt = 0;
+  for (uint32_t i = 0; i < WMTR_DISPLAY_SLOTS; i++) if (entries[i].layer) cnt++;
+  atomic_store_explicit(&h->display_cached, cnt, memory_order_release);
+}
+
+static void
+display_cache_store(struct wmtr_host *h, uint64_t layer, const struct unixcall_query_display_setting_for_layer *p) {
+  if (!h || !h->ring || !layer || !p || !p->hdr_metadata.ptr) return;
+  pthread_mutex_lock(&h->display_lock);
+  display_cache_store_locked(h, layer, p);
+  pthread_mutex_unlock(&h->display_lock);
+}
+
+static void
+display_cache_invalidate(struct wmtr_host *h, uint64_t layer) {
+  if (!h || !h->ring) return;
+  if (!atomic_load_explicit(&h->display_cached, memory_order_acquire)) return;
+  pthread_mutex_lock(&h->display_lock);
+  struct wmtr_display_entry *entries = h->ring->display_cache;
+  uint32_t cnt = 0;
+  for (uint32_t i = 0; i < WMTR_DISPLAY_SLOTS; i++) {
+    if (!entries[i].layer) continue;
+    if (layer && entries[i].layer != layer) { cnt++; continue; }
+    uint32_t s = __atomic_load_n(&entries[i].seq, __ATOMIC_RELAXED);
+    __atomic_store_n(&entries[i].seq, s + 1, __ATOMIC_RELEASE);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    entries[i].layer = 0;
+    __atomic_store_n(&entries[i].seq, s + 2, __ATOMIC_RELEASE);
+  }
+  atomic_store_explicit(&h->display_cached, cnt, memory_order_release);
+  pthread_mutex_unlock(&h->display_lock);
+}
+
+static void
+display_cache_maybe_refresh(struct wmtr_host *h) {
+  if (!h || !h->ring) return;
+  if (!atomic_load_explicit(&h->display_cached, memory_order_acquire)) return;
+  impl_fn query = (impl_fn)wmtr_impl_funcs[101];
+  if (!query) return;
+  pthread_mutex_lock(&h->display_lock);
+  uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+  if (h->last_display_refresh_ns && now - h->last_display_refresh_ns < 1000000000ull) {
+    pthread_mutex_unlock(&h->display_lock);
+    return;
+  }
+  h->last_display_refresh_ns = now;
+  uint64_t layers[WMTR_DISPLAY_SLOTS];
+  for (uint32_t i = 0; i < WMTR_DISPLAY_SLOTS; i++) layers[i] = h->ring->display_cache[i].layer;
+  pthread_mutex_unlock(&h->display_lock);
+  for (uint32_t i = 0; i < WMTR_DISPLAY_SLOTS; i++) {
+    uint64_t layer = layers[i];
+    if (!layer) continue;
+    if (object_checks(h)) {
+      pthread_mutex_lock(&h->object_lock);
+      struct object_entry *oe = object_find(h, layer, 0);
+      int alive = oe && oe->refs > 0;
+      pthread_mutex_unlock(&h->object_lock);
+      if (!alive) { display_cache_invalidate(h, layer); continue; }
+    }
+    struct WMTHDRMetadata meta = {0};
+    struct unixcall_query_display_setting_for_layer qp = {0};
+    qp.layer = layer;
+    qp.hdr_metadata.ptr = &meta;
+    @try {
+      if (query(&qp) == STATUS_SUCCESS) display_cache_store(h, layer, &qp);
+    } @catch (NSException *e) {
+      display_cache_invalidate(h, layer);
+    }
+  }
+}
+
 static NTSTATUS
 host_call(struct wmtr_host *h, uint16_t call, uint8_t *params, const struct wmtr_req_ext *r, const uint32_t *relocs,
-          const uint64_t *orig) {
+          const uint64_t *orig, uint64_t cid) {
   /* A stale/reused command-buffer handle used to reach Metal's fatal encoder assertion.
    * Refuse late encoding, and retain the call/slot/status evidence instead of aborting the VM. */
   if (object_checks(h) && (call == 30 || call == 31 || call == 32 || call == 129)) {
@@ -1190,13 +1306,14 @@ host_call(struct wmtr_host *h, uint16_t call, uint8_t *params, const struct wmtr
   case 1: /* NSObject_release: a virtual pool drains */
     if (is_vpool(h, *(uint64_t *)params)) { vpool_pop(h, (struct vpool *)(uintptr_t)*(uint64_t *)params); return STATUS_SUCCESS; }
     break;
-  case 11: { /* MTLCommandQueue_commandBuffer: from a replacement queue once the client's queue failed */
+  case 11: { /* MTLCommandQueue_commandBuffer: queue recovery + published completion state in shm */
     struct unixcall_generic_obj_obj_ret *p = (void *)params;
     id<MTLCommandQueue> client = (id<MTLCommandQueue>)(uintptr_t)p->handle, serving = qr_serving(h, client);
-    if (!serving) break;
+    if (!serving && !cid) break;
     impl_fn command_buffer = (impl_fn)wmtr_impl_funcs[11];
+    if (!command_buffer) return STATUS_UNSUCCESSFUL;
     NTSTATUS st;
-    if (serving == client) {
+    if (!serving || serving == client) {
       st = command_buffer(p);
     } else {
       /* Keep the leased handle in params even if the implementation faults. */
@@ -1205,10 +1322,21 @@ host_call(struct wmtr_host *h, uint16_t call, uint8_t *params, const struct wmtr
       p->ret = replacement.ret;
     }
     WMTRCallbackState *state = h->callbacks;
-    if (st == STATUS_SUCCESS && p->ret)
-      [(id<MTLCommandBuffer>)(uintptr_t)p->ret addCompletedHandler:^(id<MTLCommandBuffer> cb) {
-        if (cb.error) qr_failed(state, client, serving, cb.error.code);
+    id cb_obj = (st == STATUS_SUCCESS && p->ret) ? (id)(uintptr_t)p->ret : nil;
+    if (cb_obj && [cb_obj respondsToSelector:@selector(addCompletedHandler:)]) {
+      id qr_client = serving ? (id)client : nil;
+      id qr_srv = serving ? (id)serving : nil;
+      uint64_t cb_cid = cid;
+      [(id<MTLCommandBuffer>)cb_obj addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+        if (qr_srv && cb.error) qr_failed(state, qr_client, qr_srv, cb.error.code);
+        if (cb_cid) {
+          MTLCommandBufferStatus fs = cb.status;
+          cb_publish_complete(state, cb_cid, fs >= MTLCommandBufferStatusCompleted ? (uint32_t)fs : (uint32_t)MTLCommandBufferStatusCompleted);
+        }
       }];
+    } else if (cid && (st != STATUS_SUCCESS || !p->ret)) {
+      cb_publish_complete(state, cid, (uint32_t)MTLCommandBufferStatusError);
+    }
     keep_autoreleased(h, r->h.slot, call, params);
     return st;
   }
@@ -1252,6 +1380,7 @@ host_call(struct wmtr_host *h, uint16_t call, uint8_t *params, const struct wmtr
   }
   case 73: {
     uint64_t v = ((struct unixcall_generic_obj_noret *)params)->handle;
+    display_cache_invalidate(h, 0);
     if (view_untrack(h, v) && h->ops->release_view) h->ops->release_view(h->ctx, v);
     return STATUS_SUCCESS;
   }
@@ -1360,8 +1489,14 @@ host_call(struct wmtr_host *h, uint16_t call, uint8_t *params, const struct wmtr
     stream_capture_present(cb, (id)((struct unixcall_generic_obj_obj_noret *)params)->arg);
     double duration = call == 48 ? ((struct unixcall_generic_obj_obj_double_noret *)params)->arg1 : 0;
     trace_drawable_present((id)((struct unixcall_generic_obj_obj_noret *)params)->arg, duration);
+    display_cache_maybe_refresh(h);
   }
   NTSTATUS st = f(params);
+  if (st == STATUS_SUCCESS && call == 101) {
+    const struct unixcall_query_display_setting_for_layer *qp = (const void *)params;
+    display_cache_store(h, qp->layer, qp);
+  }
+  if (st == STATUS_SUCCESS && call == 100) display_cache_invalidate(h, 0);
   if (st == STATUS_SUCCESS && call == 67 && !((struct unixcall_generic_obj_obj_ret *)params)->ret &&
       atomic_load_explicit(&h->missing_drawable_logs, memory_order_relaxed) < 4 &&
       atomic_fetch_add_explicit(&h->missing_drawable_logs, 1, memory_order_relaxed) < 4) {
@@ -1371,7 +1506,10 @@ host_call(struct wmtr_host *h, uint16_t call, uint8_t *params, const struct wmtr
         " (logged at most 4 times per context)\n", (unsigned long long)(uintptr_t)layer,
         size.width, size.height, layer.hidden, layer.superlayer != nil, layer.allowsNextDrawableTimeout);
   }
-  if (st == STATUS_SUCCESS && (call == 70 || call == 93)) stream_capture_layer_changed(call, params);
+  if (st == STATUS_SUCCESS && (call == 70 || call == 93)) {
+    display_cache_invalidate(h, ((struct unixcall_generic_obj_noret *)params)->handle);
+    stream_capture_layer_changed(call, params);
+  }
   if (st == STATUS_SUCCESS && call == 9)
     qr_created(h, ((struct unixcall_generic_obj_uint64_obj_ret *)params)->ret, ((struct unixcall_generic_obj_uint64_obj_ret *)params)->arg);
   keep_autoreleased(h, r->h.slot, call, params);
@@ -1526,17 +1664,27 @@ execute(struct wmtr_host *h, uint8_t *rec, uint32_t len) {
           @autoreleasepool {
             @try {
               if (r->h.call == 75) track_sm50(h, 75, payload);
-              st = host_call(h, r->h.call, payload, r, relocs, orig);
+              st = host_call(h, r->h.call, payload, r, relocs, orig, cid);
               if (st == STATUS_SUCCESS && r->h.call == 74) track_sm50(h, 74, payload);
               if (object_checks(h) && st == STATUS_SUCCESS && call_has_object_export[r->h.call]) {
+                int dropped_cached = 0;
+                uint64_t dropped_val = 0;
                 walk.mode = OBJECT_EXPORT;
                 pthread_mutex_lock(&h->object_lock);
                 if (r->h.call == 0 && !is_vpool(h, *(uint64_t *)payload))
                   object_field(&walk, (void *)payload);
-                else if (r->h.call == 1 || r->h.call == 73) object_drop(h, *(uint64_t *)payload, 0);
+                else if (r->h.call == 1 || r->h.call == 73) {
+                  dropped_val = *(uint64_t *)payload;
+                  object_drop(h, dropped_val, 0);
+                  if (r->h.call == 1 && atomic_load_explicit(&h->display_cached, memory_order_relaxed)) {
+                    struct object_entry *oe = object_find(h, dropped_val, 0);
+                    dropped_cached = !oe || !oe->refs;
+                  }
+                }
                 else if (r->h.call == 33) object_encoder_ended(h, *(uint64_t *)payload);
                 else if (!objects_walk(&walk, payload, 1)) st = STATUS_UNSUCCESSFUL;
                 pthread_mutex_unlock(&h->object_lock);
+                if (dropped_cached) display_cache_invalidate(h, dropped_val);
               }
             } @catch (NSException *exception) {
               LOG(0, "call %u slot %u: %s: %s; losing this context\n", r->h.call, r->h.slot,
@@ -1579,6 +1727,19 @@ execute(struct wmtr_host *h, uint8_t *rec, uint32_t len) {
 call_done:;
       }
     } else st = STATUS_INVALID_PARAMETER;
+  }
+  if (st != STATUS_SUCCESS) {
+    if (r->h.call == 11 && (r->h.flags & WMTR_F_CLIENT_HANDLE) && r->h.params_size >= 16) {
+      uint64_t fail_cid = cid;
+      if (!fail_cid) memcpy(&fail_cid, payload + offsetof(struct unixcall_generic_obj_obj_ret, ret), 8);
+      if ((fail_cid & WMTR_REF_MASK) == WMTR_HANDLE_TAG)
+        cb_publish_complete(h->callbacks, fail_cid, (uint32_t)MTLCommandBufferStatusError);
+    } else if (r->h.call == 12 && r->h.params_size >= 8) {
+      uint64_t fail_cb = w0;
+      if (!fail_cb) memcpy(&fail_cb, payload, 8);
+      if ((fail_cb & WMTR_REF_MASK) == WMTR_HANDLE_TAG)
+        cb_publish_complete(h->callbacks, fail_cb, (uint32_t)MTLCommandBufferStatusError);
+    }
   }
   if (w0) memcpy(payload, &w0, 8); /* the caller gets its own handle back */
   reply(h, r, outs, r->n_out, payload, st);
@@ -1767,6 +1928,7 @@ wmtr_host_create(void *ring, const struct wmtr_host_ops *ops, void *ctx) {
   const char *qr = getenv("WMTR_QUEUE_RECOVERY");
   if (!(qr && qr[0] == '0')) h->queues = CFDictionaryCreateMutable(NULL, 0, NULL, NULL);
   pthread_mutex_init(&h->view_lock, NULL);
+  pthread_mutex_init(&h->display_lock, NULL);
   pthread_mutex_init(&h->sm50_lock, NULL);
   pthread_mutex_init(&h->cache_lock, NULL);
   h->sm50_live = CFSetCreateMutable(NULL, 0, NULL);
@@ -1894,6 +2056,7 @@ wmtr_host_destroy(struct wmtr_host *h) {
   pthread_mutex_destroy(&h->object_lock);
   free(h->pools);
   free(h->objects);
+  pthread_mutex_destroy(&h->display_lock);
   pthread_mutex_destroy(&h->view_lock);
   pthread_cond_destroy(&h->cond);
   pthread_mutex_destroy(&h->lock);
@@ -1904,6 +2067,7 @@ wmtr_host_destroy(struct wmtr_host *h) {
 uint64_t
 wmtr_host_progress(struct wmtr_host *h, uint32_t slot) {
   if (slot < WMTR_SLOTS) return __atomic_load_n(&h->slots[slot].done_seq, __ATOMIC_ACQUIRE);
+  if (slot == WMTR_CB_SLOT) return __atomic_load_n(&h->ring->cb_seq, __ATOMIC_ACQUIRE);
   return __atomic_load_n(&h->ring->event_head, __ATOMIC_ACQUIRE);
 }
 

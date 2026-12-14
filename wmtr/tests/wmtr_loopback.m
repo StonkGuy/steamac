@@ -5,6 +5,7 @@
  * The implementations are small fakes with the real param layouts, plus real Metal for newBuffer. */
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#import <QuartzCore/QuartzCore.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -215,9 +216,49 @@ static NTSTATUS f_new_encoder(uint64_t *ret, uint64_t call, int fail) {
   enc_note(call, *ret);
   return 0;
 }
-static NTSTATUS f_command_buffer(void *a) { /* queue 0x98 fails */
+static id<MTLCommandQueue> real_cb_queue;
+static _Atomic uint64_t cb_wait_host_calls, cb_status_host_calls;
+static _Atomic uint64_t display_query_host_calls;
+static _Atomic uint64_t display_test_ver = 1;
+static NTSTATUS f_command_buffer(void *a) { /* queue 0x98 fails; real_cb_queue makes a real MTLCommandBuffer */
   struct unixcall_generic_obj_obj_ret *p = a;
+  if (real_cb_queue && p->handle == (obj_handle_t)real_cb_queue) {
+    p->ret = (obj_handle_t)[real_cb_queue commandBuffer];
+    return 0;
+  }
   return f_new_encoder(&p->ret, 11, p->handle == 0x98);
+}
+static NTSTATUS f_cb_wait(void *a) {
+  atomic_fetch_add(&cb_wait_host_calls, 1);
+  id cb = (id)(uintptr_t)((struct unixcall_generic_obj_noret *)a)->handle;
+  if (cb && [cb respondsToSelector:@selector(waitUntilCompleted)]) [(id<MTLCommandBuffer>)cb waitUntilCompleted];
+  return 0;
+}
+static NTSTATUS f_cb_status(void *a) {
+  atomic_fetch_add(&cb_status_host_calls, 1);
+  struct unixcall_generic_obj_uint64_ret *p = a;
+  id cb = (id)(uintptr_t)p->handle;
+  p->ret = (cb && [cb respondsToSelector:@selector(status)]) ? (uint64_t)[(id<MTLCommandBuffer>)cb status] : WMTCommandBufferStatusError;
+  return 0;
+}
+static NTSTATUS f_display_query(void *a) {
+  atomic_fetch_add(&display_query_host_calls, 1);
+  struct unixcall_query_display_setting_for_layer *p = a;
+  p->version = atomic_load(&display_test_ver);
+  p->colorspace = WMTColorSpaceHDR_scRGB;
+  p->edr_value.maximum_edr_color_component_value = 2.5;
+  p->edr_value.maximum_potential_edr_color_component_value = 4.0;
+  if (p->hdr_metadata.ptr) {
+    struct WMTHDRMetadata *m = p->hdr_metadata.ptr;
+    memset(m, 0, sizeof *m);
+    m->max_mastering_luminance = (uint32_t)(1000 + p->version);
+  }
+  return 0;
+}
+static NTSTATUS f_display_mutate(void *a) {
+  (void)a;
+  atomic_fetch_add(&display_test_ver, 1);
+  return 0;
 }
 static NTSTATUS f_blit_enc(void *a) { return f_new_encoder(&((struct unixcall_generic_obj_obj_ret *)a)->ret, 30, 0); }
 static NTSTATUS f_compute_enc(void *a) { struct unixcall_generic_obj_uint64_obj_ret *p = a; return f_new_encoder(&p->ret, 31, p->arg == 99); }
@@ -228,9 +269,9 @@ static NTSTATUS f_render_enc(void *a) {
 }
 static NTSTATUS f_end_encoding(void *a) { enc_note(33, ((struct unixcall_generic_obj_noret *)a)->handle); return 0; }
 static NTSTATUS f_compute_encode(void *a) { enc_note(37, ((struct unixcall_generic_obj_cmd_noret *)a)->encoder); return 0; }
-const void *wmtr_impl_funcs[WMTR_NCALLS] = {[120] = f_newshared, [123] = f_eventport, [124] = f_eventwithport, [12] = f_commit, [1] = f_release, [17] = f_signal, [25] = f_newlibrary, [76] = f_sm50compile, [11] = f_command_buffer, [30] = f_blit_enc, [31] = f_compute_enc, [32] = f_render_enc,
+const void *wmtr_impl_funcs[WMTR_NCALLS] = {[120] = f_newshared, [123] = f_eventport, [124] = f_eventwithport, [12] = f_commit, [13] = f_cb_wait, [14] = f_cb_status, [1] = f_release, [17] = f_signal, [25] = f_newlibrary, [76] = f_sm50compile, [11] = f_command_buffer, [30] = f_blit_enc, [31] = f_compute_enc, [32] = f_render_enc,
                                     [33] = f_end_encoding, [37] = f_compute_encode, [8] = f_getcstring, [26] = f_newfunction, [38] = f_render_encode,
-                                    [21] = f_newtexture, [24] = f_align, [40] = f_width, [41] = f_height, [29] = f_compile, [116] = f_cache_get, [42] = f_slow, [39] = f_pixelformat, [47] = f_noop, [53] = f_autoreleased, [5] = f_fault, [88] = f_argsinfo, [45] = f_replace, [145] = f_getbytes};
+                                    [21] = f_newtexture, [24] = f_align, [40] = f_width, [41] = f_height, [29] = f_compile, [116] = f_cache_get, [42] = f_slow, [39] = f_pixelformat, [47] = f_noop, [53] = f_autoreleased, [5] = f_fault, [70] = f_display_mutate, [93] = f_display_mutate, [100] = f_display_mutate, [101] = f_display_query, [88] = f_argsinfo, [45] = f_replace, [145] = f_getbytes};
 
 /* ---------------- loopback transport ---------------- */
 static struct wmtr_host *H;
@@ -1122,6 +1163,116 @@ int main(void) {
       if (!on) ok = n_enc_log == 4 && enc_log[3][0] == 33 && enc_log[3][1] == 0;
       CHECK(ok, "command buffer order/objects: %d log entries", n_enc_log);
       CHECK(end.handle == bad.ret, "the caller's receiver handle was changed to %llx", end.handle);
+    }
+    { /* published CB completion state (calls 11/12/13/14): 0 host sync RPCs for real command buffers */
+      int ch_on = !getenv("WMTR_CLIENT_HANDLES") || atoi(getenv("WMTR_CLIENT_HANDLES"));
+      int ps_on = !getenv("WMTR_PUBLISHED_STATE") || atoi(getenv("WMTR_PUBLISHED_STATE"));
+      real_cb_queue = [dev newCommandQueue];
+      atomic_store(&cb_wait_host_calls, 0);
+      atomic_store(&cb_status_host_calls, 0);
+      struct wmtr_host_stats s0, s1;
+      wmtr_host_get_stats(H, &s0);
+      for (int i = 0; i < 4; i++) {
+        struct unixcall_generic_obj_obj_ret cb = {(obj_handle_t)real_cb_queue, 0};
+        CHECK(remote(11, &cb) == 0 && cb.ret, "real CB create %d", i);
+        struct unixcall_generic_obj_uint64_ret st0 = {cb.ret, 99};
+        CHECK(remote(14, &st0) == 0 && st0.ret == WMTCommandBufferStatusNotEnqueued, "pre-commit status %llu", st0.ret);
+        struct unixcall_generic_obj_noret cm = {cb.ret};
+        CHECK(remote(12, &cm) == 0, "real CB commit %d", i);
+        struct unixcall_generic_obj_uint64_ret st1 = {cb.ret, 99};
+        CHECK(remote(14, &st1) == 0 && (st1.ret == WMTCommandBufferStatusCommitted || st1.ret == WMTCommandBufferStatusCompleted),
+              "in-flight status %llu", st1.ret);
+        struct unixcall_generic_obj_noret wt = {cb.ret};
+        CHECK(remote(13, &wt) == 0, "real CB wait %d", i);
+        struct unixcall_generic_obj_uint64_ret st2 = {cb.ret, 99};
+        CHECK(remote(14, &st2) == 0 && st2.ret == WMTCommandBufferStatusCompleted, "completed status %llu", st2.ret);
+      }
+      wmtr_host_get_stats(H, &s1);
+      if (ch_on && ps_on) {
+        CHECK(s1.sync_requests - s0.sync_requests == 0, "published CB state: %llu sync requests (want 0)",
+              s1.sync_requests - s0.sync_requests);
+        CHECK(atomic_load(&cb_wait_host_calls) == 0 && atomic_load(&cb_status_host_calls) == 0,
+              "published CB state: host wait=%llu status=%llu (want 0/0)",
+              atomic_load(&cb_wait_host_calls), atomic_load(&cb_status_host_calls));
+      } else {
+        CHECK(atomic_load(&cb_wait_host_calls) == 4 && atomic_load(&cb_status_host_calls) == 12,
+              "fallback CB state: host wait=%llu status=%llu (want 4/12)",
+              atomic_load(&cb_wait_host_calls), atomic_load(&cb_status_host_calls));
+      }
+      if (ch_on && ps_on) {
+        /* failed CB creation publishes Error status in shm so waitUntilCompleted never hangs */
+        struct unixcall_generic_obj_obj_ret bad = {0x98, 0};
+        remote(11, &bad);
+        struct unixcall_generic_obj_noret cm = {bad.ret};
+        remote(12, &cm);
+        struct unixcall_generic_obj_noret wt = {bad.ret};
+        CHECK(remote(13, &wt) == 0, "failed CB wait");
+        struct unixcall_generic_obj_uint64_ret st = {bad.ret, 0};
+        CHECK(remote(14, &st) == 0 && st.ret == WMTCommandBufferStatusError, "failed CB status %llu (want Error=5)", st.ret);
+      }
+      [real_cb_queue release];
+      real_cb_queue = nil;
+    }
+    { /* host-published display-setting cache (call 101 + invalidation on 100/70/93):
+         run on a worker while main pumps the run loop because call 70/93 notify stream capture on the main queue */
+      __block _Atomic int display_done = 0;
+      dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        int ps_on = !getenv("WMTR_PUBLISHED_STATE") || atoi(getenv("WMTR_PUBLISHED_STATE"));
+        CAMetalLayer *dlayer = [[CAMetalLayer layer] retain];
+        atomic_store(&display_query_host_calls, 0);
+        atomic_store(&display_test_ver, 10);
+        struct wmtr_host_stats s0, s1;
+        wmtr_host_get_stats(H, &s0);
+        for (int i = 0; i < 10; i++) {
+          struct WMTHDRMetadata meta = {0};
+          struct unixcall_query_display_setting_for_layer q = {.layer = (obj_handle_t)dlayer, .hdr_metadata = {&meta}};
+          CHECK(remote(101, &q) == 0 && q.version == 10 && q.colorspace == WMTColorSpaceHDR_scRGB &&
+                q.edr_value.maximum_edr_color_component_value == 2.5 &&
+                q.edr_value.maximum_potential_edr_color_component_value == 4.0 &&
+                meta.max_mastering_luminance == 1010,
+                "display query %d: ver=%llu lum=%u", i, q.version, meta.max_mastering_luminance);
+        }
+        wmtr_host_get_stats(H, &s1);
+        if (ps_on) {
+          CHECK(atomic_load(&display_query_host_calls) == 1 && s1.sync_requests - s0.sync_requests == 1,
+                "display cache: host_calls=%llu sync=%llu (want 1/1)",
+                atomic_load(&display_query_host_calls), s1.sync_requests - s0.sync_requests);
+        } else {
+          CHECK(atomic_load(&display_query_host_calls) == 10,
+                "display cache disabled: host_calls=%llu (want 10)", atomic_load(&display_query_host_calls));
+        }
+        /* async WMTUpdateDisplaySetting (100) must immediately invalidate so next call 101 sees ver=11 */
+        struct WMTHDRMetadata umeta = {0};
+        struct unixcall_update_display_setting upd = {.hdr_metadata = {&umeta}};
+        CHECK(remote(100, &upd) == 0, "update display setting");
+        struct WMTHDRMetadata meta = {0};
+        struct unixcall_query_display_setting_for_layer q2 = {.layer = (obj_handle_t)dlayer, .hdr_metadata = {&meta}};
+        CHECK(remote(101, &q2) == 0 && q2.version == 11 && meta.max_mastering_luminance == 1011,
+              "after call 100: ver=%llu lum=%u (want 11/1011)", q2.version, meta.max_mastering_luminance);
+        /* async MetalLayer_setProps (70) must immediately invalidate so next call 101 sees ver=12 */
+        struct WMTLayerProps props = {0};
+        struct unixcall_generic_obj_constptr_noret sp = {.handle = (obj_handle_t)dlayer, .arg = {&props}};
+        CHECK(remote(70, &sp) == 0, "setProps");
+        struct unixcall_query_display_setting_for_layer q3 = {.layer = (obj_handle_t)dlayer, .hdr_metadata = {&meta}};
+        CHECK(remote(101, &q3) == 0 && q3.version == 12 && meta.max_mastering_luminance == 1012,
+              "after call 70: ver=%llu lum=%u (want 12/1012)", q3.version, meta.max_mastering_luminance);
+        /* sync MetalLayer_setColorSpace (93) must invalidate so next call 101 sees ver=13 */
+        struct unixcall_generic_obj_uint64_uint64_ret scs = {.handle = (obj_handle_t)dlayer, .arg = WMTColorSpaceSRGB, .ret = 0};
+        CHECK(remote(93, &scs) == 0, "setColorSpace");
+        struct unixcall_query_display_setting_for_layer q4 = {.layer = (obj_handle_t)dlayer, .hdr_metadata = {&meta}};
+        CHECK(remote(101, &q4) == 0 && q4.version == 13 && meta.max_mastering_luminance == 1013,
+              "after call 93: ver=%llu lum=%u (want 13/1013)", q4.version, meta.max_mastering_luminance);
+        /* subsequent queries hit cache again without syncing */
+        uint64_t calls_before = atomic_load(&display_query_host_calls);
+        for (int i = 0; i < 5; i++) {
+          struct unixcall_query_display_setting_for_layer q5 = {.layer = (obj_handle_t)dlayer, .hdr_metadata = {&meta}};
+          CHECK(remote(101, &q5) == 0 && q5.version == 13, "cached after refresh %d", i);
+        }
+        if (ps_on) CHECK(atomic_load(&display_query_host_calls) == calls_before, "cache should hit after refresh");
+        [dlayer release];
+        atomic_store(&display_done, 1);
+      });
+      while (!atomic_load(&display_done)) CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.005, true);
     }
     struct wmtr_host_stats st; wmtr_host_get_stats(H, &st);
     printf("requests=%llu sync=%llu bytes=%llu\n", st.requests, st.sync_requests, st.bytes);

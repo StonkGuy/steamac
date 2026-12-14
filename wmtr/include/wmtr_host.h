@@ -10,7 +10,7 @@ struct wmtr_host;
 struct wmtr_host_ops {
   /* host address and size of arena blob `blob` (registered by the embedder), NULL if unknown */
   void *(*blob_ptr)(void *ctx, uint32_t blob, uint64_t *size);
-  /* wake a client thread waiting on reply slot `slot` (or WMTR_EVENT_SLOT) */
+  /* wake a client thread waiting on reply slot `slot` (or WMTR_EVENT_SLOT / WMTR_CB_SLOT) */
   void (*wake)(void *ctx, uint32_t slot);
   /* presentation: create a view + CAMetalLayer for a client window; returns the view handle and
    * stores the CAMetalLayer* in *layer. NULL ops -> the call fails. */
@@ -26,7 +26,7 @@ struct wmtr_host *wmtr_host_create(void *ring, const struct wmtr_host_ops *ops, 
 /* the client kicked: the executor may be idle */
 void wmtr_host_kick(struct wmtr_host *h);
 void wmtr_host_destroy(struct wmtr_host *h);
-/* done_seq of reply slot `slot`, or event_head for WMTR_EVENT_SLOT */
+/* done_seq of reply slot `slot`, cb_seq for WMTR_CB_SLOT, or event_head for WMTR_EVENT_SLOT */
 uint64_t wmtr_host_progress(struct wmtr_host *h, uint32_t slot);
 /* default presenter (a window per HWND on the embedder's main thread); usable as create_view/release_view */
 uint64_t wmtr_present_create_view(void *ctx, uint64_t hwnd, void *mtl_device, uint64_t *layer);

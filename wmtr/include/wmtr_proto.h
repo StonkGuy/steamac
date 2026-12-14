@@ -16,7 +16,7 @@
 #define WMTR_PROTO_H
 #include <stdint.h>
 
-#define WMTR_VERSION 3 /* 2: client-assigned handles (WMTR_F_CLIENT_HANDLE); 3: also for MTLCommandQueue_commandBuffer */
+#define WMTR_VERSION 4 /* 2: client handles; 3: async commandBuffer; 4: published CB/display state & async drawables */
 #define WMTR_PAGE 16384u                 /* host page size on Apple silicon */
 #define WMTR_RING_BYTES (8u << 20)       /* request ring */
 #define WMTR_SLOTS 64                    /* reply slots (one per client thread) */
@@ -79,7 +79,26 @@ struct wmtr_free_entry { uint32_t blob, offset, size, pad; };
 /* listener 0 never occurs; event_handle 0 means "listener destroyed: stop" */
 struct wmtr_event { uint64_t listener, event_handle; };
 #define WMTR_EVENT_RING 4096
-#define WMTR_EVENT_SLOT WMTR_SLOTS /* pseudo slot id used to wait for events */
+#define WMTR_EVENT_SLOT WMTR_SLOTS     /* pseudo slot id used to wait for events */
+#define WMTR_CB_SLOT (WMTR_SLOTS + 1)  /* pseudo slot id used to wait for command-buffer completion */
+#define WMTR_CB_SLOTS 1024u
+
+struct wmtr_cb_state {
+  volatile uint64_t handle; /* client handle `cid`, published (release) after status */
+  volatile uint32_t status; /* final MTLCommandBufferStatus (4=Completed, 5=Error) */
+  volatile uint32_t pad;
+};
+
+#define WMTR_DISPLAY_SLOTS 4u
+struct wmtr_display_entry {
+  volatile uint32_t seq;      /* seqlock: odd while host writes, even when stable */
+  uint32_t colorspace;
+  uint64_t layer;             /* CAMetalLayer handle (0 = empty/invalidated) */
+  uint64_t version;           /* display_setting_version */
+  double max_edr;
+  double max_potential_edr;
+  uint8_t hdr_metadata[64];   /* struct WMTHDRMetadata bytes */
+};
 
 struct wmtr_ring {
   uint32_t magic, version;
@@ -98,6 +117,14 @@ struct wmtr_ring {
   volatile uint64_t event_tail; /* client consumed */
   uint8_t pad3[48];
   struct wmtr_event event_ring[WMTR_EVENT_RING];
+  /* host -> client: completion state for client-handle command buffers; wait slot WMTR_CB_SLOT */
+  volatile uint64_t cb_seq;     /* host increments (release) on every CB completion */
+  volatile uint32_t cb_waiters; /* client threads currently waiting in waitUntilCompleted */
+  uint32_t cb_pad;
+  uint8_t pad4[48];
+  struct wmtr_cb_state cb_state[WMTR_CB_SLOTS];
+  /* host -> client: cached WMTQueryDisplaySettingForLayer entries (seqlock-protected) */
+  struct wmtr_display_entry display_cache[WMTR_DISPLAY_SLOTS];
 };
 
 #define WMTR_RING_MAGIC 0x52544d57u /* "WMTR" */

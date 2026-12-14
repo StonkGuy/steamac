@@ -164,7 +164,7 @@ static void
 v_wait(struct wmtr_transport *t, volatile uint64_t *done, uint64_t seq, uint32_t slot, uint64_t spin_ns) {
   if (wmtr_spin_wait(done, seq, spin_ns)) return;
   struct vg_priv *p = t->priv;
-  uint32_t ring = slot == WMTR_EVENT_SLOT ? 63 : 1 + slot % 62;
+  uint32_t ring = slot >= WMTR_SLOTS ? 63 : 1 + slot % 62;
   /* At most one WAIT in flight per waiting thread: the host answers a fenced command only when its
    * fence completes, so every pending WAIT holds control-queue descriptors. Re-submitting on each
    * poll timeout (an idle event listener waits indefinitely) filled the queue and stalled every
