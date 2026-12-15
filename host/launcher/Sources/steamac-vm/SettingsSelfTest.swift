@@ -101,6 +101,50 @@ enum SettingsSelfTest {
         return failures
     }
 
+    private static func profileDXMTSelfCheck() -> [String] {
+        let domain = "es.fxgam.steamac.selftest-dxmt-profile-\(UUID().uuidString)"
+        let previousDomain = getenv("STEAMAC_DEFAULTS_DOMAIN").map { String(cString: $0) }
+        setenv("STEAMAC_DEFAULTS_DOMAIN", domain, 1)
+        let settings = LauncherSettings()
+        defer {
+            settings.defaults.removePersistentDomain(forName: domain)
+            if let previousDomain { setenv("STEAMAC_DEFAULTS_DOMAIN", previousDomain, 1) }
+            else { unsetenv("STEAMAC_DEFAULTS_DOMAIN") }
+        }
+        var failures: [String] = []
+        func check(_ ok: Bool, _ name: String) {
+            if !ok { failures.append("dxmt profile: \(name)") }
+        }
+        let wanted = GameProfile(gfx: "dxmt", driver: LauncherSettings.VulkanDriver.preferred.rawValue,
+                                 env: "PROTON_LOG=1", dxmtUpscale: 1.5, dxmtMaxFps: 60)
+        settings.setProfile(wanted, for: 894020)
+        check(settings.profile(for: 894020) == wanted, "setProfile did not keep dxmtUpscale/dxmtMaxFps")
+        check(LauncherSettings().profile(for: 894020) == wanted, "dxmtUpscale/dxmtMaxFps did not reload from defaults")
+
+        // Out-of-range values are sanitized on setProfile
+        var bad = GameProfile(gfx: "dxmt")
+        bad.dxmtUpscale = 1.0
+        bad.dxmtMaxFps = 241
+        settings.setProfile(bad, for: 894020)
+        check(settings.profile(for: 894020) == GameProfile(gfx: "dxmt"), "out-of-range values were not sanitized")
+
+        // Clearing gfx to nil with only dxmt options drops the profile entry
+        var onlyDxmt = GameProfile(gfx: nil)
+        onlyDxmt.dxmtUpscale = 1.5
+        onlyDxmt.dxmtMaxFps = 60
+        settings.setProfile(onlyDxmt, for: 894020)
+        check(settings.profile(for: 894020) == GameProfile() && settings.defaults.object(forKey: "profile.894020") == nil,
+              "default gfx with dxmt options was not removed")
+
+        // resetAll removes profiles
+        settings.setProfile(wanted, for: 894020)
+        settings.resetAll()
+        check(settings.profile(for: 894020) == GameProfile() && settings.defaults.object(forKey: "profile.894020") == nil,
+              "resetAll did not clear profile")
+        log("selftest-settings: dxmt profile: \(failures.isEmpty ? "ok" : "FAIL: \(failures.joined(separator: "; "))")")
+        return failures
+    }
+
     static func run(_ o: Options, overrides: [LauncherSettings.Key: String]) -> Never {
         let settings = LauncherSettings.shared
         let profileID = 2147483646
@@ -123,14 +167,15 @@ enum SettingsSelfTest {
         let dir = o.selftestOut ?? "."
         try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
         // Crash-report scrubbing: the user, host, computer and Bonjour names never leave the Mac.
-        var failures = CrashReporting.scrubSelfCheck() + CrashReporting.scannerSelfCheck() + CrashReporting.exitSelfCheck()
-            + VMSizing.selfCheck()
-            + UpdateChecker.selfCheck() + MacTime.selfCheck() + Options.shareMountSelfCheck() + KeyboardLayoutSync.selfCheck() + ClipboardSync.selfCheck() + GameProfile.selfCheck()
-            + SteamControllerRouting.selfCheck() + GenericHIDRouting.selfCheck() + PadPort.coalesceSelfCheck()
-            + Ext4Probe.selfCheck() + DiskShrinker.selfCheck() + CreateDiskWindowController.firstRunSelfCheck() + CreateDiskModel.phaseSelfCheck()
-            + sharedLibrarySelfCheck() + experimentalGameSupportCheck()
-            + GameSessionTracker.selfCheck()
-            + MemoryReclaim.selfCheck()
+        var failures: [String] = [
+            CrashReporting.scrubSelfCheck(), CrashReporting.scannerSelfCheck(), CrashReporting.exitSelfCheck(),
+            VMSizing.selfCheck(), UpdateChecker.selfCheck(), MacTime.selfCheck(), Options.shareMountSelfCheck(),
+            KeyboardLayoutSync.selfCheck(), ClipboardSync.selfCheck(), GameProfile.selfCheck(),
+            SteamControllerRouting.selfCheck(), GenericHIDRouting.selfCheck(), PadPort.coalesceSelfCheck(),
+            Ext4Probe.selfCheck(), DiskShrinker.selfCheck(), CreateDiskWindowController.firstRunSelfCheck(),
+            CreateDiskModel.phaseSelfCheck(), sharedLibrarySelfCheck(), profileDXMTSelfCheck(),
+            experimentalGameSupportCheck(), GameSessionTracker.selfCheck(), MemoryReclaim.selfCheck(),
+        ].flatMap { $0 }
         var lowDPI = Options()
         lowDPI.dpi = 50
         lowDPI.displayWidth = 8192
@@ -197,6 +242,41 @@ enum SettingsSelfTest {
             guard let view else { return [] }
             if let b = view as? NSButton, "\(type(of: b))".contains("Popup") { return [b] }
             return view.subviews.flatMap { popups(in: $0) }
+        }
+
+        func fields(in view: NSView?) -> [NSTextField] {
+            guard let view else { return [] }
+            return (view as? NSTextField).map { [$0] } ?? view.subviews.flatMap { fields(in: $0) }
+        }
+
+        func axString(_ el: AXUIElement, _ attr: String) -> String? {
+            var value: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(el, attr as CFString, &value) == .success else { return nil }
+            if let s = value as? String { return s }
+            if let a = value as? NSAttributedString { return a.string }
+            return nil
+        }
+
+        func walkAX(in window: NSWindow, visit: (AXUIElement) -> Void) {
+            var visited = 0
+            func walk(_ el: AXUIElement, path: [AXUIElement]) {
+                guard path.count < 32, visited < 4096, !path.contains(where: { CFEqual($0, el) }) else { return }
+                visited += 1
+                visit(el)
+                var kidsRef: CFTypeRef?
+                if AXUIElementCopyAttributeValue(el, kAXChildrenAttribute as CFString, &kidsRef) == .success,
+                   let kids = kidsRef as? [AXUIElement] {
+                    let nextPath = path + [el]
+                    for child in kids { walk(child, path: nextPath) }
+                }
+            }
+            let appAX = AXUIElementCreateApplication(getpid())
+            var winsRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(appAX, kAXWindowsAttribute as CFString, &winsRef) == .success,
+               let wins = winsRef as? [AXUIElement] {
+                let matching = window.title.isEmpty ? [] : wins.filter { axString($0, kAXTitleAttribute) == window.title }
+                for w in (matching.isEmpty ? wins : matching) { walk(w, path: []) }
+            }
         }
 
         /// The Display tab with the real window-size popup items drawn next to it (a popup menu is
@@ -428,20 +508,89 @@ enum SettingsSelfTest {
             }
         }
 
+        func profileDXMTWarningCheck(then done: @escaping () -> Void) {
+            func labels(in window: NSWindow) -> [String] {
+                var out: [String] = []
+                var seen = Set<ObjectIdentifier>()
+                func walkCocoa(_ node: AnyObject) {
+                    guard seen.insert(ObjectIdentifier(node)).inserted else { return }
+                    if let tf = node as? NSTextField, !tf.stringValue.isEmpty {
+                        out.append(tf.stringValue)
+                    }
+                    if let ax = node as? NSAccessibilityProtocol {
+                        if let v = ax.accessibilityValue() as? String, !v.isEmpty { out.append(v) }
+                        if let a = ax.accessibilityValue() as? NSAttributedString, !a.string.isEmpty { out.append(a.string) }
+                        if let s = ax.accessibilityLabel(), !s.isEmpty { out.append(s) }
+                        if let s = ax.accessibilityTitle(), !s.isEmpty { out.append(s) }
+                        for child in ax.accessibilityChildren() ?? [] { walkCocoa(child as AnyObject) }
+                        for child in ax.accessibilityChildrenInNavigationOrder() ?? [] { walkCocoa(child as AnyObject) }
+                    }
+                    if let view = node as? NSView {
+                        for sub in view.subviews { walkCocoa(sub) }
+                    }
+                }
+                if let root = window.contentView {
+                    walkCocoa(root)
+                }
+
+                walkAX(in: window) { el in
+                    for attr in [kAXValueAttribute, kAXTitleAttribute, kAXDescriptionAttribute, "AXAttributedDescription"] {
+                        if let s = axString(el, attr), !s.isEmpty { out.append(s) }
+                    }
+                }
+                return out
+            }
+            func scrollFixtureVisible() {
+                sw.window.contentView?.layoutSubtreeIfNeeded()
+                sw.window.layoutIfNeeded()
+                if let field = fields(in: sw.window.contentView).first(where: { $0.isEditable && $0.stringValue == profileTestEnv }) {
+                    field.scrollToVisible(field.bounds.insetBy(dx: 0, dy: -220))
+                    sw.window.contentView?.layoutSubtreeIfNeeded()
+                    sw.window.layoutIfNeeded()
+                }
+            }
+            let warningNeedle = String(localized: "Retina resolution with 1.0× render scale leaves little room for MetalFX upscaling; lower the game's resolution or turn Retina resolution off.")
+            let savedRetina = settings.retinaResolution
+            let savedScale = settings.renderScale
+            let originalProfile = settings.profile(for: profileID)
+            var withUpscale = originalProfile
+            withUpscale.dxmtUpscale = 1.5
+            withUpscale.dxmtMaxFps = 60
+            settings.setProfile(withUpscale, for: profileID)
+            settings.retinaResolution = true
+            settings.renderScale = 1.0
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                scrollFixtureVisible()
+                let shown = labels(in: sw.window).contains { $0.contains(warningNeedle) }
+                if !shown {
+                    failures.append("profiles: retina upscale warning missing when retina=true, renderScale=1.0")
+                }
+                settings.renderScale = 0.75
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                    scrollFixtureVisible()
+                    let hidden = !labels(in: sw.window).contains { $0.contains(warningNeedle) }
+                    if !hidden {
+                        failures.append("profiles: retina upscale warning shown when renderScale=0.75")
+                    }
+                    settings.retinaResolution = savedRetina
+                    settings.renderScale = savedScale
+                    settings.setProfile(originalProfile, for: profileID)
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { done() }
+                }
+            }
+        }
+
         /// Exercise the real SwiftUI field, including clearing and reopening it: an example
         /// assignment in the empty-field prompt looked like a forced title default (STEAMAC-8X).
         func profileLaunchOptions(then done: @escaping () -> Void) {
-            func fields(_ view: NSView) -> [NSTextField] {
-                (view as? NSTextField).map { [$0] } ?? view.subviews.flatMap(fields)
-            }
             // Find the fixture by its unique initial value, not by the user's game-name order.
-            let initialFields = sw.window.contentView.map { fields($0).filter(\.isEditable) } ?? []
+            let initialFields = fields(in: sw.window.contentView).filter(\.isEditable)
             guard let fieldIndex = initialFields.firstIndex(where: { $0.stringValue == profileTestEnv }) else {
                 failures.append("profiles: launch options fixture field missing")
                 return done()
             }
             func launchField() -> NSTextField? {
-                let current = sw.window.contentView.map { fields($0).filter(\.isEditable) } ?? []
+                let current = fields(in: sw.window.contentView).filter(\.isEditable)
                 return current.indices.contains(fieldIndex) ? current[fieldIndex] : nil
             }
             var values = ["", "VKD3D_CONFIG=dxr", "", "PROTON_LOG=1", ""]
@@ -551,11 +700,20 @@ enum SettingsSelfTest {
             // Let the tab switch animation and SwiftUI layout settle.
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
                 capture(tab.name, sw.snapshot())
-                if tab == .games && popups(in: sw.window.contentView).count < 3 {
-                    failures.append("profiles: graphics/driver/rating pickers not rendered")
+                if tab == .games {
+                    var axPopups = 0
+                    walkAX(in: sw.window) { el in
+                        if axString(el, kAXRoleAttribute) == kAXPopUpButtonRole { axPopups += 1 }
+                    }
+                    if max(popups(in: sw.window.contentView).count, axPopups) < 5 {
+                        failures.append("profiles: graphics/driver/dxmt/rating pickers not rendered")
+                    }
                 }
-                if tab == .games { profileLaunchOptions(then: next) }
-                else { next() }
+                if tab == .games {
+                    profileDXMTWarningCheck { profileLaunchOptions(then: next) }
+                } else {
+                    next()
+                }
             }
         }
         DispatchQueue.main.async { app.activate(); next() }

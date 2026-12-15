@@ -19,7 +19,9 @@ enum L10nSelfTest {
          "VR (experimental)", "VR pairing PIN %@", "Pairing PIN", "Let new headsets ask to pair", "Start in VR",
          "Game audio in the headset", "Treat game images as sRGB", "Upscaler", "Preset",
          "The VR host did not answer.", "No headset is connected, or it does not offer this refresh rate.",
-         "“%@” tried to connect but is not paired, and pairing is off."]
+         "“%@” tried to connect but is not paired, and pairing is off.",
+         "MetalFX upscale", "Frame rate cap",
+         "Retina resolution with 1.0× render scale leaves little room for MetalFX upscaling; lower the game's resolution or turn Retina resolution off."]
     }
 
     static func run() -> Never {

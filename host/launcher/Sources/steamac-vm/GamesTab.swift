@@ -94,6 +94,42 @@ private struct GameProfileRow: View {
                     }
                 }
             }
+            if profile.gfx == "dxmt" {
+                HStack {
+                    Picker("MetalFX upscale", selection: Binding(
+                        get: {
+                            guard let v = profile.dxmtUpscale else { return 0 }
+                            return GameProfile.dxmtUpscalePresets.first { abs($0 - v) < 0.001 } ?? v
+                        },
+                        set: { value in change { $0.dxmtUpscale = value > 1 ? value : nil } }
+                    )) {
+                        Text("Off").tag(0.0)
+                        ForEach(GameProfile.dxmtUpscalePresets, id: \.self) { factor in
+                            Text(verbatim: GameProfile.formatUpscale(factor)).tag(factor)
+                        }
+                        if let current = profile.dxmtUpscale,
+                           !GameProfile.dxmtUpscalePresets.contains(where: { abs($0 - current) < 0.001 }) {
+                            Text(verbatim: GameProfile.formatUpscale(current)).tag(current)
+                        }
+                    }
+                    Picker("Frame rate cap", selection: Binding(
+                        get: { profile.dxmtMaxFps ?? 0 },
+                        set: { value in change { $0.dxmtMaxFps = value > 0 ? value : nil } }
+                    )) {
+                        Text("Off").tag(0)
+                        ForEach(GameProfile.dxmtMaxFpsPresets, id: \.self) { fps in
+                            Text("\(fps) FPS").tag(fps)
+                        }
+                        if let current = profile.dxmtMaxFps, !GameProfile.dxmtMaxFpsPresets.contains(current) {
+                            Text("\(current) FPS").tag(current)
+                        }
+                    }
+                }
+                if GameProfile.showsRetinaUpscaleWarning(profile: profile, retinaResolution: settings.retinaResolution, renderScale: settings.renderScale) {
+                    Text("Retina resolution with 1.0× render scale leaves little room for MetalFX upscaling; lower the game's resolution or turn Retina resolution off.")
+                        .font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                }
+            }
             TextField("Launch options", text: $env)
                 .textFieldStyle(.roundedBorder)
                 .onChange(of: env) { _, value in

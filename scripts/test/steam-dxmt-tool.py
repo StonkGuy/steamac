@@ -114,11 +114,13 @@ class ToolTests:
     def snapshot(self):
         return {str(f.relative_to(self.source)): f.read_bytes() for f in self.source.rglob("*") if f.is_file()}
 
-    def run_tool(self, compatdata, *args):
+    def run_tool(self, compatdata, *args, extra_env=None):
         calls = self.root / "calls"
         calls.unlink(missing_ok=True)
-        env = dict(os.environ, STEAM_COMPAT_DATA_PATH=str(compatdata), PROTON_CALLS=str(calls))
+        env = dict(os.environ, HOME=str(self.root), STEAM_COMPAT_DATA_PATH=str(compatdata), PROTON_CALLS=str(calls))
         env.pop("WINEDLLPATH", None)
+        if extra_env:
+            env.update(extra_env)
         result = subprocess.run([str(self.dest / "tool/run"), *args], env=env, capture_output=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         return [line.split("|") for line in calls.read_text().splitlines()]
@@ -141,6 +143,10 @@ class ToolTests:
         self.assertEqual((tool / so).read_bytes(), (self.payload / f"{self.arch}-unix/winemetal.so").read_bytes())
         # the prefix's config_info records the tool's lib directory: the statistics read the graphics path from it
         self.assertTrue((tool / "files/lib/wine/.steamac-dxmt").is_file())
+        self.assertTrue((tool / "steam-dxmt-env").is_file())
+        self.assertFalse((tool / "steam-dxmt-env").is_symlink())
+        self.assertNotEqual((tool / "steam-dxmt-env").stat().st_mode & 0o111, 0)
+        self.assertEqual(json.loads((self.dest / tool_builder.RECEIPT).read_text())["v"], 6)
         self.assertIn('"/run %verb%"', (tool / "toolmanifest.vdf").read_text())
         self.assertIn('"' + self.variant.name + '"', (self.dest / "compatibilitytool.vdf").read_text())
         for name in ("steampipe_fixups.json", "dist.lock", "user_settings.py"):
@@ -321,6 +327,49 @@ class ToolTests:
                 self.install()
         self.assertEqual((self.dest / tool_builder.RECEIPT).read_bytes(), before)
         self.assertEqual(list(self.dest.parent.glob(".dxmt-tool-*")), [])
+
+    def test_run_invokes_dxmt_env_on_launch_and_tracks_helper_updates(self):
+        self.install()
+        profiles = self.root / ".config/steamac/game-profiles.json"
+        profiles.parent.mkdir(parents=True)
+        profiles.write_text(json.dumps({"v": 1, "games": {"894020": {"gfx": "dxmt", "dxmt_upscale": 1.5, "dxmt_fps": 60}}}))
+        (self.source / "proton").write_text(
+            PROTON.replace(
+                'printf \'%s|%s|%s\\n\' "$0" "$WINEDLLPATH" "$*" >> "$PROTON_CALLS"',
+                'printf \'%s|%s|%s|%s|%s\\n\' "$0" "$WINEDLLPATH" "$*" "${DXMT_METALFX_SPATIAL_SWAPCHAIN:-}" "${DXMT_CONFIG:-}" >> "$PROTON_CALLS"',
+            )
+        )
+        (self.source / "proton").chmod(0o755)
+        self.install()
+        compatdata = self.root / "compatdata/894020"
+        calls = self.run_tool(compatdata, "waitforexitandrun", "game.exe", extra_env={"STEAM_COMPAT_APP_ID": "894020"})
+        dllpath = str(self.dest / "tool" / self.variant.winemetal) if self.variant.dllpath else ""
+        self.assertEqual(calls, [
+            [str(self.dest / "tool/proton"), dllpath, "getcompatpath /", "", ""],
+            [str(self.dest / "tool/proton"), dllpath, "waitforexitandrun game.exe", "1", "d3d11.metalSpatialUpscaleFactor=1.5;d3d11.preferredMaxFrameRate=60"],
+        ])
+        # Missing helper marks tool unavailable and rebuild restores it
+        (self.dest / "tool/steam-dxmt-env").unlink()
+        self.assertFalse(self.available())
+        self.assertTrue(self.install())
+        self.assertTrue(self.available())
+        # Old receipt version (5) triggers rebuild to 6
+        receipt_path = self.dest / tool_builder.RECEIPT
+        old = json.loads(receipt_path.read_text())
+        old["v"] = 5
+        receipt_path.write_text(json.dumps(old))
+        self.assertFalse(self.available())
+        self.assertTrue(self.install())
+        self.assertEqual(json.loads(receipt_path.read_text())["v"], 6)
+        # Updating steam-dxmt-env triggers rebuild
+        alt_env = self.root / "alt-dxmt-env"
+        alt_env.write_text(tool_builder.env_helper().read_text() + "\n# updated\n")
+        alt_env.chmod(0o755)
+        with patch.dict(os.environ, {"STEAMAC_DXMT_ENV": str(alt_env)}):
+            self.assertFalse(self.available())
+            self.assertTrue(self.install())
+            self.assertTrue(self.available())
+            self.assertEqual((self.dest / "tool/steam-dxmt-env").read_bytes(), alt_env.read_bytes())
 
 
 class Arm64ecToolTests(ToolTests, unittest.TestCase):

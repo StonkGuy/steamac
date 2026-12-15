@@ -1,0 +1,87 @@
+#!/usr/bin/python3
+"""Apply per-game DXMT MetalFX spatial upscaling and FPS cap from game-profiles.json.
+
+Invoked by a thin DXMT compatibility tool's `run` entry point as:
+  steam-dxmt-env <proton> [<verb> ...]
+Reads ~/.config/steamac/game-profiles.json at each game launch (so changes made in
+Launcher Settings > Games take effect on the next game start without restarting Steam),
+skips non-launch verbs (getcompatpath / getnativepath), sets DXMT_METALFX_SPATIAL_SWAPCHAIN=1
+via setdefault when dxmt_upscale is configured, and prepends d3d11.metalSpatialUpscaleFactor
+and/or d3d11.preferredMaxFrameRate before any existing DXMT_CONFIG so LaunchOptions user
+overrides still win.
+Test override: STEAMAC_GAME_PROFILES.
+"""
+import json
+import math
+import os
+from pathlib import Path
+import sys
+
+SKIP_VERBS = ("", "getcompatpath", "getnativepath")
+
+
+def resolve_appid():
+    for name in ("STEAM_COMPAT_APP_ID", "SteamAppId"):
+        value = os.environ.get(name, "").strip()
+        if value.isdecimal() and int(value) > 0:
+            return value
+    if not os.environ.get("STEAM_COMPAT_APP_ID", "").strip() and not os.environ.get("SteamAppId", "").strip():
+        compat = os.environ.get("STEAM_COMPAT_DATA_PATH", "").rstrip("/")
+        if compat:
+            base = os.path.basename(compat)
+            if base.isdecimal() and int(base) > 0:
+                return base
+    return None
+
+
+def format_upscale(value):
+    return str(float(value))
+
+
+def apply_profile_env():
+    verb = sys.argv[2] if len(sys.argv) > 2 else ""
+    if verb in SKIP_VERBS:
+        return
+    appid = resolve_appid()
+    if not appid:
+        return
+    path = Path(os.environ.get("STEAMAC_GAME_PROFILES") or Path.home() / ".config/steamac/game-profiles.json")
+    try:
+        if not path.is_file() or not path.stat().st_size:
+            return
+        data = json.loads(path.read_text())
+        profile = data.get("games", {}).get(appid)
+        if not isinstance(profile, dict) or profile.get("gfx") != "dxmt":
+            return
+    except (OSError, ValueError, AttributeError) as error:
+        print(f"steam-dxmt-env: ignoring {path}: {error}", file=sys.stderr)
+        return
+
+    entries = []
+    upscale = profile.get("dxmt_upscale")
+    if isinstance(upscale, (int, float)) and not isinstance(upscale, bool) \
+            and math.isfinite(upscale) and 1.0 < upscale <= 2.0:
+        os.environ.setdefault("DXMT_METALFX_SPATIAL_SWAPCHAIN", "1")
+        entries.append("d3d11.metalSpatialUpscaleFactor=" + format_upscale(upscale))
+
+    fps = profile.get("dxmt_fps")
+    if isinstance(fps, int) and not isinstance(fps, bool) and 1 <= fps <= 240:
+        entries.append(f"d3d11.preferredMaxFrameRate={fps}")
+
+    if entries:
+        prefix = ";".join(entries)
+        existing = os.environ.get("DXMT_CONFIG", "").strip(" ;")
+        os.environ["DXMT_CONFIG"] = f"{prefix};{existing}" if existing else prefix
+
+
+def main():
+    if len(sys.argv) < 2:
+        print("usage: steam-dxmt-env PROTON [ARGS...]", file=sys.stderr)
+        sys.exit(64)
+    apply_profile_env()
+    proton = sys.argv[1]
+    os.execvp(proton, [proton, *sys.argv[2:]])
+
+
+if __name__ == "__main__":
+    main()

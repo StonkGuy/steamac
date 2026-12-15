@@ -8,12 +8,34 @@ struct GameProfile: Codable, Equatable {
     var gfx: String?
     var driver: String?
     var env = ""
-    var isDefault: Bool { gfx == nil && driver == nil && env.isEmpty }
+    var dxmtUpscale: Double?
+    var dxmtMaxFps: Int?
 
-    init(gfx: String? = nil, driver: String? = nil, env: String = "") {
+    static let dxmtUpscalePresets: [Double] = [1.25, 1.33, 1.5, 2.0]
+    static let dxmtMaxFpsPresets: [Int] = [30, 40, 60, 90, 120]
+
+    static func validDXMTUpscale(_ v: Double) -> Bool { v.isFinite && v > 1.0 && v <= 2.0 }
+    static func validDXMTMaxFps(_ v: Int) -> Bool { (1...240).contains(v) }
+    static func sanitizedDXMTUpscale(_ v: Double?) -> Double? { v.flatMap { validDXMTUpscale($0) ? $0 : nil } }
+    static func sanitizedDXMTMaxFps(_ v: Int?) -> Int? { v.flatMap { validDXMTMaxFps($0) ? $0 : nil } }
+    static func formatUpscale(_ v: Double) -> String {
+        String(format: abs(v * 10 - (v * 10).rounded()) < 0.001 ? "%.1f×" : "%.2f×", v)
+    }
+    static func showsRetinaUpscaleWarning(profile: GameProfile, retinaResolution: Bool, renderScale: Double) -> Bool {
+        profile.gfx == "dxmt" && profile.dxmtUpscale != nil && retinaResolution && renderScale >= 1
+    }
+
+    var isDefault: Bool {
+        gfx == nil && driver == nil && env.isEmpty
+    }
+
+    init(gfx: String? = nil, driver: String? = nil, env: String = "",
+         dxmtUpscale: Double? = nil, dxmtMaxFps: Int? = nil) {
         self.gfx = gfx
         self.driver = driver
         self.env = env
+        self.dxmtUpscale = Self.sanitizedDXMTUpscale(dxmtUpscale)
+        self.dxmtMaxFps = Self.sanitizedDXMTMaxFps(dxmtMaxFps)
     }
     /// Every field is optional in the stored JSON: a profile without launch words (or written by
     /// hand, `defaults write … profile.<appid>`) must not be dropped.
@@ -22,6 +44,8 @@ struct GameProfile: Codable, Equatable {
         gfx = try c.decodeIfPresent(String.self, forKey: .gfx)
         driver = try c.decodeIfPresent(String.self, forKey: .driver)
         env = try c.decodeIfPresent(String.self, forKey: .env) ?? ""
+        dxmtUpscale = Self.sanitizedDXMTUpscale(try c.decodeIfPresent(Double.self, forKey: .dxmtUpscale))
+        dxmtMaxFps = Self.sanitizedDXMTMaxFps(try c.decodeIfPresent(Int.self, forKey: .dxmtMaxFps))
     }
 
     private static let word = try! NSRegularExpression(pattern: "^(VKD3D|DXVK|PROTON|WINE|MESA|RADV|VK|DXMT|MTL|STEAMAC)_[A-Z0-9_]*=[A-Za-z0-9_.,:;+-]*$")
@@ -51,7 +75,10 @@ struct GameProfile: Codable, Equatable {
     var summary: String {
         let graphics = gfx == "dxmt" ? "DXMT" : "Vulkan"
         let driverName = driver.flatMap(LauncherSettings.VulkanDriver.init(rawValue:))?.name
-        return ([graphics] + (driverName.map { [$0] } ?? []) + (env.isEmpty ? [] : [env])).joined(separator: " · ")
+        let upscale = gfx == "dxmt" ? dxmtUpscale.map { String(localized: "MetalFX \(Self.formatUpscale($0))") } : nil
+        let fps = gfx == "dxmt" ? dxmtMaxFps.map { String(localized: "\($0) FPS") } : nil
+        return ([graphics] + (driverName.map { [$0] } ?? []) + (upscale.map { [$0] } ?? [])
+            + (fps.map { [$0] } ?? []) + (env.isEmpty ? [] : [env])).joined(separator: " · ")
     }
 
     static let securityText = String(localized: "Games use DXMT only when their profile selects it. Their D3D11 and D3D10 draw through DXMT directly with the Mac's Metal using native ARM64EC Proton when installed, or Proton 10.0 (x86-64) otherwise; games with Default graphics stay on Vulkan. DXMT has compatibility gaps, including no D3D11 stream output. Allowing DXMT takes effect on the next VM start. Security risk: while on, programs in SteamOS can run code on the Mac with your user's rights. The executor runs inside the VM process and trusts the guest; a fault can stop the VM.")
@@ -71,6 +98,62 @@ struct GameProfile: Codable, Equatable {
         if event != .gfx(appid: 42, gfx: "dxmt") { failures.append("profiles: game-gfx parsing") }
         progress.guestLine("game-gfx 42 unknown")
         if event != .gfx(appid: 42, gfx: "dxmt") { failures.append("profiles: invalid gfx accepted") }
+        for v in dxmtUpscalePresets where !validDXMTUpscale(v) { failures.append("profiles: upscale preset \(v) rejected") }
+        for v in [1.0, 0.5, -1.5, 2.01, Double.nan, Double.infinity] where validDXMTUpscale(v) {
+            failures.append("profiles: invalid upscale \(v) accepted")
+        }
+        for fps in dxmtMaxFpsPresets + [1, 240] where !validDXMTMaxFps(fps) { failures.append("profiles: fps \(fps) rejected") }
+        for fps in [0, -60, 241] where validDXMTMaxFps(fps) { failures.append("profiles: invalid fps \(fps) accepted") }
+        if let encoded = try? JSONEncoder().encode(GameProfile(gfx: "dxmt", dxmtUpscale: 1.5, dxmtMaxFps: 60)),
+           let decoded = try? JSONDecoder().decode(GameProfile.self, from: encoded) {
+            if decoded != GameProfile(gfx: "dxmt", dxmtUpscale: 1.5, dxmtMaxFps: 60) {
+                failures.append("profiles: dxmt upscale/fps round-trip mismatch")
+            }
+        } else {
+            failures.append("profiles: dxmt upscale/fps encode/decode failed")
+        }
+        let invalidJSON = Data(#"{"gfx":"dxmt","dxmtUpscale":1.0,"dxmtMaxFps":300}"#.utf8)
+        if (try? JSONDecoder().decode(GameProfile.self, from: invalidJSON)) != GameProfile(gfx: "dxmt") {
+            failures.append("profiles: out-of-range dxmt fields not sanitized on decode")
+        }
+        let dxmtRec = Data(#"{"recommended":{"driver":"moltenvk","gfx":"dxmt","env":null,"dxmt_upscale":1.5,"dxmt_fps":60}}"#.utf8)
+        if (try? JSONDecoder().decode(GameRecommendation.Response.self, from: dxmtRec).recommended?.profile)
+            != GameProfile(gfx: "dxmt", driver: "moltenvk", dxmtUpscale: 1.5, dxmtMaxFps: 60) {
+            failures.append("profiles: dxmt recommendation decoding")
+        }
+        let vkRec = Data(#"{"recommended":{"driver":"moltenvk","gfx":"vulkan","env":null,"dxmt_upscale":1.5,"dxmt_fps":60}}"#.utf8)
+        if (try? JSONDecoder().decode(GameRecommendation.Response.self, from: vkRec).recommended?.profile)
+            != GameProfile(gfx: "vulkan", driver: "moltenvk") {
+            failures.append("profiles: vulkan recommendation kept dxmt fields")
+        }
+        if let payload = GameProfileController.payloadData(for: [
+            894020: GameProfile(gfx: "dxmt", dxmtUpscale: 1.5, dxmtMaxFps: 60),
+            570: GameProfile(gfx: "vulkan", dxmtUpscale: 1.5, dxmtMaxFps: 60),
+            12: GameProfile(env: "PROTON_LOG=1", dxmtUpscale: 2.0, dxmtMaxFps: 90),
+        ]),
+           let json = try? JSONSerialization.jsonObject(with: payload) as? [String: Any],
+           let games = json["games"] as? [String: [String: Any]] {
+            if games["894020"]?["dxmt_upscale"] as? Double != 1.5 || games["894020"]?["dxmt_fps"] as? Int != 60 {
+                failures.append("profiles: payload missing dxmt_upscale/dxmt_fps for dxmt")
+            }
+            if games["570"]?["dxmt_upscale"] != nil || games["570"]?["dxmt_fps"] != nil {
+                failures.append("profiles: payload encoded dxmt fields for vulkan")
+            }
+            if games["12"]?["dxmt_upscale"] != nil || games["12"]?["dxmt_fps"] != nil {
+                failures.append("profiles: payload encoded dxmt fields without gfx=dxmt")
+            }
+        } else {
+            failures.append("profiles: payloadData serialization failed")
+        }
+        if GameProfile(gfx: "vulkan", dxmtUpscale: 1.5, dxmtMaxFps: 60).summary != "Vulkan" {
+            failures.append("profiles: vulkan summary included dxmt fields")
+        }
+        if !showsRetinaUpscaleWarning(profile: GameProfile(gfx: "dxmt", dxmtUpscale: 1.5), retinaResolution: true, renderScale: 1.0)
+            || showsRetinaUpscaleWarning(profile: GameProfile(gfx: "dxmt", dxmtUpscale: 1.5), retinaResolution: true, renderScale: 0.75)
+            || showsRetinaUpscaleWarning(profile: GameProfile(gfx: "dxmt"), retinaResolution: true, renderScale: 1.0)
+            || showsRetinaUpscaleWarning(profile: GameProfile(gfx: "vulkan", dxmtUpscale: 1.5), retinaResolution: true, renderScale: 1.0) {
+            failures.append("profiles: retina upscale warning condition mismatch")
+        }
         return failures
     }
 }
@@ -79,7 +162,19 @@ struct GameRecommendation: Decodable {
     let driver: String
     let gfx: String
     let env: String?
-    var profile: GameProfile { GameProfile(gfx: gfx, driver: driver, env: GameProfile.sanitizedEnv(env ?? "")) }
+    let dxmtUpscale: Double?
+    let dxmtMaxFps: Int?
+    enum CodingKeys: String, CodingKey {
+        case driver, gfx, env
+        case dxmtUpscale = "dxmt_upscale"
+        case dxmtMaxFps = "dxmt_fps"
+    }
+    var profile: GameProfile {
+        let isDXMT = gfx == "dxmt"
+        return GameProfile(gfx: gfx, driver: driver, env: GameProfile.sanitizedEnv(env ?? ""),
+                           dxmtUpscale: isDXMT ? dxmtUpscale : nil,
+                           dxmtMaxFps: isDXMT ? dxmtMaxFps : nil)
+    }
     var usable: Bool {
         guard let choice = LauncherSettings.VulkanDriver(rawValue: driver) else { return false }
         return ["dxmt", "vulkan"].contains(gfx) && choice.unavailableReason == nil
@@ -163,19 +258,32 @@ final class GameProfileController {
         agentUp = true
         send()
     }
-    private func send() {
-        guard agentUp else { return }
-        struct Payload: Encodable {
-            struct Profile: Encodable { let gfx: String?; let env: String? }
-            let v = 1
-            let games: [String: Profile]
+    struct Payload: Encodable {
+        struct Profile: Encodable {
+            let gfx: String?
+            let env: String?
+            let dxmt_upscale: Double?
+            let dxmt_fps: Int?
         }
-        let games = settings.profiles.reduce(into: [String: Payload.Profile]()) { result, entry in
+        let v = 1
+        let games: [String: Profile]
+    }
+    static func payloadData(for profiles: [Int: GameProfile]) -> Data? {
+        let games = profiles.reduce(into: [String: Payload.Profile]()) { result, entry in
             let env = GameProfile.sanitizedEnv(entry.value.env)
-            if entry.value.gfx != nil || !env.isEmpty { result[String(entry.key)] = .init(gfx: entry.value.gfx, env: env.isEmpty ? nil : env) }
+            let isDXMT = entry.value.gfx == "dxmt"
+            let upscale = isDXMT ? GameProfile.sanitizedDXMTUpscale(entry.value.dxmtUpscale) : nil
+            let fps = isDXMT ? GameProfile.sanitizedDXMTMaxFps(entry.value.dxmtMaxFps) : nil
+            if entry.value.gfx != nil || !env.isEmpty {
+                result[String(entry.key)] = .init(gfx: entry.value.gfx, env: env.isEmpty ? nil : env,
+                                                  dxmt_upscale: upscale, dxmt_fps: fps)
+            }
         }
         let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
-        guard let data = try? encoder.encode(Payload(games: games)) else { return }
+        return try? encoder.encode(Payload(games: games))
+    }
+    private func send() {
+        guard agentUp, let data = Self.payloadData(for: settings.profiles) else { return }
         port.send("profiles " + data.base64EncodedString())
     }
     private func acknowledged(_ hash: String, pending: Bool) {
