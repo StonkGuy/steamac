@@ -55,6 +55,14 @@
 # teardown, i.e. freed memory). Unattached and non-shm reply streams stay fatal; destroy
 # lines name the context. The ring/main-thread interleaving is not reproduced here (no
 # host-only ring harness); reply-resource.py and context-diagnostics.py still pass.
+# Patch 0025 adds atomic refcounting on vkr_resource and pins looked-up resources across
+# device-memory import, allocation failure logging, memory resource property queries, and
+# decoder command-stream execution (vkExecuteCommandStreamsMESA) so concurrent
+# virgl_renderer_ctx_detach_resource / virgl_renderer_resource_unref cannot free a
+# resource while a Venus ring thread is still reading its fields, shm_fd, or stream data,
+# and ensures vkr_context_destroy_resource publishes VK_RING_STATUS_FATAL_BIT_MESA after
+# stopping an affected ring. test/resource-import-race.c drives a live Venus ring against
+# concurrent detach/unref.
 #
 # Installation never rewrites a file in place (a running VM may have the dylib mapped): meson
 # installs into a staging DESTDIR and every file is moved into work/out/host (new inode).
@@ -187,3 +195,20 @@ echo ">> reply-resource (0022)"
 python3 "$here/test/reply-resource.py" "$build/src/libvirglrenderer.1.dylib"
 echo ">> context-diagnostics (0023)"
 python3 "$here/test/context-diagnostics.py" "$build/src/libvirglrenderer.1.dylib"
+race=$work/resource-import-race
+clang -std=c11 -Wall -Wextra -Werror -fsanitize=address -o "$race" "$here/test/resource-import-race.c" \
+	-I"$out/include" -Wl,-rpath,"$out/lib"
+if [ "${MVK_SKIP_REPRO:-0}" = 1 ]; then
+	echo ">> resource-import-race: MoltenVK skipped: MVK_SKIP_REPRO=1"
+else
+	echo ">> resource-import-race: MoltenVK (0025)"
+	"$race" "$out/lib/libvirglrenderer.1.dylib"
+fi
+if [ -f "$kk_lib" ]; then
+	if [ "${KK_SKIP_HOST_TESTS:-0}" = 1 ]; then
+		echo ">> resource-import-race: KosmicKrisp skipped: KK_SKIP_HOST_TESTS=1"
+	else
+		echo ">> resource-import-race: KosmicKrisp (0025)"
+		VKR_VULKAN_DRIVER=@rpath/libvulkan_kosmickrisp.dylib "$race" "$out/lib/libvirglrenderer.1.dylib"
+	fi
+fi

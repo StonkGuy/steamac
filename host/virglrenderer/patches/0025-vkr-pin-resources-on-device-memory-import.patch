@@ -1,0 +1,372 @@
+From fb9a9c8b4176233988ecc096e5624050bcb00fa3 Mon Sep 17 00:00:00 2001
+From: steamac <steamac@local>
+Date: Sat, 3 Oct 2026 00:00:00 +0000
+Subject: [PATCH] vkr: pin resources with atomic refcounts on import and
+ decoder streams
+
+vkr_context_get_resource drops resource_mutex before returning the
+vkr_resource pointer, so a concurrent vkr_context_destroy_resource on
+the render-server thread can unmap, close shm_fd, and free the
+vkr_resource while a Venus ring thread is reading it in
+vkr_device_memory_allocate, vkr_dispatch_vkAllocateMemory's error log,
+or vkr_dispatch_vkGetMemoryResourcePropertiesMESA.  In addition,
+vkr_cs_decoder_restore_state and vkr_cs_decoder_reset cleared
+dec->resource without dec->resource_mutex, vkr_cs_decoder_set_resource_stream
+looked up the stream resource via unpinned vkr_context_get_resource,
+and vkr_context_destroy_resource could stop a ring before cs_fatal_error
+was visible without setting VK_RING_STATUS_FATAL_BIT_MESA.
+
+Add atomic_uint refcount (initialized to 1 on creation),
+vkr_context_get_resource_ref(), and vkr_resource_unref(); have
+vkr_context_destroy_resource and vkr_context_free_resource call
+vkr_resource_unref() after unpublishing and checking streams; set
+ctx->cs_fatal_error before logging and publish VK_RING_STATUS_FATAL_BIT_MESA
+and vkr_context_on_ring_fatal after stopping an affected ring; hold a
+pinned reference across all three vkr_device_memory.c call sites; and
+pin/clear dec->resource under dec->resource_mutex in vkr_cs.c across
+vkr_cs_decoder_set_resource_stream through restore_state/reset/fini.
+---
+ src/venus/vkr_context.c       | 13 +++++---
+ src/venus/vkr_context.h       | 36 +++++++++++++++++++-
+ src/venus/vkr_cs.c            | 25 +++++++++++---
+ src/venus/vkr_cs.h            |  2 +-
+ src/venus/vkr_device_memory.c | 63 ++++++++++++++++++++++-------------
+ 5 files changed, 105 insertions(+), 34 deletions(-)
+
+diff --git a/src/venus/vkr_context.c b/src/venus/vkr_context.c
+index e2395d12..fc6f9a1b 100644
+--- a/src/venus/vkr_context.c
++++ b/src/venus/vkr_context.c
+@@ -284,7 +284,7 @@ vkr_context_submit_cmd(struct vkr_context *ctx, const void *buffer, size_t size)
+    return true;
+ }
+ 
+-static inline void
++void
+ vkr_context_free_resource_data(struct vkr_resource *res)
+ {
+    if (res->fd_type == VIRGL_RESOURCE_FD_SHM) {
+@@ -299,7 +299,7 @@ vkr_context_free_resource_data(struct vkr_resource *res)
+ static inline void
+ vkr_context_free_resource(struct hash_entry *entry)
+ {
+-   vkr_context_free_resource_data(entry->data);
++   vkr_resource_unref(entry->data);
+ }
+ 
+ static inline bool
+@@ -406,6 +406,7 @@ vkr_context_import_resource_internal(struct vkr_context *ctx,
+    res->res_id = res_id;
+    res->fd_type = fd_type;
+    res->size = blob_size;
++   atomic_init(&res->refcount, 1);
+ 
+    /* With mmap_ptr (shm), fd is the shm fd behind it or -1.  Ownership of fd
+     * passes to the resource only on success.
+@@ -620,12 +621,16 @@ vkr_context_destroy_resource(struct vkr_context *ctx, uint32_t res_id)
+       if (ring->resource == res ||
+           !vkr_cs_decoder_check_stream(&ring->decoder, res) ||
+           !vkr_cs_encoder_check_stream(&ring->encoder, res)) {
++         vkr_context_set_fatal(ctx);
+          vkr_log("resource %u destroyed while ring %" PRIu64 " of context %u (%s) uses it "
+                  "(CS error)", res_id, ring->id, ctx->ctx_id, ctx->debug_name);
+-         vkr_context_set_fatal(ctx);
+ 
+          mtx_unlock(&ctx->ring_mutex);
+          vkr_ring_stop(ring);
++         /* vkr_ring_thread only sets the status bit when it exits on ret < 0;
++          * publish it here too in case stop raced ahead of cs_fatal_error. */
++         vkr_ring_set_status_bits(ring, VK_RING_STATUS_FATAL_BIT_MESA);
++         vkr_context_on_ring_fatal(ctx);
+          mtx_lock(&ctx->ring_mutex);
+ 
+          vkr_ring_destroy(ring);
+@@ -633,7 +638,7 @@ vkr_context_destroy_resource(struct vkr_context *ctx, uint32_t res_id)
+    }
+    mtx_unlock(&ctx->ring_mutex);
+ 
+-   vkr_context_free_resource_data(res);
++   vkr_resource_unref(res);
+ }
+ 
+ void
+diff --git a/src/venus/vkr_context.h b/src/venus/vkr_context.h
+index 7611b738..2359c6da 100644
+--- a/src/venus/vkr_context.h
++++ b/src/venus/vkr_context.h
+@@ -17,7 +17,8 @@
+ 
+ /*
+  * When vkr_context_create_resource or vkr_context_import_resource is called, a
+- * vkr_resource is created, and is valid until vkr_context_destroy_resource.
++ * vkr_resource is created, and stays valid until vkr_context_destroy_resource
++ * unpublishes it and any pinned references are released.
+  */
+ struct vkr_resource {
+    uint32_t res_id;
+@@ -38,6 +39,8 @@ struct vkr_resource {
+    int shm_fd;
+ 
+    size_t size;
++
++   atomic_uint refcount;
+ };
+ 
+ enum vkr_context_validate_level {
+@@ -164,6 +167,22 @@ vkr_context_import_resource(struct vkr_context *ctx,
+ void
+ vkr_context_destroy_resource(struct vkr_context *ctx, uint32_t res_id);
+ 
++void
++vkr_context_free_resource_data(struct vkr_resource *res);
++
++static inline void
++vkr_resource_unref(struct vkr_resource *res)
++{
++   if (!res)
++      return;
++
++   const unsigned prev =
++      atomic_fetch_sub_explicit(&res->refcount, 1, memory_order_acq_rel);
++   assert(prev > 0);
++   if (prev == 1)
++      vkr_context_free_resource_data(res);
++}
++
+ /* Logs why res_id is not a usable reply stream of ctx: not attached (and
+  * whether it was detached recently, fd_type -1) or not a shm resource. */
+ void
+@@ -190,6 +209,21 @@ vkr_context_get_resource(struct vkr_context *ctx, uint32_t res_id)
+    return res;
+ }
+ 
++static inline struct vkr_resource *
++vkr_context_get_resource_ref(struct vkr_context *ctx, uint32_t res_id)
++{
++   mtx_lock(&ctx->resource_mutex);
++   struct vkr_resource *res = vkr_context_get_resource_locked(ctx, res_id);
++   if (res) {
++      const unsigned prev =
++         atomic_fetch_add_explicit(&res->refcount, 1, memory_order_relaxed);
++      assert(prev > 0);
++      (void)prev;
++   }
++   mtx_unlock(&ctx->resource_mutex);
++   return res;
++}
++
+ static inline void
+ vkr_context_set_fatal(struct vkr_context *ctx)
+ {
+diff --git a/src/venus/vkr_cs.c b/src/venus/vkr_cs.c
+index c50ebd45..5ba73aa8 100644
+--- a/src/venus/vkr_cs.c
++++ b/src/venus/vkr_cs.c
+@@ -61,9 +61,22 @@ vkr_cs_decoder_init(struct vkr_cs_decoder *dec, struct vkr_context *ctx)
+    return mtx_init(&dec->resource_mutex, mtx_plain);
+ }
+ 
++static void
++vkr_cs_decoder_clear_resource_stream(struct vkr_cs_decoder *dec)
++{
++   mtx_lock(&dec->resource_mutex);
++   struct vkr_resource *old_res = dec->resource;
++   dec->resource = NULL;
++   mtx_unlock(&dec->resource_mutex);
++
++   vkr_resource_unref(old_res);
++}
++
+ void
+ vkr_cs_decoder_fini(struct vkr_cs_decoder *dec)
+ {
++   vkr_cs_decoder_clear_resource_stream(dec);
++
+    struct vkr_cs_decoder_temp_pool *pool = &dec->temp_pool;
+    for (uint32_t i = 0; i < pool->buffer_count; i++)
+       free(pool->buffers[i]);
+@@ -81,17 +94,21 @@ vkr_cs_decoder_set_resource_stream(struct vkr_cs_decoder *dec,
+                                    size_t size)
+ {
+    mtx_lock(&dec->resource_mutex);
+-   struct vkr_resource *res = vkr_context_get_resource(ctx, res_id);
++   struct vkr_resource *res = vkr_context_get_resource_ref(ctx, res_id);
+    if (unlikely(!res || res->fd_type != VIRGL_RESOURCE_FD_SHM || size > res->size ||
+                 offset > res->size - size)) {
+       mtx_unlock(&dec->resource_mutex);
++      vkr_resource_unref(res);
+       return false;
+    }
+ 
++   struct vkr_resource *old_res = dec->resource;
+    dec->resource = res;
+    dec->cur = res->u.data + offset;
+    dec->end = dec->cur + size;
+    mtx_unlock(&dec->resource_mutex);
++
++   vkr_resource_unref(old_res);
+    return true;
+ }
+ 
+@@ -144,8 +161,7 @@ vkr_cs_decoder_reset(struct vkr_cs_decoder *dec)
+    vkr_cs_decoder_gc_temp_pool(dec);
+ 
+    dec->saved_state_valid = false;
+-   /* no need to lock decoder here */
+-   dec->resource = NULL;
++   vkr_cs_decoder_clear_resource_stream(dec);
+    dec->cur = NULL;
+    dec->end = NULL;
+ }
+@@ -175,8 +191,7 @@ vkr_cs_decoder_restore_state(struct vkr_cs_decoder *dec)
+    assert(dec->saved_state_valid);
+    dec->saved_state_valid = false;
+ 
+-   /* no need to lock decoder here */
+-   dec->resource = NULL;
++   vkr_cs_decoder_clear_resource_stream(dec);
+ 
+    const struct vkr_cs_decoder_saved_state *saved = &dec->saved_state;
+    dec->cur = saved->cur;
+diff --git a/src/venus/vkr_cs.h b/src/venus/vkr_cs.h
+index 0baae40a..5eba1b0d 100644
+--- a/src/venus/vkr_cs.h
++++ b/src/venus/vkr_cs.h
+@@ -80,7 +80,7 @@ struct vkr_cs_decoder {
+ 
+    /* protect against resource destroy */
+    mtx_t resource_mutex;
+-   const struct vkr_resource *resource;
++   struct vkr_resource *resource;
+ 
+    const uint8_t *cur;
+    const uint8_t *end;
+diff --git a/src/venus/vkr_device_memory.c b/src/venus/vkr_device_memory.c
+index cdeea24b..0ccb22a4 100644
+--- a/src/venus/vkr_device_memory.c
++++ b/src/venus/vkr_device_memory.c
+@@ -427,7 +427,7 @@ vkr_device_memory_allocate(struct vn_dispatch_context *dispatch,
+       alloc_info, VK_STRUCTURE_TYPE_IMPORT_MEMORY_RESOURCE_INFO_MESA);
+    if (prev_of_res_info) {
+       res_info = (VkImportMemoryResourceInfoMESA *)vkr_pnext_get_next(prev_of_res_info);
+-      struct vkr_resource *res = vkr_context_get_resource(ctx, res_info->resourceId);
++      struct vkr_resource *res = vkr_context_get_resource_ref(ctx, res_info->resourceId);
+       if (!res) {
+          vkr_log("failed to import resource: invalid res_id %u", res_info->resourceId);
+          vkr_context_set_fatal(ctx);
+@@ -435,17 +435,27 @@ vkr_device_memory_allocate(struct vn_dispatch_context *dispatch,
+          return;
+       }
+ 
+-      if (res->fd_type == VIRGL_RESOURCE_FD_SHM && physical_dev->is_dma_buf_emulated) {
++      const bool is_shm =
++         res->fd_type == VIRGL_RESOURCE_FD_SHM && physical_dev->is_dma_buf_emulated;
++      bool import_ok;
++      if (is_shm) {
+          /* What the guest sees as a dma_buf is shm here (memory exported by
+           * this or another context, or created by the VMM).  The driver
+           * cannot import an fd, so map the shm and import it as host memory.
+           */
+          shm = vkr_shm_import(physical_dev, res, alloc_info->allocationSize);
+-         if (!shm) {
+-            args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
+-            return;
+-         }
++         import_ok = shm != NULL;
++      } else {
++         import_ok = vkr_get_fd_info_from_resource_info(res, res_info, &local_import_info);
++      }
++      vkr_resource_unref(res);
+ 
++      if (!import_ok) {
++         args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
++         return;
++      }
++
++      if (is_shm) {
+          uint32_t type_bits;
+          args->ret = vkr_get_host_pointer_memory_type_bits(dev, shm->ptr, &type_bits);
+          if (args->ret == VK_SUCCESS && !type_bits) {
+@@ -484,11 +494,6 @@ vkr_device_memory_allocate(struct vn_dispatch_context *dispatch,
+             export_info = NULL;
+          }
+       } else {
+-         if (!vkr_get_fd_info_from_resource_info(res, res_info, &local_import_info)) {
+-            args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
+-            return;
+-         }
+-
+          vkr_pnext_set_next(prev_of_res_info, &local_import_info);
+       }
+    }
+@@ -720,7 +725,7 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+    vkr_device_memory_allocate(dispatch, args);
+ 
+    if (args->ret != VK_SUCCESS) {
+-      const struct vkr_resource *res = res_id ? vkr_context_get_resource(ctx, res_id) : NULL;
++      struct vkr_resource *res = res_id ? vkr_context_get_resource_ref(ctx, res_id) : NULL;
+       /* Venus submits vkAllocateMemory without waiting for the reply (Mesa's
+        * vn_device_memory_alloc_simple; only VN_PERF=no_async_mem_alloc waits): the guest
+        * already handed the memory to the application, and nothing in the protocol tells
+@@ -736,6 +741,7 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+               res ? (int)res->fd_type : -1, export_types,
+               (uint64_t)vkr_cs_handle_load_id((const void **)args->pMemory,
+                                               VK_OBJECT_TYPE_DEVICE_MEMORY));
++      vkr_resource_unref(res);
+    }
+ }
+ 
+@@ -784,21 +790,13 @@ vkr_dispatch_vkGetDeviceMemoryOpaqueCaptureAddress(
+ }
+ 
+ static void
+-vkr_dispatch_vkGetMemoryResourcePropertiesMESA(
+-   struct vn_dispatch_context *dispatch,
++vkr_get_memory_resource_properties(
++   struct vkr_device *dev,
++   const struct vkr_resource *res,
+    struct vn_command_vkGetMemoryResourcePropertiesMESA *args)
+ {
+-   struct vkr_context *ctx = dispatch->data;
+-   struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct vn_device_proc_table *vk = &dev->proc_table;
+ 
+-   struct vkr_resource *res = vkr_context_get_resource(ctx, args->resourceId);
+-   if (!res) {
+-      vkr_log("failed to query resource props: invalid res_id %u", args->resourceId);
+-      vkr_context_set_fatal(ctx);
+-      return;
+-   }
+-
+    if (res->fd_type == VIRGL_RESOURCE_FD_SHM && dev->physical_device->is_dma_buf_emulated) {
+       /* imported as host memory by vkAllocateMemory; res->u.data is a page
+        * aligned mapping of the same shm
+@@ -845,6 +843,25 @@ vkr_dispatch_vkGetMemoryResourcePropertiesMESA(
+       alloc_size_props->allocationSize = res->size;
+ }
+ 
++static void
++vkr_dispatch_vkGetMemoryResourcePropertiesMESA(
++   struct vn_dispatch_context *dispatch,
++   struct vn_command_vkGetMemoryResourcePropertiesMESA *args)
++{
++   struct vkr_context *ctx = dispatch->data;
++   struct vkr_device *dev = vkr_device_from_handle(args->device);
++
++   struct vkr_resource *res = vkr_context_get_resource_ref(ctx, args->resourceId);
++   if (!res) {
++      vkr_log("failed to query resource props: invalid res_id %u", args->resourceId);
++      vkr_context_set_fatal(ctx);
++      return;
++   }
++
++   vkr_get_memory_resource_properties(dev, res, args);
++   vkr_resource_unref(res);
++}
++
+ void
+ vkr_context_init_device_memory_dispatch(struct vkr_context *ctx)
+ {
+-- 
+2.54.0 (Apple Git-157)
+
