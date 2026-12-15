@@ -7,7 +7,8 @@
 // frame, not a stall). The bound is in time, not display periods: a GPU-bound game's frame takes several periods
 // (VRChat at 24 fps: 41 ms+), and a bound of two periods released every frame before its copy, leaving no limit.
 // N = adaptive (--frames-in-flight auto): instead of a count, the next frame waits for AdaptiveRelease's release time
-// (session/adaptive_release.h), under the same two exceptions.
+// (session/adaptive_release.h), under the same two exceptions, including encode-headroom backoff when sink frames are
+// superseded.
 #pragma once
 #include "session/adaptive_release.h"
 #include "session/clock.h"
@@ -35,7 +36,10 @@ public:
 	uint32_t limit() const { return n; }
 	void set(uint32_t limit) // the control socket's "frames-in-flight N|auto" (0 = off)
 	{
-		n = limit;
+		{
+			std::lock_guard l(m);
+			n = limit;
+		}
 		cv.notify_all();
 	}
 
@@ -46,7 +50,10 @@ public:
 			return true;
 		std::unique_lock l(m);
 		if (now - last_ready_time >= std::max(idle_periods * period, 2 * max_hold_ns))
+		{
+			ar.reset_throttle();
 			return true;
+		}
 		if (n == adaptive)
 		{
 			// until the release time, which a frame coming back in the meantime may move
@@ -80,6 +87,38 @@ public:
 			last_ready_time = t;
 			if (submitted and copied)
 				ar.frame(id, submitted, copied);
+			else
+				ar.arrived(t);
+		}
+		cv.notify_one();
+	}
+
+	// Link thread: report `count` frame(s) superseded in SessionEncoderSink at `t`.
+	void superseded(ns t, uint64_t count = 1)
+	{
+		std::lock_guard l(m);
+		ar.superseded(t, count);
+	}
+
+	// Link thread: report the cumulative superseded count (`st.superseded` or `sink->superseded()`).
+	// Safe if the sink resets to 0 on resize/reconnect.
+	void report_superseded(uint64_t total_superseded, ns t)
+	{
+		std::lock_guard l(m);
+		if (total_superseded < last_superseded_total)
+			last_superseded_total = total_superseded;
+		uint64_t delta = total_superseded - last_superseded_total;
+		last_superseded_total = total_superseded;
+		if (delta > 0)
+			ar.superseded(t, delta);
+	}
+
+	// Encode thread: an encoded frame finished submitting at `t` (optional `duration_ns` of encode/send).
+	void encoded(ns t, ns duration_ns = 0)
+	{
+		{
+			std::lock_guard l(m);
+			ar.encoded(t, duration_ns);
 		}
 		cv.notify_one();
 	}
@@ -89,11 +128,13 @@ public:
 	{
 		ns cpu, gpu;
 		bool holding;
+		ns throttle_ns = 0;
+		bool throttled = false;
 	};
 	Estimate estimate()
 	{
 		std::lock_guard l(m);
-		return {ar.cpu_ns(), ar.gpu_ns(), ar.gpu_bound()};
+		return {ar.cpu_ns(), ar.gpu_ns(), ar.gpu_bound(), ar.throttle_ns(), ar.throttled()};
 	}
 
 	void shutdown()
@@ -110,6 +151,7 @@ private:
 	std::mutex m;
 	std::condition_variable cv;
 	uint64_t last_ready_id = 0;
+	uint64_t last_superseded_total = 0;
 	ns last_ready_time = 0;
 	bool stop = false;
 	AdaptiveRelease ar;

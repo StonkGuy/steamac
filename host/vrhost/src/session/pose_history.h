@@ -3,7 +3,8 @@
 // rewritten without Monado types).
 #pragma once
 #include "session/vr_session.h"
-#include <deque>
+#include <array>
+#include <cstddef>
 #include <mutex>
 
 namespace vrhost
@@ -20,7 +21,9 @@ public:
 
 private:
 	mutable std::mutex mutex;
-	std::deque<TrackedPose> samples; // sorted by time
+	std::array<TrackedPose, max_samples> samples{}; // sorted ring buffer starting at head
+	size_t head = 0;
+	size_t count = 0;
 };
 
 Pose multiply(const Pose & a, const Pose & b); // a * b: b expressed in a's frame
