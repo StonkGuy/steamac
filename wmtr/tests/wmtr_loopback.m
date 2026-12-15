@@ -1199,6 +1199,8 @@ int main(void) {
       /* WMTUpdateDisplaySetting changes it at once: the client asks the host until the next present */
       struct WMTHDRMetadata um = {0};
       struct unixcall_update_display_setting upd = {.display_id = 1, .colorspace = (enum WMTColorSpace)1, .hdr_metadata = {&um}};
+      struct unixcall_generic_obj_uint64_ret slow = {0};
+      remote(42, &slow); /* the executor is busy: only the client's count of updates can tell the setting is stale */
       remote(100, &upd);
       host_side = display_asked;
       CHECK(ASK(layer) == 0 && ANSWER(5u, layer) && display_asked == host_side + 1, "after WMTUpdateDisplaySetting: version %llu, asked %d",

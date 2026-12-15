@@ -34,7 +34,8 @@ static int client_handles = 1;
  * buffer state, display setting): every question is a request again */
 static int published_on = 1;
 /* WMTUpdateDisplaySetting calls sent: the published display setting is only current once the host has executed
- * as many (wmtr_display_state.updates) */
+ * as many (wmtr_display_state.updates). A host older than that field never counts: after the first update every
+ * question goes to it, as without the published state */
 static uint32_t display_updates;
 
 /* small decimal parser: libc's atoi binds to a glibc 2.38 symbol in new headers (see wmtr_glibc_compat.h) */
