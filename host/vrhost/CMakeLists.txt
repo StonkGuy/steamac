@@ -106,6 +106,7 @@ add_library(vrhost-core STATIC
 	src/audio/pcm.cpp
 	src/audio/audio_bridge.cpp
 	src/wivrn/wivrn_session.cpp
+	src/wivrn/video_shards.cpp
 	src/wivrn/known_keys.cpp
 	src/wivrn/dnssd_publisher.cpp
 	src/wivrn/annexb.cpp
@@ -146,7 +147,7 @@ add_custom_command(TARGET steamac-vrhost POST_BUILD
 option(VRHOST_TESTS "Build the tests" ON)
 if(VRHOST_TESTS)
 enable_testing()
-foreach(t protocol annexb pose_history encoder loopback pacer frames_in_flight adaptive_release crypto audio control vd_wire vd_loopback vd_key vd_stream vd_games)
+foreach(t protocol annexb pose_history encoder loopback pacer frames_in_flight adaptive_release crypto audio control vd_wire vd_loopback vd_key vd_stream vd_games wivrn_shards)
 	add_executable(test_${t} tests/test_${t}.cpp)
 	target_link_libraries(test_${t} PRIVATE vrhost-core)
 	add_test(NAME ${t} COMMAND test_${t})
@@ -160,6 +161,11 @@ target_sources(test_vd_loopback PRIVATE tests/fake_vd_client.cpp tests/vt_decode
 target_sources(test_vd_stream PRIVATE tests/fake_vd_client.cpp tests/vt_decode.mm)
 target_sources(test_vd_games PRIVATE tests/fake_vd_client.cpp tests/vt_decode.mm)
 set_tests_properties(encoder loopback control vd_wire vd_loopback vd_key vd_stream vd_games PROPERTIES TIMEOUT 60)
+# per-frame cost of the WiVRn and VD senders on loopback (tests/bench_net.cpp); ctest only runs it briefly
+add_executable(bench_net tests/bench_net.cpp)
+target_link_libraries(bench_net PRIVATE vrhost-core)
+add_test(NAME bench_net_smoke COMMAND bench_net --frames 5)
+set_tests_properties(bench_net_smoke PROPERTIES TIMEOUT 60 LABELS bench)
 # VD fixed foveated encoding: picture geometry as the Quest shows it (Metal compositor, no DXMT checkout needed)
 add_executable(test_vd_foveation tests/test_vd_foveation.mm)
 set_source_files_properties(tests/test_vd_foveation.mm PROPERTIES COMPILE_FLAGS -fobjc-arc)

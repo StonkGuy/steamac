@@ -309,7 +309,8 @@ struct VdSession::impl
 	struct Outgoing
 	{
 		std::shared_ptr<Channel> chan;
-		std::vector<uint8_t> frame, slice;
+		FrameMetadata md;
+		std::array<std::vector<uint8_t>, 2> bits; // eye 0 in the frame message, eye 1 as slice 1
 		bool idr;
 	};
 	std::mutex send_mutex;
@@ -331,13 +332,12 @@ struct VdSession::impl
 			send_queue.pop_front();
 			sending = true;
 			lock.unlock();
-			bool ok = o.chan->send(o.frame) and o.chan->send(o.slice);
-			if (ok)
+			if (size_t n = send_video_frame(*o.chan, o.md, o.bits[0], o.bits[1]))
 			{
 				stats.frames_sent++;
 				if (o.idr)
 					stats.idr_sent++;
-				stats.bytes_sent += o.frame.size() + o.slice.size();
+				stats.bytes_sent += n;
 			}
 			lock.lock();
 			sending = false;
@@ -1294,10 +1294,8 @@ void VdSession::submit(const Frame & f)
 	for (int e = 0; e < 2; ++e)
 		bits[e] = annexb_out ? std::move(out[e].annexb) : length_prefixed(out[e].annexb);
 	md.data_size = int32_t(bits[0].size());
-	auto frame = frame_message(md, bits[0]);
-	auto slice = slice_message({.timestamp_us = md.timestamp_us, .stream_index = 1, .data_size = int32_t(bits[1].size())}, bits[1]);
 	p->stats.last_encode_ns = encode_ns;
-	if (not p->queue_frame({std::move(v), std::move(frame), std::move(slice), md.is_sync_frame != 0}))
+	if (not p->queue_frame({std::move(v), md, std::move(bits), md.is_sync_frame != 0}))
 	{
 		p->idr_pending = true; // the headset fell behind: restart the stream with a key frame
 		if (now - p->last_drop_log > 1'000'000'000)

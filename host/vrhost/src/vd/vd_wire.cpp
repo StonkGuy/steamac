@@ -82,12 +82,20 @@ std::vector<uint8_t> BeReader::address(uint32_t & port)
 
 void put_varint(std::vector<uint8_t> & out, uint32_t v)
 {
+	uint8_t b[5];
+	out.insert(out.end(), b, b + put_varint(b, v));
+}
+
+size_t put_varint(uint8_t * out, uint32_t v)
+{
+	size_t n = 0;
 	while (v >= 0x80)
 	{
-		out.push_back(uint8_t(v) | 0x80);
+		out[n++] = uint8_t(v) | 0x80;
 		v >>= 7;
 	}
-	out.push_back(uint8_t(v));
+	out[n++] = uint8_t(v);
+	return n;
 }
 
 std::optional<uint32_t> get_varint(std::span<const uint8_t> b, size_t & used)

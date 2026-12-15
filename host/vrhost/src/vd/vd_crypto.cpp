@@ -53,6 +53,16 @@ std::vector<uint8_t> CbcStream::update(std::span<const uint8_t> in)
 	return out;
 }
 
+size_t CbcStream::update(std::span<const uint8_t> in, uint8_t * out)
+{
+	if (in.empty())
+		return 0;
+	int n = 0;
+	if (EVP_CipherUpdate(static_cast<EVP_CIPHER_CTX *>(ctx), out, &n, in.data(), int(in.size())) != 1)
+		throw std::runtime_error("vd: AES update failed");
+	return size_t(n);
+}
+
 std::vector<uint8_t> chunk_wrap(const AesKey & k, std::span<const std::vector<uint8_t>> payloads)
 {
 	CbcStream enc(k, true);

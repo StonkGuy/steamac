@@ -7,12 +7,14 @@
 
 #include "vd/vd_crypto.h"
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <memory>
 #include <mutex>
 #include <span>
 #include <string>
+#include <sys/uio.h>
 #include <vector>
 
 namespace vrhost::vd
@@ -30,6 +32,11 @@ public:
 	bool encrypted() const { return enc != nullptr; }
 	// Whole message (thread-safe); false once the peer is gone.
 	bool send(std::span<const uint8_t>);
+	// One message given as consecutive pieces (sent as their concatenation, without copying them in plain mode).
+	using Parts = std::span<const std::span<const uint8_t>>;
+	// Several whole messages in one write (thread-safe): the same bytes as one send() per message (one AES chunk
+	// each), with no allocation once the channel's buffer has grown to the largest write. False once the peer is gone.
+	bool send_messages(std::span<const Parts> messages);
 	// Blocks until n bytes arrived; false on close, error, or when timeout_ms (> 0) passes without data.
 	bool read_exact(void * out, size_t n, int timeout_ms = 0);
 	// Wake a blocked reader and refuse further I/O.
@@ -46,10 +53,24 @@ private:
 	size_t plain_pos = 0;
 	std::atomic<bool> dead{false};
 	std::atomic<uint64_t> sent{0};
+	// send side, under send_mutex
+	std::vector<uint8_t> wire;    // AES output, reused (grows to the largest write)
+	std::vector<iovec> iov;       // pieces of a plain write
+	std::array<uint8_t, 512> pad_pool; // chunk padding: CSPRNG bytes drawn in bulk, each used once
+	size_t pad_pos = pad_pool.size();
+
+	bool write_all(iovec * v, size_t count, size_t total);
+	void take_padding(uint8_t * out, size_t n);
 
 	bool recv_raw(uint8_t * out, size_t n, int timeout_ms);
 	bool next_chunk(int timeout_ms);
 };
+
+struct FrameMetadata;
+// One video frame on the video channel (VD-FACT(eye-delivery)): the frame message (tag + metadata + eye 0; the
+// caller sets md.data_size) then slice 1 (tag + slice header with the frame's timestamp + eye 1). Returns the
+// message bytes sent (before the AES wrapper), 0 once the peer is gone.
+size_t send_video_frame(Channel &, const FrameMetadata & md, std::span<const uint8_t> eye0, std::span<const uint8_t> eye1);
 
 // Dual-stack (IPv6 any, IPv4 mapped) TCP listener; port 0 = ephemeral. Returns the fd, throws on error.
 int listen_tcp(uint16_t port, uint16_t & bound_port);
