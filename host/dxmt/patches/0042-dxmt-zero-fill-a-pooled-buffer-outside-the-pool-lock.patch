@@ -1,0 +1,56 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 11:26:12 +0100
+Subject: [PATCH 42/44] dxmt: zero-fill a pooled buffer outside the pool lock
+
+A fill of up to 16 MiB must not block other threads' allocations and
+releases while it runs.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/dxmt/dxmt_buffer_pool.hpp | 30 ++++++++++++++++++------------
+ 1 file changed, 18 insertions(+), 12 deletions(-)
+
+diff --git a/src/dxmt/dxmt_buffer_pool.hpp b/src/dxmt/dxmt_buffer_pool.hpp
+index 77ee7377f9a4d22a75b07220e2caf8b52c74e563..c5e56f12032247d78e549d64d6fb6a50dc86cf55 100644
+--- a/src/dxmt/dxmt_buffer_pool.hpp
++++ b/src/dxmt/dxmt_buffer_pool.hpp
+@@ -59,20 +59,26 @@ public:
+   ) {
+     if (!enabled_ || length == 0 || length > max_entry_bytes_)
+       return false;
+-    std::lock_guard<Mutex> lock(mutex_);
+-    for (size_t i = entries_.size(); i > 0; --i) {
+-      auto &e = entries_[i - 1];
+-      if (e.device_key == device_key && e.length == length && e.options == options) {
+-        out_buf = std::move(e.buffer);
+-        out_gpu_addr = e.gpu_address;
+-        out_mapped = e.mapped_memory;
+-        total_bytes_ -= static_cast<size_t>(e.length);
+-        entries_.erase(entries_.begin() + (i - 1));
+-        std::memset(out_mapped, 0, static_cast<size_t>(length));
+-        return true;
++    {
++      std::lock_guard<Mutex> lock(mutex_);
++      size_t i = entries_.size();
++      for (; i > 0; --i) {
++        auto &e = entries_[i - 1];
++        if (e.device_key == device_key && e.length == length && e.options == options)
++          break;
+       }
++      if (i == 0)
++        return false;
++      auto &e = entries_[i - 1];
++      out_buf = std::move(e.buffer);
++      out_gpu_addr = e.gpu_address;
++      out_mapped = e.mapped_memory;
++      total_bytes_ -= static_cast<size_t>(e.length);
++      entries_.erase(entries_.begin() + (i - 1));
+     }
+-    return false;
++    /* outside the lock: a large fill must not block other threads' allocations */
++    std::memset(out_mapped, 0, static_cast<size_t>(length));
++    return true;
+   }
+ 
+   void
