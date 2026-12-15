@@ -118,6 +118,7 @@ struct GpuProducer
 	id<MTLBuffer> scratch;
 	IOSurfaceRef surf[kRing][2]{};
 	id<MTLTexture> tex[kRing][2]{};
+	id<MTLTexture> render_tex[kRing][2]{};
 	uint32_t w, h;
 	uint32_t frag_iters = 24;
 
@@ -159,17 +160,19 @@ struct GpuProducer
 			(id)kIOSurfaceBytesPerElement: @4,
 			(id)kIOSurfacePixelFormat: @(uint32_t('BGRA')),
 		};
-		MTLTextureDescriptor * td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm_sRGB
+		MTLTextureDescriptor * td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
 		                                                                               width:w
 		                                                                              height:h
 		                                                                           mipmapped:NO];
-		td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+		td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite |
+		           MTLTextureUsagePixelFormatView;
 		for (int i = 0; i < kRing; ++i)
 		{
 			for (int e = 0; e < 2; ++e)
 			{
 				surf[i][e] = IOSurfaceCreate((__bridge CFDictionaryRef)props);
 				tex[i][e] = [dev newTextureWithDescriptor:td iosurface:surf[i][e] plane:0];
+				render_tex[i][e] = [tex[i][e] newTextureViewWithPixelFormat:MTLPixelFormatBGRA8Unorm_sRGB];
 			}
 		}
 	}
@@ -188,7 +191,7 @@ struct GpuProducer
 		for (uint32_t e = 0; e < 2; ++e)
 		{
 			MTLRenderPassDescriptor * rpd = [MTLRenderPassDescriptor renderPassDescriptor];
-			rpd.colorAttachments[0].texture = tex[slot][e];
+			rpd.colorAttachments[0].texture = render_tex[slot][e];
 			rpd.colorAttachments[0].loadAction = MTLLoadActionDontCare;
 			rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
 			id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:rpd];
@@ -352,11 +355,13 @@ struct RoundStats
 	int skipped_pre_comp = 0;
 	double prod_gpu_p50 = 0;
 	double prod_gpu_p95 = 0;
+	double prod_gpu_p99 = 0;
 	double comp_gpu_p50 = 0;
 	double wasted_comp_gpu_ms = 0;
 	double enc_p50 = 0;
 	double pose_to_enc_p50 = 0;
 	double pose_to_enc_p95 = 0;
+	double pose_to_enc_p99 = 0;
 };
 
 double pct_val(std::vector<double> v, double q)
@@ -520,64 +525,58 @@ RoundStats run_mode(Mode mode, GpuProducer & prod, const Config & cfg)
 	std::mutex stat_m;
 	std::condition_variable done_cv;
 	std::vector<double> prod_gpu_ms, comp_gpu_ms, enc_ms, pose_to_enc_ms;
-	std::atomic<int> encoded_total{0}, produced_total{0}, composed_total{0}, skipped_pre_comp{0};
-	std::atomic<int64_t> wasted_gpu_ns_total{0};
+	int encoded_total = 0;
+	bool measuring = false, done_measuring = false;
+	std::atomic<bool> done_flag{false};
+	std::atomic<int> composed_total{0}, encoded_atomic{0};
 	ns measure_start_ns = 0, measure_end_ns = 0;
-	int produced_at_start = 0, produced_at_end = 0;
-	int comp_at_start = 0, comp_at_end = 0;
+	int measure_produced = 0, measure_composed = 0, measure_skipped = 0;
 	uint64_t sup_at_start = 0, sup_at_end = 0;
-	int skip_at_start = 0, skip_at_end = 0;
-	int64_t wasted_at_start = 0, wasted_at_end = 0;
+	int64_t measure_wasted_ns = 0;
 	const int target_total = cfg.warmup_encoded + cfg.measure_encoded;
 
-	struct InFlightMeta
+	struct PoseEntry
 	{
+		uint64_t id = 0;
 		ns pose_t = 0;
-		ns comp_gpu_ns = 0;
 	};
-	std::mutex meta_m;
-	std::array<InFlightMeta, 64> meta{};
+	std::array<PoseEntry, 256> pose_ring{};
 
 	std::atomic<uint64_t> sink_superseded{0};
 	auto record_sent = [&](const LinkFrame & lf, int64_t sent_t, int64_t override_comp_gpu, int64_t enc_dur) {
 		if (mode == Mode::paced_auto)
 			in_flight.encoded(sent_t, enc_dur);
+		std::lock_guard l(stat_m);
 		int n = ++encoded_total;
+		encoded_atomic = n;
 		if (n == cfg.warmup_encoded)
 		{
-			std::lock_guard l(stat_m);
+			measuring = true;
 			measure_start_ns = sent_t;
-			produced_at_start = produced_total.load();
-			comp_at_start = composed_total.load();
+			measure_produced = 0;
+			measure_composed = 0;
+			measure_skipped = 0;
+			measure_wasted_ns = 0;
 			sup_at_start = sink_superseded.load();
-			skip_at_start = skipped_pre_comp.load();
-			wasted_at_start = wasted_gpu_ns_total.load();
 			prod_gpu_ms.clear();
 			comp_gpu_ms.clear();
 			enc_ms.clear();
 			pose_to_enc_ms.clear();
 		}
-		if (n > cfg.warmup_encoded && n <= target_total)
+		else if (measuring && !done_measuring)
 		{
-			InFlightMeta im{};
-			{
-				std::lock_guard l(meta_m);
-				im = meta[lf.frame_id % meta.size()];
-			}
-			std::lock_guard l(stat_m);
-			int64_t cg = override_comp_gpu >= 0 ? override_comp_gpu : im.comp_gpu_ns;
-			comp_gpu_ms.push_back(cg / 1e6);
+			if (override_comp_gpu >= 0)
+				comp_gpu_ms.push_back(override_comp_gpu / 1e6);
 			enc_ms.push_back(enc_dur / 1e6);
-			if (im.pose_t > 0)
-				pose_to_enc_ms.push_back((sent_t - im.pose_t) / 1e6);
-			if (n == target_total)
+			const auto & pe = pose_ring[lf.frame_id % pose_ring.size()];
+			if (pe.id == lf.frame_id && pe.pose_t > 0)
+				pose_to_enc_ms.push_back((sent_t - pe.pose_t) / 1e6);
+			if (n >= target_total)
 			{
+				done_measuring = true;
+				done_flag = true;
 				measure_end_ns = sent_t;
-				produced_at_end = produced_total.load();
-				comp_at_end = composed_total.load();
 				sup_at_end = sink_superseded.load();
-				skip_at_end = skipped_pre_comp.load();
-				wasted_at_end = wasted_gpu_ns_total.load();
 				done_cv.notify_all();
 			}
 		}
@@ -616,74 +615,87 @@ RoundStats run_mode(Mode mode, GpuProducer & prod, const Config & cfg)
 	std::condition_variable copy_cv;
 	std::deque<CopyJob> copy_q;
 	std::atomic<bool> stop{false};
-	std::atomic<uint64_t> last_sup_seen{0};
 
 	std::thread exporter([&] {
+		uint64_t last_sup_seen = 0;
+		int64_t queued_comp_gpu_ns = 0;
 		for (;;)
 		{
-			CopyJob j;
+			@autoreleasepool
 			{
-				std::unique_lock l(copy_m);
-				copy_cv.wait(l, [&] { return stop || !copy_q.empty(); });
-				if (stop && copy_q.empty())
-					return;
-				j = copy_q.front();
-				copy_q.pop_front();
-			}
-			copy_cv.notify_all();
-			[j.cb waitUntilCompleted];
-			ns copied_t = now_ns();
-			double gpu_ms = (j.cb.GPUEndTime - j.cb.GPUStartTime) * 1e3;
-			in_flight.ready(j.frame_id, copied_t, j.submit_t, copied_t);
-			{
-				std::lock_guard l(stat_m);
-				int cur_enc = encoded_total.load();
-				if (cur_enc >= cfg.warmup_encoded && cur_enc < target_total)
-					prod_gpu_ms.push_back(gpu_ms);
-			}
-
-			LinkFrame lf{};
-			lf.frame_id = j.frame_id;
-			lf.display_time = copied_t + 30 * kMs;
-			lf.app_submit_time = j.submit_t;
-			lf.ready_time = copied_t;
-			lf.received_time = copied_t;
-			for (int e = 0; e < 2; ++e)
-			{
-				lf.eye[e] = EyeSource{prod.surf[j.slot][e], uint32_t(MTLPixelFormatBGRA8Unorm_sRGB), true, 0, 0,
-				                      cfg.src_w, cfg.src_h, false};
-				lf.fov[e] = e == 0 ? EyeFov{-0.94f, 0.70f, 0.77f, -0.96f} : EyeFov{-0.70f, 0.94f, 0.77f, -0.96f};
-				lf.pose[e][3] = 1.0f;
-				lf.pose[e][4] = e ? 0.032f : -0.032f;
-			}
-
-			int in_sink = composed_total.load() - encoded_total.load() - int(sink_superseded.load());
-			if (mode == Mode::sync_compose)
-			{
-				composed_total++;
-				sync_worker->push(lf);
-			}
-			else if (mode == Mode::idle_gated && in_sink > 0)
-			{
-				skipped_pre_comp++;
-			}
-			else
-			{
-				(*bridge)(lf);
-				int64_t cg = bridge->last_timing().compose_gpu_ns;
-				composed_total++;
+				CopyJob j;
 				{
-					std::lock_guard l(meta_m);
-					meta[lf.frame_id % meta.size()].comp_gpu_ns = cg;
+					std::unique_lock l(copy_m);
+					copy_cv.wait(l, [&] { return stop || !copy_q.empty(); });
+					if (stop && copy_q.empty())
+						return;
+					j = copy_q.front();
+					copy_q.pop_front();
 				}
-				uint64_t cur_sup = sink_superseded.load();
-				if (cur_sup > last_sup_seen)
+				copy_cv.notify_all();
+				[j.cb waitUntilCompleted];
+				ns copied_t = now_ns();
+				double gpu_ms = (j.cb.GPUEndTime - j.cb.GPUStartTime) * 1e3;
+				in_flight.ready(j.frame_id, copied_t, j.submit_t, copied_t);
 				{
+					std::lock_guard l(stat_m);
+					if (measuring && !done_measuring)
+						prod_gpu_ms.push_back(gpu_ms);
+				}
+
+				LinkFrame lf{};
+				lf.frame_id = j.frame_id;
+				lf.display_time = copied_t + 30 * kMs;
+				lf.app_submit_time = j.submit_t;
+				lf.ready_time = copied_t;
+				lf.received_time = copied_t;
+				for (int e = 0; e < 2; ++e)
+				{
+					lf.eye[e] = EyeSource{prod.surf[j.slot][e], uint32_t(MTLPixelFormatBGRA8Unorm_sRGB), true, 0, 0,
+					                      cfg.src_w, cfg.src_h, false};
+					lf.fov[e] = e == 0 ? EyeFov{-0.94f, 0.70f, 0.77f, -0.96f} : EyeFov{-0.70f, 0.94f, 0.77f, -0.96f};
+					lf.pose[e][3] = 1.0f;
+					lf.pose[e][4] = e ? 0.032f : -0.032f;
+				}
+
+				int in_sink = composed_total.load() - encoded_atomic.load() - int(sink_superseded.load());
+				if (mode == Mode::sync_compose)
+				{
+					composed_total++;
+					{
+						std::lock_guard l(stat_m);
+						if (measuring && !done_measuring)
+							measure_composed++;
+					}
+					sync_worker->push(lf);
+				}
+				else if (mode == Mode::idle_gated && in_sink > 0)
+				{
+					std::lock_guard l(stat_m);
+					if (measuring && !done_measuring)
+						measure_skipped++;
+				}
+				else
+				{
+					(*bridge)(lf);
+					int64_t cg = bridge->last_timing().compose_gpu_ns;
+					composed_total++;
+					uint64_t cur_sup = sink_superseded.load();
+					int64_t superseded_cg = (cur_sup > last_sup_seen) ? queued_comp_gpu_ns : 0;
 					last_sup_seen = cur_sup;
-					wasted_gpu_ns_total += cg;
+					queued_comp_gpu_ns = cg;
+					{
+						std::lock_guard l(stat_m);
+						if (measuring && !done_measuring)
+						{
+							measure_composed++;
+							comp_gpu_ms.push_back(cg / 1e6);
+							measure_wasted_ns += superseded_cg;
+						}
+					}
+					if (mode == Mode::paced_auto)
+						in_flight.report_superseded(cur_sup, now_ns());
 				}
-				if (mode == Mode::paced_auto)
-					in_flight.report_superseded(cur_sup, now_ns());
 			}
 		}
 	});
@@ -692,55 +704,63 @@ RoundStats run_mode(Mode mode, GpuProducer & prod, const Config & cfg)
 		ns next_tick = 0;
 		uint64_t frame_id = 0, issued = 0;
 		id<MTLCommandBuffer> prev_cb = nil;
-		while (!stop && encoded_total < target_total)
+		while (!stop && !done_flag)
 		{
-			if (issued > 0)
-				in_flight.wait(issued, period, now_ns());
-			ns now = now_ns();
-			if (next_tick == 0 || now - next_tick > period)
-				next_tick = now;
-			if (next_tick > now)
-				std::this_thread::sleep_for(std::chrono::nanoseconds(next_tick - now));
-			ns rel_t = now_ns();
-			next_tick += period;
-
-			frame_id++;
-			issued = frame_id;
-			in_flight.released(frame_id, rel_t);
+			@autoreleasepool
 			{
-				std::lock_guard l(meta_m);
-				meta[frame_id % meta.size()] = {rel_t, 0};
-			}
+				if (issued > 0)
+					in_flight.wait(issued, period, now_ns());
+				ns now = now_ns();
+				if (next_tick == 0 || now - next_tick > period)
+					next_tick = now;
+				if (next_tick > now)
+					std::this_thread::sleep_for(std::chrono::nanoseconds(next_tick - now));
+				ns rel_t = now_ns();
+				next_tick += period;
 
-			if (cpu_ns > 0)
-				std::this_thread::sleep_for(std::chrono::nanoseconds(cpu_ns));
-			ns submit_t = now_ns();
-			{
-				std::unique_lock l(copy_m);
-				copy_cv.wait(l, [&] { return stop || copy_q.size() < size_t(GpuProducer::kRing - 3); });
-				if (stop)
-					break;
-			}
-			uint32_t slot = uint32_t(frame_id % GpuProducer::kRing);
-			id<MTLCommandBuffer> cb = prod.render(slot, uint32_t(frame_id));
-			produced_total++;
-			{
-				std::lock_guard l(copy_m);
-				copy_q.push_back({frame_id, slot, rel_t, submit_t, cb});
-			}
-			copy_cv.notify_one();
+				frame_id++;
+				issued = frame_id;
+				in_flight.released(frame_id, rel_t);
+				{
+					std::lock_guard l(stat_m);
+					pose_ring[frame_id % pose_ring.size()] = {frame_id, rel_t};
+					if (measuring && !done_measuring)
+						measure_produced++;
+				}
 
+				if (cpu_ns > 0)
+					std::this_thread::sleep_for(std::chrono::nanoseconds(cpu_ns));
+				ns submit_t = now_ns();
+				{
+					std::unique_lock l(copy_m);
+					copy_cv.wait(l, [&] { return stop || copy_q.size() < size_t(GpuProducer::kRing - 3); });
+					if (stop)
+						break;
+				}
+				uint32_t slot = uint32_t(frame_id % GpuProducer::kRing);
+				id<MTLCommandBuffer> cb = prod.render(slot, uint32_t(frame_id));
+				{
+					std::lock_guard l(copy_m);
+					copy_q.push_back({frame_id, slot, rel_t, submit_t, cb});
+				}
+				copy_cv.notify_one();
+
+				if (prev_cb)
+					[prev_cb waitUntilCompleted];
+				prev_cb = cb;
+			}
+		}
+		@autoreleasepool
+		{
 			if (prev_cb)
 				[prev_cb waitUntilCompleted];
-			prev_cb = cb;
 		}
-		if (prev_cb)
-			[prev_cb waitUntilCompleted];
 	});
 
+	bool finished = false;
 	{
 		std::unique_lock l(stat_m);
-		done_cv.wait_for(l, std::chrono::seconds(60), [&] { return encoded_total >= target_total; });
+		finished = done_cv.wait_for(l, std::chrono::seconds(60), [&] { return done_measuring; });
 	}
 	stop = true;
 	in_flight.shutdown();
@@ -748,28 +768,39 @@ RoundStats run_mode(Mode mode, GpuProducer & prod, const Config & cfg)
 	producer.join();
 	exporter.join();
 
+	if (!finished)
+	{
+		fprintf(stderr, "bench_pacer_gpu: %s timed out waiting for %d encoded frames\n", mode_name(mode), target_total);
+		std::exit(1);
+	}
+	if (sink && sink->failed())
+	{
+		fprintf(stderr, "bench_pacer_gpu: %s encoder sink failed\n", mode_name(mode));
+		std::exit(1);
+	}
+
 	RoundStats r;
+	std::lock_guard l(stat_m);
 	double secs = (measure_end_ns > measure_start_ns) ? (measure_end_ns - measure_start_ns) / 1e9 : 0.0;
-	r.produced = produced_at_end - produced_at_start;
-	r.composed = comp_at_end - comp_at_start;
+	r.produced = measure_produced;
+	r.composed = (mode == Mode::sync_compose) ? cfg.measure_encoded : measure_composed;
 	r.encoded = cfg.measure_encoded;
 	r.superseded = int(sup_at_end - sup_at_start);
-	r.skipped_pre_comp = skip_at_end - skip_at_start;
-	if (mode == Mode::sync_compose)
-		r.composed = r.encoded;
+	r.skipped_pre_comp = measure_skipped;
 	if (secs > 0)
 	{
 		r.prod_fps = r.produced / secs;
 		r.enc_fps = r.encoded / secs;
 	}
-	std::lock_guard l(stat_m);
 	r.prod_gpu_p50 = pct_val(prod_gpu_ms, 0.50);
 	r.prod_gpu_p95 = pct_val(prod_gpu_ms, 0.95);
+	r.prod_gpu_p99 = pct_val(prod_gpu_ms, 0.99);
 	r.comp_gpu_p50 = pct_val(comp_gpu_ms, 0.50);
-	r.wasted_comp_gpu_ms = (wasted_at_end - wasted_at_start) / 1e6;
+	r.wasted_comp_gpu_ms = measure_wasted_ns / 1e6;
 	r.enc_p50 = pct_val(enc_ms, 0.50);
 	r.pose_to_enc_p50 = pct_val(pose_to_enc_ms, 0.50);
 	r.pose_to_enc_p95 = pct_val(pose_to_enc_ms, 0.95);
+	r.pose_to_enc_p99 = pct_val(pose_to_enc_ms, 0.99);
 	return r;
 }
 
@@ -794,6 +825,8 @@ int main(int argc, char ** argv)
 				cfg.rounds = atoi(argv[++i]);
 			else if (!strcmp(argv[i], "--frames") && i + 1 < argc)
 				cfg.measure_encoded = atoi(argv[++i]);
+			else if (!strcmp(argv[i], "--warmup") && i + 1 < argc)
+				cfg.warmup_encoded = atoi(argv[++i]);
 			else if (!strcmp(argv[i], "--sharpness") && i + 1 < argc)
 				cfg.sharpness = float(atof(argv[++i]));
 			else if (!strcmp(argv[i], "--src") && i + 1 < argc)
@@ -827,9 +860,10 @@ int main(int argc, char ** argv)
 				RoundStats s = run_mode(modes[mi], prod, cfg);
 				all[mi].push_back(s);
 				printf("%-13s | prod %5.1f fps | enc %5.1f fps | comp %3d sup %3d (waste %5.1f ms) | "
-				       "prodGPU p50/p95 %5.2f/%5.2f ms | compGPU %4.2f ms | enc %5.2f ms | pose->enc p50/p95 %5.1f/%5.1f ms\n",
+				       "prodGPU p50/p95/p99 %5.2f/%5.2f/%5.2f ms | compGPU %4.2f ms | enc %5.2f ms | pose->enc p50/p95/p99 %5.1f/%5.1f/%5.1f ms\n",
 				       mode_name(modes[mi]), s.prod_fps, s.enc_fps, s.composed, s.superseded, s.wasted_comp_gpu_ms,
-				       s.prod_gpu_p50, s.prod_gpu_p95, s.comp_gpu_p50, s.enc_p50, s.pose_to_enc_p50, s.pose_to_enc_p95);
+				       s.prod_gpu_p50, s.prod_gpu_p95, s.prod_gpu_p99, s.comp_gpu_p50, s.enc_p50, s.pose_to_enc_p50,
+				       s.pose_to_enc_p95, s.pose_to_enc_p99);
 				fflush(stdout);
 			}
 		}
@@ -844,16 +878,18 @@ int main(int argc, char ** argv)
 				return median(std::move(v));
 			};
 			printf("%-13s | prod %5.1f fps | enc %5.1f fps | sup %4.1f | waste %5.1f ms | "
-			       "prodGPU p50 %5.2f p95 %5.2f ms | compGPU %4.2f ms | pose->enc p50 %5.1f p95 %5.1f ms\n",
+			       "prodGPU p50/p95/p99 %5.2f/%5.2f/%5.2f ms | compGPU %4.2f ms | pose->enc p50/p95/p99 %5.1f/%5.1f/%5.1f ms\n",
 			       mode_name(modes[mi]), gather([](const RoundStats & s) { return s.prod_fps; }),
 			       gather([](const RoundStats & s) { return s.enc_fps; }),
 			       gather([](const RoundStats & s) { return double(s.superseded); }),
 			       gather([](const RoundStats & s) { return s.wasted_comp_gpu_ms; }),
 			       gather([](const RoundStats & s) { return s.prod_gpu_p50; }),
 			       gather([](const RoundStats & s) { return s.prod_gpu_p95; }),
+			       gather([](const RoundStats & s) { return s.prod_gpu_p99; }),
 			       gather([](const RoundStats & s) { return s.comp_gpu_p50; }),
 			       gather([](const RoundStats & s) { return s.pose_to_enc_p50; }),
-			       gather([](const RoundStats & s) { return s.pose_to_enc_p95; }));
+			       gather([](const RoundStats & s) { return s.pose_to_enc_p95; }),
+			       gather([](const RoundStats & s) { return s.pose_to_enc_p99; }));
 		}
 		return 0;
 	}
