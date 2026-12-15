@@ -2,13 +2,16 @@
 import json
 import os
 from pathlib import Path
+import runpy
 import subprocess
+import sys
 import tempfile
 import unittest
 
 
 ROOT = Path(__file__).resolve().parents[2]
 HOOK = ROOT / "guest/layer/usr/lib/steamac/steam-fex-eac"
+COMPAT = ROOT / "guest/layer/usr/lib/steamac/steam-compat-default"
 RUN = ROOT / "guest/layer/usr/lib/steamac/eac-launch"
 FILES = ("FEXCompatTool", "VERSIONS.txt", "ConfigTemplate.json")
 BINS = ("FEX", "FEXBash", "FEXGetConfig", "FEXOfflineCompiler", "FEXServer", "FEXServerManager", "FEXpidof")
@@ -25,7 +28,10 @@ class GameSetupTests(unittest.TestCase):
         self.cmdline = self.home / "cmdline"
         self.cmdline.write_text("steamac.fex_eac=1")
         self.env = dict(os.environ, HOME=str(self.home), STEAMAC_CMDLINE=str(self.cmdline),
-                        STEAMAC_FEX_DIR=str(ROOT / "fex-eac"), XDG_STATE_HOME=str(self.home / "state"))
+                        STEAMAC_FEX_DIR=str(ROOT / "fex-eac"), XDG_STATE_HOME=str(self.home / "state"),
+                        XDG_DATA_HOME=str(self.home / ".local/share"), PYTHONDONTWRITEBYTECODE="1")
+        for key in ("STEAMAC_GFX_STATE", "STEAMAC_STEAM_ROOT", "STEAMAC_DXMT_DIR"):
+            self.env.pop(key, None)
         self.bin = self.home / "bin"
         self.bin.mkdir()
         (self.bin / "pgrep").write_text("#!/bin/sh\nexit 1\n")
@@ -47,7 +53,7 @@ class GameSetupTests(unittest.TestCase):
             (root / name).write_text("FEX describe\t" + value + "\n" if name == "VERSIONS.txt" else value)
 
     def hook(self, *args, expected=0):
-        result = subprocess.run(["python3", str(HOOK), *args], env=self.env, text=True, capture_output=True)
+        result = subprocess.run([sys.executable, "-B", str(HOOK), *args], env=self.env, text=True, capture_output=True)
         self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
         return result.stdout + result.stderr
 
@@ -216,6 +222,73 @@ class GameSetupTests(unittest.TestCase):
         self.cmdline.write_text("steamac.fex_eac=1 steamac.gfx=vulkan")
         self.hook()
         self.assertIn("proton_experimental", config.read_text())
+
+    def test_dxmt_to_vulkan_switch_reclaims_vrchat_mapping_to_proton_experimental(self):
+        config = self.vrchat_installed()
+        compat_fixture = runpy.run_path(str(Path(__file__).with_name("steam-compat-default.py")))
+        (self.steam / "appcache").mkdir(parents=True, exist_ok=True)
+        (self.steam / "appcache/appinfo.vdf").write_bytes(compat_fixture["appinfo_v29"]({"438100": ("Game", "windows")}))
+        (self.steam / "steamapps/libraryfolders.vdf").write_text(
+            '"libraryfolders"\n{\n\t"0"\n\t{\n\t\t"path"\t\t"/x"\n\t\t"apps"\n\t\t{\n\t\t\t"438100"\t\t"1"\n\t\t}\n\t}\n}\n')
+        payload = self.home / "dxmt"
+        (payload / "x86_64-unix").mkdir(parents=True)
+        (payload / "x86_64-unix/winemetal.so").write_bytes(b"x86-64 winemetal")
+        self.env["STEAMAC_DXMT_DIR"] = str(payload)
+
+        def compat(mode):
+            result = subprocess.run([sys.executable, "-B", str(COMPAT), mode], env=self.env, text=True, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+        # Boot 1: DXMT with VRChat profile selects DXMT -> steam-compat-default maps 438100
+        self.cmdline.write_text("steamac.fex_eac=1 steamac.gfx=dxmt")
+        self.dxmt_profile("438100")
+        self.hook()
+        compat("dxmt")
+        mappings = compat_fixture["compat"].mappings(config.read_text())
+        self.assertEqual(mappings["438100"]["name"], "proton_10")
+
+        # Boot 2: switch to Vulkan -> steam-fex-eac runs first and reclaims 438100 back to proton_experimental
+        self.cmdline.write_text("steamac.fex_eac=1 steamac.gfx=vulkan")
+        self.hook()
+        compat("vulkan")
+        mappings = compat_fixture["compat"].mappings(config.read_text())
+        self.assertEqual(mappings["438100"]["name"], "proton_experimental")
+
+        # Boot 3: back to DXMT, then drop VRChat's DXMT profile -> also reclaims to proton_experimental
+        self.cmdline.write_text("steamac.fex_eac=1 steamac.gfx=dxmt")
+        self.hook()
+        compat("dxmt")
+        self.assertEqual(compat_fixture["compat"].mappings(config.read_text())["438100"]["name"], "proton_10")
+        self.dxmt_profile()
+        self.hook()
+        compat("dxmt")
+        self.assertEqual(compat_fixture["compat"].mappings(config.read_text())["438100"]["name"], "proton_experimental")
+
+    def test_keeping_user_tool_still_sets_missing_launch_options(self):
+        self.vrchat_installed('"438100" { "name" "proton_10" "config" "" "priority" "250" } ')
+        a1 = self.steam / "userdata/123/config/localconfig.vdf"
+        a1.parent.mkdir(parents=True)
+        a1.write_text('"UserLocalConfigStore" { "Software" { "Valve" { "Steam" { "apps" { "438100" { "LastPlayed" "1" } } } } } }\n')
+        a2 = self.steam / "userdata/456/config/localconfig.vdf"
+        a2.parent.mkdir(parents=True)
+        a2.write_text('"UserLocalConfigStore" { "Software" { "Valve" { "Steam" { "apps" { "438100" { "LaunchOptions" "custom %command%" } } } } } }\n')
+        self.hook()
+        self.assertIn('/usr/lib/steamac/eac-launch 438100 %command%', a1.read_text())
+        self.assertIn('"LaunchOptions" "custom %command%"', a2.read_text())
+
+    def test_manual_proton_experimental_kept_after_prior_handoff(self):
+        config = self.vrchat_installed()
+        self.hook()  # writes proton_experimental + .steamac-fex-backup + vrchat-compat-tool
+        self.cmdline.write_text("steamac.fex_eac=1 steamac.gfx=dxmt")
+        self.dxmt_profile("438100")
+        self.hook()  # hands off to DXMT setup
+        self.assertNotIn("proton_experimental", config.read_text())
+        # User later chooses Proton Experimental manually in Steam; .steamac-fex-backup still exists.
+        config.write_text('"InstallConfigStore" { "Software" { "Valve" { "Steam" { "CompatToolMapping" { '
+                          '"438100" { "name" "proton_experimental" "config" "" "priority" "250" } } } } } }\n')
+        before = config.read_bytes()
+        self.hook()
+        self.assertEqual(config.read_bytes(), before)
 
     def test_wrapper_preserves_command_arguments_and_exit_status(self):
         runtime = self.steam / "steamapps/common/Proton EasyAntiCheat Runtime"
