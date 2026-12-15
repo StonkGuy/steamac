@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import IOKit
 import QuartzCore
 import Metal
 import os
@@ -311,6 +312,7 @@ final class PerfStats {
         line += " lat p50/p99=\(PerfStats.f(PerfStats.pct(lat, 50)))/\(PerfStats.f(PerfStats.pct(lat, 99)))"
         line += " replaced=\(max(0, flushes.count - took))"
         line += " upload avg/max=\(PerfStats.avgMax(up)) drawable-wait max=\(PerfStats.f(wait.max() ?? 0))"
+        line += " | \(HostTelemetry.current().formatted)"
         perfLog(line)
         // Real presentation: wait = completion -> on screen, phase = position in the CADisplayLink
         // refresh grid. A fixed refresh spreads waits over a refresh and keeps one phase; a
@@ -348,6 +350,185 @@ final class PerfStats {
         guard !v.isEmpty else { return "0.0/0.0" }
         return "\(f(v.reduce(0, +) / Double(v.count)))/\(f(v.max()!))"
     }
+
+    /// GPU utilization read passively from IOKit `IOAccelerator` `PerformanceStatistics`.
+    struct GPUUtilization: Equatable {
+        var devicePct: Int?
+        var rendererPct: Int?
+        var tilerPct: Int?
+
+        /// Reads `PerformanceStatistics` passively without waking or suspending any process.
+        static func sample() -> GPUUtilization? {
+            var iter: io_iterator_t = 0
+            guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOAccelerator"), &iter) == KERN_SUCCESS else {
+                return nil
+            }
+            defer { IOObjectRelease(iter) }
+            while true {
+                let service = IOIteratorNext(iter)
+                guard service != 0 else { break }
+                defer { IOObjectRelease(service) }
+                guard let cfProps = IORegistryEntryCreateCFProperty(service, "PerformanceStatistics" as CFString,
+                                                                    kCFAllocatorDefault, 0)?.takeRetainedValue(),
+                      let stats = cfProps as? [String: Any],
+                      let parsed = parse(performanceStatistics: stats) else { continue }
+                return parsed
+            }
+            return nil
+        }
+
+        static func parse(performanceStatistics stats: [String: Any]) -> GPUUtilization? {
+            func pct(_ key: String) -> Int? {
+                guard let raw = stats[key] else { return nil }
+                let obj = raw as AnyObject
+                guard CFGetTypeID(obj) != CFBooleanGetTypeID(), let n = raw as? NSNumber else { return nil }
+                let v = n.intValue
+                return (0...100).contains(v) ? v : nil
+            }
+            let u = GPUUtilization(devicePct: pct("Device Utilization %"),
+                                   rendererPct: pct("Renderer Utilization %"),
+                                   tilerPct: pct("Tiler Utilization %"))
+            return (u.devicePct != nil || u.rendererPct != nil || u.tilerPct != nil) ? u : nil
+        }
+    }
+
+    /// Host GPU utilization and thermal state emitted on the 5 s `perf:` (and `memory:` when enabled) heartbeats.
+    struct HostTelemetry: Equatable {
+        var gpu: GPUUtilization?
+        var thermal: String
+
+        static func current(gpuSample: () -> GPUUtilization? = GPUUtilization.sample,
+                            thermalState: () -> ProcessInfo.ThermalState = { ProcessInfo.processInfo.thermalState }) -> HostTelemetry {
+            HostTelemetry(gpu: gpuSample(), thermal: thermalLabel(thermalState()))
+        }
+
+        static func thermalLabel(_ state: ProcessInfo.ThermalState) -> String {
+            switch state {
+            case .nominal: return "nominal"
+            case .fair: return "fair"
+            case .serious: return "serious"
+            case .critical: return "critical"
+            @unknown default: return "unknown(\(state.rawValue))"
+            }
+        }
+
+        var formatted: String {
+            let d = gpu?.devicePct.map(String.init) ?? "?"
+            let r = gpu?.rendererPct.map(String.init) ?? "?"
+            let t = gpu?.tilerPct.map(String.init) ?? "?"
+            return "gpu dev/ren/til=\(d)/\(r)/\(t)% thermal=\(thermal)"
+        }
+
+        static func parse(formatted line: String) -> HostTelemetry? {
+            let tokens = line.split(whereSeparator: \.isWhitespace)
+            guard let gpuIdx = tokens.firstIndex(where: { $0.hasPrefix("dev/ren/til=") }),
+                  gpuIdx > 0, tokens[gpuIdx - 1] == "gpu",
+                  let thermalTok = tokens.first(where: { $0.hasPrefix("thermal=") }) else { return nil }
+            let rawGpu = tokens[gpuIdx].dropFirst("dev/ren/til=".count)
+            guard rawGpu.hasSuffix("%") else { return nil }
+            let parts = rawGpu.dropLast().split(separator: "/", omittingEmptySubsequences: false)
+            guard parts.count == 3 else { return nil }
+            var parsedPcts: [Int?] = []
+            for p in parts {
+                if p == "?" {
+                    parsedPcts.append(nil)
+                } else if let n = Int(p), (0...100).contains(n) {
+                    parsedPcts.append(n)
+                } else {
+                    return nil
+                }
+            }
+            let gpu = GPUUtilization(devicePct: parsedPcts[0], rendererPct: parsedPcts[1], tilerPct: parsedPcts[2])
+            let thermal = String(thermalTok.dropFirst("thermal=".count))
+            guard !thermal.isEmpty else { return nil }
+            let hasGpu = gpu.devicePct != nil || gpu.rendererPct != nil || gpu.tilerPct != nil
+            return HostTelemetry(gpu: hasGpu ? gpu : nil, thermal: thermal)
+        }
+    }
+
+    static func selfCheck() -> [String] {
+        var failures: [String] = []
+        if GPUUtilization.parse(performanceStatistics: [:]) != nil
+            || GPUUtilization.parse(performanceStatistics: ["Device Utilization %": "bad"]) != nil
+            || GPUUtilization.parse(performanceStatistics: ["Device Utilization %": true, "Renderer Utilization %": NSNumber(value: true)]) != nil
+            || GPUUtilization.parse(performanceStatistics: ["Device Utilization %": 101, "Tiler Utilization %": -1]) != nil {
+            failures.append("perf GPU stats parser accepted missing, boolean, out-of-range or non-numeric utilization")
+        }
+        let fullStats: [String: Any] = [
+            "Device Utilization %": NSNumber(value: 67),
+            "Renderer Utilization %": NSNumber(value: 54),
+            "Tiler Utilization %": NSNumber(value: 19),
+        ]
+        if GPUUtilization.parse(performanceStatistics: fullStats) != GPUUtilization(devicePct: 67, rendererPct: 54, tilerPct: 19) {
+            failures.append("perf GPU stats parser lost PerformanceStatistics percentages")
+        }
+        let partialStats: [String: Any] = [
+            "Device Utilization %": 42,
+            "Renderer Utilization %": 31,
+        ]
+        if GPUUtilization.parse(performanceStatistics: partialStats) != GPUUtilization(devicePct: 42, rendererPct: 31, tilerPct: nil) {
+            failures.append("perf GPU stats parser failed on partial PerformanceStatistics")
+        }
+        let expectedThermal: [(ProcessInfo.ThermalState, String)] = [
+            (.nominal, "nominal"), (.fair, "fair"), (.serious, "serious"), (.critical, "critical")
+        ]
+        for (state, label) in expectedThermal where HostTelemetry.thermalLabel(state) != label {
+            failures.append("perf thermal label mismatch for \(label)")
+        }
+        let samples: [HostTelemetry] = [
+            HostTelemetry(gpu: GPUUtilization(devicePct: 67, rendererPct: 54, tilerPct: 19), thermal: "fair"),
+            HostTelemetry(gpu: GPUUtilization(devicePct: 42, rendererPct: 31, tilerPct: nil), thermal: "nominal"),
+            HostTelemetry(gpu: nil, thermal: "serious"),
+        ]
+        for sample in samples {
+            let line = "perf: flush n=60 p50/p95/p99/max=16.7/16.7/16.8/17.0 >25=0 >50=0 | \(sample.formatted)"
+            if HostTelemetry.parse(formatted: line) != sample {
+                failures.append("perf host telemetry round-trip mismatch for \(sample.formatted)")
+            }
+        }
+        if HostTelemetry.parse(formatted: "gpu dev/ren/til=45/bad/12% thermal=nominal") != nil
+            || HostTelemetry.parse(formatted: "gpu dev/ren/til=45/12/10 thermal=nominal") != nil
+            || HostTelemetry.parse(formatted: "gpu dev/ren/til=45/12/10%") != nil
+            || HostTelemetry.parse(formatted: "dev/ren/til=45/12/10% thermal=nominal") != nil
+            || HostTelemetry.parse(formatted: "other dev/ren/til=45/12/10% thermal=nominal") != nil
+            || HostTelemetry.parse(formatted: "gpu dev/ren/til=101/12/10% thermal=nominal") != nil
+            || HostTelemetry.parse(formatted: "gpu dev/ren/til=45/-1/10% thermal=nominal") != nil {
+            failures.append("perf host telemetry parser accepted malformed line")
+        }
+        let savedPerfFrames = getenv("STEAMAC_PERF_FRAMES").map { String(cString: $0) }
+        let wasPerfEnabled = PerfStats.shared != nil
+        unsetenv("STEAMAC_PERF_FRAMES")
+        defer {
+            PerfStats.setEnabled(wasPerfEnabled)
+            if let savedPerfFrames { setenv("STEAMAC_PERF_FRAMES", savedPerfFrames, 1) }
+            else { unsetenv("STEAMAC_PERF_FRAMES") }
+        }
+        PerfStats.setEnabled(false)
+        if PerfStats.shared != nil { failures.append("perf stats remained active after disable") }
+        let memDiag = VMMemoryDiagnostics()
+        memDiag.sample()
+        let memOff = memDiag.history()
+        if memOff.contains("gpu dev/ren/til=") || memOff.contains("thermal=") {
+            failures.append("memory heartbeat emitted GPU/thermal telemetry while disabled")
+        }
+        PerfStats.setEnabled(true)
+        if PerfStats.shared == nil { failures.append("perf stats inactive after enable") }
+        memDiag.sample()
+        let memOnLast = memDiag.history().split(separator: "\n").last.map(String.init) ?? ""
+        if HostTelemetry.parse(formatted: memOnLast) == nil {
+            failures.append("memory heartbeat missing GPU/thermal telemetry while enabled: \(memOnLast)")
+        }
+        PerfStats.setEnabled(false)
+        if PerfStats.shared != nil { failures.append("perf stats failed to disable") }
+        let live = HostTelemetry.current()
+        if live.thermal.isEmpty { failures.append("perf live thermal state empty") }
+        if let g = live.gpu {
+            for pct in [g.devicePct, g.rendererPct, g.tilerPct].compactMap({ $0 }) where pct < 0 || pct > 100 {
+                failures.append("perf live GPU utilization out of range: \(pct)%")
+            }
+        }
+        return failures
+    }
 }
 
 /// Perf lines carry an ISO8601 wall-clock prefix (local offset) ahead of "[steamac-vm] perf:", so
@@ -379,7 +560,7 @@ final class VMMemoryDiagnostics: @unchecked Sendable {
         return unsafeBitCast(symbol, to: VulkanStats.self)
     }()
 
-    private init() { samples.reserveCapacity(12) }
+    fileprivate init() { samples.reserveCapacity(12) }
 
     func setGuestMemory(miB: Int) {
         lock.lock(); defer { lock.unlock() }
@@ -403,7 +584,7 @@ final class VMMemoryDiagnostics: @unchecked Sendable {
             + samples.joined(separator: "\n")
     }
 
-    private func sample() {
+    fileprivate func sample() {
         if let changed = instrumentation.sample() {
             log("Metal instrumentation loaded: \(changed.tag); dyld images: \(changed.images.isEmpty ? "none" : changed.images.joined(separator: ","))")
             CrashReporting.metalInstrumentationChanged(changed.tag)
@@ -447,6 +628,9 @@ final class VMMemoryDiagnostics: @unchecked Sendable {
         line += " host-pressure=\(host.pressure) host-available-pct=\(host.availablePercent.map(String.init) ?? "?")"
             + " host-swap-used=\(host.swapUsed.map { String($0 >> 20) } ?? "?")"
             + " host-swap-total=\(host.swapTotal.map { String($0 >> 20) } ?? "?")"
+        if PerfStats.shared != nil {
+            line += " " + PerfStats.HostTelemetry.current().formatted
+        }
         lock.lock()
         if samples.count == 12 { samples.removeFirst() }
         samples.append(line)

@@ -194,11 +194,13 @@ final class VMView: NSView {
         self.renderer = renderer
         self.contentPixelSize = contentPixelSize
         super.init(frame: frame)
+        let initialScale = NSScreen.main?.backingScaleFactor ?? 2
         metalLayer.device = renderer.device
         metalLayer.pixelFormat = Renderer.layerFormat
         metalLayer.framebufferOnly = true
         metalLayer.isOpaque = true
         metalLayer.colorspace = CGColorSpace(name: CGColorSpace.sRGB)
+        metalLayer.contentsScale = initialScale
         metalLayer.maximumDrawableCount = 3
         metalLayer.displaySyncEnabled = true
         metalLayer.allowsNextDrawableTimeout = true
@@ -213,7 +215,7 @@ final class VMView: NSView {
         cursorLayer.contentsGravity = .resize
         cursorLayer.magnificationFilter = .nearest
         cursorLayer.minificationFilter = .nearest
-        cursorLayer.contentsScale = NSScreen.main?.backingScaleFactor ?? 2
+        cursorLayer.contentsScale = initialScale
         metalLayer.addSublayer(cursorLayer)
         CATransaction.commit()
         wantsLayer = true
@@ -245,6 +247,7 @@ final class VMView: NSView {
                        name: NSWindow.didChangeScreenNotification, object: window)
         nc.addObserver(self, selector: #selector(displayConfigurationChanged(_:)),
                        name: NSApplication.didChangeScreenParametersNotification, object: nil)
+        updateDrawableSize()
         logDisplayConfiguration(reason: "window attached")
         updateFramePacing()
         // DXMT's game layer bypasses Renderer. Sample its actual policy, not the main
@@ -355,10 +358,13 @@ final class VMView: NSView {
 
     private func updateDrawableSize() {
         let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
-        metalLayer.contentsScale = scale
         CATransaction.begin()
         CATransaction.setDisableActions(true)
+        metalLayer.contentsScale = scale
         cursorLayer.contentsScale = scale
+        for case let game as CAMetalLayer in metalLayer.sublayers ?? [] {
+            Self.alignGameLayer(game, scale: scale, bounds: metalLayer.bounds)
+        }
         CATransaction.commit()
         let size = CGSize(width: (bounds.width * scale).rounded(), height: (bounds.height * scale).rounded())
         if size != metalLayer.drawableSize && size.width > 0 && size.height > 0 {
@@ -401,10 +407,11 @@ final class VMView: NSView {
               let glyph = guestCursorGlyph,
               let game = activeGameLayer,
               game.drawableSize.width > 0, game.drawableSize.height > 0 else {
-            guard !cursorLayer.isHidden else { return }
+            guard !cursorLayer.isHidden || cursorLayer.contents != nil else { return }
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             cursorLayer.isHidden = true
+            cursorLayer.contents = nil
             CATransaction.commit()
             controller?.refreshHostCursor()
             onStreamChange?()
@@ -461,11 +468,22 @@ final class VMView: NSView {
         }
     }
 
+    private static func alignGameLayer(_ layer: CAMetalLayer, scale: CGFloat, bounds: CGRect) {
+        if scale > 0 && layer.contentsScale != scale { layer.contentsScale = scale }
+        if !bounds.isEmpty && layer.frame != bounds { layer.frame = bounds }
+    }
+
     static func applyGameLayers(visible: Bool, in parent: CALayer) {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        for layer in parent.sublayers ?? [] where layer is CAMetalLayer {
+        for case let layer as CAMetalLayer in parent.sublayers ?? [] {
             layer.isHidden = !visible
+            if visible {
+                if layer.isOpaque && layer.opacity == 1 && (layer.backgroundColor?.alpha ?? 0) < 1 {
+                    layer.backgroundColor = NSColor.black.cgColor
+                }
+                alignGameLayer(layer, scale: parent.contentsScale, bounds: parent.bounds)
+            }
         }
         CATransaction.commit()
     }

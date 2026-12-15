@@ -17,6 +17,8 @@ enum GameLayerSelfTest {
         }
         for failure in MetalHUD.selfCheck() { check(false, failure) }
         for failure in FrameMeter.selfCheck() { check(false, failure) }
+        for failure in PerfStats.selfCheck() { check(false, failure) }
+        for failure in GameModeDiagnostics.selfCheck() { check(false, failure) }
         VMView.applyGameLayers(visible: false, in: parent)
         check(game.isHidden, "game layer visible while the guest shows Steam")
         check(!other.isHidden && !parent.isHidden, "non-game layers hidden")
@@ -76,21 +78,82 @@ enum GameLayerSelfTest {
         _ = SteamacApplication.shared
         let view = VMView(frame: CGRect(x: 0, y: 0, width: 1200, height: 900),
                           renderer: Renderer(), contentPixelSize: hd)
+        check(view.isOpaque && view.metalLayer.isOpaque && view.metalLayer.framebufferOnly,
+              "VMView/metalLayer must default to opaque framebufferOnly for Direct-to-Display")
+        check(view.metalLayer.contentsScale == (NSScreen.main?.backingScaleFactor ?? 2),
+              "metalLayer contentsScale uninitialized before window attach")
+        let d2dSnapshot = MainActor.assumeIsolated { GameModeDiagnostics.snapshot(window: nil) }
+        check(d2dSnapshot.contains("direct-to-display:"), "GameModeDiagnostics snapshot missing direct-to-display line")
         let overlayGame = CAMetalLayer()
-        overlayGame.frame = view.bounds
+        overlayGame.isOpaque = true
+        overlayGame.backgroundColor = NSColor.clear.cgColor
+        overlayGame.frame = CGRect(x: 10, y: 10, width: 100, height: 100)
+        overlayGame.contentsScale = 1
         overlayGame.drawableSize = hd
         view.metalLayer.addSublayer(overlayGame)
         var tracking: [Bool] = []
         view.onCursorTrackingChange = { tracking.append($0) }
         view.gameLayersVisible = true
+        check(overlayGame.frame == view.metalLayer.bounds
+                && overlayGame.contentsScale == view.metalLayer.contentsScale
+                && (overlayGame.backgroundColor?.alpha ?? 0) >= 1
+                && (overlayGame.animationKeys()?.isEmpty ?? true),
+              "visible opaque game sublayer must align geometry, scale and opaque background without animation")
+        let nonOpaqueParent = CAMetalLayer()
+        nonOpaqueParent.bounds = CGRect(x: 0, y: 0, width: 1200, height: 900)
+        let nonOpaqueGame = CAMetalLayer()
+        nonOpaqueGame.isOpaque = false
+        nonOpaqueGame.backgroundColor = nil
+        nonOpaqueParent.addSublayer(nonOpaqueGame)
+        VMView.applyGameLayers(visible: true, in: nonOpaqueParent)
+        check(nonOpaqueGame.backgroundColor == nil && !nonOpaqueGame.isHidden,
+              "applyGameLayers must not fill non-opaque overlay layers with black")
+        view.streamCaptureActive = true
+        check(!overlayGame.framebufferOnly, "stream capture must allow reading game layer")
+        view.streamCaptureActive = false
+        check(overlayGame.framebufferOnly, "ending stream capture must restore game layer framebufferOnly")
+        view.setFrameSize(NSSize(width: 1440, height: 900))
+        check(overlayGame.frame == view.metalLayer.bounds && overlayGame.contentsScale == view.metalLayer.contentsScale,
+              "resizing VMView must keep game sublayer aligned")
         view.guestCursorImage(width: 2, height: 2, xhot: 0, yhot: 0, bgra: Data(repeating: 255, count: 16))
         view.guestCursorPosition(x: 960, y: 540, windowWidth: 1920, windowHeight: 1080)
         view.guestCursorVisibility(true)
         check(view.cursorOverlayVisible && tracking == [true], "overlay did not appear above game")
         let overlay = view.metalLayer.sublayers?.first { $0.name == VMView.cursorLayerName }
         check(overlay != nil && (overlay?.animationKeys()?.isEmpty ?? true), "cursor image/position implicitly animated")
+        // Verify GameModeDiagnostics.directToDisplayInput(window:) reflects live VMView/cursor/overlay/game-layer state.
+        MainActor.assumeIsolated {
+            let offscreenWin = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1440, height: 900),
+                                        styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                                        backing: .buffered, defer: false)
+            offscreenWin.contentView = view
+            defer {
+                offscreenWin.contentView = nil
+                offscreenWin.close()
+            }
+            let withCursor = GameModeDiagnostics.directToDisplayInput(window: offscreenWin)
+            let withCursorEval = GameModeDiagnostics.evaluateDirectToDisplay(withCursor)
+            check(withCursor.hasVMView && withCursor.cursorLayerPresent && !withCursor.cursorLayerHidden
+                    && withCursorEval.target == .gameLayer
+                    && withCursorEval.reasons.contains("cursor-overlay-visible")
+                    && withCursor.visibleGameLayers.count == 1,
+                  "directToDisplayInput failed to capture visible cursor and game layer")
+            view.guestCursorVisibility(false)
+            let hiddenCursor = GameModeDiagnostics.directToDisplayInput(window: offscreenWin)
+            check(hiddenCursor.cursorLayerHidden, "directToDisplayInput failed to reflect hidden cursor")
+            let overlaySubview = NSView(frame: view.bounds)
+            overlaySubview.isHidden = false
+            view.addSubview(overlaySubview)
+            let withSubview = GameModeDiagnostics.directToDisplayInput(window: offscreenWin)
+            let withSubviewEval = GameModeDiagnostics.evaluateDirectToDisplay(withSubview)
+            check(withSubview.visibleOverlaySubviews == ["NSView"]
+                    && withSubviewEval.reasons.contains("visible-overlay-subviews(NSView)"),
+                  "directToDisplayInput failed to capture visible overlay subview")
+            overlaySubview.removeFromSuperview()
+            view.guestCursorVisibility(true)
+        }
         view.guestCursorVisibility(false)
-        check(!view.cursorOverlayVisible, "game hiding cursor leaves overlay visible")
+        check(!view.cursorOverlayVisible && overlay?.contents == nil, "game hiding cursor leaves overlay visible or backing retained")
         view.guestCursorVisibility(true)
         overlayGame.removeFromSuperlayer()
         // This is the existing wmtr_present_release_view notification, not a scanout redraw.
