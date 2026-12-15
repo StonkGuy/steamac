@@ -266,10 +266,11 @@ FakeVdResult run_fake_vd_client(const FakeVdOptions & o, const std::function<voi
 				r.error = "video channel: nothing within " + std::to_string(o.video_idle_ms / 1000) + " s";
 				break;
 			}
-			if (tag == tag_video_format_old)
+			if (tag == tag_video_format or tag == tag_video_format_old)
 			{
-				VideoFormat f;
-				if (not video->read_exact(&f, video_format_old_size, 5000))
+				VideoFormat f{};
+				size_t sz = tag == tag_video_format ? video_format_size : video_format_old_size;
+				if (not video->read_exact(&f, sz, 5000))
 					break;
 				r.formats.push_back(f);
 				if (not mic_sent and not o.microphone.empty() and audio)

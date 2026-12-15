@@ -120,7 +120,7 @@ int main()
 	auto first = fake_vd_discover(o);
 	REQUIRE(first);
 	CHECK(not session.pairing());
-	CHECK(first->os == "Windows" and first->version[0] == 1 and first->version[1] == 34 and first->version[2] == 22 and
+	CHECK(first->os == "Windows" and first->version[0] == 1 and first->version[1] == 34 and first->version[2] == 25 and
 	      first->encrypt_local and first->encrypt_remote and not first->allow_remote and first->id.size() == 36);
 	CHECK(first->adapters.size() == 1 and first->adapters[0].ip == "127.0.0.1");
 	CHECK((first->channel_key.key != std::array<uint8_t, 32>{}));
