@@ -27,7 +27,6 @@ struct GameProfile: Codable, Equatable {
 
     var isDefault: Bool {
         gfx == nil && driver == nil && env.isEmpty
-            && (gfx != "dxmt" || (dxmtUpscale == nil && dxmtMaxFps == nil))
     }
 
     init(gfx: String? = nil, driver: String? = nil, env: String = "",

@@ -35,8 +35,7 @@ def resolve_appid():
 
 
 def format_upscale(value):
-    text = f"{float(value):.6g}"
-    return text if "." in text else text + ".0"
+    return str(float(value))
 
 
 def apply_profile_env():

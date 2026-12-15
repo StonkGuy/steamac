@@ -244,6 +244,41 @@ enum SettingsSelfTest {
             return view.subviews.flatMap { popups(in: $0) }
         }
 
+        func fields(in view: NSView?) -> [NSTextField] {
+            guard let view else { return [] }
+            return (view as? NSTextField).map { [$0] } ?? view.subviews.flatMap { fields(in: $0) }
+        }
+
+        func axString(_ el: AXUIElement, _ attr: String) -> String? {
+            var value: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(el, attr as CFString, &value) == .success else { return nil }
+            if let s = value as? String { return s }
+            if let a = value as? NSAttributedString { return a.string }
+            return nil
+        }
+
+        func walkAX(in window: NSWindow, visit: (AXUIElement) -> Void) {
+            var visited = 0
+            func walk(_ el: AXUIElement, path: [AXUIElement]) {
+                guard path.count < 32, visited < 4096, !path.contains(where: { CFEqual($0, el) }) else { return }
+                visited += 1
+                visit(el)
+                var kidsRef: CFTypeRef?
+                if AXUIElementCopyAttributeValue(el, kAXChildrenAttribute as CFString, &kidsRef) == .success,
+                   let kids = kidsRef as? [AXUIElement] {
+                    let nextPath = path + [el]
+                    for child in kids { walk(child, path: nextPath) }
+                }
+            }
+            let appAX = AXUIElementCreateApplication(getpid())
+            var winsRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(appAX, kAXWindowsAttribute as CFString, &winsRef) == .success,
+               let wins = winsRef as? [AXUIElement] {
+                let matching = window.title.isEmpty ? [] : wins.filter { axString($0, kAXTitleAttribute) == window.title }
+                for w in (matching.isEmpty ? wins : matching) { walk(w, path: []) }
+            }
+        }
+
         /// The Display tab with the real window-size popup items drawn next to it (a popup menu is
         /// its own window, which cacheDisplay cannot draw and screen capture needs permission for).
         func withMenuItems(_ tab: NSBitmapImageRep, _ items: [String], selected: String) -> NSBitmapImageRep? {
@@ -474,9 +509,45 @@ enum SettingsSelfTest {
         }
 
         func profileDXMTWarningCheck(then done: @escaping () -> Void) {
-            func labels(_ view: NSView) -> [String] {
-                let own = (view as? NSTextField).map { [$0.stringValue] } ?? []
-                return own + view.subviews.flatMap(labels)
+            func labels(in window: NSWindow) -> [String] {
+                var out: [String] = []
+                var seen = Set<ObjectIdentifier>()
+                func walkCocoa(_ node: AnyObject) {
+                    guard seen.insert(ObjectIdentifier(node)).inserted else { return }
+                    if let tf = node as? NSTextField, !tf.stringValue.isEmpty {
+                        out.append(tf.stringValue)
+                    }
+                    if let ax = node as? NSAccessibilityProtocol {
+                        if let v = ax.accessibilityValue() as? String, !v.isEmpty { out.append(v) }
+                        if let a = ax.accessibilityValue() as? NSAttributedString, !a.string.isEmpty { out.append(a.string) }
+                        if let s = ax.accessibilityLabel(), !s.isEmpty { out.append(s) }
+                        if let s = ax.accessibilityTitle(), !s.isEmpty { out.append(s) }
+                        for child in ax.accessibilityChildren() ?? [] { walkCocoa(child as AnyObject) }
+                        for child in ax.accessibilityChildrenInNavigationOrder() ?? [] { walkCocoa(child as AnyObject) }
+                    }
+                    if let view = node as? NSView {
+                        for sub in view.subviews { walkCocoa(sub) }
+                    }
+                }
+                if let root = window.contentView {
+                    walkCocoa(root)
+                }
+
+                walkAX(in: window) { el in
+                    for attr in [kAXValueAttribute, kAXTitleAttribute, kAXDescriptionAttribute, "AXAttributedDescription"] {
+                        if let s = axString(el, attr), !s.isEmpty { out.append(s) }
+                    }
+                }
+                return out
+            }
+            func scrollFixtureVisible() {
+                sw.window.contentView?.layoutSubtreeIfNeeded()
+                sw.window.layoutIfNeeded()
+                if let field = fields(in: sw.window.contentView).first(where: { $0.isEditable && $0.stringValue == profileTestEnv }) {
+                    field.scrollToVisible(field.bounds.insetBy(dx: 0, dy: -220))
+                    sw.window.contentView?.layoutSubtreeIfNeeded()
+                    sw.window.layoutIfNeeded()
+                }
             }
             let warningNeedle = String(localized: "Retina resolution with 1.0× render scale leaves little room for MetalFX upscaling; lower the game's resolution or turn Retina resolution off.")
             let savedRetina = settings.retinaResolution
@@ -489,13 +560,15 @@ enum SettingsSelfTest {
             settings.retinaResolution = true
             settings.renderScale = 1.0
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
-                let shown = sw.window.contentView.map(labels)?.contains { $0.contains(warningNeedle) } ?? false
+                scrollFixtureVisible()
+                let shown = labels(in: sw.window).contains { $0.contains(warningNeedle) }
                 if !shown {
                     failures.append("profiles: retina upscale warning missing when retina=true, renderScale=1.0")
                 }
                 settings.renderScale = 0.75
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
-                    let hidden = !(sw.window.contentView.map(labels)?.contains { $0.contains(warningNeedle) } ?? false)
+                    scrollFixtureVisible()
+                    let hidden = !labels(in: sw.window).contains { $0.contains(warningNeedle) }
                     if !hidden {
                         failures.append("profiles: retina upscale warning shown when renderScale=0.75")
                     }
@@ -510,17 +583,14 @@ enum SettingsSelfTest {
         /// Exercise the real SwiftUI field, including clearing and reopening it: an example
         /// assignment in the empty-field prompt looked like a forced title default (STEAMAC-8X).
         func profileLaunchOptions(then done: @escaping () -> Void) {
-            func fields(_ view: NSView) -> [NSTextField] {
-                (view as? NSTextField).map { [$0] } ?? view.subviews.flatMap(fields)
-            }
             // Find the fixture by its unique initial value, not by the user's game-name order.
-            let initialFields = sw.window.contentView.map { fields($0).filter(\.isEditable) } ?? []
+            let initialFields = fields(in: sw.window.contentView).filter(\.isEditable)
             guard let fieldIndex = initialFields.firstIndex(where: { $0.stringValue == profileTestEnv }) else {
                 failures.append("profiles: launch options fixture field missing")
                 return done()
             }
             func launchField() -> NSTextField? {
-                let current = sw.window.contentView.map { fields($0).filter(\.isEditable) } ?? []
+                let current = fields(in: sw.window.contentView).filter(\.isEditable)
                 return current.indices.contains(fieldIndex) ? current[fieldIndex] : nil
             }
             var values = ["", "VKD3D_CONFIG=dxr", "", "PROTON_LOG=1", ""]
@@ -630,8 +700,14 @@ enum SettingsSelfTest {
             // Let the tab switch animation and SwiftUI layout settle.
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
                 capture(tab.name, sw.snapshot())
-                if tab == .games && popups(in: sw.window.contentView).count < 5 {
-                    failures.append("profiles: graphics/driver/dxmt/rating pickers not rendered")
+                if tab == .games {
+                    var axPopups = 0
+                    walkAX(in: sw.window) { el in
+                        if axString(el, kAXRoleAttribute) == kAXPopUpButtonRole { axPopups += 1 }
+                    }
+                    if max(popups(in: sw.window.contentView).count, axPopups) < 5 {
+                        failures.append("profiles: graphics/driver/dxmt/rating pickers not rendered")
+                    }
                 }
                 if tab == .games {
                     profileDXMTWarningCheck { profileLaunchOptions(then: next) }

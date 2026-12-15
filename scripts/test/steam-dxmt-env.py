@@ -84,11 +84,16 @@ class DxmtEnvTests(unittest.TestCase):
                 self.assertEqual(out["SWAPCHAIN"], "1")
                 self.assertEqual(out["DXMT_CONFIG"], "d3d11.metalSpatialUpscaleFactor=1.5;d3d11.preferredMaxFrameRate=60")
 
-    def test_integer_upscale_formats_cleanly(self):
+    def test_upscale_formatting_preserves_small_fractions_and_integers(self):
         self.write_profiles({"894020": {"gfx": "dxmt", "dxmt_upscale": 2}})
         out, _ = self.run_env("waitforexitandrun", "game.exe", extra_env={"SteamAppId": "894020"})
         self.assertEqual(out["SWAPCHAIN"], "1")
         self.assertEqual(out["DXMT_CONFIG"], "d3d11.metalSpatialUpscaleFactor=2.0")
+
+        self.write_profiles({"894020": {"gfx": "dxmt", "dxmt_upscale": 1.0000001}})
+        out, _ = self.run_env("waitforexitandrun", "game.exe", extra_env={"SteamAppId": "894020"})
+        self.assertEqual(out["SWAPCHAIN"], "1")
+        self.assertEqual(out["DXMT_CONFIG"], "d3d11.metalSpatialUpscaleFactor=1.0000001")
 
     def test_fps_alone_does_not_enable_spatial_swapchain(self):
         self.write_profiles({"894020": {"gfx": "dxmt", "dxmt_fps": 90}})
