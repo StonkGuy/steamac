@@ -1,0 +1,61 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 23:02:25 +0100
+Subject: [PATCH] kk: bound the indirect-deref branch tree and spill large
+ arrays
+
+Bound nir_lower_indirect_derefs_to_if_else_trees for nir_var_function_temp
+at KK_INDIRECT_DEREF_MAX_LEN (16) while spilling larger arrays to thread-
+local scratch at KK_SCRATCH_SPILL_SIZE (64), keeping shader_in/shader_out
+unbounded (UINT32_MAX) because load_input/store_output require constant
+offsets. Follow with a 0-threshold nir_lower_vars_to_scratch fallback
+so small-byte arrays (>16 elements, <=64 B) are never left unlowered.
+---
+ src/kosmickrisp/compiler/nir_to_msl.c | 29 ++++++++++++++++++++++-----
+ 1 file changed, 24 insertions(+), 5 deletions(-)
+
+diff --git a/src/kosmickrisp/compiler/nir_to_msl.c b/src/kosmickrisp/compiler/nir_to_msl.c
+index 7bcb2fe..1e68814 100644
+--- a/src/kosmickrisp/compiler/nir_to_msl.c
++++ b/src/kosmickrisp/compiler/nir_to_msl.c
+@@ -2849,13 +2849,32 @@ msl_preprocess_nir(struct nir_shader *nir)
+    NIR_PASS(_, nir, nir_opt_large_constants, glsl_get_natural_size_align_bytes,
+             32);
+ 
+-   /* If we do 256 here MSL compiler crashes with
+-    * dEQP-VK.graphicsfuzz.stable-binarysearch-tree-nested-if-and-conditional */
+-   NIR_PASS(_, nir, nir_lower_vars_to_scratch, 32,
++   /* Arrays up to KK_SCRATCH_SPILL_SIZE bytes and up to KK_INDIRECT_DEREF_MAX_LEN
++    * elements use an if-else tree (fast for tiny arrays and safe from Metal
++    * front-end blowup: e.g. dEQP-VK.graphicsfuzz.stable-binarysearch-tree-nested-if-and-conditional
++    * crashes MSL at 256). Larger arrays spill to thread-local scratch so dynamic
++    * indexing stays O(1) in branch count. Keep thresholds strictly under 256. */
++#define KK_SCRATCH_SPILL_SIZE    64
++#define KK_INDIRECT_DEREF_MAX_LEN 16
++
++   NIR_PASS(_, nir, nir_lower_vars_to_scratch, KK_SCRATCH_SPILL_SIZE,
+             glsl_get_natural_size_align_bytes, glsl_get_word_size_align_bytes);
++
++   /* shader_in/out cannot stay dynamically indexed in nir_to_msl (load_input /
++    * store_output take nir_src_as_uint offsets), so always tree-lower them. */
++   NIR_PASS(_, nir, nir_lower_indirect_derefs_to_if_else_trees,
++            nir_var_shader_in | nir_var_shader_out, UINT32_MAX);
++
++   /* Bound the if-else tree on function_temp; any sub-64 B array longer than
++    * KK_INDIRECT_DEREF_MAX_LEN (e.g. small-element arrays) still has indirect
++    * derefs afterward and is caught by the 0-threshold scratch spill below. */
+    NIR_PASS(_, nir, nir_lower_indirect_derefs_to_if_else_trees,
+-            nir_var_function_temp | nir_var_shader_in | nir_var_shader_out,
+-            UINT32_MAX);
++            nir_var_function_temp, KK_INDIRECT_DEREF_MAX_LEN);
++   NIR_PASS(_, nir, nir_lower_vars_to_scratch, 0,
++            glsl_get_natural_size_align_bytes, glsl_get_word_size_align_bytes);
++
++#undef KK_INDIRECT_DEREF_MAX_LEN
++#undef KK_SCRATCH_SPILL_SIZE
+ 
+    msl_nir_lower_subgroups(nir);
+ }
+-- 
+2.54.0 (Apple Git-157)
+
