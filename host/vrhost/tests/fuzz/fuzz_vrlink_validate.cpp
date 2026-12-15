@@ -28,5 +28,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t * data, size_t size)
 	ok ^= vrhost::vrl_fov_ok(in.sub.fov[0]);
 	ok ^= vrhost::vrl_fov_ok(in.sub.fov[1]);
 	ok ^= vrhost::vrl_poses_ok(in.sub);
-	return ok ? 0 : 0;
+	volatile bool sink = ok;
+	(void)sink;
+	return 0;
 }

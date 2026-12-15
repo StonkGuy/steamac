@@ -238,11 +238,12 @@ endif()
 
 # --- fuzzing (libFuzzer; needs an LLVM clang, not Apple's); each target describes itself in its header ---
 # cmake -DVRHOST_FUZZ=ON -DCMAKE_CXX_COMPILER=$(brew --prefix llvm)/bin/clang++ ... builds every library with
-# ASan + UBSan and the targets fuzz_packets (headset message decoder), fuzz_session (TCP stream into a live session)
-# and fuzz_seeds (seed corpus writer).
+# ASan + UBSan and the targets fuzz_packets (headset message decoder), fuzz_session (TCP stream into a live session),
+# fuzz_control (ControlServer parser/status), fuzz_vd_wire (VD wire/JSON/LZ4 decoders), fuzz_vrlink_validate
+# (VR link geometry/pose checks) and fuzz_seeds (seed corpus writer).
 option(VRHOST_FUZZ "Build the libFuzzer targets (instruments everything with ASan + UBSan)" OFF)
 if(VRHOST_FUZZ)
-	foreach(t fuzz_packets fuzz_session)
+	foreach(t fuzz_packets fuzz_session fuzz_control fuzz_vd_wire fuzz_vrlink_validate)
 		add_executable(${t} tests/fuzz/${t}.cpp)
 		target_link_libraries(${t} PRIVATE vrhost-core)
 		target_link_options(${t} PRIVATE -fsanitize=fuzzer)
