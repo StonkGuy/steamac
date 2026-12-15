@@ -59,6 +59,10 @@ public:
 	// GPU time of the last compose() in ns (MTLCommandBuffer GPUEndTime - GPUStartTime)
 	int64_t last_gpu_ns() const;
 
+	// Eye-image IOSurfaces currently mapped as Metal textures (at most 24; one per surface and view format). A
+	// mapping unused for 16 compose() calls is dropped (the game replaced its swapchain).
+	size_t cached_inputs() const;
+
 private:
 	struct impl;
 	std::unique_ptr<impl> p;
