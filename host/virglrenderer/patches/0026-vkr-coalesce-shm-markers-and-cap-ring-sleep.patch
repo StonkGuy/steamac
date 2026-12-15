@@ -1,0 +1,420 @@
+From 3aaffa702c08da63d28986ea42b75894e3f9a85f Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 23:03:04 +0100
+Subject: [PATCH] vkr: coalesce shm release markers, batch fence resets, and
+ cap ring sleep
+
+Track per-queue submit_seq (under vk_mutex) and retired_seq (under
+sync_thread.mutex), and replace vkr_queue_sync.shm_release with a list of
+coalesced shm_releases.  In vkr_queue_submit_shm_release, return false
+immediately when target_seq <= retired_seq (idle or already-retired
+queue), piggyback onto an unretired tail vkr_queue_sync when
+tail_sync->submit_seq >= target_seq, and only submit an empty marker
+fence when unbracketed work exists.
+
+Batch consecutive signaled fence retirements and vkResetFences calls in
+vkr_queue_thread so dev->free_syncs entries are reused without redundant
+resets, and cap vkr_ring_relax backoff at 640 us (MIN2(shift, 6)).
+---
+ src/venus/vkr_queue.c | 216 +++++++++++++++++++++++++++++++++++-------
+ src/venus/vkr_queue.h |  11 ++-
+ src/venus/vkr_ring.c  |   3 +-
+ 3 files changed, 193 insertions(+), 37 deletions(-)
+
+diff --git a/src/venus/vkr_queue.c b/src/venus/vkr_queue.c
+index 395e51ad..d9d76efb 100644
+--- a/src/venus/vkr_queue.c
++++ b/src/venus/vkr_queue.c
+@@ -12,11 +12,19 @@
+ #include "vkr_physical_device.h"
+ #include "vkr_queue_gen.h"
+ 
++#define VKR_QUEUE_SYNC_BATCH_SIZE 64
++
++struct vkr_queue_shm_release {
++   struct vkr_shm_release *release;
++   struct list_head head;
++};
++
+ static struct vkr_queue_sync *
+ vkr_device_alloc_queue_sync(struct vkr_device *dev,
+                             uint32_t fence_flags,
+                             uint32_t ring_idx,
+-                            uint64_t fence_id)
++                            uint64_t fence_id,
++                            bool has_fence)
+ {
+    struct vn_device_proc_table *vk = &dev->proc_table;
+    struct vkr_queue_sync *sync;
+@@ -44,16 +52,22 @@ vkr_device_alloc_queue_sync(struct vkr_device *dev,
+          vkr_log("failed to create sync fence for fence_id %" PRIu64, fence_id);
+          return NULL;
+       }
++      sync->needs_reset = false;
+    } else {
+       sync = LIST_ENTRY(struct vkr_queue_sync, dev->free_syncs.next, head);
+       list_del(&sync->head);
+       mtx_unlock(&dev->free_sync_mutex);
+ 
+-      vk->ResetFences(dev->base.handle.device, 1, &sync->fence);
++      if (sync->needs_reset) {
++         vk->ResetFences(dev->base.handle.device, 1, &sync->fence);
++         sync->needs_reset = false;
++      }
+    }
+ 
+    sync->device_lost = false;
+-   sync->shm_release = NULL;
++   sync->has_fence = has_fence;
++   sync->submit_seq = 0;
++   list_inithead(&sync->shm_releases);
+    sync->flags = fence_flags;
+    sync->ring_idx = ring_idx;
+    sync->fence_id = fence_id;
+@@ -70,14 +84,18 @@ vkr_device_free_queue_sync(struct vkr_device *dev, struct vkr_queue_sync *sync)
+ }
+ 
+ static inline void
+-vkr_queue_sync_retire(struct vkr_queue *queue, struct vkr_queue_sync *sync)
++vkr_queue_sync_retire_work(struct vkr_queue *queue, struct vkr_queue_sync *sync)
+ {
+    TRACE_FUNC();
+-   if (sync->shm_release)
+-      vkr_shm_release_complete_queue(sync->shm_release);
+-   else
++   if (sync->has_fence)
+       queue->context->retire_fence(queue->context->ctx_id, sync->ring_idx, sync->fence_id);
+-   vkr_device_free_queue_sync(queue->device, sync);
++
++   list_for_each_entry_safe (struct vkr_queue_shm_release, entry, &sync->shm_releases,
++                             head) {
++      list_del(&entry->head);
++      vkr_shm_release_complete_queue(entry->release);
++      free(entry);
++   }
+ }
+ 
+ bool
+@@ -91,27 +109,29 @@ vkr_queue_sync_submit(struct vkr_queue *queue,
+    struct vn_device_proc_table *vk = &dev->proc_table;
+ 
+    struct vkr_queue_sync *sync =
+-      vkr_device_alloc_queue_sync(dev, flags, ring_idx, fence_id);
++      vkr_device_alloc_queue_sync(dev, flags, ring_idx, fence_id, true);
+    if (!sync)
+       return false;
+ 
+    mtx_lock(&queue->vk_mutex);
+    VkResult result = vk->QueueSubmit(queue->base.handle.queue, 0, NULL, sync->fence);
+-   mtx_unlock(&queue->vk_mutex);
+-
+    if (result == VK_ERROR_DEVICE_LOST) {
+       sync->device_lost = true;
+       vkr_log("sync submit hit device lost for fence_id %" PRIu64, fence_id);
+    } else if (result != VK_SUCCESS) {
++      mtx_unlock(&queue->vk_mutex);
++      sync->needs_reset = true;
+       vkr_device_free_queue_sync(dev, sync);
+       vkr_log("sync submit failed (vk ret %d) for fence_id %" PRIu64, result, fence_id);
+       return false;
+    }
+ 
++   sync->submit_seq = queue->submit_seq;
+    mtx_lock(&queue->sync_thread.mutex);
+    list_addtail(&sync->head, &queue->sync_thread.syncs);
+    cnd_signal(&queue->sync_thread.cond);
+    mtx_unlock(&queue->sync_thread.mutex);
++   mtx_unlock(&queue->vk_mutex);
+ 
+    vkr_device_flush_shm_releases(dev, false);
+ 
+@@ -119,37 +139,97 @@ vkr_queue_sync_submit(struct vkr_queue *queue,
+ }
+ 
+ /* Submit a marker after everything already submitted to the queue; release
+- * completes its part for this queue once the marker has completed.
++ * completes its part for this queue once the marker has completed.  Idle
++ * queues skip submission and work already bracketed by an unretired tail
++ * fence piggybacks onto it.
+  */
+ bool
+ vkr_queue_submit_shm_release(struct vkr_queue *queue, struct vkr_shm_release *release)
+ {
+    struct vkr_device *dev = queue->device;
+    struct vn_device_proc_table *vk = &dev->proc_table;
++   struct vkr_queue_shm_release *entry = NULL;
++   struct vkr_queue_sync *sync = NULL;
+ 
+-   struct vkr_queue_sync *sync = vkr_device_alloc_queue_sync(dev, 0, 0, 0);
+-   if (!sync)
+-      return false;
+-   sync->shm_release = release;
++   while (true) {
++      mtx_lock(&queue->vk_mutex);
++      const uint64_t target_seq = queue->submit_seq;
++      mtx_lock(&queue->sync_thread.mutex);
+ 
+-   mtx_lock(&queue->vk_mutex);
+-   VkResult result = vk->QueueSubmit(queue->base.handle.queue, 0, NULL, sync->fence);
+-   mtx_unlock(&queue->vk_mutex);
++      if (target_seq <= queue->sync_thread.retired_seq) {
++         mtx_unlock(&queue->sync_thread.mutex);
++         mtx_unlock(&queue->vk_mutex);
++         free(entry);
++         if (sync)
++            vkr_device_free_queue_sync(dev, sync);
++         return false;
++      }
+ 
+-   if (result == VK_ERROR_DEVICE_LOST) {
+-      sync->device_lost = true;
+-   } else if (result != VK_SUCCESS) {
+-      vkr_device_free_queue_sync(dev, sync);
+-      vkr_log("shm release marker submit failed (vk ret %d)", result);
+-      return false;
+-   }
++      if (!list_is_empty(&queue->sync_thread.syncs)) {
++         struct vkr_queue_sync *tail_sync =
++            list_last_entry(&queue->sync_thread.syncs, struct vkr_queue_sync, head);
++         if (tail_sync->submit_seq >= target_seq) {
++            if (!entry) {
++               mtx_unlock(&queue->sync_thread.mutex);
++               mtx_unlock(&queue->vk_mutex);
++               entry = malloc(sizeof(*entry));
++               if (!entry)
++                  return false;
++               entry->release = release;
++               continue;
++            }
++            list_addtail(&entry->head, &tail_sync->shm_releases);
++            mtx_unlock(&queue->sync_thread.mutex);
++            mtx_unlock(&queue->vk_mutex);
++            if (sync)
++               vkr_device_free_queue_sync(dev, sync);
++            return true;
++         }
++      }
+ 
+-   mtx_lock(&queue->sync_thread.mutex);
+-   list_addtail(&sync->head, &queue->sync_thread.syncs);
+-   cnd_signal(&queue->sync_thread.cond);
+-   mtx_unlock(&queue->sync_thread.mutex);
++      mtx_unlock(&queue->sync_thread.mutex);
+ 
+-   return true;
++      if (!entry || !sync) {
++         mtx_unlock(&queue->vk_mutex);
++         if (!entry) {
++            entry = malloc(sizeof(*entry));
++            if (!entry)
++               return false;
++            entry->release = release;
++         }
++         if (!sync) {
++            sync = vkr_device_alloc_queue_sync(dev, 0, 0, 0, false);
++            if (!sync) {
++               free(entry);
++               return false;
++            }
++         }
++         continue;
++      }
++
++      VkResult result = vk->QueueSubmit(queue->base.handle.queue, 0, NULL, sync->fence);
++      if (result == VK_ERROR_DEVICE_LOST) {
++         sync->device_lost = true;
++      } else if (result != VK_SUCCESS) {
++         mtx_unlock(&queue->vk_mutex);
++         sync->needs_reset = true;
++         vkr_device_free_queue_sync(dev, sync);
++         free(entry);
++         vkr_log("shm release marker submit failed (vk ret %d)", result);
++         return false;
++      }
++
++      sync->submit_seq = target_seq;
++      list_addtail(&entry->head, &sync->shm_releases);
++
++      mtx_lock(&queue->sync_thread.mutex);
++      list_addtail(&sync->head, &queue->sync_thread.syncs);
++      cnd_signal(&queue->sync_thread.cond);
++      mtx_unlock(&queue->sync_thread.mutex);
++      mtx_unlock(&queue->vk_mutex);
++
++      return true;
++   }
+ }
+ 
+ static void
+@@ -163,8 +243,12 @@ vkr_queue_sync_thread_fini(struct vkr_queue *queue)
+ 
+    thrd_join(queue->sync_thread.thread, NULL);
+ 
+-   list_for_each_entry_safe (struct vkr_queue_sync, sync, &queue->sync_thread.syncs, head)
+-      vkr_queue_sync_retire(queue, sync);
++   list_for_each_entry_safe (struct vkr_queue_sync, sync, &queue->sync_thread.syncs, head) {
++      list_del(&sync->head);
++      vkr_queue_sync_retire_work(queue, sync);
++      sync->needs_reset = true;
++      vkr_device_free_queue_sync(queue->device, sync);
++   }
+ 
+    mtx_destroy(&queue->sync_thread.mutex);
+    cnd_destroy(&queue->sync_thread.cond);
+@@ -228,9 +312,66 @@ vkr_queue_thread(void *arg)
+       if (result == VK_TIMEOUT)
+          continue;
+ 
++      if (result != VK_SUCCESS)
++         sync->device_lost = true;
++
++      struct list_head retired;
++      list_inithead(&retired);
+       list_del(&sync->head);
++      list_addtail(&sync->head, &retired);
++      if (sync->submit_seq > queue->sync_thread.retired_seq)
++         queue->sync_thread.retired_seq = sync->submit_seq;
++
++      uint32_t batch_count = 1;
++      if (result == VK_SUCCESS) {
++         while (batch_count < VKR_QUEUE_SYNC_BATCH_SIZE &&
++                !list_is_empty(&queue->sync_thread.syncs)) {
++            struct vkr_queue_sync *next =
++               list_first_entry(&queue->sync_thread.syncs, struct vkr_queue_sync, head);
++            if (!next->device_lost) {
++               VkResult next_res =
++                  vk->GetFenceStatus(dev->base.handle.device, next->fence);
++               if (next_res == VK_ERROR_DEVICE_LOST)
++                  next->device_lost = true;
++               else if (next_res != VK_SUCCESS)
++                  break;
++            }
++            list_del(&next->head);
++            list_addtail(&next->head, &retired);
++            if (next->submit_seq > queue->sync_thread.retired_seq)
++               queue->sync_thread.retired_seq = next->submit_seq;
++            batch_count++;
++         }
++      }
++
++      mtx_unlock(&queue->sync_thread.mutex);
+ 
+-      vkr_queue_sync_retire(queue, sync);
++      VkFence reset_fences[VKR_QUEUE_SYNC_BATCH_SIZE];
++      struct vkr_queue_sync *reset_syncs[VKR_QUEUE_SYNC_BATCH_SIZE];
++      uint32_t reset_count = 0;
++      list_for_each_entry_safe (struct vkr_queue_sync, s, &retired, head) {
++         vkr_queue_sync_retire_work(queue, s);
++         if (!s->device_lost) {
++            reset_fences[reset_count] = s->fence;
++            reset_syncs[reset_count] = s;
++            reset_count++;
++         } else {
++            s->needs_reset = true;
++         }
++      }
++      if (reset_count) {
++         VkResult reset_res =
++            vk->ResetFences(dev->base.handle.device, reset_count, reset_fences);
++         const bool needs_reset = (reset_res != VK_SUCCESS);
++         for (uint32_t i = 0; i < reset_count; i++)
++            reset_syncs[i]->needs_reset = needs_reset;
++      }
++
++      mtx_lock(&dev->free_sync_mutex);
++      list_splicetail(&retired, &dev->free_syncs);
++      mtx_unlock(&dev->free_sync_mutex);
++
++      mtx_lock(&queue->sync_thread.mutex);
+    }
+    mtx_unlock(&queue->sync_thread.mutex);
+ 
+@@ -418,6 +559,8 @@ vkr_dispatch_vkQueueSubmit(UNUSED struct vn_dispatch_context *dispatch,
+    mtx_lock(&queue->vk_mutex);
+    args->ret =
+       vk->QueueSubmit(args->queue, args->submitCount, args->pSubmits, args->fence);
++   if (args->submitCount && (args->ret == VK_SUCCESS || args->ret == VK_ERROR_DEVICE_LOST))
++      queue->submit_seq++;
+    mtx_unlock(&queue->vk_mutex);
+ 
+    vkr_device_flush_shm_releases(queue->device, false);
+@@ -436,6 +579,9 @@ vkr_dispatch_vkQueueBindSparse(UNUSED struct vn_dispatch_context *dispatch,
+    mtx_lock(&queue->vk_mutex);
+    args->ret =
+       vk->QueueBindSparse(args->queue, args->bindInfoCount, args->pBindInfo, args->fence);
++   if (args->bindInfoCount &&
++       (args->ret == VK_SUCCESS || args->ret == VK_ERROR_DEVICE_LOST))
++      queue->submit_seq++;
+    mtx_unlock(&queue->vk_mutex);
+ 
+    vkr_device_flush_shm_releases(queue->device, false);
+@@ -463,6 +609,8 @@ vkr_dispatch_vkQueueSubmit2(UNUSED struct vn_dispatch_context *dispatch,
+    mtx_lock(&queue->vk_mutex);
+    args->ret =
+       vk->QueueSubmit2(args->queue, args->submitCount, args->pSubmits, args->fence);
++   if (args->submitCount && (args->ret == VK_SUCCESS || args->ret == VK_ERROR_DEVICE_LOST))
++      queue->submit_seq++;
+    mtx_unlock(&queue->vk_mutex);
+ 
+    vkr_device_flush_shm_releases(queue->device, false);
+diff --git a/src/venus/vkr_queue.h b/src/venus/vkr_queue.h
+index bf7844c5..29b44655 100644
+--- a/src/venus/vkr_queue.h
++++ b/src/venus/vkr_queue.h
+@@ -11,9 +11,14 @@
+ struct vkr_queue_sync {
+    VkFence fence;
+    bool device_lost;
++   bool needs_reset;
++   bool has_fence;
+ 
+-   /* a shm release marker rather than a client fence */
+-   struct vkr_shm_release *shm_release;
++   /* queue->submit_seq captured when this sync was submitted */
++   uint64_t submit_seq;
++
++   /* shm release markers coalesced onto this fence */
++   struct list_head shm_releases;
+ 
+    uint32_t flags;
+    uint32_t ring_idx;
+@@ -39,6 +44,7 @@ struct vkr_queue {
+     * thread and ring thread.
+     */
+    mtx_t vk_mutex;
++   uint64_t submit_seq;
+ 
+    /* Submitted fences are added to sync_thread.syncs first. With required
+     * VKR_RENDERER_THREAD_SYNC and VKR_RENDERER_ASYNC_FENCE_CB in render server, the sync
+@@ -48,6 +54,7 @@ struct vkr_queue {
+       mtx_t mutex;
+       cnd_t cond;
+       struct list_head syncs;
++      uint64_t retired_seq;
+       thrd_t thread;
+       bool join;
+    } sync_thread;
+diff --git a/src/venus/vkr_ring.c b/src/venus/vkr_ring.c
+index 32437dca..f572e95b 100644
+--- a/src/venus/vkr_ring.c
++++ b/src/venus/vkr_ring.c
+@@ -194,6 +194,7 @@ vkr_ring_relax(uint32_t *iter)
+    /* TODO do better */
+    const uint32_t busy_wait_order = 4;
+    const uint32_t base_sleep_us = 10;
++   const uint32_t max_sleep_shift = 6;
+ 
+    (*iter)++;
+    if (*iter < (1u << busy_wait_order)) {
+@@ -201,7 +202,7 @@ vkr_ring_relax(uint32_t *iter)
+       return;
+    }
+ 
+-   const uint32_t shift = util_last_bit(*iter) - busy_wait_order - 1;
++   const uint32_t shift = MIN2(util_last_bit(*iter) - busy_wait_order - 1, max_sleep_shift);
+    const uint32_t us = base_sleep_us << shift;
+    const struct timespec ts = {
+       .tv_sec = us / 1000000,
+-- 
+2.54.0 (Apple Git-157)
+
