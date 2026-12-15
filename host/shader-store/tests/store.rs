@@ -532,6 +532,264 @@ fn reads_do_not_wait_for_a_busy_writer() {
     s.flush();
 }
 
+#[test]
+fn open_does_not_wipe_cache_on_busy_lock() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let inline_val = b"keep inline".to_vec();
+    let file_val = value(INLINE_MAX + 256, 11);
+    {
+        let s = open(dir.path(), GB);
+        s.put("ns", b"inline", &inline_val).unwrap();
+        s.put("ns", b"big", &file_val).unwrap();
+        assert!(s.flush());
+    }
+    assert_eq!(blob_files(dir.path()), 1);
+
+    // Non-corruption permission error must propagate without wiping index or blobs
+    let db_path = dir.path().join("index.sqlite");
+    fs::set_permissions(&db_path, fs::Permissions::from_mode(0o000)).unwrap();
+    let perm_res = Store::open(dir.path(), GB);
+    fs::set_permissions(&db_path, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(perm_res.is_err(), "unreadable index must fail instead of wiping");
+    assert_eq!(blob_files(dir.path()), 1, "permission error must not wipe blobs");
+
+    // Exclusive lock (SQLITE_BUSY) must propagate without wiping index or blobs
+    {
+        let locker = Connection::open(&db_path).unwrap();
+        locker
+            .execute_batch("PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE; UPDATE entries SET last_used = last_used;")
+            .unwrap();
+        let busy_res = Store::open(dir.path(), GB);
+        assert!(busy_res.is_err(), "SQLITE_BUSY must fail instead of wiping");
+        assert_eq!(blob_files(dir.path()), 1, "SQLITE_BUSY must not wipe blobs");
+    }
+
+    let s = open(dir.path(), GB);
+    assert_eq!(s.get("ns", b"inline").unwrap(), Some(inline_val));
+    assert_eq!(s.get("ns", b"big").unwrap(), Some(file_val));
+    assert_eq!(s.stats().entries, 2);
+}
+
+#[test]
+fn rollback_retains_touches_and_reports_flush_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = open(dir.path(), GB);
+    s.set_clock(1_000);
+    s.set_app(1);
+    s.put("ns", b"k", b"v").unwrap();
+    assert!(s.flush());
+
+    let ext = index(dir.path());
+    ext.execute_batch(
+        "CREATE TRIGGER fail_touch BEFORE UPDATE ON entries BEGIN SELECT RAISE(ABORT, 'injected touch failure'); END;
+         CREATE TRIGGER fail_delete BEFORE DELETE ON entries BEGIN SELECT RAISE(ABORT, 'injected delete failure'); END;",
+    )
+    .unwrap();
+
+    s.set_clock(9_000);
+    s.set_app(42);
+    assert_eq!(s.get("ns", b"k").unwrap().as_deref(), Some(&b"v"[..]));
+    assert!(!s.flush(), "batch rollback must report false from flush()");
+    assert!(!s.clear(), "failed clear must report false");
+    assert!(!s.clear_app(1), "failed clear_app must report false");
+
+    ext.execute_batch("DROP TRIGGER fail_touch; DROP TRIGGER fail_delete;").unwrap();
+    assert!(s.flush(), "subsequent flush succeeds and commits retained touches");
+
+    let (last_used, app): (i64, u32) = ext
+        .query_row("SELECT last_used, app FROM entries WHERE key = ?1", params![&b"k"[..]], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap();
+    assert_eq!((last_used, app), (9_000, 42), "touches must survive rollback");
+}
+
+#[test]
+fn staged_blob_put_uses_short_write_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = open(dir.path(), GB);
+    s.put("ns", b"seed", b"init").unwrap();
+    assert!(s.flush());
+
+    // Hold SQLite's write lock in another connection; Writer must still compute CRC32 and
+    // stage the large blob into tmp/stage.* BEFORE attempting TransactionBehavior::Immediate.
+    let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let db_path = dir.path().join("index.sqlite");
+    let holder = std::thread::spawn(move || {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
+        locked_tx.send(()).unwrap();
+        release_rx.recv().unwrap();
+        conn.execute_batch("COMMIT;").unwrap();
+    });
+
+    locked_rx.recv().unwrap();
+    let big = value(INLINE_MAX + 65_536, 5);
+    s.put("ns", b"staged", &big).unwrap();
+
+    let tmp_dir = dir.path().join("tmp");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut saw_stage_file = false;
+    while Instant::now() < deadline {
+        if let Ok(entries) = fs::read_dir(&tmp_dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                if name.to_string_lossy().starts_with("stage.")
+                    && entry.metadata().map(|m| m.len() == big.len() as u64).unwrap_or(false)
+                {
+                    saw_stage_file = true;
+                    break;
+                }
+            }
+        }
+        if saw_stage_file {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    release_tx.send(()).unwrap();
+    holder.join().unwrap();
+
+    assert!(saw_stage_file, "large blob must be staged in tmp/stage.* before write lock is taken");
+    assert!(s.flush());
+    assert_eq!(fs::read_dir(&tmp_dir).unwrap().count(), 0, "tmp/ must be empty after commit");
+    assert_eq!(blob_files(dir.path()), 1);
+    assert_eq!(s.get("ns", b"staged").unwrap(), Some(big));
+
+    // Staged temp files and moved blob files are cleaned up if the batch rolls back
+    let ext = index(dir.path());
+    ext.execute_batch("CREATE TRIGGER fail_del BEFORE DELETE ON entries BEGIN SELECT RAISE(ABORT, 'fail'); END;")
+        .unwrap();
+    let rollback_big = value(INLINE_MAX + 4096, 9);
+    s.put("ns", b"will_rollback", &rollback_big).unwrap();
+    assert!(!s.clear(), "batch containing put + failing clear must roll back");
+    assert_eq!(fs::read_dir(&tmp_dir).unwrap().count(), 0, "tmp/ must be clean after rollback");
+    assert_eq!(blob_files(dir.path()), 1, "rolled-back blob file must be deleted");
+    assert_eq!(s.get("ns", b"will_rollback").unwrap(), None);
+    ext.execute_batch("DROP TRIGGER fail_del;").unwrap();
+}
+
+#[test]
+fn schema_v1_migrates_to_covering_indexes_without_wiping_entries() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir_all(dir.path().join("blobs")).unwrap();
+    let inline_val = b"v1 inline shader".to_vec();
+    let file_val = value(INLINE_MAX + 512, 3);
+    let inline_crc = crc32fast::hash(&inline_val);
+    let file_crc = crc32fast::hash(&file_val);
+
+    {
+        let conn = Connection::open(dir.path().join("index.sqlite")).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             CREATE TABLE entries (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 ns TEXT NOT NULL,
+                 key BLOB NOT NULL,
+                 size INTEGER NOT NULL,
+                 crc INTEGER NOT NULL,
+                 value BLOB,
+                 in_file INTEGER NOT NULL,
+                 created INTEGER NOT NULL,
+                 last_used INTEGER NOT NULL,
+                 app INTEGER NOT NULL,
+                 UNIQUE (ns, key));
+             CREATE INDEX entries_last_used ON entries (last_used);
+             PRAGMA user_version = 1;",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO entries (id, ns, key, size, crc, value, in_file, created, last_used, app)
+             VALUES (1, 'kk-msl', ?1, ?2, ?3, ?4, 0, 1000, 1000, 438100)",
+            params![&b"k_inline"[..], inline_val.len() as i64, inline_crc, &inline_val[..]],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO entries (id, ns, key, size, crc, value, in_file, created, last_used, app)
+             VALUES (2, 'dxmt', ?1, ?2, ?3, NULL, 1, 2000, 2000, 881100)",
+            params![&b"k_file"[..], file_val.len() as i64, file_crc],
+        )
+        .unwrap();
+        fs::write(dir.path().join("blobs/2"), &file_val).unwrap();
+    }
+
+    let s = open(dir.path(), GB);
+    assert_eq!(s.usage_by_app_cached().unwrap().len(), 2);
+    assert_eq!(s.usage_by_namespace_cached().unwrap().len(), 2);
+    assert_eq!(s.get("kk-msl", b"k_inline").unwrap(), Some(inline_val.clone()));
+    assert_eq!(s.get("dxmt", b"k_file").unwrap(), Some(file_val.clone()));
+    assert!(s.flush());
+    assert_eq!(s.usage_by_namespace().unwrap().len(), 2);
+
+    let conn = index(dir.path());
+    let version: i32 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+    assert_eq!(version, 2);
+
+    let plan = |sql: &str| -> String {
+        let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        let rows = stmt.query_map([], |r| r.get::<_, String>(3)).unwrap();
+        rows.map(|r| r.unwrap()).collect::<Vec<_>>().join(" | ")
+    };
+    let app_plan = plan("SELECT app, COUNT(*), SUM(size) FROM entries GROUP BY app ORDER BY 3 DESC, 1");
+    let ns_plan = plan("SELECT ns, COUNT(*), SUM(size) FROM entries GROUP BY ns ORDER BY 3 DESC, 1");
+    assert!(app_plan.contains("entries_app_size"), "unexpected app plan: {app_plan}");
+    assert!(ns_plan.contains("entries_ns_size"), "unexpected ns plan: {ns_plan}");
+
+    // Fresh v2 tables also place `value` last to keep metadata columns compact
+    let fresh_dir = tempfile::tempdir().unwrap();
+    let _fresh = open(fresh_dir.path(), GB);
+    let fresh_conn = index(fresh_dir.path());
+    let mut cols_stmt = fresh_conn.prepare("PRAGMA table_info(entries)").unwrap();
+    let cols: Vec<String> = cols_stmt.query_map([], |r| r.get(1)).unwrap().map(|r| r.unwrap()).collect();
+    assert_eq!(cols.last().map(String::as_str), Some("value"), "fresh v2 table must put value BLOB last: {cols:?}");
+}
+
+#[test]
+fn usage_reuses_reader_pool() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = open(dir.path(), GB);
+    s.set_app(881100);
+    s.put("kk-msl", b"a", &value(100, 1)).unwrap();
+    s.set_app(894020);
+    s.put("dxmt", b"b", &value(250, 2)).unwrap();
+    assert!(s.flush());
+
+    // Block the writer briefly while queueing another put; cached usage must NOT flush or wait.
+    let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let db_path = dir.path().join("index.sqlite");
+    let holder = std::thread::spawn(move || {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
+        locked_tx.send(()).unwrap();
+        release_rx.recv().unwrap();
+        conn.execute_batch("COMMIT;").unwrap();
+    });
+
+    locked_rx.recv().unwrap();
+    s.put("mvk-msl", b"pending", &value(500, 3)).unwrap();
+    let start = Instant::now();
+    let cached_apps = s.usage_by_app_cached().unwrap();
+    let cached_ns = s.usage_by_namespace_cached().unwrap();
+    assert!(start.elapsed() < Duration::from_millis(200), "cached usage waited for writer: {:?}", start.elapsed());
+    assert_eq!(cached_apps, vec![(894020, Usage { entries: 1, bytes: 250 }), (881100, Usage { entries: 1, bytes: 100 })]);
+    assert_eq!(
+        cached_ns,
+        vec![("dxmt".to_string(), Usage { entries: 1, bytes: 250 }), ("kk-msl".to_string(), Usage { entries: 1, bytes: 100 })]
+    );
+
+    release_tx.send(()).unwrap();
+    holder.join().unwrap();
+
+    assert!(s.flush());
+    assert_eq!(s.usage_by_app_cached().unwrap(), s.usage_by_app().unwrap());
+    assert_eq!(s.usage_by_namespace_cached().unwrap(), s.usage_by_namespace().unwrap());
+    assert_eq!(s.usage_by_namespace_cached().unwrap().len(), 3);
+}
+
 mod ffi {
     use std::ffi::{c_char, CString};
     use std::ptr;
@@ -547,11 +805,13 @@ mod ffi {
         fn steamac_store_get(ns: *const c_char, key: *const u8, key_len: usize, value: *mut *mut u8, value_len: *mut usize) -> i32;
         fn steamac_store_free(value: *mut u8, len: usize);
         fn steamac_store_put(ns: *const c_char, key: *const u8, key_len: usize, value: *const u8, value_len: usize) -> i32;
-        fn steamac_store_flush();
+        fn steamac_store_flush() -> i32;
         fn steamac_store_clear() -> i32;
         fn steamac_store_stats(out: *mut Stats) -> i32;
         fn steamac_store_usage_by_app(out: *mut AppUsage, cap: usize) -> i64;
+        fn steamac_store_usage_by_app_cached(out: *mut AppUsage, cap: usize) -> i64;
         fn steamac_store_usage_by_namespace(out: *mut NamespaceUsage, cap: usize) -> i64;
+        fn steamac_store_usage_by_namespace_cached(out: *mut NamespaceUsage, cap: usize) -> i64;
         fn steamac_store_clear_app(app: u32) -> i32;
     }
 
@@ -580,7 +840,10 @@ mod ffi {
             let mut st = Stats::default();
             assert_eq!(steamac_store_stats(&mut st), -1);
             assert_eq!(steamac_store_clear(), -1);
-            steamac_store_flush();
+            assert_eq!(steamac_store_clear_app(1), -1);
+            assert_eq!(steamac_store_flush(), -1);
+            assert_eq!(steamac_store_usage_by_app_cached(ptr::null_mut(), 0), -1);
+            assert_eq!(steamac_store_usage_by_namespace_cached(ptr::null_mut(), 0), -1);
             steamac_store_set_app(1);
 
             let dir = tempfile::tempdir().unwrap();
@@ -590,7 +853,7 @@ mod ffi {
             assert_eq!(steamac_store_put(ns.as_ptr(), b"k".as_ptr(), 1, b"value".as_ptr(), 5), 0);
             let big = vec![7u8; 300 * 1024];
             assert_eq!(steamac_store_put(ns.as_ptr(), b"big".as_ptr(), 3, big.as_ptr(), big.len()), 0);
-            steamac_store_flush();
+            assert_eq!(steamac_store_flush(), 0);
             assert_eq!(get(&ns, b"k"), (1, Some(b"value".to_vec())));
             assert_eq!(get(&ns, b"big"), (1, Some(big)));
             assert_eq!(get(&ns, b"nope"), (0, None));
@@ -609,11 +872,34 @@ mod ffi {
             let mut apps = [AppUsage::default(); 2];
             assert_eq!(steamac_store_usage_by_app(apps.as_mut_ptr(), 2), 1);
             assert_eq!(apps[0], AppUsage { app: 0, entries: 2, bytes: 5 + 300 * 1024 });
+            let mut apps_cached = [AppUsage::default(); 2];
+            assert_eq!(steamac_store_usage_by_app_cached(apps_cached.as_mut_ptr(), 2), 1);
+            assert_eq!(apps_cached[0], apps[0]);
             assert_eq!(steamac_store_usage_by_app(ptr::null_mut(), 0), 1, "the count without a buffer");
             let mut names = [NamespaceUsage { ns: [0; 65], entries: 0, bytes: 0 }; 1];
             assert_eq!(steamac_store_usage_by_namespace(names.as_mut_ptr(), 1), 1);
             assert_eq!(std::ffi::CStr::from_ptr(names[0].ns.as_ptr()).to_str().unwrap(), "kk-msl");
             assert_eq!((names[0].entries, names[0].bytes), (2, 5 + 300 * 1024));
+            let mut names_cached = [NamespaceUsage { ns: [0; 65], entries: 0, bytes: 0 }; 1];
+            assert_eq!(steamac_store_usage_by_namespace_cached(names_cached.as_mut_ptr(), 1), 1);
+            assert_eq!(std::ffi::CStr::from_ptr(names_cached[0].ns.as_ptr()).to_str().unwrap(), "kk-msl");
+            assert_eq!((names_cached[0].entries, names_cached[0].bytes), (2, 5 + 300 * 1024));
+
+            // FFI error propagation on flush/clear/clear_app failure
+            {
+                let ext = super::index(dir.path());
+                ext.execute_batch(
+                    "CREATE TRIGGER ffi_fail_upd BEFORE UPDATE ON entries BEGIN SELECT RAISE(ABORT, 'fail'); END;
+                     CREATE TRIGGER ffi_fail_del BEFORE DELETE ON entries BEGIN SELECT RAISE(ABORT, 'fail'); END;",
+                )
+                .unwrap();
+                assert_eq!(get(&ns, b"k"), (1, Some(b"value".to_vec())));
+                assert_eq!(steamac_store_flush(), -1);
+                assert_eq!(steamac_store_clear(), -1);
+                assert_eq!(steamac_store_clear_app(0), -1);
+                ext.execute_batch("DROP TRIGGER ffi_fail_upd; DROP TRIGGER ffi_fail_del;").unwrap();
+                assert_eq!(steamac_store_flush(), 0);
+            }
 
             // reopening replaces the store; the data stays
             assert_eq!(steamac_store_open(path.as_ptr(), 1 << 30), 0);

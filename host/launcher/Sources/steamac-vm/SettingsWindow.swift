@@ -1140,16 +1140,9 @@ private struct SoundTab: View {
 /// holds by game and by graphics path, clearing all of it or one game's share.
 private struct ShadersTab: View {
     @EnvironmentObject var settings: LauncherSettings
-    @State private var stats = ShaderStore.Stats()
-    @State private var apps: [(app: Int, usage: ShaderStore.Usage)] = []
-    @State private var paths: [(namespace: String, usage: ShaderStore.Usage)] = []
+    @StateObject private var model = ShaderStore.ShadersModel()
     @State private var confirmClear = false
     @State private var clearApp: Int?
-
-    private func refresh() {
-        let (s, a, p) = (ShaderStore.stats(), ShaderStore.usageByApp(), ShaderStore.usageByNamespace())
-        stats = s; apps = a; paths = p
-    }
 
     private func gameTitle(_ app: Int) -> String {
         app == 0 ? String(localized: "Steam and SteamOS")
@@ -1168,7 +1161,7 @@ private struct ShadersTab: View {
 
     private func share(_ usage: ShaderStore.Usage) -> some View {
         HStack(spacing: 8) {
-            ProgressView(value: Double(usage.bytes), total: Double(max(stats.bytes, 1)))
+            ProgressView(value: Double(usage.bytes), total: Double(max(model.stats.bytes, 1)))
                 .frame(width: 90)
             Text(verbatim: ShaderStore.displaySize(usage.bytes))
                 .monospacedDigit().foregroundStyle(.secondary).frame(minWidth: 64, alignment: .trailing)
@@ -1205,10 +1198,10 @@ private struct ShadersTab: View {
                 }
                 if ShaderStore.isOpen {
                     VStack(alignment: .leading, spacing: 4) {
-                        ProgressView(value: Double(min(stats.bytes, stats.budget)), total: Double(max(stats.budget, 1)))
-                        Text(verbatim: String(localized: "\(ShaderStore.displaySize(stats.bytes)) of \(ShaderStore.displaySize(stats.budget)) used by \(stats.entries) shaders"))
+                        ProgressView(value: Double(min(model.stats.bytes, model.stats.budget)), total: Double(max(model.stats.budget, 1)))
+                        Text(verbatim: String(localized: "\(ShaderStore.displaySize(model.stats.bytes)) of \(ShaderStore.displaySize(model.stats.budget)) used by \(model.stats.entries) shaders"))
                             .font(.callout).foregroundStyle(.secondary)
-                        Text(verbatim: String(localized: "This session: \(stats.hits) found in the cache, \(stats.misses) not, \(stats.evicted) removed to make room"))
+                        Text(verbatim: String(localized: "This session: \(model.stats.hits) found in the cache, \(model.stats.misses) not, \(model.stats.evicted) removed to make room"))
                             .font(.callout).foregroundStyle(.secondary)
                     }
                 } else {
@@ -1217,14 +1210,14 @@ private struct ShadersTab: View {
             } header: {
                 Text("Cache")
             }
-            if !apps.isEmpty {
+            if !model.apps.isEmpty {
                 Section {
-                    ForEach(apps, id: \.app) { row in
+                    ForEach(model.apps, id: \.app) { row in
                         HStack {
                             Text(verbatim: gameTitle(row.app)).lineLimit(1).truncationMode(.tail)
                             Spacer()
                             share(row.usage)
-                            Button("Clear") { clearApp = row.app }
+                            Button("Clear") { clearApp = row.app }.disabled(model.isMutating)
                         }
                     }
                 } header: {
@@ -1233,9 +1226,9 @@ private struct ShadersTab: View {
                     Text("A shader belongs to the game that used it last.").font(.footnote).foregroundStyle(.secondary)
                 }
             }
-            if !paths.isEmpty {
+            if !model.paths.isEmpty {
                 Section {
-                    ForEach(paths, id: \.namespace) { row in
+                    ForEach(model.paths, id: \.namespace) { row in
                         HStack {
                             Text(verbatim: pathTitle(row.namespace))
                             Spacer()
@@ -1250,32 +1243,31 @@ private struct ShadersTab: View {
                 HStack {
                     Spacer()
                     Button("Clear Shader Cache…", role: .destructive) { confirmClear = true }
-                        .disabled(!ShaderStore.isOpen || stats.entries == 0)
+                        .disabled(!ShaderStore.isOpen || model.stats.entries == 0 || model.isMutating)
                 }
             }
         }
         .task {
+            defer { model.stop() }
             // While the tab is open: a game compiling and the store evicting change it
             while !Task.isCancelled {
-                refresh()
+                model.refresh()
                 try? await Task.sleep(for: .seconds(3))
             }
         }
         .onChange(of: settings.shaderCacheGiB) {
-            ShaderStore.setBudget(gib: settings.shaderCacheGiB)
-            refresh()
+            model.setBudget(gib: settings.shaderCacheGiB)
         }
         .confirmationDialog("Clear the shader cache?", isPresented: $confirmClear) {
-            Button("Clear", role: .destructive) { ShaderStore.clear(); refresh() }
+            Button("Clear", role: .destructive) { model.clear() }
         } message: {
             Text("Games compile their shaders again when they need them.")
         }
         .confirmationDialog(Text(verbatim: String(localized: "Clear the shaders of \(clearApp.map(gameTitle) ?? "")?")),
                             isPresented: Binding(get: { clearApp != nil }, set: { if !$0 { clearApp = nil } })) {
             Button("Clear", role: .destructive) {
-                if let app = clearApp { ShaderStore.clear(app: app) }
+                if let app = clearApp { model.clear(app: app) }
                 clearApp = nil
-                refresh()
             }
         } message: {
             Text("It compiles them again when it needs them.")

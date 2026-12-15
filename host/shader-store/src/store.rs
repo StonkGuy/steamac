@@ -7,8 +7,7 @@
 //! transaction that adds its row commits; at open, files without a row and rows without a file
 //! are removed (files only once ORPHAN_AGE old: another process sharing the store may be between
 //! its rename and its commit). A value whose CRC does not match is a miss and its entry is
-//! deleted. A database that cannot be opened or has another schema version is recreated: this is
-//! a cache.
+//! deleted. A corrupt database or incompatible schema version is recreated: this is a cache.
 
 use std::collections::HashMap;
 use std::fs;
@@ -20,14 +19,14 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, Connection, ErrorCode, OpenFlags, OptionalExtension, TransactionBehavior};
 
 /// Values up to this size live in the database row, larger ones in `blobs/<id>`
 pub const INLINE_MAX: usize = 256 * 1024;
 pub const KEY_MAX: usize = 4096;
 pub const NAMESPACE_MAX: usize = 64;
 pub const VALUE_MAX: usize = 512 * 1024 * 1024;
-const SCHEMA_VERSION: i32 = 1;
+const SCHEMA_VERSION: i32 = 2;
 const READERS: usize = 4;
 /// Eviction takes the store down to this share of the budget, so it does not run on every put
 const EVICT_TARGET_PERCENT: u64 = 90;
@@ -120,13 +119,14 @@ pub fn now_ms() -> i64 {
 enum Op {
     Put { ns: String, key: Vec<u8>, value: Vec<u8>, at: i64, app: u32 },
     Delete { id: i64 },
-    Clear,
-    ClearApp(u32),
+    Clear(Sender<bool>),
+    ClearApp { app: u32, done: Sender<bool> },
     Evict,
-    Flush(Sender<()>),
+    Flush(Sender<bool>),
     Close,
 }
 
+#[derive(Clone, Copy)]
 struct Touch {
     at: i64,
     app: u32,
@@ -170,7 +170,10 @@ fn open_connection(path: &Path) -> rusqlite::Result<Connection> {
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
     conn.busy_timeout(Duration::from_secs(10))?;
-    conn.pragma_update(None, "journal_mode", "WAL")?;
+    let mode: String = conn.pragma_query_value(None, "journal_mode", |r| r.get(0))?;
+    if !mode.eq_ignore_ascii_case("wal") {
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+    }
     conn.pragma_update(None, "synchronous", "NORMAL")?;
     Ok(conn)
 }
@@ -183,45 +186,81 @@ fn create_schema(conn: &Connection) -> rusqlite::Result<()> {
              key BLOB NOT NULL,
              size INTEGER NOT NULL,
              crc INTEGER NOT NULL,
-             value BLOB,
              in_file INTEGER NOT NULL,
              created INTEGER NOT NULL,
              last_used INTEGER NOT NULL,
              app INTEGER NOT NULL,
+             value BLOB,
              UNIQUE (ns, key));
-         CREATE INDEX IF NOT EXISTS entries_last_used ON entries (last_used);",
+         CREATE INDEX IF NOT EXISTS entries_last_used ON entries (last_used);
+         CREATE INDEX IF NOT EXISTS entries_app_size ON entries (app, size);
+         CREATE INDEX IF NOT EXISTS entries_ns_size ON entries (ns, size);",
     )?;
     conn.pragma_update(None, "user_version", SCHEMA_VERSION)
 }
 
-/// Opens the index, recreating the store when the database is unreadable or of another version
+fn ensure_schema(conn: &mut Connection) -> rusqlite::Result<()> {
+    let version: i32 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    let has_table: bool = conn
+        .query_row("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'entries'", [], |_| Ok(true))
+        .optional()?
+        .unwrap_or(false);
+    if has_table && version == SCHEMA_VERSION {
+        return Ok(());
+    }
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let version: i32 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    let has_table: bool = tx
+        .query_row("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'entries'", [], |_| Ok(true))
+        .optional()?
+        .unwrap_or(false);
+    if !has_table {
+        create_schema(&tx)?;
+    } else if version == 1 {
+        tx.execute_batch(
+            "CREATE INDEX IF NOT EXISTS entries_app_size ON entries (app, size);
+             CREATE INDEX IF NOT EXISTS entries_ns_size ON entries (ns, size);",
+        )?;
+        tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    } else if version != SCHEMA_VERSION {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    tx.commit()
+}
+
+fn is_corrupt_or_mismatch(err: &rusqlite::Error) -> bool {
+    match err {
+        rusqlite::Error::InvalidQuery => true,
+        rusqlite::Error::SqliteFailure(e, _) => {
+            matches!(e.code, ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase)
+        }
+        _ => false,
+    }
+}
+
+/// Opens the index, recreating the store only when the database is corrupt or has an
+/// incompatible schema version (transient busy/I/O errors are propagated without wiping).
 fn open_index(dir: &Path) -> Result<Connection> {
     let db = dir.join("index.sqlite");
     let attempt = || -> rusqlite::Result<Connection> {
-        let conn = open_connection(&db)?;
-        let version: i32 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
-        let has_table: bool = conn
-            .query_row("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'entries'", [], |_| Ok(true))
-            .optional()?
-            .unwrap_or(false);
-        if has_table && version != SCHEMA_VERSION {
-            return Err(rusqlite::Error::InvalidQuery);
-        }
-        create_schema(&conn)?;
+        let mut conn = open_connection(&db)?;
+        ensure_schema(&mut conn)?;
         Ok(conn)
     };
     match attempt() {
         Ok(conn) => Ok(conn),
-        Err(_) => {
+        Err(e) if is_corrupt_or_mismatch(&e) => {
             for name in ["index.sqlite", "index.sqlite-wal", "index.sqlite-shm"] {
                 let _ = fs::remove_file(dir.join(name));
             }
             let _ = fs::remove_dir_all(dir.join("blobs"));
+            let _ = fs::remove_dir_all(dir.join("tmp"));
             fs::create_dir_all(dir.join("blobs"))?;
-            let conn = open_connection(&db)?;
-            create_schema(&conn)?;
+            let mut conn = open_connection(&db)?;
+            ensure_schema(&mut conn)?;
             Ok(conn)
         }
+        Err(e) => Err(Error::Sql(e)),
     }
 }
 
@@ -303,7 +342,7 @@ impl Store {
         let writer_shared = shared.clone();
         let writer = std::thread::Builder::new()
             .name("shader-store writer".into())
-            .spawn(move || Writer { shared: writer_shared, conn: writer_conn }.run(rx))?;
+            .spawn(move || Writer { shared: writer_shared, conn: writer_conn, stage_seq: 0 }.run(rx))?;
         let store = Store { shared, tx: Mutex::new(tx), writer: Mutex::new(Some(writer)) };
         store.send(Op::Evict);
         Ok(store)
@@ -327,37 +366,42 @@ impl Store {
         self.shared.clock.store(ms, Ordering::Relaxed);
     }
 
-    pub fn get(&self, ns: &str, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        check(ns, key, 0)?;
-        let row = {
+    fn with_reader<T>(&self, f: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> Result<T> {
+        let conn = {
             let mut readers = self.shared.readers.lock().unwrap();
-            let conn = readers.pop();
-            drop(readers);
-            let conn = match conn {
-                Some(c) => c,
-                None => open_connection(&self.shared.dir.join("index.sqlite"))?,
-            };
-            let row = conn
-                .query_row(
-                    "SELECT id, size, crc, value, in_file FROM entries WHERE ns = ?1 AND key = ?2",
-                    params![ns, key],
-                    |r| {
-                        Ok((
-                            r.get::<_, i64>(0)?,
-                            r.get::<_, i64>(1)?,
-                            r.get::<_, u32>(2)?,
-                            r.get::<_, Option<Vec<u8>>>(3)?,
-                            r.get::<_, bool>(4)?,
-                        ))
-                    },
-                )
-                .optional();
+            readers.pop()
+        };
+        let conn = match conn {
+            Some(c) => c,
+            None => open_connection(&self.shared.dir.join("index.sqlite"))?,
+        };
+        let res = f(&conn);
+        if res.is_ok() {
             let mut readers = self.shared.readers.lock().unwrap();
             if readers.len() < READERS {
                 readers.push(conn);
             }
-            row?
-        };
+        }
+        Ok(res?)
+    }
+
+    pub fn get(&self, ns: &str, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        check(ns, key, 0)?;
+        let row = self.with_reader(|conn| {
+            let mut stmt = conn.prepare_cached(
+                "SELECT id, size, crc, value, in_file FROM entries WHERE ns = ?1 AND key = ?2",
+            )?;
+            stmt.query_row(params![ns, key], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, u32>(2)?,
+                    r.get::<_, Option<Vec<u8>>>(3)?,
+                    r.get::<_, bool>(4)?,
+                ))
+            })
+            .optional()
+        })?;
         let Some((id, size, crc, inline, in_file)) = row else {
             self.shared.counters.misses.fetch_add(1, Ordering::Relaxed);
             return Ok(None);
@@ -410,17 +454,24 @@ impl Store {
         }
     }
 
-    /// Waits until everything queued so far is committed (and evicted down to the budget)
-    pub fn flush(&self) {
+    /// Waits until everything queued so far is committed (and evicted down to the budget).
+    /// Returns `false` if the store is closed or the batch/eviction failed.
+    pub fn flush(&self) -> bool {
         let (tx, rx) = mpsc::channel();
         if self.send(Op::Flush(tx)) {
-            let _ = rx.recv();
+            rx.recv().unwrap_or(false)
+        } else {
+            false
         }
     }
 
-    pub fn clear(&self) {
-        self.send(Op::Clear);
-        self.flush();
+    pub fn clear(&self) -> bool {
+        let (tx, rx) = mpsc::channel();
+        if self.send(Op::Clear(tx)) {
+            rx.recv().unwrap_or(false)
+        } else {
+            false
+        }
     }
 
     pub fn stats(&self) -> Stats {
@@ -437,47 +488,66 @@ impl Store {
         }
     }
 
-    fn usage(&self, column: &str) -> Result<Vec<(rusqlite::types::Value, Usage)>> {
-        self.flush();
-        let conn = open_connection(&self.shared.dir.join("index.sqlite"))?;
-        let mut stmt = conn.prepare(&format!(
-            "SELECT {column}, COUNT(*), SUM(size) FROM entries GROUP BY {column} ORDER BY 3 DESC, 1"
-        ))?;
-        let rows = stmt.query_map([], |r| {
-            Ok((r.get(0)?, Usage { entries: r.get::<_, i64>(1)? as u64, bytes: r.get::<_, i64>(2)? as u64 }))
-        })?;
-        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    fn usage(&self, col: UsageColumn, flush: bool) -> Result<Vec<(rusqlite::types::Value, Usage)>> {
+        if flush && !self.flush() {
+            return Err(Error::Io(io::Error::other("flush failed")));
+        }
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare_cached(col.sql())?;
+            let rows = stmt.query_map([], |r| {
+                Ok((r.get(0)?, Usage { entries: r.get::<_, i64>(1)? as u64, bytes: r.get::<_, i64>(2)? as u64 }))
+            })?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+        })
+    }
+
+    fn map_app_usage(rows: Vec<(rusqlite::types::Value, Usage)>) -> Vec<(u32, Usage)> {
+        rows.into_iter()
+            .filter_map(|(v, u)| match v {
+                rusqlite::types::Value::Integer(app) => Some((app as u32, u)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn map_namespace_usage(rows: Vec<(rusqlite::types::Value, Usage)>) -> Vec<(String, Usage)> {
+        rows.into_iter()
+            .filter_map(|(v, u)| match v {
+                rusqlite::types::Value::Text(ns) => Some((ns, u)),
+                _ => None,
+            })
+            .collect()
     }
 
     /// Entries and bytes by the game that used them last (0: Steam, gamescope and other use
     /// outside a game), largest first
     pub fn usage_by_app(&self) -> Result<Vec<(u32, Usage)>> {
-        Ok(self
-            .usage("app")?
-            .into_iter()
-            .filter_map(|(v, u)| match v {
-                rusqlite::types::Value::Integer(app) => Some((app as u32, u)),
-                _ => None,
-            })
-            .collect())
+        Ok(Self::map_app_usage(self.usage(UsageColumn::App, true)?))
+    }
+
+    /// Non-flushing snapshot of usage by app for live UI telemetry
+    pub fn usage_by_app_cached(&self) -> Result<Vec<(u32, Usage)>> {
+        Ok(Self::map_app_usage(self.usage(UsageColumn::App, false)?))
     }
 
     /// Entries and bytes by namespace (graphics path and format), largest first
     pub fn usage_by_namespace(&self) -> Result<Vec<(String, Usage)>> {
-        Ok(self
-            .usage("ns")?
-            .into_iter()
-            .filter_map(|(v, u)| match v {
-                rusqlite::types::Value::Text(ns) => Some((ns, u)),
-                _ => None,
-            })
-            .collect())
+        Ok(Self::map_namespace_usage(self.usage(UsageColumn::Namespace, true)?))
+    }
+
+    /// Non-flushing snapshot of usage by namespace for live UI telemetry
+    pub fn usage_by_namespace_cached(&self) -> Result<Vec<(String, Usage)>> {
+        Ok(Self::map_namespace_usage(self.usage(UsageColumn::Namespace, false)?))
     }
 
     /// Removes the entries a game used last (0: those used outside a game)
-    pub fn clear_app(&self, app: u32) {
-        self.send(Op::ClearApp(app));
-        self.flush();
+    pub fn clear_app(&self, app: u32) -> bool {
+        let (tx, rx) = mpsc::channel();
+        if self.send(Op::ClearApp { app, done: tx }) {
+            rx.recv().unwrap_or(false)
+        } else {
+            false
+        }
     }
 
     pub fn close(&self) {
@@ -495,6 +565,21 @@ impl Drop for Store {
     }
 }
 
+#[derive(Clone, Copy)]
+enum UsageColumn {
+    App,
+    Namespace,
+}
+
+impl UsageColumn {
+    fn sql(self) -> &'static str {
+        match self {
+            UsageColumn::App => "SELECT app, COUNT(*), SUM(size) FROM entries GROUP BY app ORDER BY 3 DESC, 1",
+            UsageColumn::Namespace => "SELECT ns, COUNT(*), SUM(size) FROM entries GROUP BY ns ORDER BY 3 DESC, 1",
+        }
+    }
+}
+
 fn check(ns: &str, key: &[u8], value_len: usize) -> Result<()> {
     if ns.is_empty() || ns.len() > NAMESPACE_MAX {
         return Err(Error::Invalid("namespace"));
@@ -508,9 +593,73 @@ fn check(ns: &str, key: &[u8], value_len: usize) -> Result<()> {
     Ok(())
 }
 
+struct StagedBlob {
+    path: PathBuf,
+    moved: bool,
+}
+
+impl StagedBlob {
+    fn stage(dir: &Path, seq: u64, value: &[u8]) -> io::Result<Self> {
+        let path = dir.join("tmp").join(format!("stage.{}.{seq}", std::process::id()));
+        let write = || -> io::Result<()> {
+            let mut f = fs::File::create(&path)?;
+            f.write_all(value)?;
+            Ok(())
+        };
+        if let Err(e) = write() {
+            let _ = fs::remove_file(&path);
+            return Err(e);
+        }
+        Ok(StagedBlob { path, moved: false })
+    }
+
+    fn move_to(&mut self, dest: &Path) -> io::Result<()> {
+        fs::rename(&self.path, dest)?;
+        self.moved = true;
+        Ok(())
+    }
+}
+
+impl Drop for StagedBlob {
+    fn drop(&mut self) {
+        if !self.moved {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+enum StagedPayload {
+    Inline(Vec<u8>),
+    Staged(StagedBlob),
+}
+
+enum BatchOp {
+    Put { ns: String, key: Vec<u8>, size: usize, crc: u32, payload: StagedPayload, at: i64, app: u32 },
+    Delete(i64),
+    Clear,
+    ClearApp(u32),
+}
+
+fn restore_touches(shared: &Shared, touches: Vec<(i64, Touch)>) {
+    if touches.is_empty() {
+        return;
+    }
+    let mut map = shared.touches.lock().unwrap();
+    for (id, touch) in touches {
+        map.entry(id)
+            .and_modify(|cur| {
+                if touch.at > cur.at {
+                    *cur = touch;
+                }
+            })
+            .or_insert(touch);
+    }
+}
+
 struct Writer {
     shared: Arc<Shared>,
     conn: Connection,
+    stage_seq: u64,
 }
 
 impl Writer {
@@ -531,16 +680,27 @@ impl Writer {
             let closing = ops.iter().any(|op| matches!(op, Op::Close));
             let mut waiters = Vec::new();
             let mut evict = false;
-            if let Err(e) = self.batch(ops, &mut waiters, &mut evict) {
-                eprintln!("shader-store: write batch failed: {e}");
-            }
+            let mut ok = match self.prepare_batch(ops, &mut waiters, &mut evict) {
+                Ok(staged) => match self.batch(staged) {
+                    Ok(()) => true,
+                    Err(e) => {
+                        eprintln!("shader-store: write batch failed: {e}");
+                        false
+                    }
+                },
+                Err(e) => {
+                    eprintln!("shader-store: write batch staging failed: {e}");
+                    false
+                }
+            };
             if evict || self.shared.bytes.load(Ordering::Relaxed) > self.shared.budget.load(Ordering::Relaxed) {
                 if let Err(e) = self.evict() {
                     eprintln!("shader-store: eviction failed: {e}");
+                    ok = false;
                 }
             }
             for waiter in waiters {
-                let _ = waiter.send(());
+                let _ = waiter.send(ok);
             }
             if closing {
                 break;
@@ -548,12 +708,68 @@ impl Writer {
         }
     }
 
-    fn batch(&mut self, ops: Vec<Op>, waiters: &mut Vec<Sender<()>>, evict: &mut bool) -> Result<()> {
+    fn prepare_batch(
+        &mut self,
+        ops: Vec<Op>,
+        waiters: &mut Vec<Sender<bool>>,
+        evict: &mut bool,
+    ) -> Result<Vec<BatchOp>> {
+        let mut staged = Vec::with_capacity(ops.len());
+        let mut staging_err: Option<Error> = None;
+        for op in ops {
+            match op {
+                Op::Flush(waiter) => waiters.push(waiter),
+                Op::Evict => *evict = true,
+                Op::Close => {}
+                Op::Clear(done) => {
+                    waiters.push(done);
+                    staged.push(BatchOp::Clear);
+                }
+                Op::ClearApp { app, done } => {
+                    waiters.push(done);
+                    staged.push(BatchOp::ClearApp(app));
+                }
+                Op::Delete { id } => staged.push(BatchOp::Delete(id)),
+                Op::Put { ns, key, value, at, app } => {
+                    if staging_err.is_some() {
+                        continue;
+                    }
+                    let size = value.len();
+                    let crc = crc32fast::hash(&value);
+                    let payload = if size > INLINE_MAX {
+                        self.stage_seq = self.stage_seq.wrapping_add(1);
+                        match StagedBlob::stage(&self.shared.dir, self.stage_seq, &value) {
+                            Ok(blob) => StagedPayload::Staged(blob),
+                            Err(e) => {
+                                staging_err = Some(e.into());
+                                continue;
+                            }
+                        }
+                    } else {
+                        StagedPayload::Inline(value)
+                    };
+                    staged.push(BatchOp::Put { ns, key, size, crc, payload, at, app });
+                }
+            }
+        }
+        if let Some(e) = staging_err {
+            return Err(e);
+        }
+        Ok(staged)
+    }
+
+    fn batch(&mut self, ops: Vec<BatchOp>) -> Result<()> {
         let touches: Vec<(i64, Touch)> = self.shared.touches.lock().unwrap().drain().collect();
         let shared = self.shared.clone();
         // IMMEDIATE: take the write lock first (waiting for another process' writer up to the busy
         // timeout); a deferred transaction that reads first fails at once when it upgrades
-        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = match self.conn.transaction_with_behavior(TransactionBehavior::Immediate) {
+            Ok(tx) => tx,
+            Err(e) => {
+                restore_touches(&shared, touches);
+                return Err(e.into());
+            }
+        };
         let mut files = Files::default();
         let result = (|| -> Result<()> {
             // Reads happened before the ops queued after them: a game's clear or an eviction
@@ -567,9 +783,11 @@ impl Writer {
             }
             for op in ops {
                 match op {
-                    Op::Put { ns, key, value, at, app } => put(&tx, &shared, &mut files, &ns, &key, &value, at, app)?,
-                    Op::Delete { id } => delete(&tx, &shared, &mut files, id)?,
-                    Op::Clear => {
+                    BatchOp::Put { ns, key, size, crc, payload, at, app } => {
+                        put(&tx, &shared, &mut files, &ns, &key, size, crc, payload, at, app)?
+                    }
+                    BatchOp::Delete(id) => delete(&tx, &shared, &mut files, id)?,
+                    BatchOp::Clear => {
                         let ids: Vec<i64> = {
                             let mut stmt = tx.prepare_cached("SELECT id FROM entries")?;
                             let rows = stmt.query_map([], |r| r.get(0))?;
@@ -579,7 +797,7 @@ impl Writer {
                             delete(&tx, &shared, &mut files, id)?;
                         }
                     }
-                    Op::ClearApp(app) => {
+                    BatchOp::ClearApp(app) => {
                         let ids: Vec<i64> = {
                             let mut stmt = tx.prepare_cached("SELECT id FROM entries WHERE app = ?1")?;
                             let rows = stmt.query_map(params![app], |r| r.get(0))?;
@@ -589,9 +807,6 @@ impl Writer {
                             delete(&tx, &shared, &mut files, id)?;
                         }
                     }
-                    Op::Evict => *evict = true,
-                    Op::Flush(waiter) => waiters.push(waiter),
-                    Op::Close => {}
                 }
             }
             Ok(())
@@ -603,17 +818,16 @@ impl Writer {
             }
             Err(e) => {
                 files.rolled_back();
-                self.recount()?;
+                restore_touches(&shared, touches);
+                let _ = self.recount();
                 Err(e)
             }
         }
     }
 
     fn recount(&self) -> Result<()> {
-        let (entries, bytes): (i64, i64) =
-            self.conn.query_row("SELECT COUNT(*), COALESCE(SUM(size), 0) FROM entries", [], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })?;
+        let mut stmt = self.conn.prepare_cached("SELECT COUNT(*), COALESCE(SUM(size), 0) FROM entries")?;
+        let (entries, bytes): (i64, i64) = stmt.query_row([], |r| Ok((r.get(0)?, r.get(1)?)))?;
         self.shared.entries.store(entries as u64, Ordering::Relaxed);
         self.shared.bytes.store(bytes as u64, Ordering::Relaxed);
         Ok(())
@@ -690,54 +904,93 @@ fn put(
     files: &mut Files,
     ns: &str,
     key: &[u8],
-    value: &[u8],
+    size: usize,
+    crc: u32,
+    mut payload: StagedPayload,
     at: i64,
     app: u32,
 ) -> Result<()> {
-    let old: Option<i64> = tx
-        .query_row("SELECT id FROM entries WHERE ns = ?1 AND key = ?2", params![ns, key], |r| r.get(0))
-        .optional()?;
+    let old: Option<i64> = {
+        let mut stmt = tx.prepare_cached("SELECT id FROM entries WHERE ns = ?1 AND key = ?2")?;
+        stmt.query_row(params![ns, key], |r| r.get(0)).optional()?
+    };
     if let Some(id) = old {
         delete(tx, shared, files, id)?;
     }
-    let crc = crc32fast::hash(value);
-    let in_file = value.len() > INLINE_MAX;
-    tx.execute(
-        "INSERT INTO entries (ns, key, size, crc, value, in_file, created, last_used, app)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?8)",
-        params![ns, key, value.len() as i64, crc, if in_file { None } else { Some(value) }, in_file, at, app],
-    )?;
-    let id = tx.last_insert_rowid();
-    shared.bytes.fetch_add(value.len() as u64, Ordering::Relaxed);
-    shared.entries.fetch_add(1, Ordering::Relaxed);
-    if !in_file {
-        return Ok(());
-    }
-    let tmp = shared.dir.join("tmp").join(format!("{id}.{}", std::process::id()));
-    let path = shared.blob_path(id);
-    let write = || -> io::Result<()> {
-        let mut f = fs::File::create(&tmp)?;
-        f.write_all(value)?;
-        fs::rename(&tmp, &path)
+    let (inline, in_file) = match &payload {
+        StagedPayload::Inline(v) => (Some(v.as_slice()), false),
+        StagedPayload::Staged(_) => (None, true),
     };
-    if let Err(e) = write() {
-        let _ = fs::remove_file(&tmp);
-        return Err(e.into());
+    {
+        let mut stmt = tx.prepare_cached(
+            "INSERT INTO entries (ns, key, size, crc, value, in_file, created, last_used, app)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?8)",
+        )?;
+        stmt.execute(params![ns, key, size as i64, crc, inline, in_file, at, app])?;
     }
-    files.written.push(path);
+    let id = tx.last_insert_rowid();
+    shared.bytes.fetch_add(size as u64, Ordering::Relaxed);
+    shared.entries.fetch_add(1, Ordering::Relaxed);
+    if let StagedPayload::Staged(blob) = &mut payload {
+        let path = shared.blob_path(id);
+        blob.move_to(&path)?;
+        files.written.push(path);
+    }
     Ok(())
 }
 
 fn delete(tx: &rusqlite::Transaction, shared: &Shared, files: &mut Files, id: i64) -> Result<()> {
-    let row: Option<(i64, bool)> = tx
-        .query_row("SELECT size, in_file FROM entries WHERE id = ?1", params![id], |r| Ok((r.get(0)?, r.get(1)?)))
-        .optional()?;
+    let row: Option<(i64, bool)> = {
+        let mut stmt = tx.prepare_cached("SELECT size, in_file FROM entries WHERE id = ?1")?;
+        stmt.query_row(params![id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?
+    };
     let Some((size, in_file)) = row else { return Ok(()) };
-    tx.execute("DELETE FROM entries WHERE id = ?1", params![id])?;
+    {
+        let mut stmt = tx.prepare_cached("DELETE FROM entries WHERE id = ?1")?;
+        stmt.execute(params![id])?;
+    }
     if in_file {
         files.removed.push(shared.blob_path(id));
     }
     shared.bytes.fetch_sub((size as u64).min(shared.bytes.load(Ordering::Relaxed)), Ordering::Relaxed);
     shared.entries.fetch_sub(1u64.min(shared.entries.load(Ordering::Relaxed)), Ordering::Relaxed);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn usage_reuses_reader_pool_connections() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(dir.path(), 1 << 30).unwrap();
+        s.set_app(100);
+        s.put("kk-msl", b"k1", b"v1").unwrap();
+        s.set_app(200);
+        s.put("dxmt", b"k2", b"v2").unwrap();
+        assert!(s.flush());
+
+        let initial_handles: Vec<usize> = {
+            let readers = s.shared.readers.lock().unwrap();
+            assert_eq!(readers.len(), READERS);
+            readers.iter().map(|c| unsafe { c.handle() as usize }).collect()
+        };
+
+        for _ in 0..50 {
+            let apps = s.usage_by_app_cached().unwrap();
+            assert_eq!(apps.len(), 2);
+            let nss = s.usage_by_namespace_cached().unwrap();
+            assert_eq!(nss.len(), 2);
+        }
+
+        let after_handles: Vec<usize> = {
+            let readers = s.shared.readers.lock().unwrap();
+            assert_eq!(readers.len(), READERS);
+            readers.iter().map(|c| unsafe { c.handle() as usize }).collect()
+        };
+        let initial_set: std::collections::HashSet<usize> = initial_handles.into_iter().collect();
+        let after_set: std::collections::HashSet<usize> = after_handles.into_iter().collect();
+        assert_eq!(initial_set, after_set, "usage queries must reuse pooled reader connections");
+    }
 }

@@ -197,15 +197,8 @@ enum VRHost {
     }
 
     private static func wait(_ pid: pid_t, for timeout: TimeInterval) -> String? {
-        let end = Date().addingTimeInterval(timeout)
-        repeat {
-            var st: Int32 = 0
-            if waitpid(pid, &st, WNOHANG) == pid {
-                return (st & 0x7f) == 0 ? "status \((st >> 8) & 0xff)" : "signal \(st & 0x7f)"
-            }
-            usleep(20_000)
-        } while Date() < end
-        return nil
+        guard let st = ProcessWait.waitAndReap(pid: pid, timeout: timeout) else { return nil }
+        return (st & 0x7f) == 0 ? "status \((st >> 8) & 0xff)" : "signal \(st & 0x7f)"
     }
 }
 
