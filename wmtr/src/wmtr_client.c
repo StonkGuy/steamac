@@ -30,6 +30,9 @@ static int wmtr_log_level = 1;
 /* WMTR_CLIENT_HANDLES=0 turns off client-assigned handles (wmtr_proto.h): pool and encoder creations wait for
  * the host's result again */
 static int client_handles = 1;
+/* WMTR_PUBLISHED_STATE=0 turns off the use of the state the host publishes in the ring (wmtr_proto.h: command
+ * buffer state, display setting): every question is a request again */
+static int published_on = 1;
 
 /* small decimal parser: libc's atoi binds to a glibc 2.38 symbol in new headers (see wmtr_glibc_compat.h) */
 static int
@@ -98,6 +101,8 @@ wmtr_init(void) {
   if (l) wmtr_log_level = env_int(l);
   const char *ch = getenv("WMTR_CLIENT_HANDLES");
   if (ch && *ch) client_handles = env_int(ch) != 0;
+  const char *ps = getenv("WMTR_PUBLISHED_STATE");
+  if (ps && *ps) published_on = env_int(ps) != 0;
   const char *tp = getenv("WMTR_TRACE");
   if (tp && *tp) {
     char path[512];
@@ -381,7 +386,11 @@ ring_space(void) {
   return WMTR_RING_BYTES - (R->head - __atomic_load_n(&R->tail, __ATOMIC_ACQUIRE));
 }
 
-static NTSTATUS send_built_flags(uint16_t call, uint16_t extra_flags, void *params, uint32_t params_size);
+_Static_assert(offsetof(struct wmtr_slot, data) == 64 &&
+               sizeof(struct wmtr_slot) == 64 + WMTR_SLOT_BYTES, "wmtr_slot layout");
+
+static NTSTATUS send_built_flags_aux(uint16_t call, uint16_t extra_flags, void *params, uint32_t params_size,
+                                     uint64_t aux[2]);
 
 /* how a call runs on the host (wmtr_calls.inc): picks the reply wait's spin budget (wmtr_spin.h) */
 #define WMTR_CLS_A 0
@@ -396,13 +405,23 @@ static const uint8_t call_cls[WMTR_NCALLS] = {
 };
 
 static NTSTATUS
-send_built(uint16_t call, int sync, void *params, uint32_t params_size) {
+send_built_aux(uint16_t call, int sync, void *params, uint32_t params_size, uint64_t aux[2]) {
   if (sync) B.force_sync = 1;
-  return send_built_flags(call, 0, params, params_size);
+  return send_built_flags_aux(call, 0, params, params_size, aux);
+}
+
+static NTSTATUS
+send_built(uint16_t call, int sync, void *params, uint32_t params_size) {
+  return send_built_aux(call, sync, params, params_size, NULL);
 }
 
 static NTSTATUS
 send_built_flags(uint16_t call, uint16_t extra_flags, void *params, uint32_t params_size) {
+  return send_built_flags_aux(call, extra_flags, params, params_size, NULL);
+}
+
+static NTSTATUS
+send_built_flags_aux(uint16_t call, uint16_t extra_flags, void *params, uint32_t params_size, uint64_t aux[2]) {
   int sync = 0;
   if (B.error) { LOG(0, "call %u: request too complex\n", call); return STATUS_UNSUCCESSFUL; }
   sync |= B.force_sync;
@@ -457,7 +476,9 @@ send_built_flags(uint16_t call, uint16_t extra_flags, void *params, uint32_t par
     int cls = (extra_flags & WMTR_F_CONTROL) || call >= WMTR_NCALLS ? WMTR_CLS_S : call_cls[call];
     T->wait(T, &s->done_seq, seq, slot, wmtr_spin_budget_ns(cls));
     __atomic_store_n(&s->waiting, 0, __ATOMIC_RELAXED);
+    (void)__atomic_load_n(&s->done_seq, __ATOMIC_ACQUIRE);
   }
+  if (aux) { aux[0] = s->aux[0]; aux[1] = s->aux[1]; }
   NTSTATUS st = (NTSTATUS)s->status;
   /* copy back: params, restoring the caller's pointer fields, then outputs in order */
   if (params && params_size) {
@@ -536,7 +557,40 @@ static struct dims_ent tex_dims[DIMS_N];
 struct align_ent { uint64_t dev, fmt, val; };
 static struct align_ent align_cache[ALIGN_N];
 static _Atomic uint64_t align_dev[ALIGN_DEVS]; /* devices with entries in align_cache */
+#define DRAWABLE_N 64
+struct drawable_ent { _Atomic uint64_t d; uint64_t tex; };
+static struct drawable_ent drawable_tex[DRAWABLE_N]; /* drawable -> texture from nextDrawable's reply sideband */
 static pthread_mutex_t cache_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static inline struct drawable_ent *
+drawable_slot(obj_handle_t d) {
+  return &drawable_tex[(uint32_t)((d >> 4) * 0x9E3779B1u) & (DRAWABLE_N - 1)];
+}
+
+static int
+drawable_get(obj_handle_t d, uint64_t *tex) {
+  struct drawable_ent *e = drawable_slot(d);
+  int found = 0;
+  pthread_mutex_lock(&cache_lock);
+  if (atomic_load_explicit(&e->d, memory_order_relaxed) == d && e->tex) { *tex = e->tex; found = 1; }
+  pthread_mutex_unlock(&cache_lock);
+  return found;
+}
+
+static void
+drawable_put(obj_handle_t d, uint64_t tex) {
+  if (!d) return;
+  struct drawable_ent *e = drawable_slot(d);
+  pthread_mutex_lock(&cache_lock);
+  if (tex) {
+    atomic_store_explicit(&e->d, d, memory_order_relaxed);
+    e->tex = tex;
+  } else if (atomic_load_explicit(&e->d, memory_order_relaxed) == d) {
+    atomic_store_explicit(&e->d, 0, memory_order_relaxed);
+    e->tex = 0;
+  }
+  pthread_mutex_unlock(&cache_lock);
+}
 
 static inline struct dims_ent *
 dims_slot(obj_handle_t h) {
@@ -572,11 +626,14 @@ static void
 cache_forget(obj_handle_t h) {
   if (!h) return;
   struct dims_ent *e = dims_slot(h);
+  struct drawable_ent *de = drawable_slot(h);
   int dev = 0;
   for (int i = 0; i < ALIGN_DEVS; i++) dev |= atomic_load_explicit(&align_dev[i], memory_order_relaxed) == h;
-  if (atomic_load_explicit(&e->h, memory_order_relaxed) != h && !dev) return;
+  if (atomic_load_explicit(&e->h, memory_order_relaxed) != h &&
+      atomic_load_explicit(&de->d, memory_order_relaxed) != h && !dev) return;
   pthread_mutex_lock(&cache_lock);
   if (atomic_load_explicit(&e->h, memory_order_relaxed) == h) { atomic_store_explicit(&e->h, 0, memory_order_relaxed); e->w = e->ht = 0; }
+  if (atomic_load_explicit(&de->d, memory_order_relaxed) == h) { atomic_store_explicit(&de->d, 0, memory_order_relaxed); de->tex = 0; }
   if (dev) {
     for (int i = 0; i < ALIGN_N; i++) if (align_cache[i].dev == h) align_cache[i].dev = 0;
     for (int i = 0; i < ALIGN_DEVS; i++) if (atomic_load_explicit(&align_dev[i], memory_order_relaxed) == h) atomic_store_explicit(&align_dev[i], 0, memory_order_relaxed);
@@ -857,10 +914,59 @@ send_client_handle(uint16_t call, void *params, uint32_t size) {
   return send_built_flags(call, WMTR_F_CLIENT_HANDLE, params, size); /* sync only if the request needs a reply */
 }
 
+/* Published command buffer state (wmtr_proto.h): MTLCommandBuffer_status and waitUntilCompleted of a command buffer
+ * the host has reported finished are answered from the ring. A buffer this client committed and the host has not
+ * reported yet is "committed" (the host could only say committed or scheduled: not finished either way), so DXMT's
+ * status / wait / status for each command chunk costs one round trip, the wait, and none once the buffer is done.
+ * WMTR_PUBLISHED_STATE=0 asks the host every time again. */
+static _Atomic uint64_t cb_committed[WMTR_CB_STATES]; /* handle number of the buffer last committed per entry */
+
+static int
+cb_is_client(uint64_t handle) {
+  return published_on && (handle & WMTR_REF_MASK) == WMTR_HANDLE_TAG && !(handle & WMTR_HANDLE_POOL);
+}
+
+/* the final status the host published for `handle`, 0 when it has not (or the entry is another buffer's) */
+static uint32_t
+cb_published(uint64_t handle) {
+  uint64_t w = __atomic_load_n(&R->cb_state[WMTR_CB_INDEX(handle)], __ATOMIC_ACQUIRE);
+  return w >> 8 == WMTR_CB_NUMBER(handle) ? (uint32_t)(w & 0xff) : 0;
+}
+
 static NTSTATUS
 dispatch(uint16_t call, void *params, uint32_t size, int sync) {
   if (client_handles && (call == 10 || call == 11 || (call >= 30 && call <= 32))) return send_client_handle(call, params, size);
   switch (call) {
+  case 12: { /* MTLCommandBuffer_commit */
+    uint64_t handle = ((struct unixcall_generic_obj_noret *)params)->handle;
+    if (cb_is_client(handle))
+      atomic_store_explicit(&cb_committed[WMTR_CB_INDEX(handle)], WMTR_CB_NUMBER(handle), memory_order_release);
+    b_begin(params, size);
+    break;
+  }
+  case 13: { /* MTLCommandBuffer_waitUntilCompleted */
+    uint64_t handle = ((struct unixcall_generic_obj_noret *)params)->handle;
+    if (!cb_is_client(handle)) { b_begin(params, size); break; }
+    if (cb_published(handle)) return STATUS_SUCCESS;
+    b_begin(params, size);
+    NTSTATUS st = send_built(call, sync, params, size);
+    /* the host has waited and published what it found: if that is nothing (the wait failed, the buffer was
+     * never committed there), stop answering "committed" for it */
+    uint64_t number = WMTR_CB_NUMBER(handle);
+    atomic_compare_exchange_strong_explicit(&cb_committed[WMTR_CB_INDEX(handle)], &number, 0, memory_order_release, memory_order_relaxed);
+    return st;
+  }
+  case 14: { /* MTLCommandBuffer_status */
+    struct unixcall_generic_obj_uint64_ret *p = params;
+    if (cb_is_client(p->handle)) {
+      uint32_t status = cb_published(p->handle);
+      if (!status && atomic_load_explicit(&cb_committed[WMTR_CB_INDEX(p->handle)], memory_order_acquire) == WMTR_CB_NUMBER(p->handle))
+        status = WMTR_CB_STATUS_COMMITTED;
+      if (status) { p->ret = status; return STATUS_SUCCESS; }
+    }
+    b_begin(params, size);
+    break;
+  }
   case 8: { /* NSString_getCString */
     struct unixcall_nsstring_getcstring *p = params;
     b_begin(p, size);
@@ -939,8 +1045,28 @@ dispatch(uint16_t call, void *params, uint32_t size, int sync) {
     if (st == STATUS_SUCCESS) dims_put(p->handle, call == 41, p->ret);
     return st;
   }
-  case 66: { /* MetalDrawable_texture: the layer recycles drawable textures; this one may reuse a freed address */
+  case 67: { /* MetalLayer_nextDrawable: host piggybacks (drawable, drawable.texture) in slot->aux */
     struct unixcall_generic_obj_obj_ret *p = params;
+    uint64_t aux[2] = {0, 0};
+    b_begin(p, size);
+    NTSTATUS st = send_built_aux(call, 1, p, size, aux);
+    if (st == STATUS_SUCCESS && p->ret) {
+      if (aux[0] == p->ret && aux[1]) {
+        cache_forget(aux[1]);
+        drawable_put(p->ret, aux[1]);
+      } else {
+        drawable_put(p->ret, 0);
+      }
+    }
+    return st;
+  }
+  case 66: { /* MetalDrawable_texture: answered from nextDrawable's sideband when published; otherwise ask and forget cached attrs */
+    struct unixcall_generic_obj_obj_ret *p = params;
+    uint64_t tex;
+    if (published_on) {
+      if (!p->handle) { p->ret = 0; return STATUS_SUCCESS; }
+      if (drawable_get(p->handle, &tex)) { p->ret = tex; return STATUS_SUCCESS; }
+    }
     b_begin(p, size);
     NTSTATUS st = send_built(call, 1, p, size);
     if (st == STATUS_SUCCESS) cache_forget(p->ret);
@@ -1035,7 +1161,29 @@ dispatch(uint16_t call, void *params, uint32_t size, int sync) {
     break; }
   case 99: b_begin(params, size); b_out(OFF(struct unixcall_query_display_setting, hdr_metadata), ((struct unixcall_query_display_setting *)params)->hdr_metadata.ptr, sizeof(struct WMTHDRMetadata), 0); break;
   case 100: b_begin(params, size); b_in(OFF(struct unixcall_update_display_setting, hdr_metadata), ((struct unixcall_update_display_setting *)params)->hdr_metadata.ptr, sizeof(struct WMTHDRMetadata)); break;
-  case 101: b_begin(params, size); b_out(OFF(struct unixcall_query_display_setting_for_layer, hdr_metadata), ((struct unixcall_query_display_setting_for_layer *)params)->hdr_metadata.ptr, sizeof(struct WMTHDRMetadata), 0); break;
+  case 101: { /* WMTQueryDisplaySettingForLayer: from the published display setting when it is this layer's */
+    struct unixcall_query_display_setting_for_layer *p = params;
+    const struct wmtr_display_state *d = &R->display;
+    uint64_t seq = __atomic_load_n(&d->seq, __ATOMIC_SEQ_CST);
+    if (published_on && p->layer && p->hdr_metadata.ptr && !(seq & 1) && d->layer == p->layer) {
+      struct WMTHDRMetadata hdr;
+      uint64_t version = d->version;
+      uint32_t colorspace = d->colorspace;
+      float edr[2] = {d->edr[0], d->edr[1]};
+      memcpy(&hdr, (const void *)d->hdr_metadata, sizeof hdr);
+      if (__atomic_load_n(&d->seq, __ATOMIC_SEQ_CST) == seq) {
+        p->version = version;
+        p->colorspace = (enum WMTColorSpace)colorspace;
+        p->edr_value.maximum_edr_color_component_value = edr[0];
+        p->edr_value.maximum_potential_edr_color_component_value = edr[1];
+        memcpy(p->hdr_metadata.ptr, &hdr, sizeof hdr);
+        return STATUS_SUCCESS;
+      }
+    }
+    b_begin(params, size);
+    b_out(OFF(struct unixcall_query_display_setting_for_layer, hdr_metadata), p->hdr_metadata.ptr, sizeof(struct WMTHDRMetadata), 0);
+    break;
+  }
   case 107: { struct unixcall_mtlbuffer_updatecontents *p = params; b_begin(p, size); b_in(OFF(struct unixcall_mtlbuffer_updatecontents, data), p->data.ptr, p->length); break; }
   case 112: { struct unixcall_mtldevice_newbinaryarchive *p = params; b_begin(p, size); b_cstr(OFF(struct unixcall_mtldevice_newbinaryarchive, url), p->url.ptr); break; }
   case 113: { struct unixcall_mtlbinaryarchive_serialize *p = params; b_begin(p, size); b_cstr(OFF(struct unixcall_mtlbinaryarchive_serialize, url), p->url.ptr); break; }

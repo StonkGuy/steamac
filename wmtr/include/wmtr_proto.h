@@ -16,7 +16,9 @@
 #define WMTR_PROTO_H
 #include <stdint.h>
 
-#define WMTR_VERSION 3 /* 2: client-assigned handles (WMTR_F_CLIENT_HANDLE); 3: also for MTLCommandQueue_commandBuffer */
+/* 2: client-assigned handles (WMTR_F_CLIENT_HANDLE); 3: also for MTLCommandQueue_commandBuffer; 4: published
+ * state (struct wmtr_ring cb_state, display) */
+#define WMTR_VERSION 4
 #define WMTR_PAGE 16384u                 /* host page size on Apple silicon */
 #define WMTR_RING_BYTES (8u << 20)       /* request ring */
 #define WMTR_SLOTS 64                    /* reply slots (one per client thread) */
@@ -70,7 +72,9 @@ struct wmtr_slot {
   volatile uint32_t status;   /* NTSTATUS of the call */
   volatile uint32_t out_size; /* params + output bytes written to data */
   volatile uint32_t waiting;  /* client sleeps on the transport's wait primitive */
-  uint32_t pad[11];
+  uint32_t pad0;
+  uint64_t aux[2];            /* optional call-specific sideband (call 67: drawable, drawable.texture) */
+  uint32_t pad[6];
   uint8_t data[WMTR_SLOT_BYTES];
 };
 
@@ -80,6 +84,33 @@ struct wmtr_free_entry { uint32_t blob, offset, size, pad; };
 struct wmtr_event { uint64_t listener, event_handle; };
 #define WMTR_EVENT_RING 4096
 #define WMTR_EVENT_SLOT WMTR_SLOTS /* pseudo slot id used to wait for events */
+
+/* Published command buffer state: what the host knows about a command buffer with a client-assigned handle, kept
+ * where the client can read it, so that asking (MTLCommandBuffer_status) and waiting for one that has already
+ * finished (waitUntilCompleted) are memory reads and not round trips. DXMT asks about every command buffer it
+ * commits. The host stores WMTR_CB_WORD(handle, status) in entry WMTR_CB_INDEX(handle) from the buffer's completed
+ * handler (and after a waitUntilCompleted it ran), with the final MTLCommandBufferStatus (completed 4, error 5).
+ * One word per entry: a read is never torn. An entry that holds another handle (a newer buffer took it) tells the
+ * client nothing, and it asks the host as before. */
+#define WMTR_CB_STATES 4096
+#define WMTR_CB_NUMBER(handle) ((uint64_t)(handle) & 0x00007fffffffffffull) /* the handle without its tag */
+#define WMTR_CB_INDEX(handle) (WMTR_CB_NUMBER(handle) % WMTR_CB_STATES)
+#define WMTR_CB_WORD(handle, status) (WMTR_CB_NUMBER(handle) << 8 | ((uint64_t)(status) & 0xff))
+#define WMTR_CB_STATUS_COMMITTED 2u /* MTLCommandBufferStatusCommitted */
+#define WMTR_CB_STATUS_COMPLETED 4u /* MTLCommandBufferStatusCompleted; 5 is MTLCommandBufferStatusError */
+
+/* Published display setting: what WMTQueryDisplaySettingForLayer answers for the layer that presented last. DXMT
+ * asks before every present; the host's executor stores the answer here each time it has executed a present, so the
+ * question is a memory read from the second frame on and a change shows one frame later. `seq` is odd while the
+ * host writes; a reader that sees it odd or changed, or another layer, asks the host as before. */
+struct wmtr_display_state {
+  volatile uint64_t seq;
+  volatile uint64_t layer; /* 0: nothing published yet */
+  volatile uint64_t version;
+  volatile uint32_t colorspace, reserved;
+  volatile uint8_t hdr_metadata[32]; /* struct WMTHDRMetadata */
+  volatile float edr[2];             /* struct WMTEDRValue */
+};
 
 struct wmtr_ring {
   uint32_t magic, version;
@@ -98,6 +129,10 @@ struct wmtr_ring {
   volatile uint64_t event_tail; /* client consumed */
   uint8_t pad3[48];
   struct wmtr_event event_ring[WMTR_EVENT_RING];
+  /* host -> client: published command buffer state (WMTR_CB_WORD) */
+  volatile uint64_t cb_state[WMTR_CB_STATES];
+  /* host -> client: published display setting */
+  struct wmtr_display_state display;
 };
 
 #define WMTR_RING_MAGIC 0x52544d57u /* "WMTR" */

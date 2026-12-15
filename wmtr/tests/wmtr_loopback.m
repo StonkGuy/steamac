@@ -201,10 +201,56 @@ static NTSTATUS f_new_encoder(uint64_t *ret, uint64_t call, int fail) {
   enc_note(call, *ret);
   return 0;
 }
-static NTSTATUS f_command_buffer(void *a) { /* queue 0x98 fails */
+static NTSTATUS f_command_buffer(void *a) { /* queue 0x98 fails; a real queue gives a real buffer */
   struct unixcall_generic_obj_obj_ret *p = a;
+  if (p->handle > 0x10000) { p->ret = (obj_handle_t)[(id<MTLCommandQueue>)p->handle commandBuffer]; return 0; }
   return f_new_encoder(&p->ret, 11, p->handle == 0x98);
 }
+/* WMTQueryDisplaySettingForLayer: counts what reaches the host; the answer follows display_now */
+static int display_asked; static uint32_t display_now = 3;
+static NTSTATUS f_display(void *a) {
+  struct unixcall_query_display_setting_for_layer *p = a;
+  struct WMTHDRMetadata *m = p->hdr_metadata.ptr;
+  display_asked++;
+  p->version = display_now; p->colorspace = (enum WMTColorSpace)(display_now & 1);
+  p->edr_value.maximum_edr_color_component_value = display_now * 0.5f;
+  p->edr_value.maximum_potential_edr_color_component_value = 16.0f;
+  memset(m, 0, sizeof *m); m->max_mastering_luminance = 1000 + display_now; m->white_point[1] = (uint16_t)p->layer;
+  return 0;
+}
+@interface FakeDrawable : NSObject { @public id fakeLayer, fakeTexture; } @end
+@implementation FakeDrawable
+- (id)layer { return fakeLayer; }
+- (id)texture { return fakeTexture; }
+@end
+static _Atomic int drawable_tex_asked;
+static id next_drawable_obj;
+static NTSTATUS f_next_drawable(void *a) {
+  struct unixcall_generic_obj_obj_ret *p = a;
+  p->ret = (obj_handle_t)next_drawable_obj;
+  return 0;
+}
+static NTSTATUS f_drawable_tex(void *a) {
+  struct unixcall_generic_obj_obj_ret *p = a;
+  atomic_fetch_add(&drawable_tex_asked, 1);
+  p->ret = p->handle ? (obj_handle_t)[(FakeDrawable *)p->handle texture] : 0;
+  return 0;
+}
+/* waitUntilCompleted and status as DXMT's unix side, counting what reaches the host */
+static _Atomic int cb_waits, cb_status_asked;
+static NTSTATUS f_cb_wait(void *a) { atomic_fetch_add(&cb_waits, 1); [(id<MTLCommandBuffer>)((struct unixcall_generic_obj_noret *)a)->handle waitUntilCompleted]; return 0; }
+static NTSTATUS f_cb_status(void *a) {
+  struct unixcall_generic_obj_uint64_ret *p = a;
+  atomic_fetch_add(&cb_status_asked, 1);
+  p->ret = (uint64_t)[(id<MTLCommandBuffer>)p->handle status];
+  return 0;
+}
+static NTSTATUS f_cb_wait_event(void *p) {
+  struct unixcall_generic_obj_obj_uint64_noret *a = p;
+  [(id<MTLCommandBuffer>)a->handle encodeWaitForEvent:(id<MTLSharedEvent>)a->arg0 value:a->arg1];
+  return 0;
+}
+static void *signal_later(void *ev) { usleep(100000); ((id<MTLSharedEvent>)ev).signaledValue += 1; return NULL; }
 static NTSTATUS f_blit_enc(void *a) { return f_new_encoder(&((struct unixcall_generic_obj_obj_ret *)a)->ret, 30, 0); }
 static NTSTATUS f_compute_enc(void *a) { struct unixcall_generic_obj_uint64_obj_ret *p = a; return f_new_encoder(&p->ret, 31, p->arg == 99); }
 static NTSTATUS f_render_enc(void *a) {
@@ -214,9 +260,9 @@ static NTSTATUS f_render_enc(void *a) {
 }
 static NTSTATUS f_end_encoding(void *a) { enc_note(33, ((struct unixcall_generic_obj_noret *)a)->handle); return 0; }
 static NTSTATUS f_compute_encode(void *a) { enc_note(37, ((struct unixcall_generic_obj_cmd_noret *)a)->encoder); return 0; }
-const void *wmtr_impl_funcs[WMTR_NCALLS] = {[120] = f_newshared, [123] = f_eventport, [124] = f_eventwithport, [12] = f_commit, [1] = f_release, [17] = f_signal, [25] = f_newlibrary, [76] = f_sm50compile, [11] = f_command_buffer, [30] = f_blit_enc, [31] = f_compute_enc, [32] = f_render_enc,
+const void *wmtr_impl_funcs[WMTR_NCALLS] = {[120] = f_newshared, [123] = f_eventport, [124] = f_eventwithport, [12] = f_commit, [1] = f_release, [17] = f_signal, [25] = f_newlibrary, [76] = f_sm50compile, [11] = f_command_buffer, [101] = f_display, [13] = f_cb_wait, [14] = f_cb_status, [102] = f_cb_wait_event, [30] = f_blit_enc, [31] = f_compute_enc, [32] = f_render_enc,
                                     [33] = f_end_encoding, [37] = f_compute_encode, [8] = f_getcstring, [26] = f_newfunction, [38] = f_render_encode,
-                                    [21] = f_newtexture, [24] = f_align, [40] = f_width, [41] = f_height, [29] = f_compile, [42] = f_slow, [39] = f_pixelformat, [47] = f_noop, [53] = f_autoreleased, [5] = f_fault, [88] = f_argsinfo, [45] = f_replace, [145] = f_getbytes};
+                                    [21] = f_newtexture, [24] = f_align, [40] = f_width, [41] = f_height, [29] = f_compile, [42] = f_slow, [39] = f_pixelformat, [47] = f_noop, [48] = f_noop, [53] = f_autoreleased, [5] = f_fault, [66] = f_drawable_tex, [67] = f_next_drawable, [88] = f_argsinfo, [45] = f_replace, [145] = f_getbytes};
 
 /* ---------------- loopback transport ---------------- */
 static struct wmtr_host *H;
@@ -1108,6 +1154,141 @@ int main(void) {
       if (!on) ok = n_enc_log == 4 && enc_log[3][0] == 33 && enc_log[3][1] == 0;
       CHECK(ok, "command buffer order/objects: %d log entries", n_enc_log);
       CHECK(end.handle == bad.ret, "the caller's receiver handle was changed to %llx", end.handle);
+    }
+    { /* published display setting (WMTR_VERSION 4): DXMT asks WMTQueryDisplaySettingForLayer before every present.
+         The host stores the answer for the presenting layer in the ring after each present; from then on the
+         question is no round trip, and a change of the display shows after the next present. Another layer, and
+         WMTR_PUBLISHED_STATE=0, ask the host. */
+      int on = !getenv("WMTR_PUBLISHED_STATE") || atoi(getenv("WMTR_PUBLISHED_STATE"));
+      id<MTLCommandQueue> q = [dev newCommandQueue];
+      NSObject *layer = [[NSObject alloc] init], *other = [[NSObject alloc] init];
+      FakeDrawable *drawable = [[FakeDrawable alloc] init]; drawable->fakeLayer = layer;
+      struct WMTHDRMetadata m;
+      struct unixcall_query_display_setting_for_layer dq;
+      struct unixcall_generic_obj_uint64_ret flush = {0};
+      struct wmtr_host_stats s0, s1;
+      #define ASK(l) (memset(&dq, 0, sizeof dq), memset(&m, 0xee, sizeof m), dq.layer = (obj_handle_t)(l), dq.hdr_metadata.ptr = &m, remote(101, &dq))
+      #define ANSWER(v, l) (dq.version == (v) && (uint32_t)dq.colorspace == ((v) & 1) && dq.edr_value.maximum_edr_color_component_value == (v) * 0.5f && \
+                            dq.edr_value.maximum_potential_edr_color_component_value == 16.0f && m.max_mastering_luminance == 1000 + (v) && \
+                            m.white_point[1] == (uint16_t)(obj_handle_t)(l) && m.max_content_light_level == 0 && dq.layer == (obj_handle_t)(l))
+      display_asked = 0;
+      CHECK(ASK(layer) == 0 && ANSWER(3u, layer) && display_asked == 1, "display setting before a present: asked %d", display_asked);
+      struct unixcall_generic_obj_obj_noret present = {.handle = (obj_handle_t)[q commandBuffer], .arg = (obj_handle_t)drawable};
+      remote(47, &present); remote(39, &flush); /* the present has executed (and asked for the layer once) */
+      int host_side = display_asked;
+      wmtr_host_get_stats(H, &s0);
+      for (int frame = 0; frame < 100; frame++) CHECK(ASK(layer) == 0 && ANSWER(3u, layer), "published display setting, frame %d", frame);
+      wmtr_host_get_stats(H, &s1);
+      CHECK(display_asked - host_side == (on ? 0 : 100) && s1.sync_requests - s0.sync_requests == (on ? 0u : 100u),
+            "100 display questions: %d reached the host, %llu round trips", display_asked - host_side, s1.sync_requests - s0.sync_requests);
+      /* the display changes: the next present publishes it */
+      display_now = 8;
+      present.handle = (obj_handle_t)[q commandBuffer];
+      present.arg = (obj_handle_t)drawable; remote(48, &present); remote(39, &flush);
+      CHECK(ASK(layer) == 0 && ANSWER(8u, layer), "display setting after a change: version %llu", dq.version);
+      /* a layer that has not presented last is not answered from another's setting */
+      host_side = display_asked;
+      CHECK(ASK(other) == 0 && ANSWER(8u, other) && display_asked == host_side + 1, "another layer: asked %d", display_asked - host_side);
+      drawable->fakeLayer = other;
+      present.handle = (obj_handle_t)[q commandBuffer];
+      remote(47, &present); remote(39, &flush);
+      host_side = display_asked;
+      CHECK(ASK(other) == 0 && ANSWER(8u, other) && display_asked == host_side + (on ? 0 : 1), "the other layer after its present");
+      CHECK(ASK(layer) == 0 && ANSWER(8u, layer) && display_asked == host_side + (on ? 1 : 2), "the first layer after the other's present");
+      /* a drawable without a layer (nil drawable frames are skipped before) publishes nothing */
+      drawable->fakeLayer = nil;
+      display_now = 9;
+      present.handle = (obj_handle_t)[q commandBuffer];
+      remote(47, &present); remote(39, &flush);
+      CHECK(ASK(other) == 0 && ANSWER(on ? 8u : 9u, other), "after a present without a layer: version %llu", dq.version);
+      #undef ASK
+      #undef ANSWER
+      [drawable release]; [layer release]; [other release]; [q release];
+    }
+    { /* published command buffer state (WMTR_VERSION 4): what DXMT asks about each command chunk -- status, wait,
+         status -- is one round trip (the wait) while the buffer runs and none once the host has reported it
+         finished. WMTR_PUBLISHED_STATE=0 or WMTR_CLIENT_HANDLES=0: every question reaches the host. */
+      int on = (!getenv("WMTR_CLIENT_HANDLES") || atoi(getenv("WMTR_CLIENT_HANDLES"))) && (!getenv("WMTR_PUBLISHED_STATE") || atoi(getenv("WMTR_PUBLISHED_STATE")));
+      id<MTLCommandQueue> q = [dev newCommandQueue];
+      id<MTLSharedEvent> ev = [dev newSharedEvent];
+      struct wmtr_host_stats s0, s1;
+      struct unixcall_generic_obj_uint64_ret flush = {0};
+      for (int round = 0; round < 2; round++) { /* 0: the buffer finishes before it is waited for; 1: while */
+        struct unixcall_generic_obj_obj_ret cb = {(obj_handle_t)q, 0};
+        remote(11, &cb);
+        struct unixcall_generic_obj_uint64_ret status = {cb.ret, 99};
+        atomic_store(&cb_status_asked, 0); atomic_store(&cb_waits, 0);
+        /* not committed: only the host knows */
+        CHECK(remote(14, &status) == 0 && status.ret == MTLCommandBufferStatusNotEnqueued && atomic_load(&cb_status_asked) == 1,
+              "status before commit %llu, asked %d", status.ret, atomic_load(&cb_status_asked));
+        struct unixcall_generic_obj_obj_uint64_noret wait_ev = {cb.ret, (obj_handle_t)ev, ev.signaledValue + 1};
+        remote(102, &wait_ev); /* MTLCommandBuffer_encodeWaitForEvent: the buffer cannot finish before the signal */
+        struct unixcall_generic_obj_noret commit = {cb.ret};
+        remote(12, &commit);
+        remote(39, &flush); /* sync: the commit has executed */
+        wmtr_host_get_stats(H, &s0);
+        atomic_store(&cb_status_asked, 0);
+        status.ret = 99;
+        CHECK(remote(14, &status) == 0 && status.ret == (on ? MTLCommandBufferStatusCommitted : status.ret) && status.ret < MTLCommandBufferStatusCompleted,
+              "status of a running buffer %llu", status.ret);
+        CHECK(atomic_load(&cb_status_asked) == (on ? 0 : 1), "status of a running buffer asked the host %d times", atomic_load(&cb_status_asked));
+        struct unixcall_generic_obj_noret wait = {cb.ret};
+        if (round == 0) {
+          ev.signaledValue += 1;
+          if (on) { /* the completed handler publishes the final status: no request involved */
+            for (int i = 0; i < 5000 && status.ret < MTLCommandBufferStatusCompleted; i++) { usleep(1000); remote(14, &status); }
+            CHECK(status.ret == MTLCommandBufferStatusCompleted && atomic_load(&cb_status_asked) == 0,
+                  "finished buffer: status %llu, host asked %d times", status.ret, atomic_load(&cb_status_asked));
+          }
+          remote(13, &wait);
+          if (on) CHECK(atomic_load(&cb_waits) == 0, "waiting for a finished buffer reached the host %d times", atomic_load(&cb_waits));
+        } else {
+          pthread_t th; pthread_create(&th, NULL, signal_later, ev);
+          remote(13, &wait); /* blocks in the host until the signal */
+          pthread_join(th, NULL);
+          CHECK(atomic_load(&cb_waits) == 1, "waiting for a running buffer reached the host %d times", atomic_load(&cb_waits));
+        }
+        status.ret = 99;
+        remote(14, &status);
+        CHECK(status.ret == MTLCommandBufferStatusCompleted, "status after the wait %llu", status.ret);
+        wmtr_host_get_stats(H, &s1);
+        if (on) {
+          CHECK(atomic_load(&cb_status_asked) == 0, "status after the wait asked the host %d times", atomic_load(&cb_status_asked));
+          CHECK(s1.sync_requests - s0.sync_requests == (uint64_t)round, "command chunk %d: %llu round trips (want %d)", round,
+                s1.sync_requests - s0.sync_requests, round);
+        } else
+          CHECK(s1.sync_requests - s0.sync_requests >= 3, "state off: %llu round trips (want status, wait, status)", s1.sync_requests - s0.sync_requests);
+        CHECK(wait.handle == cb.ret && status.handle == cb.ret, "the caller's receiver handle was changed");
+      }
+      [ev release]; [q release];
+    }
+    { /* drawable texture sideband on nextDrawable (call 67 -> 66): 0 extra round trips when published,
+         updates when a recycled drawable carries a new texture, and falls back when WMTR_PUBLISHED_STATE=0. */
+      int on = !getenv("WMTR_PUBLISHED_STATE") || atoi(getenv("WMTR_PUBLISHED_STATE"));
+      NSObject *tex1 = [[NSObject alloc] init], *tex2 = [[NSObject alloc] init];
+      FakeDrawable *drawable = [[FakeDrawable alloc] init];
+      drawable->fakeTexture = tex1;
+      next_drawable_obj = drawable;
+      struct wmtr_host_stats s0, s1;
+      struct unixcall_generic_obj_obj_ret nd = {.handle = 0x99, .ret = 0};
+      CHECK(remote(67, &nd) == 0 && nd.ret == (obj_handle_t)drawable, "nextDrawable 1");
+      atomic_store(&drawable_tex_asked, 0);
+      wmtr_host_get_stats(H, &s0);
+      struct unixcall_generic_obj_obj_ret dt = {.handle = nd.ret, .ret = 0};
+      CHECK(remote(66, &dt) == 0 && dt.ret == (obj_handle_t)tex1, "drawable texture 1: %llx", dt.ret);
+      struct unixcall_generic_obj_obj_ret dt_nil = {.handle = 0, .ret = 0x123};
+      CHECK(remote(66, &dt_nil) == 0 && dt_nil.ret == 0, "nil drawable texture: %llx", dt_nil.ret);
+      wmtr_host_get_stats(H, &s1);
+      CHECK(atomic_load(&drawable_tex_asked) == (on ? 0 : 2) && s1.sync_requests - s0.sync_requests == (on ? 0u : 2u),
+            "drawable texture queries: host %d, sync %llu", atomic_load(&drawable_tex_asked), s1.sync_requests - s0.sync_requests);
+      /* same drawable address recycled with a different texture */
+      drawable->fakeTexture = tex2;
+      nd.ret = 0;
+      CHECK(remote(67, &nd) == 0 && nd.ret == (obj_handle_t)drawable, "nextDrawable 2");
+      dt.ret = 0;
+      CHECK(remote(66, &dt) == 0 && dt.ret == (obj_handle_t)tex2, "recycled drawable texture: %llx", dt.ret);
+      next_drawable_obj = nil;
+      [drawable release]; [tex1 release]; [tex2 release];
     }
     struct wmtr_host_stats st; wmtr_host_get_stats(H, &st);
     printf("requests=%llu sync=%llu bytes=%llu\n", st.requests, st.sync_requests, st.bytes);

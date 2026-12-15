@@ -757,8 +757,8 @@ staged(struct wmtr_host *h, const struct wmtr_req_ext *r, const uint32_t *relocs
 
 /* payload = NULL: the request's sizes could not be trusted (malformed request): status only */
 static void
-reply(struct wmtr_host *h, const struct wmtr_req_ext *r, const struct wmtr_out *outs, uint32_t n_out, uint8_t *payload,
-      NTSTATUS st) {
+reply_aux(struct wmtr_host *h, const struct wmtr_req_ext *r, const struct wmtr_out *outs, uint32_t n_out,
+          uint8_t *payload, NTSTATUS st, const uint64_t aux[2]) {
   if (!(r->h.flags & WMTR_F_SYNC) || r->h.slot >= WMTR_SLOTS) return;
   struct wmtr_slot *s = &h->slots[r->h.slot];
   /* every size here is the client's: 64-bit sums, bounded by the slot and by the payload */
@@ -772,11 +772,19 @@ reply(struct wmtr_host *h, const struct wmtr_req_ext *r, const struct wmtr_out *
     memcpy(s->data + o, payload + outs[i].off, outs[i].size);
     o += WMTR_ALIGN8((uint64_t)outs[i].size);
   }
+  s->aux[0] = aux ? aux[0] : 0;
+  s->aux[1] = aux ? aux[1] : 0;
   s->status = (uint32_t)st;
   s->out_size = (uint32_t)o;
   __atomic_store_n(&s->done_seq, r->h.seq, __ATOMIC_RELEASE);
   __atomic_thread_fence(__ATOMIC_SEQ_CST);
   if (__atomic_load_n(&s->waiting, __ATOMIC_SEQ_CST)) h->ops->wake(h->ctx, r->h.slot);
+}
+
+static void
+reply(struct wmtr_host *h, const struct wmtr_req_ext *r, const struct wmtr_out *outs, uint32_t n_out, uint8_t *payload,
+      NTSTATUS st) {
+  reply_aux(h, r, outs, n_out, payload, st, NULL);
 }
 
 /* ------------------------------------------------------------------------------------------- *
@@ -1394,6 +1402,55 @@ handle_created(struct wmtr_host *h, const struct wmtr_req_ext *r, uint8_t *paylo
                 (unsigned long long)cid);
 }
 
+/* Published command buffer state (wmtr_proto.h). The completed handler of a buffer can run after the client is
+ * gone: like the other Metal blocks it goes through the callback state, which then holds no host. */
+static void
+cb_publish(WMTRCallbackState *state, uint64_t handle, uint64_t status) {
+  if (status < WMTR_CB_STATUS_COMPLETED) return;
+  pthread_mutex_lock(&state->lock);
+  struct wmtr_host *h = state->host;
+  if (h) __atomic_store_n(&h->ring->cb_state[WMTR_CB_INDEX(handle)], WMTR_CB_WORD(handle, status), __ATOMIC_RELEASE);
+  pthread_mutex_unlock(&state->lock);
+}
+
+/* the receiver of this call is a command buffer with client handle `handle`: before MTLCommandBuffer_commit (12),
+ * ask Metal for its final status; after MTLCommandBuffer_waitUntilCompleted (13), publish it without relying on
+ * the handler having run before the wait returned */
+static void
+cb_watch(struct wmtr_host *h, uint16_t call, uint64_t handle, const uint8_t *payload, int after) {
+  if ((handle & WMTR_REF_MASK) != WMTR_HANDLE_TAG || (handle & WMTR_HANDLE_POOL)) return;
+  id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)(uintptr_t)*(const uint64_t *)payload;
+  WMTRCallbackState *state = h->callbacks;
+  if (call == 12 && !after)
+    [cb addCompletedHandler:^(id<MTLCommandBuffer> done) { cb_publish(state, handle, (uint64_t)done.status); }];
+  else if (call == 13 && after)
+    cb_publish(state, handle, (uint64_t)cb.status);
+}
+
+/* Published display setting (wmtr_proto.h), after a present: executor only, so one writer. */
+_Static_assert(sizeof(struct WMTHDRMetadata) <= sizeof(((struct wmtr_display_state *)0)->hdr_metadata), "hdr metadata");
+static void
+display_publish(struct wmtr_host *h, id drawable) {
+  if (![drawable respondsToSelector:@selector(layer)]) return;
+  struct WMTHDRMetadata hdr;
+  memset(&hdr, 0, sizeof hdr);
+  struct unixcall_query_display_setting_for_layer q;
+  memset(&q, 0, sizeof q);
+  q.layer = (obj_handle_t)[(id<CAMetalDrawable>)drawable layer];
+  q.hdr_metadata.ptr = &hdr;
+  if (!q.layer || ((impl_fn)wmtr_impl_funcs[101])(&q) != STATUS_SUCCESS) return;
+  struct wmtr_display_state *d = &h->ring->display;
+  uint64_t seq = d->seq;
+  __atomic_store_n(&d->seq, seq + 1, __ATOMIC_SEQ_CST);
+  d->layer = q.layer;
+  d->version = q.version;
+  d->colorspace = (uint32_t)q.colorspace;
+  memcpy((void *)d->hdr_metadata, &hdr, sizeof hdr);
+  d->edr[0] = q.edr_value.maximum_edr_color_component_value;
+  d->edr[1] = q.edr_value.maximum_potential_edr_color_component_value;
+  __atomic_store_n(&d->seq, seq + 2, __ATOMIC_SEQ_CST);
+}
+
 /* ------------------------------------------------------------------------------------------- */
 struct job { struct wmtr_host *h; uint8_t *copy; uint32_t len; int compile; };
 
@@ -1434,7 +1491,7 @@ execute(struct wmtr_host *h, uint8_t *rec, uint32_t len) {
   uint64_t *orig = r->n_reloc <= 512 ? orig_small : malloc(8u * r->n_reloc);
   int nr = r->n_reloc;
   NTSTATUS st = STATUS_SUCCESS;
-  uint64_t w0 = 0, cid = 0;
+  uint64_t w0 = 0, cid = 0, aux[2] = {0, 0};
   for (int i = 0; i < nr; i++) {
     if (r->payload_size < 8 || relocs[i] > r->payload_size - 8) { st = STATUS_INVALID_PARAMETER; break; }
     uint64_t v;
@@ -1476,7 +1533,11 @@ execute(struct wmtr_host *h, uint8_t *rec, uint32_t len) {
           @autoreleasepool {
             @try {
               if (r->h.call == 75) track_sm50(h, 75, payload);
+              if (w0 && r->h.call == 12) cb_watch(h, 12, w0, payload, 0);
               st = host_call(h, r->h.call, payload, r, relocs, orig);
+              if (w0 && r->h.call == 13) cb_watch(h, 13, w0, payload, 1);
+              if ((r->h.call == 47 || r->h.call == 48) && st == STATUS_SUCCESS)
+                display_publish(h, (id)(uintptr_t)((struct unixcall_generic_obj_obj_noret *)payload)->arg);
               if (st == STATUS_SUCCESS && r->h.call == 74) track_sm50(h, 74, payload);
               if (object_checks(h) && st == STATUS_SUCCESS) {
                 walk.mode = OBJECT_EXPORT;
@@ -1487,6 +1548,24 @@ execute(struct wmtr_host *h, uint8_t *rec, uint32_t len) {
                 else if (r->h.call == 33) object_encoder_ended(h, *(uint64_t *)payload);
                 else if (!objects_walk(&walk, payload, 1)) st = STATUS_UNSUCCESSFUL;
                 pthread_mutex_unlock(&h->object_lock);
+              }
+              if (r->h.call == 67 && st == STATUS_SUCCESS) {
+                /* Piggyback drawable.texture on nextDrawable's reply so MetalDrawable_texture needs no round trip. */
+                uint64_t drawable = ((struct unixcall_generic_obj_obj_ret *)payload)->ret;
+                if (drawable && [(id)(uintptr_t)drawable respondsToSelector:@selector(texture)]) {
+                  uint64_t tex = (uint64_t)(uintptr_t)[(id<CAMetalDrawable>)(uintptr_t)drawable texture];
+                  if (tex) {
+                    vpool_keep(h, r->h.slot, tex);
+                    int ok = 1;
+                    if (object_checks(h)) {
+                      struct object_walk tw = {h, payload, r->payload_size, OBJECT_EXPORT, 66};
+                      pthread_mutex_lock(&h->object_lock);
+                      ok = object_field(&tw, (obj_handle_t *)&tex);
+                      pthread_mutex_unlock(&h->object_lock);
+                    }
+                    if (ok) { aux[0] = drawable; aux[1] = tex; }
+                  }
+                }
               }
             } @catch (NSException *exception) {
               LOG(0, "call %u slot %u: %s: %s; losing this context\n", r->h.call, r->h.slot,
@@ -1530,7 +1609,7 @@ call_done:;
     } else st = STATUS_INVALID_PARAMETER;
   }
   if (w0) memcpy(payload, &w0, 8); /* the caller gets its own handle back */
-  reply(h, r, outs, r->n_out, payload, st);
+  reply_aux(h, r, outs, r->n_out, payload, st, aux);
   if (orig != orig_small) free(orig);
 }
 
