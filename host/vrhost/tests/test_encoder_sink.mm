@@ -7,6 +7,7 @@
 #include "pipeline/vr_pipeline.h"
 #include "encoder/vt_encoder.h"
 #include "session/clock.h"
+#include "session/frames_in_flight.h"
 #include "session/thread_qos.h"
 #include <atomic>
 #include <chrono>
@@ -34,6 +35,7 @@ struct GateSession final : VrSession
 	std::mutex m;
 	std::condition_variable cv;
 	int open = 0, entered = 0;
+	int submit_sleep_ms = 0;
 	std::vector<uint64_t> ids;
 	std::vector<bool> surfaces_ok;
 	std::vector<qos_class_t> qos; // of the thread that called submit()
@@ -59,7 +61,12 @@ struct GateSession final : VrSession
 		qos.push_back(q);
 		surfaces_ok.push_back(f.eye[0].surface and f.eye[1].surface and f.eye[0].surface != f.eye[1].surface and
 		                      f.pose[1].position[0] == float(f.frame_id));
-		if (f.frame_id == stall_id)
+		bool do_stall = (f.frame_id == stall_id);
+		int sleep_ms = submit_sleep_ms;
+		l.unlock();
+		if (sleep_ms > 0)
+			std::this_thread::sleep_for(std::chrono::milliseconds(sleep_ms));
+		if (do_stall)
 			throw EncodeStalled("test stall");
 	}
 	void haptics(Device, float, float, float) override {}
@@ -181,6 +188,41 @@ int main()
 		CHECK(not sink.failed());
 		CHECK((s3.ids == std::vector<uint64_t>{20, 21, 22}));
 		CHECK((sent3 == std::vector<uint64_t>{20, 22}));
+	}
+	// encode_ns_to + last_encode_ns() track submit() duration and superseded + encoded feedback drives FramesInFlight
+	{
+		GateSession s4;
+		s4.submit_sleep_ms = 25;
+		std::atomic<uint64_t> sup_live{0}, stall_live{0};
+		std::atomic<int64_t> enc_live{0};
+		FramesInFlight fif(FramesInFlight::adaptive);
+		SessionEncoderSink sink(
+		        s4, 64, 32,
+		        [&](const LinkFrame &, int64_t sent_t) { fif.encoded(sent_t, enc_live.load(std::memory_order_relaxed)); },
+		        &sup_live, &stall_live, &enc_live);
+		s4.release(1);
+		push(sink, 100);
+		CHECK(s4.wait_entered(1));
+		// queue and supersede while frame 100 is sleeping inside submit()
+		push(sink, 101);
+		push(sink, 102);
+		push(sink, 103);
+		fif.report_superseded(sup_live.load(std::memory_order_relaxed), now_ns());
+		s4.release(1);
+		sink.drain();
+		CHECK(sup_live == 2);
+		CHECK(enc_live >= 20'000'000);
+		CHECK(sink.last_encode_ns() == enc_live.load());
+		CHECK(fif.estimate().throttled and fif.estimate().throttle_ns > 0);
+		// clean fast encodes recover throttle back to false
+		s4.submit_sleep_ms = 0;
+		for (uint64_t id = 104; id < 150 and fif.estimate().throttled; id++)
+		{
+			s4.release(1);
+			push(sink, id);
+			sink.drain();
+		}
+		CHECK(not fif.estimate().throttled and fif.estimate().throttle_ns == 0);
 	}
 	printf("encoder_sink: %s\n", failures ? "FAILED" : "ok");
 	return failures ? 1 : 0;
