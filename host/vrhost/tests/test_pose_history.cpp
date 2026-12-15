@@ -92,7 +92,7 @@ int main()
 
 	// extrapolation with angular velocity 1 rad/s around +Y and linear 1 m/s on X, 50 ms ahead
 	PoseHistory e;
-	e.add({.device = Device::head, .time = 0, .pose = yaw(0), .linear_velocity = {1, 0, 0}, .angular_velocity = {0, 1, 0}, .orientation_valid = true});
+	e.add({.device = Device::head, .time = 0, .pose = yaw(0), .linear_velocity = {1, 0, 0}, .angular_velocity = {0, 1, 0}, .orientation_valid = true, .position_valid = true});
 	auto x = e.at(50'000'000);
 	REQUIRE(x);
 	CHECK(near(x->pose.position[0], 0.05f));
@@ -174,6 +174,22 @@ int main()
 		CHECK(near(ring.at(10)->pose.position[0], 20.0f)); // 10 was evicted, 20 is now oldest
 		CHECK(near(ring.at(25)->pose.position[0], 25.0f));
 		CHECK(near(ring.at(30)->pose.position[0], 30.0f));
+
+		// wrapped-ring (head != 0) exact out-of-order ordering and eviction verification
+		PoseHistory wrapped;
+		const size_t n_total = PoseHistory::max_samples + 20;
+		for (size_t i = 1; i <= n_total; ++i)
+			wrapped.add({.device = Device::head, .time = ns(i * 100), .pose = yaw(0, float(i * 100)), .orientation_valid = true, .position_valid = true});
+		// oldest retained is 2100, newest is 8400; insert 2250 and 8350 out of order, plus duplicate 5000 and stale 1000
+		wrapped.add({.device = Device::head, .time = 1000, .pose = yaw(0, -1.0f), .orientation_valid = true, .position_valid = true});
+		wrapped.add({.device = Device::head, .time = 2250, .pose = yaw(0, 2250.0f), .orientation_valid = true, .position_valid = true});
+		wrapped.add({.device = Device::head, .time = 8350, .pose = yaw(0, 8350.0f), .orientation_valid = true, .position_valid = true});
+		wrapped.add({.device = Device::head, .time = 5000, .pose = yaw(0, 5005.0f), .orientation_valid = true, .position_valid = true});
+		CHECK(near(wrapped.at(1000)->pose.position[0], 2250.0f)); // 2100 and 2200 evicted by 2250 and 8350; 2250 is oldest
+		CHECK(near(wrapped.at(2250)->pose.position[0], 2250.0f));
+		CHECK(near(wrapped.at(5000)->pose.position[0], 5005.0f));
+		CHECK(near(wrapped.at(8350)->pose.position[0], 8350.0f));
+		CHECK(near(wrapped.at(8400)->pose.position[0], 8400.0f));
 	}
 
 	// large timestamp spans and negative timestamps (no float precision loss or signed overflow)
@@ -220,6 +236,38 @@ int main()
 		auto mp = mixed.at(500);
 		REQUIRE(mp);
 		CHECK(mp->orientation_valid and not mp->position_valid);
+
+		// Mode::after mixed validity: orientation_valid=true + position_valid=false must not extrapolate position or keep linear_velocity
+		PoseHistory rot_only;
+		rot_only.add({.device = Device::head,
+		              .time = 0,
+		              .pose = yaw(0, 2.0f),
+		              .linear_velocity = {5, 0, 0},
+		              .angular_velocity = {0, 1, 0},
+		              .orientation_valid = true,
+		              .position_valid = false});
+		auto ro = rot_only.at(50'000'000);
+		REQUIRE(ro);
+		CHECK(ro->orientation_valid and not ro->position_valid);
+		CHECK(near(ro->pose.orientation[1], std::sin(0.025f)));
+		CHECK(near(ro->pose.position[0], 2.0f));
+		CHECK(ro->linear_velocity[0] == 0 and near(ro->angular_velocity[1], 1.0f));
+
+		// Mode::after mixed validity: orientation_valid=false + position_valid=true must not integrate orientation or keep angular_velocity
+		PoseHistory pos_only;
+		pos_only.add({.device = Device::left_grip,
+		              .time = 0,
+		              .pose = yaw(0, 2.0f),
+		              .linear_velocity = {2, 0, 0},
+		              .angular_velocity = {0, 5, 0},
+		              .orientation_valid = false,
+		              .position_valid = true});
+		auto po = pos_only.at(50'000'000);
+		REQUIRE(po);
+		CHECK(not po->orientation_valid and po->position_valid);
+		CHECK(near(po->pose.orientation[1], 0.0f) and near(po->pose.orientation[3], 1.0f));
+		CHECK(near(po->pose.position[0], 2.1f));
+		CHECK(near(po->linear_velocity[0], 2.0f) and po->angular_velocity[1] == 0);
 	}
 
 	// NaN / Inf / degenerate zero quaternion resilience

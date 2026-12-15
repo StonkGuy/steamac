@@ -237,6 +237,8 @@ std::optional<TrackedPose> PoseHistory::at(ns t) const
 	{
 		TrackedPose r = a;
 		r.time = t;
+		r.pose.orientation = normalize(a.pose.orientation);
+		r.pose.position = finite_vec(a.pose.position);
 		r.linear_velocity = {};
 		r.angular_velocity = {};
 		return r;
@@ -245,6 +247,8 @@ std::optional<TrackedPose> PoseHistory::at(ns t) const
 	{
 		TrackedPose r = a;
 		r.time = t;
+		r.pose.orientation = normalize(a.pose.orientation);
+		r.pose.position = finite_vec(a.pose.position);
 		if (not a.orientation_valid and not a.position_valid)
 		{
 			r.linear_velocity = {};
@@ -255,15 +259,15 @@ std::optional<TrackedPose> PoseHistory::at(ns t) const
 		bool clamped = diff >= uint64_t(max_extrapolation);
 		ns dt_ns = clamped ? max_extrapolation : ns(diff);
 		float dt = float(double(dt_ns) * 1e-9);
-		auto ang_vel = finite_vec(a.angular_velocity);
-		auto lin_vel = finite_vec(a.linear_velocity);
-		auto pos = finite_vec(a.pose.position);
+		auto ang_vel = a.orientation_valid ? finite_vec(a.angular_velocity) : std::array<float, 3>{};
+		auto lin_vel = a.position_valid ? finite_vec(a.linear_velocity) : std::array<float, 3>{};
 		if (a.orientation_valid)
-			r.pose.orientation = integrate(a.pose.orientation, ang_vel, dt);
-		else
-			r.pose.orientation = normalize(a.pose.orientation);
-		for (int i = 0; i < 3; ++i)
-			r.pose.position[i] = pos[i] + lin_vel[i] * dt;
+			r.pose.orientation = integrate(r.pose.orientation, ang_vel, dt);
+		if (a.position_valid)
+		{
+			for (int i = 0; i < 3; ++i)
+				r.pose.position[i] += lin_vel[i] * dt;
+		}
 		if (clamped)
 		{
 			r.linear_velocity = {};
