@@ -72,7 +72,9 @@ struct wmtr_slot {
   volatile uint32_t status;   /* NTSTATUS of the call */
   volatile uint32_t out_size; /* params + output bytes written to data */
   volatile uint32_t waiting;  /* client sleeps on the transport's wait primitive */
-  uint32_t pad[11];
+  uint32_t pad0;
+  uint64_t aux[2];            /* optional call-specific sideband (call 67: drawable, drawable.texture) */
+  uint32_t pad[6];
   uint8_t data[WMTR_SLOT_BYTES];
 };
 

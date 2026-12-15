@@ -54,7 +54,13 @@ static NTSTATUS sm50_init(void *p) { *((struct sm50_initialize_params *)p)->shad
 static NTSTATUS sm50_destroy(void *p) { sm50_destroyed[(uintptr_t)((struct sm50_destroy_params *)p)->shader]++; return 0; }
 static NTSTATUS commit_buffer(void *p) { [(id<MTLCommandBuffer>)((struct unixcall_generic_obj_noret *)p)->handle commit]; return 0; }
 static NTSTATUS wait_buffer(void *p) { [(id<MTLCommandBuffer>)((struct unixcall_generic_obj_noret *)p)->handle waitUntilCompleted]; return 0; }
-const void *wmtr_impl_funcs[WMTR_NCALLS] = {[12]=commit_buffer, [13]=wait_buffer, [74]=sm50_init, [75]=sm50_destroy, [0]=retain_object, [1]=release_object, [4]=make_owned, [5]=query, [53]=make_probe, [62]=queue, [11]=command_buffer, [9]=new_queue, [137]=add_residency_set, [30]=blit_encoder, [38]=noop, [8]=bad_string, [92]=query};
+@interface DrawableProbe : LifetimeProbe { @public id fakeTexture; } @end
+@implementation DrawableProbe
+- (id)texture { return fakeTexture; }
+@end
+static id next_drawable_probe;
+static NTSTATUS next_drawable(void *p) { ((struct unixcall_generic_obj_obj_ret *)p)->ret = (obj_handle_t)next_drawable_probe; return 0; }
+const void *wmtr_impl_funcs[WMTR_NCALLS] = {[12]=commit_buffer, [13]=wait_buffer, [74]=sm50_init, [75]=sm50_destroy, [0]=retain_object, [1]=release_object, [4]=make_owned, [5]=query, [53]=make_probe, [62]=queue, [67]=next_drawable, [11]=command_buffer, [9]=new_queue, [137]=add_residency_set, [30]=blit_encoder, [38]=noop, [8]=bad_string, [92]=query};
 uint64_t wmtr_test_present_create_view(void *c, uint64_t hwnd, void *dev, uint64_t *layer) { return 0; }
 void wmtr_test_present_release_view(void *c, uint64_t v) {}
 static void *blob(void *ctx, uint32_t n, uint64_t *size) { *size = WMTR_RING_BLOB_BYTES; return n ? NULL : ctx; }
@@ -283,6 +289,29 @@ int main(void) { @autoreleasepool {
     CHECK(b2.status == MTLCommandBufferStatusCompleted && ring->cb_state[WMTR_CB_INDEX(h2)] == 0);
     free(ring);
     [b1 release]; [b2 release]; [ev release]; [q release]; [q2 release];
+  }
+  { /* nextDrawable sideband exports drawable.texture into the slot's virtual pool and object registry */
+    a = new_host();
+    CHECK(call(a,10,&pa,sizeof pa)==0);
+    struct unixcall_generic_obj_ret lyr = {0};
+    CHECK(call(a,53,&lyr,sizeof lyr)==0 && alive == 1);
+    DrawableProbe *dp = [[DrawableProbe alloc] init];
+    LifetimeProbe *tp = [[LifetimeProbe alloc] init];
+    dp->fakeTexture = tp;
+    next_drawable_probe = dp;
+    struct unixcall_generic_obj_obj_ret nd = {lyr.ret, 0};
+    CHECK(call(a,67,&nd,sizeof nd)==0 && nd.ret == (uint64_t)dp);
+    next_drawable_probe = nil;
+    [dp release]; [tp release]; /* only the host's virtual pool retains them now */
+    CHECK(a->slots[0].aux[0] == (uint64_t)dp && a->slots[0].aux[1] == (uint64_t)tp);
+    CHECK(alive == 3);
+    struct unixcall_generic_obj_uint64_ret qt = {(uint64_t)tp, 0};
+    CHECK(call(a,5,&qt,sizeof qt)==0 && qt.ret == 42);
+    uint64_t borrowed_tex = (uint64_t)tp;
+    CHECK(call(a,1,&borrowed_tex,8)==STATUS_INVALID_HANDLE && alive == 3);
+    pool = pa.ret; CHECK(call(a,1,&pool,8)==0);
+    CHECK(alive == 0);
+    destroy_host(a);
   }
   printf("wmtr_lifetime_test: %s\n", failures ? "FAILED" : "all passed");
   return failures != 0;

@@ -386,7 +386,11 @@ ring_space(void) {
   return WMTR_RING_BYTES - (R->head - __atomic_load_n(&R->tail, __ATOMIC_ACQUIRE));
 }
 
-static NTSTATUS send_built_flags(uint16_t call, uint16_t extra_flags, void *params, uint32_t params_size);
+_Static_assert(offsetof(struct wmtr_slot, data) == 64 &&
+               sizeof(struct wmtr_slot) == 64 + WMTR_SLOT_BYTES, "wmtr_slot layout");
+
+static NTSTATUS send_built_flags_aux(uint16_t call, uint16_t extra_flags, void *params, uint32_t params_size,
+                                     uint64_t aux[2]);
 
 /* how a call runs on the host (wmtr_calls.inc): picks the reply wait's spin budget (wmtr_spin.h) */
 #define WMTR_CLS_A 0
@@ -401,13 +405,23 @@ static const uint8_t call_cls[WMTR_NCALLS] = {
 };
 
 static NTSTATUS
-send_built(uint16_t call, int sync, void *params, uint32_t params_size) {
+send_built_aux(uint16_t call, int sync, void *params, uint32_t params_size, uint64_t aux[2]) {
   if (sync) B.force_sync = 1;
-  return send_built_flags(call, 0, params, params_size);
+  return send_built_flags_aux(call, 0, params, params_size, aux);
+}
+
+static NTSTATUS
+send_built(uint16_t call, int sync, void *params, uint32_t params_size) {
+  return send_built_aux(call, sync, params, params_size, NULL);
 }
 
 static NTSTATUS
 send_built_flags(uint16_t call, uint16_t extra_flags, void *params, uint32_t params_size) {
+  return send_built_flags_aux(call, extra_flags, params, params_size, NULL);
+}
+
+static NTSTATUS
+send_built_flags_aux(uint16_t call, uint16_t extra_flags, void *params, uint32_t params_size, uint64_t aux[2]) {
   int sync = 0;
   if (B.error) { LOG(0, "call %u: request too complex\n", call); return STATUS_UNSUCCESSFUL; }
   sync |= B.force_sync;
@@ -462,7 +476,9 @@ send_built_flags(uint16_t call, uint16_t extra_flags, void *params, uint32_t par
     int cls = (extra_flags & WMTR_F_CONTROL) || call >= WMTR_NCALLS ? WMTR_CLS_S : call_cls[call];
     T->wait(T, &s->done_seq, seq, slot, wmtr_spin_budget_ns(cls));
     __atomic_store_n(&s->waiting, 0, __ATOMIC_RELAXED);
+    (void)__atomic_load_n(&s->done_seq, __ATOMIC_ACQUIRE);
   }
+  if (aux) { aux[0] = s->aux[0]; aux[1] = s->aux[1]; }
   NTSTATUS st = (NTSTATUS)s->status;
   /* copy back: params, restoring the caller's pointer fields, then outputs in order */
   if (params && params_size) {
@@ -541,7 +557,40 @@ static struct dims_ent tex_dims[DIMS_N];
 struct align_ent { uint64_t dev, fmt, val; };
 static struct align_ent align_cache[ALIGN_N];
 static _Atomic uint64_t align_dev[ALIGN_DEVS]; /* devices with entries in align_cache */
+#define DRAWABLE_N 64
+struct drawable_ent { _Atomic uint64_t d; uint64_t tex; };
+static struct drawable_ent drawable_tex[DRAWABLE_N]; /* drawable -> texture from nextDrawable's reply sideband */
 static pthread_mutex_t cache_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static inline struct drawable_ent *
+drawable_slot(obj_handle_t d) {
+  return &drawable_tex[(uint32_t)((d >> 4) * 0x9E3779B1u) & (DRAWABLE_N - 1)];
+}
+
+static int
+drawable_get(obj_handle_t d, uint64_t *tex) {
+  struct drawable_ent *e = drawable_slot(d);
+  int found = 0;
+  pthread_mutex_lock(&cache_lock);
+  if (atomic_load_explicit(&e->d, memory_order_relaxed) == d && e->tex) { *tex = e->tex; found = 1; }
+  pthread_mutex_unlock(&cache_lock);
+  return found;
+}
+
+static void
+drawable_put(obj_handle_t d, uint64_t tex) {
+  if (!d) return;
+  struct drawable_ent *e = drawable_slot(d);
+  pthread_mutex_lock(&cache_lock);
+  if (tex) {
+    atomic_store_explicit(&e->d, d, memory_order_relaxed);
+    e->tex = tex;
+  } else if (atomic_load_explicit(&e->d, memory_order_relaxed) == d) {
+    atomic_store_explicit(&e->d, 0, memory_order_relaxed);
+    e->tex = 0;
+  }
+  pthread_mutex_unlock(&cache_lock);
+}
 
 static inline struct dims_ent *
 dims_slot(obj_handle_t h) {
@@ -577,11 +626,14 @@ static void
 cache_forget(obj_handle_t h) {
   if (!h) return;
   struct dims_ent *e = dims_slot(h);
+  struct drawable_ent *de = drawable_slot(h);
   int dev = 0;
   for (int i = 0; i < ALIGN_DEVS; i++) dev |= atomic_load_explicit(&align_dev[i], memory_order_relaxed) == h;
-  if (atomic_load_explicit(&e->h, memory_order_relaxed) != h && !dev) return;
+  if (atomic_load_explicit(&e->h, memory_order_relaxed) != h &&
+      atomic_load_explicit(&de->d, memory_order_relaxed) != h && !dev) return;
   pthread_mutex_lock(&cache_lock);
   if (atomic_load_explicit(&e->h, memory_order_relaxed) == h) { atomic_store_explicit(&e->h, 0, memory_order_relaxed); e->w = e->ht = 0; }
+  if (atomic_load_explicit(&de->d, memory_order_relaxed) == h) { atomic_store_explicit(&de->d, 0, memory_order_relaxed); de->tex = 0; }
   if (dev) {
     for (int i = 0; i < ALIGN_N; i++) if (align_cache[i].dev == h) align_cache[i].dev = 0;
     for (int i = 0; i < ALIGN_DEVS; i++) if (atomic_load_explicit(&align_dev[i], memory_order_relaxed) == h) atomic_store_explicit(&align_dev[i], 0, memory_order_relaxed);
@@ -993,8 +1045,28 @@ dispatch(uint16_t call, void *params, uint32_t size, int sync) {
     if (st == STATUS_SUCCESS) dims_put(p->handle, call == 41, p->ret);
     return st;
   }
-  case 66: { /* MetalDrawable_texture: the layer recycles drawable textures; this one may reuse a freed address */
+  case 67: { /* MetalLayer_nextDrawable: host piggybacks (drawable, drawable.texture) in slot->aux */
     struct unixcall_generic_obj_obj_ret *p = params;
+    uint64_t aux[2] = {0, 0};
+    b_begin(p, size);
+    NTSTATUS st = send_built_aux(call, 1, p, size, aux);
+    if (st == STATUS_SUCCESS && p->ret) {
+      if (aux[0] == p->ret && aux[1]) {
+        cache_forget(aux[1]);
+        drawable_put(p->ret, aux[1]);
+      } else {
+        drawable_put(p->ret, 0);
+      }
+    }
+    return st;
+  }
+  case 66: { /* MetalDrawable_texture: answered from nextDrawable's sideband when published; otherwise ask and forget cached attrs */
+    struct unixcall_generic_obj_obj_ret *p = params;
+    uint64_t tex;
+    if (published_on) {
+      if (!p->handle) { p->ret = 0; return STATUS_SUCCESS; }
+      if (drawable_get(p->handle, &tex)) { p->ret = tex; return STATUS_SUCCESS; }
+    }
     b_begin(p, size);
     NTSTATUS st = send_built(call, 1, p, size);
     if (st == STATUS_SUCCESS) cache_forget(p->ret);

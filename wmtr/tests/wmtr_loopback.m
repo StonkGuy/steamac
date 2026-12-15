@@ -218,10 +218,24 @@ static NTSTATUS f_display(void *a) {
   memset(m, 0, sizeof *m); m->max_mastering_luminance = 1000 + display_now; m->white_point[1] = (uint16_t)p->layer;
   return 0;
 }
-@interface FakeDrawable : NSObject { @public id fakeLayer; } @end
+@interface FakeDrawable : NSObject { @public id fakeLayer, fakeTexture; } @end
 @implementation FakeDrawable
 - (id)layer { return fakeLayer; }
+- (id)texture { return fakeTexture; }
 @end
+static _Atomic int drawable_tex_asked;
+static id next_drawable_obj;
+static NTSTATUS f_next_drawable(void *a) {
+  struct unixcall_generic_obj_obj_ret *p = a;
+  p->ret = (obj_handle_t)next_drawable_obj;
+  return 0;
+}
+static NTSTATUS f_drawable_tex(void *a) {
+  struct unixcall_generic_obj_obj_ret *p = a;
+  atomic_fetch_add(&drawable_tex_asked, 1);
+  p->ret = p->handle ? (obj_handle_t)[(FakeDrawable *)p->handle texture] : 0;
+  return 0;
+}
 /* waitUntilCompleted and status as DXMT's unix side, counting what reaches the host */
 static _Atomic int cb_waits, cb_status_asked;
 static NTSTATUS f_cb_wait(void *a) { atomic_fetch_add(&cb_waits, 1); [(id<MTLCommandBuffer>)((struct unixcall_generic_obj_noret *)a)->handle waitUntilCompleted]; return 0; }
@@ -248,7 +262,7 @@ static NTSTATUS f_end_encoding(void *a) { enc_note(33, ((struct unixcall_generic
 static NTSTATUS f_compute_encode(void *a) { enc_note(37, ((struct unixcall_generic_obj_cmd_noret *)a)->encoder); return 0; }
 const void *wmtr_impl_funcs[WMTR_NCALLS] = {[120] = f_newshared, [123] = f_eventport, [124] = f_eventwithport, [12] = f_commit, [1] = f_release, [17] = f_signal, [25] = f_newlibrary, [76] = f_sm50compile, [11] = f_command_buffer, [101] = f_display, [13] = f_cb_wait, [14] = f_cb_status, [102] = f_cb_wait_event, [30] = f_blit_enc, [31] = f_compute_enc, [32] = f_render_enc,
                                     [33] = f_end_encoding, [37] = f_compute_encode, [8] = f_getcstring, [26] = f_newfunction, [38] = f_render_encode,
-                                    [21] = f_newtexture, [24] = f_align, [40] = f_width, [41] = f_height, [29] = f_compile, [42] = f_slow, [39] = f_pixelformat, [47] = f_noop, [48] = f_noop, [53] = f_autoreleased, [5] = f_fault, [88] = f_argsinfo, [45] = f_replace, [145] = f_getbytes};
+                                    [21] = f_newtexture, [24] = f_align, [40] = f_width, [41] = f_height, [29] = f_compile, [42] = f_slow, [39] = f_pixelformat, [47] = f_noop, [48] = f_noop, [53] = f_autoreleased, [5] = f_fault, [66] = f_drawable_tex, [67] = f_next_drawable, [88] = f_argsinfo, [45] = f_replace, [145] = f_getbytes};
 
 /* ---------------- loopback transport ---------------- */
 static struct wmtr_host *H;
@@ -1247,6 +1261,34 @@ int main(void) {
         CHECK(wait.handle == cb.ret && status.handle == cb.ret, "the caller's receiver handle was changed");
       }
       [ev release]; [q release];
+    }
+    { /* drawable texture sideband on nextDrawable (call 67 -> 66): 0 extra round trips when published,
+         updates when a recycled drawable carries a new texture, and falls back when WMTR_PUBLISHED_STATE=0. */
+      int on = !getenv("WMTR_PUBLISHED_STATE") || atoi(getenv("WMTR_PUBLISHED_STATE"));
+      NSObject *tex1 = [[NSObject alloc] init], *tex2 = [[NSObject alloc] init];
+      FakeDrawable *drawable = [[FakeDrawable alloc] init];
+      drawable->fakeTexture = tex1;
+      next_drawable_obj = drawable;
+      struct wmtr_host_stats s0, s1;
+      struct unixcall_generic_obj_obj_ret nd = {.handle = 0x99, .ret = 0};
+      CHECK(remote(67, &nd) == 0 && nd.ret == (obj_handle_t)drawable, "nextDrawable 1");
+      atomic_store(&drawable_tex_asked, 0);
+      wmtr_host_get_stats(H, &s0);
+      struct unixcall_generic_obj_obj_ret dt = {.handle = nd.ret, .ret = 0};
+      CHECK(remote(66, &dt) == 0 && dt.ret == (obj_handle_t)tex1, "drawable texture 1: %llx", dt.ret);
+      struct unixcall_generic_obj_obj_ret dt_nil = {.handle = 0, .ret = 0x123};
+      CHECK(remote(66, &dt_nil) == 0 && dt_nil.ret == 0, "nil drawable texture: %llx", dt_nil.ret);
+      wmtr_host_get_stats(H, &s1);
+      CHECK(atomic_load(&drawable_tex_asked) == (on ? 0 : 2) && s1.sync_requests - s0.sync_requests == (on ? 0u : 2u),
+            "drawable texture queries: host %d, sync %llu", atomic_load(&drawable_tex_asked), s1.sync_requests - s0.sync_requests);
+      /* same drawable address recycled with a different texture */
+      drawable->fakeTexture = tex2;
+      nd.ret = 0;
+      CHECK(remote(67, &nd) == 0 && nd.ret == (obj_handle_t)drawable, "nextDrawable 2");
+      dt.ret = 0;
+      CHECK(remote(66, &dt) == 0 && dt.ret == (obj_handle_t)tex2, "recycled drawable texture: %llx", dt.ret);
+      next_drawable_obj = nil;
+      [drawable release]; [tex1 release]; [tex2 release];
     }
     struct wmtr_host_stats st; wmtr_host_get_stats(H, &st);
     printf("requests=%llu sync=%llu bytes=%llu\n", st.requests, st.sync_requests, st.bytes);

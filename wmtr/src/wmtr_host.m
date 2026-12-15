@@ -757,8 +757,8 @@ staged(struct wmtr_host *h, const struct wmtr_req_ext *r, const uint32_t *relocs
 
 /* payload = NULL: the request's sizes could not be trusted (malformed request): status only */
 static void
-reply(struct wmtr_host *h, const struct wmtr_req_ext *r, const struct wmtr_out *outs, uint32_t n_out, uint8_t *payload,
-      NTSTATUS st) {
+reply_aux(struct wmtr_host *h, const struct wmtr_req_ext *r, const struct wmtr_out *outs, uint32_t n_out,
+          uint8_t *payload, NTSTATUS st, const uint64_t aux[2]) {
   if (!(r->h.flags & WMTR_F_SYNC) || r->h.slot >= WMTR_SLOTS) return;
   struct wmtr_slot *s = &h->slots[r->h.slot];
   /* every size here is the client's: 64-bit sums, bounded by the slot and by the payload */
@@ -772,11 +772,19 @@ reply(struct wmtr_host *h, const struct wmtr_req_ext *r, const struct wmtr_out *
     memcpy(s->data + o, payload + outs[i].off, outs[i].size);
     o += WMTR_ALIGN8((uint64_t)outs[i].size);
   }
+  s->aux[0] = aux ? aux[0] : 0;
+  s->aux[1] = aux ? aux[1] : 0;
   s->status = (uint32_t)st;
   s->out_size = (uint32_t)o;
   __atomic_store_n(&s->done_seq, r->h.seq, __ATOMIC_RELEASE);
   __atomic_thread_fence(__ATOMIC_SEQ_CST);
   if (__atomic_load_n(&s->waiting, __ATOMIC_SEQ_CST)) h->ops->wake(h->ctx, r->h.slot);
+}
+
+static void
+reply(struct wmtr_host *h, const struct wmtr_req_ext *r, const struct wmtr_out *outs, uint32_t n_out, uint8_t *payload,
+      NTSTATUS st) {
+  reply_aux(h, r, outs, n_out, payload, st, NULL);
 }
 
 /* ------------------------------------------------------------------------------------------- *
@@ -1483,7 +1491,7 @@ execute(struct wmtr_host *h, uint8_t *rec, uint32_t len) {
   uint64_t *orig = r->n_reloc <= 512 ? orig_small : malloc(8u * r->n_reloc);
   int nr = r->n_reloc;
   NTSTATUS st = STATUS_SUCCESS;
-  uint64_t w0 = 0, cid = 0;
+  uint64_t w0 = 0, cid = 0, aux[2] = {0, 0};
   for (int i = 0; i < nr; i++) {
     if (r->payload_size < 8 || relocs[i] > r->payload_size - 8) { st = STATUS_INVALID_PARAMETER; break; }
     uint64_t v;
@@ -1541,6 +1549,24 @@ execute(struct wmtr_host *h, uint8_t *rec, uint32_t len) {
                 else if (!objects_walk(&walk, payload, 1)) st = STATUS_UNSUCCESSFUL;
                 pthread_mutex_unlock(&h->object_lock);
               }
+              if (r->h.call == 67 && st == STATUS_SUCCESS) {
+                /* Piggyback drawable.texture on nextDrawable's reply so MetalDrawable_texture needs no round trip. */
+                uint64_t drawable = ((struct unixcall_generic_obj_obj_ret *)payload)->ret;
+                if (drawable && [(id)(uintptr_t)drawable respondsToSelector:@selector(texture)]) {
+                  uint64_t tex = (uint64_t)(uintptr_t)[(id<CAMetalDrawable>)(uintptr_t)drawable texture];
+                  if (tex) {
+                    vpool_keep(h, r->h.slot, tex);
+                    int ok = 1;
+                    if (object_checks(h)) {
+                      struct object_walk tw = {h, payload, r->payload_size, OBJECT_EXPORT, 66};
+                      pthread_mutex_lock(&h->object_lock);
+                      ok = object_field(&tw, (obj_handle_t *)&tex);
+                      pthread_mutex_unlock(&h->object_lock);
+                    }
+                    if (ok) { aux[0] = drawable; aux[1] = tex; }
+                  }
+                }
+              }
             } @catch (NSException *exception) {
               LOG(0, "call %u slot %u: %s: %s; losing this context\n", r->h.call, r->h.slot,
                   exception.name.UTF8String, exception.reason.UTF8String);
@@ -1583,7 +1609,7 @@ call_done:;
     } else st = STATUS_INVALID_PARAMETER;
   }
   if (w0) memcpy(payload, &w0, 8); /* the caller gets its own handle back */
-  reply(h, r, outs, r->n_out, payload, st);
+  reply_aux(h, r, outs, r->n_out, payload, st, aux);
   if (orig != orig_small) free(orig);
 }
 
