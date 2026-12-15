@@ -21,4 +21,7 @@ run alloc-heap sparse-off; run alloc-heap sparse-on
 # deterministic model of the 0041 cleanup race (the fixed variant passes, the old one faults)
 cc -O1 -pthread "$here/async-cleanup-model.c" -o "$out/m_new"; cc -O1 -pthread -DOLD_CLEANUP "$here/async-cleanup-model.c" -o "$out/m_old"
 printf "%-28s " "async-cleanup-model"; "$out/m_new" | tr "\n" " "; "$out/m_old" >/dev/null 2>&1 && echo "(old variant did not fault: FAIL)" || echo "(old variant faults as expected)"
+# deterministic model of Wave 5 0112-0115 invariants (fixed passes, old fails)
+cc -std=gnu11 -O1 -Wall -Werror -pthread "$here/wave5-model.c" -o "$out/w5_new"; cc -std=gnu11 -O1 -Wall -Werror -pthread -DOLD_WAVE5 "$here/wave5-model.c" -o "$out/w5_old"
+printf "%-28s " "wave5-model"; "$out/w5_new" | tr "\n" " "; "$out/w5_old" >/dev/null 2>&1 && echo "(old variant did not fail: FAIL)" || echo "(old variant fails as expected)"
 rm -rf "$out"

@@ -1,0 +1,1297 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 23:09:13 +0100
+Subject: [PATCH] kk: defer unpredicted minmax NIR-to-MSL translation
+
+On pre-Apple10 GPUs, pipelines sampling descriptor-set samplers built
+two full MSL variants upfront even when unpredicted for min/max
+reduction. Skip cloning NIRs when no stage has a reducible sampler
+instruction (kk_nir_has_sampler_tex), and when minmax is unpredicted,
+stop after pre-MSL NIR lowering and serialize stripped pre-MSL NIR
+stages alongside pipeline/RT metadata into shader->minmax_nir_data.
+
+Translate deferred minmax NIR to MSL once on first draw needing a
+reduction sampler via double-checked kk_shader_ensure_minmax using
+per-device minmax_mtx / minmax_cnd outside the NIR->MSL pass, keeping
+minmax_nir_data immutable so kk_shader_serialize remains deterministic
+and never blocks ring-thread pipeline caching. Bump pipeline cache
+format version to 3.
+---
+ src/kosmickrisp/vulkan/kk_device.c            |   6 +
+ src/kosmickrisp/vulkan/kk_device.h            |   5 +-
+ .../vulkan/kk_nir_lower_sampler_minmax.c      |  33 +-
+ src/kosmickrisp/vulkan/kk_physical_device.c   |   2 +-
+ src/kosmickrisp/vulkan/kk_shader.c            | 825 ++++++++++++++----
+ src/kosmickrisp/vulkan/kk_shader.h            |   9 +-
+ 6 files changed, 697 insertions(+), 183 deletions(-)
+
+diff --git a/src/kosmickrisp/vulkan/kk_device.c b/src/kosmickrisp/vulkan/kk_device.c
+index e3b8879..fbd27cc 100644
+--- a/src/kosmickrisp/vulkan/kk_device.c
++++ b/src/kosmickrisp/vulkan/kk_device.c
+@@ -405,6 +405,8 @@ kk_CreateDevice(VkPhysicalDevice physicalDevice,
+       result = VK_ERROR_OUT_OF_HOST_MEMORY;
+       goto fail_device;
+    }
++   mtx_init(&dev->minmax_mtx, mtx_plain);
++   cnd_init(&dev->minmax_cnd);
+    /* Programs are compiled by a pool of threads, not on the ring thread */
+    kk_compile_pool_init(dev);
+ 
+@@ -490,6 +492,8 @@ fail_compiler:
+    kk_release_compiler(dev);
+ fail_init:
+    kk_compile_pool_finish(dev);
++   cnd_destroy(&dev->minmax_cnd);
++   mtx_destroy(&dev->minmax_mtx);
+    kk_metal_caches_finish(dev);
+ fail_device:
+    _mesa_set_destroy(dev->live_image_views, NULL);
+@@ -543,6 +547,8 @@ kk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
+     * tables below (nothing may compile into a shader being destroyed
+     * afterwards either) and the compiler goes away last. */
+    kk_compile_pool_finish(dev);
++   cnd_destroy(&dev->minmax_cnd);
++   mtx_destroy(&dev->minmax_mtx);
+ 
+    /* The compiled Metal objects the tables still hold go with the device */
+    kk_metal_caches_finish(dev);
+diff --git a/src/kosmickrisp/vulkan/kk_device.h b/src/kosmickrisp/vulkan/kk_device.h
+index 2c79d92..e7e319c 100644
+--- a/src/kosmickrisp/vulkan/kk_device.h
++++ b/src/kosmickrisp/vulkan/kk_device.h
+@@ -147,8 +147,11 @@ struct kk_device {
+    /* Sampler min/max reduction emulation before Apple10 (kk_shader.c): a
+     * descriptor set got a reduction sampler, so pipelines read from a
+     * pipeline cache (no set layouts to check) compile their min/max
+-    * emulating program first */
++    * emulating program first. minmax_mtx/minmax_cnd serialize on-demand
++    * NIR-to-MSL translation of unpredicted minmax programs. */
+    bool reduction_sampler_sets;
++   mtx_t minmax_mtx;
++   cnd_t minmax_cnd;
+    /* Compiling a program's Metal pipelines is the expensive part of creating a
+     * pipeline, and virglrenderer drains a guest's Venus context on one ring
+     * thread: a title's first run (Dragon's Dogma 2 asks for ~130,000 pipelines
+diff --git a/src/kosmickrisp/vulkan/kk_nir_lower_sampler_minmax.c b/src/kosmickrisp/vulkan/kk_nir_lower_sampler_minmax.c
+index c1366dd..87c3f80 100644
+--- a/src/kosmickrisp/vulkan/kk_nir_lower_sampler_minmax.c
++++ b/src/kosmickrisp/vulkan/kk_nir_lower_sampler_minmax.c
+@@ -154,17 +154,23 @@ build_emulated(nir_builder *b, nir_tex_instr *tex, nir_def *sampler,
+    return &emulated->def;
+ }
+ 
+-static bool
+-lower(nir_builder *b, nir_tex_instr *tex, void *data)
++static nir_def *
++reducible_sampler_deref(nir_tex_instr *tex)
+ {
+-   struct lower_state *state = data;
+-
+    if (tex->is_shadow || (tex->backend_flags & MSL_TEX_FLAG_MINMAX) ||
+        nir_alu_type_get_base_type(tex->dest_type) != nir_type_float ||
+        (tex->op != nir_texop_tex && tex->op != nir_texop_txb &&
+         tex->op != nir_texop_txl && tex->op != nir_texop_txd))
+-      return false;
+-   nir_def *sampler = src(tex, nir_tex_src_sampler_deref);
++      return NULL;
++   return src(tex, nir_tex_src_sampler_deref);
++}
++
++static bool
++lower(nir_builder *b, nir_tex_instr *tex, void *data)
++{
++   struct lower_state *state = data;
++
++   nir_def *sampler = reducible_sampler_deref(tex);
+    if (!sampler)
+       return false;
+ 
+@@ -223,3 +229,18 @@ kk_nir_lower_sampler_minmax(nir_shader *nir, bool dynamic,
+    *dynamic_sets_out |= state.dynamic_sets;
+    return progress;
+ }
++
++bool
++kk_nir_has_sampler_tex(const nir_shader *nir)
++{
++   nir_foreach_function_impl(impl, nir) {
++      nir_foreach_block(block, impl) {
++         nir_foreach_instr(instr, block) {
++            if (instr->type == nir_instr_type_tex &&
++                reducible_sampler_deref(nir_instr_as_tex(instr)) != NULL)
++               return true;
++         }
++      }
++   }
++   return false;
++}
+diff --git a/src/kosmickrisp/vulkan/kk_physical_device.c b/src/kosmickrisp/vulkan/kk_physical_device.c
+index 9e20559..fe0a07f 100644
+--- a/src/kosmickrisp/vulkan/kk_physical_device.c
++++ b/src/kosmickrisp/vulkan/kk_physical_device.c
+@@ -1031,7 +1031,7 @@ kk_physical_device_init_pipeline_cache(struct kk_physical_device *pdev)
+ 
+    _mesa_blake3_update(&blake3_ctx, instance->driver_build_sha,
+                        sizeof(instance->driver_build_sha));
+-   const uint32_t cache_format_version = 2;
++   const uint32_t cache_format_version = 3;
+    _mesa_blake3_update(&blake3_ctx, &cache_format_version,
+                        sizeof(cache_format_version));
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_shader.c b/src/kosmickrisp/vulkan/kk_shader.c
+index c85489f..273da91 100644
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -27,6 +27,7 @@
+ 
+ #include "nir_builder.h"
+ #include "nir_lower_blend.h"
++#include "nir_serialize.h"
+ 
+ #include "poly/nir/poly_nir.h"
+ 
+@@ -974,8 +975,12 @@ kk_shader_free(struct kk_device *dev, struct kk_shader *shader,
+    ralloc_free((void *)shader->pre_gs.entrypoint_name);
+    ralloc_free((void *)shader->pre_gs.code);
+ 
+-   if (shader->minmax)
+-      kk_shader_destroy(vk_dev, shader->minmax, pAllocator);
++   struct kk_shader *minmax = p_atomic_read(&shader->minmax);
++   if (minmax)
++      kk_shader_destroy(vk_dev, minmax, &dev->vk.alloc);
++   free(shader->minmax_nir_data);
++   shader->minmax_nir_size = 0;
++   shader->minmax_nir_data = NULL;
+ 
+    vk_shader_free(&dev->vk, pAllocator, &shader->vk);
+ }
+@@ -1010,26 +1015,25 @@ fs_uses_flat_varying(nir_shader *nir)
+ }
+ 
+ static void
+-gather_shader_info(struct kk_shader *shader, nir_shader *nir,
+-                   const struct vk_graphics_pipeline_state *state)
++gather_shader_info(struct kk_shader_info *info, nir_shader *nir)
+ {
+-   shader->info.stage = nir->info.stage;
+-   shader->info.uses_per_draw_data = msl_gather_uses_per_draw_data(nir);
+-   shader->info.num_cull_distances = nir->info.cull_distance_array_size;
++   info->stage = nir->info.stage;
++   info->uses_per_draw_data = msl_gather_uses_per_draw_data(nir);
++   info->num_cull_distances = nir->info.cull_distance_array_size;
+    if (nir->info.stage == MESA_SHADER_VERTEX) {
+       nir_shader_intrinsics_pass(nir, gather_vs_inputs, nir_metadata_all,
+-                                 &shader->info.vs.attribs_read);
+-      shader->info.vs.outputs_written = nir->info.outputs_written;
++                                 &info->vs.attribs_read);
++      info->vs.outputs_written = nir->info.outputs_written;
+    } else if (nir->info.stage == MESA_SHADER_FRAGMENT) {
+       /* Some meta shaders like vk-meta-resolve will have depth_layout as NONE
+        * which is not a valid Metal layout */
+       if (nir->info.fs.depth_layout == FRAG_DEPTH_LAYOUT_NONE)
+          nir->info.fs.depth_layout = FRAG_DEPTH_LAYOUT_ANY;
+-      shader->info.fs.uses_flat_varyings = fs_uses_flat_varying(nir);
++      info->fs.uses_flat_varyings = fs_uses_flat_varying(nir);
+    } else if (nir->info.stage == MESA_SHADER_COMPUTE) {
+-      shader->info.cs.local_size.x = nir->info.workgroup_size[0];
+-      shader->info.cs.local_size.y = nir->info.workgroup_size[1];
+-      shader->info.cs.local_size.z = nir->info.workgroup_size[2];
++      info->cs.local_size.x = nir->info.workgroup_size[0];
++      info->cs.local_size.y = nir->info.workgroup_size[1];
++      info->cs.local_size.z = nir->info.workgroup_size[2];
+    }
+ }
+ 
+@@ -1093,10 +1097,51 @@ kk_nir_lower_vertex_id_zero_base(struct nir_shader *nir)
+    return progress;
+ }
+ 
++struct kk_pre_msl_stage {
++   nir_shader *primary;
++   nir_shader *gs_main;
++   nir_shader *gs_count;
++   nir_shader *pre_gs;
++};
++
++static void
++kk_pre_msl_stage_free(struct kk_pre_msl_stage *pre)
++{
++   ralloc_free(pre->primary);
++   ralloc_free(pre->gs_main);
++   ralloc_free(pre->gs_count);
++   ralloc_free(pre->pre_gs);
++   *pre = (struct kk_pre_msl_stage){0};
++}
++
++static void
++kk_compute_rts_component_count(const struct vk_graphics_pipeline_state *state,
++                               uint8_t rts_component_count[MAX_DRAW_BUFFERS])
++{
++   for (uint32_t i = 0u; i < MAX_DRAW_BUFFERS; ++i) {
++      /* If the attachment is unused, default to 4 to avoid issues with alpha
++       * to coverage with unused attachments. */
++      rts_component_count[i] = 4;
++   }
++   if (state == NULL || state->rp == NULL)
++      return;
++   for (uint32_t i = 0u; i < state->rp->color_attachment_count; ++i) {
++      uint8_t logical_index = kk_get_logical_color_att_index(state, i);
++      if (logical_index == MESA_VK_ATTACHMENT_UNUSED)
++         continue;
++      enum pipe_format format =
++         vk_format_to_pipe_format(state->rp->color_attachment_formats[i]);
++      if (format != PIPE_FORMAT_NONE) {
++         rts_component_count[logical_index] =
++            util_format_get_nr_components(format);
++      }
++   }
++}
++
+ /* Consumes nir */
+ static void
+ kk_compile_msl(struct kk_physical_device *pdev, nir_shader *nir,
+-               const struct vk_graphics_pipeline_state *state,
++               const uint8_t rts_component_count[MAX_DRAW_BUFFERS],
+                struct msl_compile_data *data)
+ {
+    NIR_PASS(_, nir, kk_nir_lower_poly);
+@@ -1109,23 +1154,8 @@ kk_compile_msl(struct kk_physical_device *pdev, nir_shader *nir,
+       .disabled_workarounds = pdev->settings.disabled_workarounds,
+    };
+    if (nir->info.stage == MESA_SHADER_FRAGMENT) {
+-      for (uint32_t i = 0u; i < MAX_DRAW_BUFFERS; ++i) {
+-         /* If the attachment is unused, default to 4 to avoid issues with alpha
+-          * to coverage with unused attachments. */
+-         translate_options.rts_component_count[i] = 4;
+-      }
+-      for (uint32_t i = 0u; i < state->rp->color_attachment_count; ++i) {
+-         uint8_t logical_index = kk_get_logical_color_att_index(state, i);
+-         if (logical_index == MESA_VK_ATTACHMENT_UNUSED) {
+-            continue;
+-         }
+-         enum pipe_format format =
+-            vk_format_to_pipe_format(state->rp->color_attachment_formats[i]);
+-         if (format != PIPE_FORMAT_NONE) {
+-            translate_options.rts_component_count[logical_index] =
+-               util_format_get_nr_components(format);
+-         }
+-      }
++      memcpy(translate_options.rts_component_count, rts_component_count,
++             sizeof(translate_options.rts_component_count));
+    }
+ 
+    data->code = nir_to_msl(nir, &translate_options);
+@@ -1148,16 +1178,45 @@ kk_compile_msl(struct kk_physical_device *pdev, nir_shader *nir,
+    ralloc_free(nir);
+ }
+ 
++static void
++kk_pre_msl_stage_compile(struct kk_physical_device *pdev,
++                         const struct kk_shader_info *info,
++                         struct kk_pre_msl_stage *pre,
++                         const uint8_t rts_component_count[MAX_DRAW_BUFFERS],
++                         struct kk_shader *shader)
++{
++   /* The geometry stage's own slot holds its rasterization VS */
++   if (pre->gs_count) {
++      kk_compile_msl(pdev, pre->gs_count, rts_component_count,
++                     &shader->gs_count);
++      pre->gs_count = NULL;
++   }
++   if (pre->pre_gs) {
++      kk_compile_msl(pdev, pre->pre_gs, rts_component_count, &shader->pre_gs);
++      pre->pre_gs = NULL;
++   }
++   if (pre->primary) {
++      kk_compile_msl(pdev, pre->primary, rts_component_count,
++                     &shader->msl_data[info->stage]);
++      pre->primary = NULL;
++   }
++   if (pre->gs_main) {
++      kk_compile_msl(pdev, pre->gs_main, rts_component_count, &shader->gs_main);
++      pre->gs_main = NULL;
++   }
++}
++
++/* Consumes nir. Runs all pre-MSL passes that depend on pipeline/descriptor state
++ * so deferred minmax variants can later run NIR->MSL from NIR alone. */
+ static VkResult
+-kk_compile_shader(struct kk_device *dev, nir_shader *nir,
+-                  struct kk_shader *prev_stage,
+-                  const struct vk_pipeline_robustness_state *robustness,
+-                  const struct vk_graphics_pipeline_state *state,
+-                  const VkAllocationCallbacks *pAllocator,
+-                  struct kk_shader **shader_out)
++kk_prepare_shader_nir(struct kk_device *dev, nir_shader *nir,
++                      unsigned num_cull_distances,
++                      const struct vk_pipeline_robustness_state *robustness,
++                      const struct vk_graphics_pipeline_state *state,
++                      struct kk_shader_info *info_out,
++                      struct kk_pre_msl_stage *pre_out)
+ {
+    assert(nir->info.io_lowered && "nir must have lowered io");
+-   struct kk_physical_device *pdev = kk_device_physical(dev);
+ 
+    /* A 64-bit atomic operation MSL cannot express (nir_to_msl.c) has no MSL, and Metal would report
+     * it only in the background compile (kk_compile_pool_init) of a program whose pipeline creation
+@@ -1168,21 +1227,12 @@ kk_compile_shader(struct kk_device *dev, nir_shader *nir,
+       return vk_error(dev, VK_ERROR_INVALID_SHADER_NV);
+    }
+ 
+-   struct kk_shader *shader;
+-   VkResult result = VK_SUCCESS;
++   *info_out = (struct kk_shader_info){0};
++   *pre_out = (struct kk_pre_msl_stage){0};
+ 
+    mesa_shader_stage stage = nir->info.stage;
+-   shader = vk_shader_zalloc(&dev->vk, &kk_shader_ops, stage, pAllocator,
+-                             sizeof(*shader));
+-   if (shader == NULL) {
+-      ralloc_free(nir);
+-      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+-   }
+-
+-   gather_shader_info(shader, nir, state);
++   gather_shader_info(info_out, nir);
+ 
+-   unsigned num_cull_distances =
+-      prev_stage ? prev_stage->info.num_cull_distances : 0;
+    /* A GS lowers clip and cull distances on its rasterization VS instead; the
+     * stage feeding it has none after linking */
+    if (stage != MESA_SHADER_GEOMETRY)
+@@ -1209,52 +1259,54 @@ kk_compile_shader(struct kk_device *dev, nir_shader *nir,
+           * is taken, since we launch compute, they correctly get translated.
+           * For the non-emulated path we need to subtract base_instance... */
+          NIR_PASS(_, nir, msl_nir_lower_instance_id);
++      pre_out->primary = nir;
+    } else if (stage == MESA_SHADER_TESS_CTRL) {
+       NIR_PASS(_, nir, poly_nir_lower_tcs, false);
+ 
+-      shader->info.tess.info.ccw = nir->info.tess.ccw;
+-      shader->info.tess.info.points = nir->info.tess.point_mode;
+-      shader->info.tess.info.spacing = nir->info.tess.spacing;
+-      shader->info.tess.info.mode = nir->info.tess._primitive_mode;
++      info_out->tess.info.ccw = nir->info.tess.ccw;
++      info_out->tess.info.points = nir->info.tess.point_mode;
++      info_out->tess.info.spacing = nir->info.tess.spacing;
++      info_out->tess.info.mode = nir->info.tess._primitive_mode;
+ 
+-      shader->info.tess.tcs_output_patch_size = nir->info.tess.tcs_vertices_out;
+-      shader->info.tess.tcs_per_vertex_outputs =
+-         poly_tcs_per_vertex_outputs(nir);
+-      shader->info.tess.tcs_nr_patch_outputs =
++      info_out->tess.tcs_output_patch_size = nir->info.tess.tcs_vertices_out;
++      info_out->tess.tcs_per_vertex_outputs = poly_tcs_per_vertex_outputs(nir);
++      info_out->tess.tcs_nr_patch_outputs =
+          util_last_bit(nir->info.patch_outputs_written);
+-      shader->info.tess.tcs_output_stride = poly_tcs_output_stride(nir);
++      info_out->tess.tcs_output_stride = poly_tcs_output_stride(nir);
++      pre_out->primary = nir;
+    } else if (stage == MESA_SHADER_TESS_EVAL) {
+-      shader->info.tess.info.ccw = nir->info.tess.ccw;
+-      shader->info.tess.info.points = nir->info.tess.point_mode;
+-      shader->info.tess.info.spacing = nir->info.tess.spacing;
+-      shader->info.tess.info.mode = nir->info.tess._primitive_mode;
++      info_out->tess.info.ccw = nir->info.tess.ccw;
++      info_out->tess.info.points = nir->info.tess.point_mode;
++      info_out->tess.info.spacing = nir->info.tess.spacing;
++      info_out->tess.info.mode = nir->info.tess._primitive_mode;
+ 
+       bool to_hw_vs = nir->info.next_stage != MESA_SHADER_GEOMETRY;
+       /* This destroys info so it needs to happen after the gather */
+       NIR_PASS(_, nir, poly_nir_lower_tes, to_hw_vs);
+       if (!to_hw_vs) {
+-         shader->info.tess.tes_outputs = nir->info.outputs_written;
++         info_out->tess.tes_outputs = nir->info.outputs_written;
+          NIR_PASS(_, nir, poly_nir_lower_vs_before_gs);
+          nir->info.stage = MESA_SHADER_COMPUTE;
+          memset(&nir->info.cs, 0, sizeof(nir->info.cs));
+          nir->xfb_info = NULL;
+       }
++      pre_out->primary = nir;
+    } else if (stage == MESA_SHADER_GEOMETRY) {
+       nir_shader *count = NULL, *rast = NULL, *pre_gs = NULL;
+       /* Keeps work that only feeds side effects out of the rasterization VS,
+        * where the GPU watchdog resets long vertex work */
+       NIR_PASS(_, nir, poly_nir_lower_gs, &count, &rast, &pre_gs,
+-               &shader->info.gs, true);
++               &info_out->gs, true);
+ 
+       /* Keep these for XFB. KK doesn't expose pipeline statistics. */
+-      if (shader->info.gs.xfb) {
++      if (info_out->gs.xfb) {
+          if (count) {
+             count->info.stage = MESA_SHADER_COMPUTE;
+             memset(&count->info.cs, 0, sizeof(count->info.cs));
+             count->xfb_info = NULL;
+-            kk_compile_msl(pdev, count, state, &shader->gs_count);
++            pre_out->gs_count = count;
+          }
+-         kk_compile_msl(pdev, pre_gs, state, &shader->pre_gs);
++         pre_out->pre_gs = pre_gs;
+       } else {
+          ralloc_free(count);
+          ralloc_free(pre_gs);
+@@ -1264,27 +1316,59 @@ kk_compile_shader(struct kk_device *dev, nir_shader *nir,
+        * localize them so msl_optimize_nir turns them into SSA */
+       NIR_PASS(_, rast, nir_lower_global_vars_to_local);
+ 
+-      kk_lower_hw_vs(rast, state, shader->info.gs.mode == MESA_PRIM_POINTS);
++      kk_lower_hw_vs(rast, state, info_out->gs.mode == MESA_PRIM_POINTS);
+       msl_nir_lower_clip_cull_distance(rast, 0);
+       /* Descriptors were lowered with the GS, this lowers the system values
+        * the hardware vertex lowering added */
+       NIR_PASS(_, rast, kk_nir_lower_descriptors, robustness, 0, NULL);
+-      kk_compile_msl(pdev, rast, state,
+-                     &shader->msl_data[MESA_SHADER_GEOMETRY]);
++      pre_out->primary = rast;
+ 
+       nir->info.stage = MESA_SHADER_COMPUTE;
+       memset(&nir->info.cs, 0, sizeof(nir->info.cs));
+       nir->xfb_info = NULL;
++      pre_out->gs_main = nir;
++   } else {
++      pre_out->primary = nir;
+    }
+ 
+-   /* The geometry stage's own slot holds its rasterization VS */
+-   kk_compile_msl(pdev, nir, state,
+-                  stage == MESA_SHADER_GEOMETRY ? &shader->gs_main
+-                                                : &shader->msl_data[stage]);
++   return VK_SUCCESS;
++}
++
++static VkResult
++kk_compile_shader(struct kk_device *dev, nir_shader *nir,
++                  struct kk_shader *prev_stage,
++                  const struct vk_pipeline_robustness_state *robustness,
++                  const struct vk_graphics_pipeline_state *state,
++                  const VkAllocationCallbacks *pAllocator,
++                  struct kk_shader **shader_out)
++{
++   struct kk_physical_device *pdev = kk_device_physical(dev);
++   unsigned num_cull_distances =
++      prev_stage ? prev_stage->info.num_cull_distances : 0;
++
++   struct kk_shader_info info;
++   struct kk_pre_msl_stage pre;
++   VkResult result = kk_prepare_shader_nir(dev, nir, num_cull_distances,
++                                           robustness, state, &info, &pre);
++   if (result != VK_SUCCESS)
++      return result;
++
++   struct kk_shader *shader = vk_shader_zalloc(
++      &dev->vk, &kk_shader_ops, info.stage, pAllocator, sizeof(*shader));
++   if (shader == NULL) {
++      kk_pre_msl_stage_free(&pre);
++      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
++   }
++
++   shader->info = info;
++   uint8_t rts_component_count[MAX_DRAW_BUFFERS];
++   kk_compute_rts_component_count(state, rts_component_count);
++   kk_pre_msl_stage_compile(pdev, &shader->info, &pre, rts_component_count,
++                            shader);
+ 
+    *shader_out = shader;
+ 
+-   return result;
++   return VK_SUCCESS;
+ }
+ 
+ static const struct vk_pipeline_robustness_state rs_none = {
+@@ -1951,17 +2035,18 @@ kk_msl_copy(struct msl_compile_data *dst, const struct msl_compile_data *src)
+    dst->entrypoint_name = ralloc_strdup(NULL, src->entrypoint_name);
+ }
+ 
+-/* Copies all msl shader data to the vertex and gathers information for pipeline
+- * compilation. */
++/* Gathers pipeline metadata and stage linking into stage_infos[0] without
++ * touching MSL strings, so deferred minmax NIR programs compute identical
++ * metadata without retaining state pointers. */
+ static void
+-gather_graphics_pipeline_create_info(
+-   const struct vk_graphics_pipeline_state *state, struct kk_shader **shaders,
+-   uint32_t shader_count)
++gather_graphics_pipeline_info(struct kk_device *dev,
++                              const struct vk_graphics_pipeline_state *state,
++                              struct kk_shader_info *const *stage_infos,
++                              uint32_t shader_count, bool log_clamped_samples)
+ {
+    assert(state && shader_count >= 2 &&
+           "state, vertex and fragment shaders are a must");
+-   struct kk_shader *vs = shaders[0];
+-   struct kk_shader_info *info = &vs->info;
++   struct kk_shader_info *info = stage_infos[0];
+ 
+    /* Render pass data */
+    const struct vk_render_pass_state *rp = state->rp;
+@@ -2005,50 +2090,44 @@ gather_graphics_pipeline_create_info(
+       info->vs.sample_count = ms->rasterization_samples;
+    }
+ 
+-   /* We need to store all other stage sources in the vertex too otherwise we
+-    * won't be able to create the whole pipeline correctly. */
+-   struct kk_shader *gs = NULL;
++   bool has_gs = false;
+    for (uint32_t i = 1; i < shader_count; ++i) {
+-      struct kk_shader *s = shaders[i];
+-      mesa_shader_stage stage = s->info.stage;
+-      kk_msl_copy(&vs->msl_data[stage], &s->msl_data[stage]);
++      const struct kk_shader_info *s_info = stage_infos[i];
++      mesa_shader_stage stage = s_info->stage;
+ 
+       info->vs.additional_stages_bits |= BITFIELD_BIT(stage);
+ 
+-      if (s->info.stage == MESA_SHADER_TESS_CTRL)
+-         info->vs.tess_local_thread_size = s->info.tess.tcs_output_patch_size;
++      if (stage == MESA_SHADER_TESS_CTRL)
++         info->vs.tess_local_thread_size = s_info->tess.tcs_output_patch_size;
+ 
+-      if (s->info.stage == MESA_SHADER_GEOMETRY) {
+-         kk_msl_copy(&vs->gs_main, &s->gs_main);
+-         kk_msl_copy(&vs->gs_count, &s->gs_count);
+-         kk_msl_copy(&vs->pre_gs, &s->pre_gs);
+-         info->vs.gs = s->info.gs;
+-         gs = s;
++      if (stage == MESA_SHADER_GEOMETRY) {
++         info->vs.gs = s_info->gs;
++         has_gs = true;
+       }
+    }
+ 
+    uint8_t topology = state->ia->primitive_topology;
+    if (info->vs.additional_stages_bits & BITFIELD_BIT(MESA_SHADER_TESS_CTRL)) {
+       /* TODO_KOSMICKRISP Hackity hack */
+-      struct kk_shader *tesc = shaders[1];
+-      struct kk_shader *tese = shaders[2];
++      const struct kk_shader_info *tesc = stage_infos[1];
++      const struct kk_shader_info *tese = stage_infos[2];
+ 
+-      struct kk_tess_info info =
+-         kk_tess_info_merge(tese->info.tess.info, tesc->info.tess.info);
++      struct kk_tess_info merged =
++         kk_tess_info_merge(tese->tess.info, tesc->tess.info);
+ 
+       /* Determine primitive based on the merged state */
+-      if (info.points) {
++      if (merged.points) {
+          topology = VK_PRIMITIVE_TOPOLOGY_POINT_LIST;
+-      } else if (info.mode == TESS_PRIMITIVE_ISOLINES) {
++      } else if (merged.mode == TESS_PRIMITIVE_ISOLINES) {
+          topology = VK_PRIMITIVE_TOPOLOGY_LINE_LIST;
+       } else {
+          topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+       }
+    }
+ 
+-   if (gs) {
++   if (has_gs) {
+       /* Only the topology class matters here */
+-      enum mesa_prim prim = u_reduced_prim(gs->info.gs.mode);
++      enum mesa_prim prim = u_reduced_prim(info->vs.gs.mode);
+       if (prim == MESA_PRIM_POINTS)
+          topology = VK_PRIMITIVE_TOPOLOGY_POINT_LIST;
+       else if (prim == MESA_PRIM_LINES)
+@@ -2059,6 +2138,16 @@ gather_graphics_pipeline_create_info(
+ 
+    info->vs.topology =
+       vk_primitive_topology_to_mtl_primitive_topology_class(topology);
++
++   const uint32_t samples =
++      kk_supported_sample_count(kk_device_physical(dev), info->vs.sample_count);
++   if (samples != info->vs.sample_count) {
++      if (log_clamped_samples) {
++         mesa_logw("kk: rasterizationSamples %u is not supported, using %u",
++                   info->vs.sample_count, samples);
++      }
++      info->vs.sample_count = samples;
++   }
+ }
+ 
+ static VkResult
+@@ -2373,16 +2462,15 @@ kk_xfb_passthrough_gs(const nir_shader *last, enum mesa_prim prim)
+  * the descriptor sets of samplers whose min/max emulation the program leaves
+  * to KK_FEAT_SAMPLER_MINMAX_DYNAMIC. */
+ static VkResult
+-kk_build_shaders(struct kk_device *dev, uint32_t shader_count,
+-                 const struct vk_shader_compile_info *infos, nir_shader **nirs,
+-                 const struct vk_graphics_pipeline_state *state,
+-                 enum kk_feature_key features,
+-                 const VkAllocationCallbacks *pAllocator,
+-                 struct kk_shader **shaders, bool *generated,
+-                 uint32_t *total_out, uint32_t *minmax_sets,
+-                 bool *reported_missing_descriptor)
++kk_build_nirs(struct kk_device *dev, uint32_t shader_count,
++              const struct vk_shader_compile_info *infos, nir_shader **nirs,
++              const struct vk_graphics_pipeline_state *state,
++              enum kk_feature_key features,
++              struct kk_shader_info *pre_infos,
++              struct kk_pre_msl_stage *pre_stages, bool *generated,
++              uint32_t *total_out, uint32_t *minmax_sets,
++              bool *reported_missing_descriptor)
+ {
+-   VkResult result = VK_SUCCESS;
+    struct kk_physical_device *pdev = kk_device_physical(dev);
+ 
+    /* Leave room for a generated fragment shader and an XFB passthrough GS. */
+@@ -2505,20 +2593,15 @@ kk_build_shaders(struct kk_device *dev, uint32_t shader_count,
+    }
+ 
+    for (uint32_t i = 0; i < total_shaders; i++) {
+-      struct kk_shader *prev_stage = i > 0 ? shaders[i - 1] : NULL;
+-      result =
+-         kk_compile_shader(dev, nir_shaders[i], prev_stage, vertex_robustness,
+-                           state, pAllocator, &shaders[i]);
+-
++      unsigned prev_cull = i > 0 ? pre_infos[i - 1].num_cull_distances : 0u;
++      VkResult result = kk_prepare_shader_nir(dev, nir_shaders[i], prev_cull,
++                                              vertex_robustness, state,
++                                              &pre_infos[i], &pre_stages[i]);
+       if (result != VK_SUCCESS) {
+-         /* Clean up all the shaders before this point */
+          for (uint32_t j = 0; j < i; j++)
+-            kk_shader_destroy(&dev->vk, shaders[j], pAllocator);
+-
+-         /* Clean up all the NIR after this point */
++            kk_pre_msl_stage_free(&pre_stages[j]);
+          for (uint32_t j = i + 1; j < total_shaders; j++)
+             ralloc_free(nir_shaders[j]);
+-
+          return result;
+       }
+    }
+@@ -2527,6 +2610,49 @@ kk_build_shaders(struct kk_device *dev, uint32_t shader_count,
+    return VK_SUCCESS;
+ }
+ 
++static VkResult
++kk_build_shaders(struct kk_device *dev, uint32_t shader_count,
++                 const struct vk_shader_compile_info *infos, nir_shader **nirs,
++                 const struct vk_graphics_pipeline_state *state,
++                 enum kk_feature_key features,
++                 const VkAllocationCallbacks *pAllocator,
++                 struct kk_shader **shaders, bool *generated,
++                 uint32_t *total_out, uint32_t *minmax_sets,
++                 bool *reported_missing_descriptor)
++{
++   struct kk_shader_info pre_infos[shader_count + 2u];
++   struct kk_pre_msl_stage pre_stages[shader_count + 2u];
++   uint32_t total_shaders = 0u;
++   VkResult result = kk_build_nirs(
++      dev, shader_count, infos, nirs, state, features, pre_infos, pre_stages,
++      generated, &total_shaders, minmax_sets, reported_missing_descriptor);
++   if (result != VK_SUCCESS)
++      return result;
++
++   struct kk_physical_device *pdev = kk_device_physical(dev);
++   uint8_t rts_component_count[MAX_DRAW_BUFFERS];
++   kk_compute_rts_component_count(state, rts_component_count);
++
++   for (uint32_t i = 0; i < total_shaders; i++) {
++      shaders[i] = vk_shader_zalloc(&dev->vk, &kk_shader_ops,
++                                    pre_infos[i].stage, pAllocator,
++                                    sizeof(*shaders[i]));
++      if (shaders[i] == NULL) {
++         for (uint32_t j = 0; j < i; j++)
++            kk_shader_destroy(&dev->vk, shaders[j], pAllocator);
++         for (uint32_t j = i; j < total_shaders; j++)
++            kk_pre_msl_stage_free(&pre_stages[j]);
++         return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
++      }
++      shaders[i]->info = pre_infos[i];
++      kk_pre_msl_stage_compile(pdev, &shaders[i]->info, &pre_stages[i],
++                               rts_component_count, shaders[i]);
++   }
++
++   *total_out = total_shaders;
++   return VK_SUCCESS;
++}
++
+ static void
+ kk_digest_msl(struct kk_cb_program *record,
+               const struct msl_compile_data *data, int slot)
+@@ -3065,20 +3191,28 @@ kk_compile_wait(struct kk_device *dev, struct kk_shader *s)
+    return result;
+ }
+ 
+-/* Graphics pipeline state the VS of a program holds. */
++/* Graphics pipeline state and stage MSL held by the VS program. */
+ static void
+ kk_gather_program(struct kk_device *dev,
+                   const struct vk_graphics_pipeline_state *state,
+                   struct kk_shader **shaders, uint32_t total_shaders)
+ {
+-   gather_graphics_pipeline_create_info(state, shaders, total_shaders);
++   struct kk_shader_info *stage_infos[total_shaders];
++   for (uint32_t i = 0; i < total_shaders; ++i)
++      stage_infos[i] = &shaders[i]->info;
++
++   gather_graphics_pipeline_info(dev, state, stage_infos, total_shaders, true);
++
+    struct kk_shader *vs = shaders[0];
+-   const uint32_t samples =
+-      kk_supported_sample_count(kk_device_physical(dev), vs->info.vs.sample_count);
+-   if (samples != vs->info.vs.sample_count) {
+-      mesa_logw("kk: rasterizationSamples %u is not supported, using %u",
+-                vs->info.vs.sample_count, samples);
+-      vs->info.vs.sample_count = samples;
++   for (uint32_t i = 1; i < total_shaders; ++i) {
++      struct kk_shader *s = shaders[i];
++      mesa_shader_stage stage = s->info.stage;
++      kk_msl_copy(&vs->msl_data[stage], &s->msl_data[stage]);
++      if (stage == MESA_SHADER_GEOMETRY) {
++         kk_msl_copy(&vs->gs_main, &s->gs_main);
++         kk_msl_copy(&vs->gs_count, &s->gs_count);
++         kk_msl_copy(&vs->pre_gs, &s->pre_gs);
++      }
+    }
+ }
+ 
+@@ -3172,6 +3306,262 @@ kk_check_graphics_stages(struct kk_device *dev, uint32_t shader_count,
+    return vk_error(dev, VK_ERROR_INVALID_SHADER_NV);
+ }
+ 
++static const struct kk_pre_msl_stage *
++kk_find_pre_stage(const struct kk_shader_info *pre_infos,
++                  const struct kk_pre_msl_stage *pre_stages,
++                  uint32_t total_stages, mesa_shader_stage stage)
++{
++   for (uint32_t i = 1; i < total_stages; ++i) {
++      if (pre_infos[i].stage == stage)
++         return &pre_stages[i];
++   }
++   return NULL;
++}
++
++static VkResult
++kk_serialize_deferred_minmax_nir(
++   const struct vk_graphics_pipeline_state *state,
++   const struct kk_shader_info *minmax_info,
++   const struct kk_shader_info *pre_infos,
++   const struct kk_pre_msl_stage *pre_stages, uint32_t total_stages,
++   struct kk_shader *shader)
++{
++   struct blob blob;
++   blob_init(&blob);
++
++   uint8_t rts_component_count[MAX_DRAW_BUFFERS];
++   kk_compute_rts_component_count(state, rts_component_count);
++
++   blob_write_bytes(&blob, minmax_info, sizeof(*minmax_info));
++   blob_write_bytes(&blob, rts_component_count, sizeof(rts_component_count));
++   nir_serialize(&blob, pre_stages[0].primary, true);
++
++   const struct kk_pre_msl_stage *gs_stage = NULL;
++   if (minmax_info->stage == MESA_SHADER_VERTEX) {
++      u_foreach_bit(stage, minmax_info->vs.additional_stages_bits) {
++         const struct kk_pre_msl_stage *st =
++            kk_find_pre_stage(pre_infos, pre_stages, total_stages, stage);
++         if (st == NULL || st->primary == NULL) {
++            blob_finish(&blob);
++            return VK_ERROR_INVALID_SHADER_NV;
++         }
++         nir_serialize(&blob, st->primary, true);
++         if (stage == MESA_SHADER_GEOMETRY)
++            gs_stage = st;
++      }
++   }
++
++   if (kk_has_gs_main(minmax_info)) {
++      if (gs_stage == NULL || gs_stage->gs_main == NULL) {
++         blob_finish(&blob);
++         return VK_ERROR_INVALID_SHADER_NV;
++      }
++      nir_serialize(&blob, gs_stage->gs_main, true);
++   }
++   if (kk_has_gs_count(minmax_info)) {
++      if (gs_stage == NULL || gs_stage->gs_count == NULL) {
++         blob_finish(&blob);
++         return VK_ERROR_INVALID_SHADER_NV;
++      }
++      nir_serialize(&blob, gs_stage->gs_count, true);
++   }
++   if (kk_has_pre_gs(minmax_info)) {
++      if (gs_stage == NULL || gs_stage->pre_gs == NULL) {
++         blob_finish(&blob);
++         return VK_ERROR_INVALID_SHADER_NV;
++      }
++      nir_serialize(&blob, gs_stage->pre_gs, true);
++   }
++
++   if (blob.out_of_memory || blob.size > UINT32_MAX) {
++      blob_finish(&blob);
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++   }
++
++   blob_finish_get_buffer(&blob, &shader->minmax_nir_data,
++                          &shader->minmax_nir_size);
++   return VK_SUCCESS;
++}
++
++static VkResult
++kk_build_deferred_minmax_nir(struct kk_device *dev, uint32_t shader_count,
++                             const struct vk_shader_compile_info *infos,
++                             nir_shader **nirs,
++                             const struct vk_graphics_pipeline_state *state,
++                             enum kk_feature_key features,
++                             struct kk_shader *shader,
++                             bool *reported_missing_descriptor)
++{
++   struct kk_shader_info pre_infos[shader_count + 2u];
++   struct kk_pre_msl_stage pre_stages[shader_count + 2u];
++   bool generated[shader_count + 2u];
++   uint32_t minmax_total = 0u, unused_sets = 0u;
++   VkResult result = kk_build_nirs(
++      dev, shader_count, infos, nirs, state, features, pre_infos, pre_stages,
++      generated, &minmax_total, &unused_sets, reported_missing_descriptor);
++   if (result != VK_SUCCESS)
++      return result;
++
++   if (pre_infos[0].stage != MESA_SHADER_COMPUTE) {
++      struct kk_shader_info *stage_infos[minmax_total];
++      for (uint32_t i = 0; i < minmax_total; ++i)
++         stage_infos[i] = &pre_infos[i];
++      gather_graphics_pipeline_info(dev, state, stage_infos, minmax_total,
++                                    false);
++   }
++
++   struct kk_shader_info minmax_info = pre_infos[0];
++   minmax_info.minmax_sets = 0u;
++   result = kk_serialize_deferred_minmax_nir(state, &minmax_info, pre_infos,
++                                             pre_stages, minmax_total, shader);
++   for (uint32_t i = 0; i < minmax_total; ++i)
++      kk_pre_msl_stage_free(&pre_stages[i]);
++
++   return result;
++}
++
++static VkResult
++kk_deserialize_msl_stage(struct kk_physical_device *pdev,
++                         struct blob_reader *reader,
++                         const uint8_t rts_component_count[MAX_DRAW_BUFFERS],
++                         struct msl_compile_data *dst)
++{
++   nir_shader *nir = nir_deserialize(NULL, &kk_nir_options, reader);
++   if (nir == NULL)
++      return reader->overrun ? VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT
++                             : VK_ERROR_OUT_OF_HOST_MEMORY;
++   kk_compile_msl(pdev, nir, rts_component_count, dst);
++   return VK_SUCCESS;
++}
++
++static struct kk_shader *
++kk_build_deferred_minmax(struct kk_device *dev, struct kk_shader *shader,
++                         VkResult *result_out)
++{
++   struct kk_physical_device *pdev = kk_device_physical(dev);
++   struct blob_reader reader;
++   blob_reader_init(&reader, shader->minmax_nir_data, shader->minmax_nir_size);
++
++   struct kk_shader_info minmax_info;
++   uint8_t rts_component_count[MAX_DRAW_BUFFERS];
++   blob_copy_bytes(&reader, &minmax_info, sizeof(minmax_info));
++   blob_copy_bytes(&reader, rts_component_count, sizeof(rts_component_count));
++   if (reader.overrun) {
++      *result_out = VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
++      return NULL;
++   }
++
++   struct kk_shader *minmax =
++      vk_shader_zalloc(&dev->vk, &kk_shader_ops, minmax_info.stage,
++                       &dev->vk.alloc, sizeof(*minmax));
++   if (minmax == NULL) {
++      *result_out = VK_ERROR_OUT_OF_HOST_MEMORY;
++      return NULL;
++   }
++   minmax->info = minmax_info;
++
++   VkResult result = kk_deserialize_msl_stage(
++      pdev, &reader, rts_component_count, &minmax->msl_data[minmax->info.stage]);
++   if (result != VK_SUCCESS)
++      goto fail;
++
++   if (minmax->info.stage == MESA_SHADER_VERTEX) {
++      u_foreach_bit(stage, minmax->info.vs.additional_stages_bits) {
++         result = kk_deserialize_msl_stage(pdev, &reader, rts_component_count,
++                                           &minmax->msl_data[stage]);
++         if (result != VK_SUCCESS)
++            goto fail;
++      }
++   }
++
++   if (kk_has_gs_main(&minmax->info)) {
++      result = kk_deserialize_msl_stage(pdev, &reader, rts_component_count,
++                                        &minmax->gs_main);
++      if (result != VK_SUCCESS)
++         goto fail;
++   }
++   if (kk_has_gs_count(&minmax->info)) {
++      result = kk_deserialize_msl_stage(pdev, &reader, rts_component_count,
++                                        &minmax->gs_count);
++      if (result != VK_SUCCESS)
++         goto fail;
++   }
++   if (kk_has_pre_gs(&minmax->info)) {
++      result = kk_deserialize_msl_stage(pdev, &reader, rts_component_count,
++                                        &minmax->pre_gs);
++      if (result != VK_SUCCESS)
++         goto fail;
++   }
++
++   if (reader.overrun || reader.current != reader.end) {
++      result = VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
++      goto fail;
++   }
++
++   *result_out = VK_SUCCESS;
++   return minmax;
++
++fail:
++   kk_shader_destroy(&dev->vk, minmax, &dev->vk.alloc);
++   *result_out = result;
++   return NULL;
++}
++
++/* Returns shader's minmax program, translating deferred NIR to MSL once on
++ * first use without holding dev->minmax_mtx across nir_to_msl. */
++static struct kk_shader *
++kk_shader_ensure_minmax(struct kk_device *dev, struct kk_shader *shader,
++                        VkResult *result_out)
++{
++   struct kk_shader *minmax = p_atomic_read(&shader->minmax);
++   if (likely(minmax != NULL)) {
++      if (result_out)
++         *result_out = VK_SUCCESS;
++      return minmax;
++   }
++
++   mtx_lock(&dev->minmax_mtx);
++   while ((minmax = p_atomic_read(&shader->minmax)) == NULL &&
++          shader->minmax_building)
++      cnd_wait(&dev->minmax_cnd, &dev->minmax_mtx);
++
++   if (minmax != NULL) {
++      mtx_unlock(&dev->minmax_mtx);
++      if (result_out)
++         *result_out = VK_SUCCESS;
++      return minmax;
++   }
++
++   if (shader->minmax_nir_data == NULL ||
++       shader->minmax_build_result != VK_SUCCESS) {
++      if (result_out) {
++         *result_out = shader->minmax_build_result != VK_SUCCESS
++                          ? shader->minmax_build_result
++                          : VK_ERROR_INVALID_SHADER_NV;
++      }
++      mtx_unlock(&dev->minmax_mtx);
++      return NULL;
++   }
++
++   shader->minmax_building = true;
++   mtx_unlock(&dev->minmax_mtx);
++
++   VkResult build_res = VK_SUCCESS;
++   minmax = kk_build_deferred_minmax(dev, shader, &build_res);
++
++   mtx_lock(&dev->minmax_mtx);
++   shader->minmax_building = false;
++   shader->minmax_build_result = build_res;
++   if (minmax != NULL)
++      p_atomic_set(&shader->minmax, minmax);
++   cnd_broadcast(&dev->minmax_cnd);
++   mtx_unlock(&dev->minmax_mtx);
++
++   if (result_out)
++      *result_out = build_res;
++   return minmax;
++}
++
+ static VkResult
+ kk_compile_shaders_impl(struct vk_device *device, uint32_t shader_count,
+                    struct vk_shader_compile_info *infos,
+@@ -3192,13 +3582,22 @@ kk_compile_shaders_impl(struct vk_device *device, uint32_t shader_count,
+       return checked;
+    }
+    enum kk_feature_key features = kk_make_feature_key(enabled_features);
+-   const bool minmax = pdev->info.gpu_apple_family < 10 &&
+-                       (features & KK_FEAT_SAMPLER_MINMAX);
++   bool has_minmax_candidates = false;
++   if (pdev->info.gpu_apple_family < 10 &&
++       (features & KK_FEAT_SAMPLER_MINMAX)) {
++      for (uint32_t i = 0u; i < shader_count; ++i) {
++         if (kk_nir_has_sampler_tex(infos[i].nir)) {
++            has_minmax_candidates = true;
++            break;
++         }
++      }
++   }
+ 
+    nir_shader *nirs[shader_count], *minmax_nirs[shader_count];
+    for (uint32_t i = 0u; i < shader_count; ++i) {
+       nirs[i] = infos[i].nir;
+-      minmax_nirs[i] = minmax ? nir_shader_clone(NULL, infos[i].nir) : NULL;
++      minmax_nirs[i] =
++         has_minmax_candidates ? nir_shader_clone(NULL, infos[i].nir) : NULL;
+    }
+ 
+    struct kk_shader *shaders[shader_count + 2u];
+@@ -3228,22 +3627,37 @@ kk_compile_shaders_impl(struct vk_device *device, uint32_t shader_count,
+    if (s->vk.stage != MESA_SHADER_COMPUTE)
+       kk_gather_program(dev, state, shaders, total_shaders);
+ 
++   const bool minmax_first =
++      minmax_sets != 0 &&
++      kk_minmax_layouts_used(minmax_sets, infos[0].set_layout_count,
++                             infos[0].set_layouts);
++
+    if (minmax_sets) {
+-      struct kk_shader *minmax_shaders[shader_count + 2u];
+-      bool minmax_generated[shader_count + 2u];
+-      uint32_t minmax_total = 0u, unused_sets = 0u;
+-      result = kk_build_shaders(
+-         dev, shader_count, infos, minmax_nirs, state,
+-         features | KK_FEAT_SAMPLER_MINMAX_DYNAMIC, pAllocator, minmax_shaders,
+-         minmax_generated, &minmax_total, &unused_sets,
+-         &reported_missing_descriptor);
+-      if (result == VK_SUCCESS) {
+-         if (s->vk.stage != MESA_SHADER_COMPUTE)
+-            kk_gather_program(dev, state, minmax_shaders, minmax_total);
+-         /* The VS or CS has the program now */
+-         for (uint32_t i = 1; i < minmax_total; i++)
+-            kk_shader_destroy(&dev->vk, minmax_shaders[i], pAllocator);
+-         s->minmax = minmax_shaders[0];
++      if (minmax_first) {
++         struct kk_shader *minmax_shaders[shader_count + 2u];
++         bool minmax_generated[shader_count + 2u];
++         uint32_t minmax_total = 0u, unused_sets = 0u;
++         result = kk_build_shaders(
++            dev, shader_count, infos, minmax_nirs, state,
++            features | KK_FEAT_SAMPLER_MINMAX_DYNAMIC, &dev->vk.alloc,
++            minmax_shaders, minmax_generated, &minmax_total, &unused_sets,
++            &reported_missing_descriptor);
++         if (result == VK_SUCCESS) {
++            if (s->vk.stage != MESA_SHADER_COMPUTE)
++               kk_gather_program(dev, state, minmax_shaders, minmax_total);
++            /* The VS or CS has the program now */
++            for (uint32_t i = 1; i < minmax_total; i++)
++               kk_shader_destroy(&dev->vk, minmax_shaders[i], &dev->vk.alloc);
++            p_atomic_set(&s->minmax, minmax_shaders[0]);
++         }
++      } else {
++         /* Unpredicted minmax: run only pre-MSL NIR lowering now and defer
++          * kk_nir_lower_poly / msl_optimize_nir / nir_to_msl until first draw
++          * that binds a reduction sampler. */
++         result = kk_build_deferred_minmax_nir(
++            dev, shader_count, infos, minmax_nirs, state,
++            features | KK_FEAT_SAMPLER_MINMAX_DYNAMIC, s,
++            &reported_missing_descriptor);
+       }
+    }
+ 
+@@ -3251,14 +3665,10 @@ kk_compile_shaders_impl(struct vk_device *device, uint32_t shader_count,
+     * minmax first, ordinary sampler layouts need the cheaper plain program. */
+    if (result == VK_SUCCESS) {
+       kk_create_ds_state(dev, s);
+-      const bool minmax_first =
+-         s->minmax != NULL &&
+-         kk_minmax_layouts_used(minmax_sets, infos[0].set_layout_count,
+-                               infos[0].set_layouts);
+       if (minmax_first && KK_DEBUG(MINMAX))
+          mesa_logi("kk: min/max emulating program of a pipeline compiled at "
+                    "creation (a set has a reduction sampler)");
+-      kk_compile_enqueue(dev, minmax_first ? s->minmax : s);
++      kk_compile_enqueue(dev, minmax_first ? p_atomic_read(&s->minmax) : s);
+    }
+ 
+    /* The VS has the pipeline data now, so free the generated shaders. */
+@@ -3355,6 +3765,12 @@ kk_program_serialize(const struct kk_shader *shader, struct blob *blob)
+       kk_msl_serialize(&shader->pre_gs, blob);
+ }
+ 
++enum kk_minmax_serial_kind {
++   KK_MINMAX_SERIAL_NONE = 0,
++   KK_MINMAX_SERIAL_MSL = 1,
++   KK_MINMAX_SERIAL_NIR = 2,
++};
++
+ static bool
+ kk_shader_serialize(struct vk_device *vk_dev, const struct vk_shader *vk_shader,
+                     struct blob *blob)
+@@ -3363,9 +3779,24 @@ kk_shader_serialize(struct vk_device *vk_dev, const struct vk_shader *vk_shader,
+ 
+    blob_write_bytes(blob, &shader->info, sizeof(shader->info));
+    kk_program_serialize(shader, blob);
+-   /* info.minmax_sets != 0: the minmax program follows */
+-   if (shader->minmax)
+-      kk_program_serialize(shader->minmax, blob);
++   /* info.minmax_sets != 0: prefer deferred NIR when present so serialize stays
++    * deterministic and never blocks the ring thread even after lazy build. */
++   if (shader->info.minmax_sets != 0) {
++      if (shader->minmax_nir_data != NULL) {
++         blob_write_uint8(blob, KK_MINMAX_SERIAL_NIR);
++         blob_write_uint32(blob, (uint32_t)shader->minmax_nir_size);
++         blob_write_bytes(blob, shader->minmax_nir_data,
++                          shader->minmax_nir_size);
++      } else {
++         struct kk_shader *minmax = p_atomic_read(&shader->minmax);
++         if (minmax != NULL) {
++            blob_write_uint8(blob, KK_MINMAX_SERIAL_MSL);
++            kk_program_serialize(minmax, blob);
++         } else {
++            blob_write_uint8(blob, KK_MINMAX_SERIAL_NONE);
++         }
++      }
++   }
+ 
+    return !blob->out_of_memory;
+ }
+@@ -3451,17 +3882,42 @@ kk_deserialize_shader(struct vk_device *vk_dev, struct blob_reader *blob,
+       goto fail;
+ 
+    if (info.minmax_sets) {
+-      shader->minmax = vk_shader_zalloc(&dev->vk, &kk_shader_ops, info.stage,
+-                                        pAllocator, sizeof(*shader));
+-      if (shader->minmax == NULL) {
+-         result = VK_ERROR_OUT_OF_HOST_MEMORY;
++      const uint8_t kind = blob_read_uint8(blob);
++      if (blob->overrun) {
++         result = VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
+          goto fail;
+       }
+-      shader->minmax->info = info;
+-      shader->minmax->info.minmax_sets = 0u;
+-      result = kk_program_deserialize(blob, shader->minmax);
+-      if (result != VK_SUCCESS)
++      if (kind == KK_MINMAX_SERIAL_MSL) {
++         struct kk_shader *minmax = vk_shader_zalloc(
++            &dev->vk, &kk_shader_ops, info.stage, &dev->vk.alloc, sizeof(*minmax));
++         if (minmax == NULL) {
++            result = VK_ERROR_OUT_OF_HOST_MEMORY;
++            goto fail;
++         }
++         minmax->info = info;
++         minmax->info.minmax_sets = 0u;
++         p_atomic_set(&shader->minmax, minmax);
++         result = kk_program_deserialize(blob, minmax);
++         if (result != VK_SUCCESS)
++            goto fail;
++      } else if (kind == KK_MINMAX_SERIAL_NIR) {
++         const uint32_t nir_size = blob_read_uint32(blob);
++         const void *nir_bytes = blob_read_bytes(blob, nir_size);
++         if (blob->overrun || nir_size == 0 || nir_bytes == NULL) {
++            result = VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
++            goto fail;
++         }
++         shader->minmax_nir_data = malloc(nir_size);
++         if (shader->minmax_nir_data == NULL) {
++            result = VK_ERROR_OUT_OF_HOST_MEMORY;
++            goto fail;
++         }
++         memcpy(shader->minmax_nir_data, nir_bytes, nir_size);
++         shader->minmax_nir_size = nir_size;
++      } else {
++         result = VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
+          goto fail;
++      }
+    }
+ 
+    /* Without set layouts, predict minmax once any set got a reduction sampler.
+@@ -3469,11 +3925,23 @@ kk_deserialize_shader(struct vk_device *vk_dev, struct blob_reader *blob,
+    if (info.stage == MESA_SHADER_COMPUTE || info.stage == MESA_SHADER_VERTEX) {
+       kk_create_ds_state(dev, shader);
+       const bool minmax_first =
+-         shader->minmax != NULL && p_atomic_read(&dev->reduction_sampler_sets);
+-      if (minmax_first && KK_DEBUG(MINMAX))
+-         mesa_logi("kk: min/max emulating program of a pipeline compiled at "
+-                   "creation (a set has a reduction sampler)");
+-      kk_compile_enqueue(dev, minmax_first ? shader->minmax : shader);
++         info.minmax_sets != 0 && p_atomic_read(&dev->reduction_sampler_sets);
++      struct kk_shader *queued = shader;
++      if (minmax_first) {
++         VkResult minmax_res = VK_SUCCESS;
++         struct kk_shader *minmax =
++            kk_shader_ensure_minmax(dev, shader, &minmax_res);
++         if (minmax == NULL) {
++            result = minmax_res != VK_SUCCESS ? minmax_res
++                                              : VK_ERROR_OUT_OF_HOST_MEMORY;
++            goto fail;
++         }
++         if (KK_DEBUG(MINMAX))
++            mesa_logi("kk: min/max emulating program of a pipeline compiled at "
++                      "creation (a set has a reduction sampler)");
++         queued = minmax;
++      }
++      kk_compile_enqueue(dev, queued);
+    }
+ 
+    if (result != VK_SUCCESS)
+@@ -3511,7 +3979,7 @@ kk_cmd_shader_pipeline(struct kk_cmd_buffer *cmd, struct kk_shader *shader,
+ 
+    /* Which program this draw uses is only meaningful when the pipeline has
+     * two: the plain one and the sampler min/max emulating one. */
+-   if (shader->minmax != NULL) {
++   if (shader->info.minmax_sets != 0) {
+       bool minmax = false;
+       uint32_t uab_sets = 0u;
+       u_foreach_bit(s, shader->info.minmax_sets & BITFIELD_MASK(KK_MAX_SETS)) {
+@@ -3550,7 +4018,15 @@ kk_cmd_shader_pipeline(struct kk_cmd_buffer *cmd, struct kk_shader *shader,
+          }
+       }
+ 
+-      program = minmax ? shader->minmax : shader;
++      if (minmax) {
++         VkResult minmax_res = VK_SUCCESS;
++         program = kk_shader_ensure_minmax(kk_cmd_buffer_device(cmd), shader,
++                                           &minmax_res);
++         if (program == NULL) {
++            vk_command_buffer_set_error(&cmd->vk, minmax_res);
++            return NULL;
++         }
++      }
+    }
+ 
+    if (unlikely(!p_atomic_read(&program->pipeline_ready))) {
+@@ -3600,7 +4076,8 @@ kk_cmd_shader_pipeline(struct kk_cmd_buffer *cmd, struct kk_shader *shader,
+       }
+       if (result != VK_SUCCESS) {
+          /* The pipeline's other program may still be ready */
+-         struct kk_shader *other = program == shader ? shader->minmax : shader;
++         struct kk_shader *other =
++            program == shader ? p_atomic_read(&shader->minmax) : shader;
+          if (other == NULL || !p_atomic_read(&other->pipeline_ready)) {
+             vk_command_buffer_set_error(&cmd->vk, result);
+             return NULL;
+diff --git a/src/kosmickrisp/vulkan/kk_shader.h b/src/kosmickrisp/vulkan/kk_shader.h
+index 7891127..eac875f 100644
+--- a/src/kosmickrisp/vulkan/kk_shader.h
++++ b/src/kosmickrisp/vulkan/kk_shader.h
+@@ -168,8 +168,14 @@ struct kk_shader {
+    struct msl_compile_data pre_gs;
+ 
+    /* VS or CS: the program emulating min/max reduction for samplers from
+-    * descriptor sets, or NULL (kk_compile_programs) */
++    * descriptor sets, or NULL (kk_compile_programs). Unpredicted minmax
++    * programs defer NIR-to-MSL translation until first use via minmax_nir_data
++    * under dev->minmax_mtx / dev->minmax_cnd. */
+    struct kk_shader *minmax;
++   void *minmax_nir_data;
++   size_t minmax_nir_size;
++   bool minmax_building;
++   VkResult minmax_build_result;
+    /* Metal pipelines created, when minmax isn't NULL (one of the two
+     * programs is compiled on first use) */
+    bool pipeline_ready;
+@@ -253,6 +259,7 @@ bool kk_nir_lower_poly(struct nir_shader *nir);
+ bool kk_nir_lower_null_images(nir_shader *nir);
+ 
+ bool kk_nir_lower_textures(nir_shader *nir);
++bool kk_nir_has_sampler_tex(const nir_shader *nir);
+ bool kk_nir_lower_sampler_minmax(nir_shader *nir, bool dynamic,
+                                  uint32_t set_layout_count,
+                                  struct vk_descriptor_set_layout *const *set_layouts,
+-- 
+2.54.0 (Apple Git-157)
+
