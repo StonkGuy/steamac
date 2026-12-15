@@ -74,6 +74,7 @@ jobs:
       - run: |
           python3 scripts/test/steam-fex-eac.py
           python3 scripts/test/mac-clock-format.py
+          python3 scripts/test/steam-shader-precache.py
           sh scripts/test/install-fex-tool.sh
           ONLINE=1 sh scripts/test/build-fex-pin.sh
           sh scripts/test/launch-options.sh
@@ -410,6 +411,8 @@ jobs:
             echo "=== --selftest-$t"
             "$app" "--selftest-$t" --selftest-out "$RUNNER_TEMP/selftest"
           done
+          echo "=== scripts/test/hid-passthrough.py"
+          python3 scripts/test/hid-passthrough.py
           echo "=== --selftest-stream"
           rc=0; "$app" --selftest-stream > stream-selftest.log 2>&1 || rc=$?
           cat stream-selftest.log

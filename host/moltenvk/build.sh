@@ -183,6 +183,12 @@
 #   a zero byte (7196 bytes ending inside an indent: "expected '}'"), from pipeline cache data
 #   whose MSL bytes were zeroed. Such entries (or ones that do not decompress) are dropped
 #   before compiling, logged; the pipeline is converted again. REPRO_CASE=sentry-e9-cache-msl.
+#   MoltenVK 0063: coalesce deferred MTLResource release markers across active queues via
+#   committed command buffer sequences, batch residency set commits until useResidencySet() /
+#   commit, and replace the ~MVKDevice usleep(100) loop with _mtlReleaseDoneCV.
+#   MoltenVK 0064: release MVKPipelineCache::_shaderCacheLock around SPIR-V->MSL conversion
+#   and Metal library compilation using single-flight _inFlightShaders; guard variant lookups
+#   with MVKShaderLibrary::_variantLock.
 #   SPIRV-Cross 0064 (STEAMAC-B6/B7/B8/B9, dxil-spirv continue-construct image writes):
 #   robustImageAccess2 guards OpImageWrite with its own if-scope, which the for-loop
 #   emitter comma-joined into the increment (`expected ')'`). A continue block whose

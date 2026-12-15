@@ -522,6 +522,17 @@
 #              card: queued programs of devices that submitted within 1 s and urgent ones of the
 #              others, compiled ones a frame needed or of a device on screen; not Steam's shader
 #              pre-cache, which never submits (repro compile_pool.c: background).
+#   0112       steamac: audit robustness fixes in nir_to_msl (skip non-ALU sparse fetch users under
+#              -Db_ndebug=true), kk_cmd_draw (bound XFB counter indices), kk_image (validate
+#              pPlaneLayouts), kk_shader (scan all minmax_sets), and kk_sparse (clamp page counts).
+#   0113       steamac: bound nir_lower_indirect_derefs_to_if_else_trees at 16 elements for function
+#              temps while spilling >64 B arrays to scratch (with 0-threshold scratch fallback) to
+#              prevent Metal compiler branch-tree blowup; keeps shader_in/shader_out unbounded.
+#   0114       steamac: skip minmax NIR cloning when no stage has a reducible sampler instruction
+#              (kk_nir_has_sampler_tex) and defer unpredicted minmax NIR->MSL translation until
+#              first draw via kk_shader_ensure_minmax (pipeline cache format version 3).
+#   0115       steamac: track dirty and residency_requested under dev->residency_set.mutex so
+#              queue submits skip redundant mtl_residency_set_commit/request_residency calls.
 #
 # Two meson builds: (1) the host compiler tools mesa_clc + vtn_bindgen2 against Homebrew LLVM
 # (shared) and SPIRV-LLVM-Translator, installed into work/build/host-kosmickrisp/clc; (2) the driver

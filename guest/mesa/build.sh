@@ -12,6 +12,9 @@
 #   0006 zink: a swap interval change selects the present mode per present
 #        (VK_EXT_swapchain_maintenance1) instead of recreating the swapchain (Noita
 #        switches vsync off and on at runtime; its cursor jumped under gamescope).
+#   0007 Venus: replace vn_ring_wait_all in vn_get_target_ring() with wraparound-safe
+#        per-object primary-ring seqno tracking, load ring->shared.tail atomically in
+#        vn_ring_ge_seqno(), cap RING_SEQNO relax backoff, and use wall-clock watchdog intervals.
 #   aarch64 (native: Steam, Proton ARM64EC/WoW64 unix side, gamescope, zink)
 #   x86_64 + i386 (FEX-emulated x86 apps; installed into the fex-mesa pressure-vessel provider),
 #   plus the x86_64 fault reporter for emulated games (/usr/lib/steamac/x86_64/fault-report.so)

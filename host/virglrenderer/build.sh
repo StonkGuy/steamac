@@ -63,6 +63,9 @@
 # and ensures vkr_context_destroy_resource publishes VK_RING_STATUS_FATAL_BIT_MESA after
 # stopping an affected ring. test/resource-import-race.c drives a live Venus ring against
 # concurrent detach/unref.
+# Patch 0026 tracks per-queue submit_seq/retired_seq to skip marker fences on idle or
+# already-retired queues, piggyback shm_releases onto unretired tail sync entries, batch
+# fence resets in vkr_queue_thread, and cap vkr_ring_relax backoff at 640 us.
 #
 # Installation never rewrites a file in place (a running VM may have the dylib mapped): meson
 # installs into a staging DESTDIR and every file is moved into work/out/host (new inode).

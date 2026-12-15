@@ -196,7 +196,7 @@ def _drain_stderr(stream, appid, tail_lines):
 
 
 def replay(appid, files):
-    """True when the replay finished; False when stopped (game/signal) or failed."""
+    """Return 'completed', 'interrupted' (stopped by game/signal), or 'failed'."""
     threads = replay_threads()
     cmd = build_replay_cmd(files, threads)
     started = time.monotonic()
@@ -220,25 +220,28 @@ def replay(appid, files):
             if stop_requested():
                 log(f"{appid}: stopping replay on signal after {time.monotonic() - started:.0f} s")
                 stop_process_group(proc)
-                return False
+                return "interrupted"
             now = time.monotonic()
             if now - last_game_check >= POLL_SECONDS:
                 last_game_check = now
                 if game_running():
                     log(f"{appid}: a game started, replay stopped after {now - started:.0f} s")
                     stop_process_group(proc)
-                    return False
+                    return "interrupted"
         if stop_requested():
             log(f"{appid}: replay interrupted by signal after {time.monotonic() - started:.0f} s")
-            return False
+            return "interrupted"
         reader.join(0.5)
         if proc.returncode != 0:
+            if stop_requested() or game_running():
+                log(f"{appid}: replay interrupted after {time.monotonic() - started:.0f} s")
+                return "interrupted"
             log(f"{appid}: replay failed (exit {proc.returncode}) after {time.monotonic() - started:.0f} s")
-            for line in tail_lines:
+            for line in list(tail_lines):
                 log(f"{appid}: stderr: {line}")
-            return False
+            return "failed"
         log(f"{appid}: replayed in {time.monotonic() - started:.0f} s")
-        return True
+        return "completed"
     finally:
         if proc.stderr is not None:
             try:
@@ -253,12 +256,13 @@ def run_once(state):
     for appid, files, sig in pending(state):
         if stop_requested() or game_running():
             return False
-        if replay(appid, files):
+        status = replay(appid, files)
+        if status == "completed":
             state[appid] = sig
             save_state(state)
-        elif stop_requested() or game_running():
+        elif status == "interrupted":
             return False
-        else:
+        elif status == "failed":
             entry = state.get(appid)
             raw_retries = (entry.get("retries", 0)
                            if isinstance(entry, dict) and entry.get("sig") == sig
@@ -272,6 +276,8 @@ def run_once(state):
                 # Exhausted retry budget for this title's archives: do not retry until they change.
                 state[appid] = sig
             save_state(state)
+        else:
+            raise ValueError(f"unexpected replay status: {status!r}")
     return True
 
 
