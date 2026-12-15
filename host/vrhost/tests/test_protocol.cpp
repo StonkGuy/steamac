@@ -96,11 +96,11 @@ int main()
 	// oversized 31-bit size header (0x7fff'ffff) in string / trivial vector / non-trivial vector must throw without OOM
 	// craft oversized sizes directly via variant index of crypto_handshake (0: u64 protocol_version, string name, string pk)
 	CHECK(not try_deser({0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff}));
-	// audio_data (variant index 11: timestamp + span<uint8_t> payload) with 0x7fff'ffff length
+	// audio_data (timestamp + span<uint8_t> payload) crossing the 0x7fff two-word serialized size boundary
 	{
 		wivrn::serialization_packet sp3;
 		wivrn::audio_data ad{};
-		std::vector<uint8_t> big(0x8000, 0x33); // crosses 0x7fff two-word serialized size boundary
+		std::vector<uint8_t> big(0x8000, 0x33);
 		ad.payload = big;
 		th::packets v_out{ad};
 		sp3.serialize(v_out);
@@ -129,7 +129,8 @@ int main()
 		wire.insert(wire.end(), {0xff, 0xff, 0xff, 0xff});
 		CHECK(not try_deser(wire));
 	}
-	// from_headset::headset_info_packet with available_refresh_rates (trivial vector) claiming 0x7fff'ffff elements
+	// from_headset::headset_info_packet (variant index 3: 4 x u16 dims = 8 bytes, then available_refresh_rates)
+	// claiming 0x7fff'ffff elements at bytes 9..12
 	{
 		fh::headset_info_packet hi{};
 		fh::packets hi_pkt{hi};
@@ -138,10 +139,8 @@ int main()
 		std::vector<uint8_t> wire;
 		for (auto span: (std::vector<std::span<uint8_t>> &)sp5)
 			wire.insert(wire.end(), span.begin(), span.end());
-		// variant index 4 is headset_info_packet: corrupt the buffer to truncated / oversized vector
-		CHECK(try_deser(wire));
-		// replace variant payload with a short buffer claiming huge string/vector counts
-		std::vector<uint8_t> huge_rates{wire[0], 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 0xff, 0xff, 0xff, 0xff};
+		CHECK(wire[0] == 3 and try_deser(wire));
+		std::vector<uint8_t> huge_rates{wire[0], 0, 1, 0, 1, 0, 1, 0, 1, 0xff, 0xff, 0xff, 0xff};
 		CHECK(not try_deser(huge_rates));
 	}
 	return test_result("protocol");
