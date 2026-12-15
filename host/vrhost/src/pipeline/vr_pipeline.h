@@ -20,6 +20,7 @@
 #include <functional>
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -32,24 +33,48 @@ namespace vrhost
 {
 // EyeEncoderSink over a VrSession: buffers come from a '420f' IOSurface pool of the stream size; when both eyes are
 // composed the frame is submitted with the link frame's id, display time, poses, FOVs and the foveation parameters.
+// The submit (encode + send) runs on the sink's own thread: the composed buffers are the sink's, so the link thread
+// returns (and releases the game's swapchain images) as soon as the compositor is done, and composes the next frame
+// while this one encodes. One frame waits at most; a newer composed frame replaces it (latest wins, counted).
 class SessionEncoderSink final : public EyeEncoderSink
 {
 public:
-	SessionEncoderSink(VrSession & session, uint32_t w, uint32_t h);
+	// sent: on the sink's thread after each submit (the frame and the host ns it was handed to the session's sender)
+	using Sent = std::function<void(const LinkFrame &, int64_t sent)>;
+	SessionEncoderSink(VrSession & session, uint32_t w, uint32_t h, Sent sent = {});
 	~SessionEncoderSink() override;
 	CVPixelBufferRef acquire(int eye) override;
 	void encode(int eye, CVPixelBufferRef buffer, const LinkFrame & frame, const FoveationParams & params) override;
+	// blocks until no frame waits or encodes (tests, shutdown)
+	void drain();
+	uint64_t superseded() const { return n_superseded; }
+	bool failed() const { return has_failed; }
 
 private:
+	struct Job
+	{
+		CVPixelBufferRef buf[2] = {};
+		FoveationParams params[2];
+		LinkFrame frame{};
+	};
+	static void clear(Job & j);
+	void run();
 	VrSession & session;
+	Sent sent;
 	CVPixelBufferPoolRef pool = nullptr;
-	CVPixelBufferRef pending[2] = {};
-	FoveationParams params[2];
+	Job building;
+	std::mutex jm;
+	std::condition_variable jcv;
+	Job queued;
+	bool has_job = false, busy = false, stop = false;
+	std::atomic<uint64_t> n_superseded{0};
+	std::atomic<bool> has_failed{false};
+	std::thread worker;
 };
 
 struct PipelineStats
 {
-	std::atomic<uint64_t> received{0}, submitted{0}, no_headset{0};
+	std::atomic<uint64_t> received{0}, submitted{0}, no_headset{0}, superseded{0};
 	std::atomic<int64_t> last_compose_gpu_ns{0}, last_latency_ns{0}; // app submit -> encoded + sent
 };
 
@@ -91,6 +116,7 @@ public:
 
 private:
 	void on_frame(const LinkFrame &);
+	void on_sent(const LinkFrame &, int64_t sent); // the sink's thread
 	void on_frame_error();
 	void on_message(const void *, size_t);
 	void send_state(bool connected);
@@ -107,6 +133,7 @@ private:
 	std::unique_ptr<CompositorBridge> bridge;
 	CompositorOptions opt;
 	std::atomic<const char *> last_upscaler{""};
+	std::atomic<int64_t> last_compose_gpu_ns{0};
 	PipelineStats st;
 	std::mutex lat_mutex;
 	PipelineLatency lat;

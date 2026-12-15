@@ -166,6 +166,12 @@ set_source_files_properties(tests/test_vd_foveation.mm PROPERTIES COMPILE_FLAGS 
 target_link_libraries(test_vd_foveation PRIVATE vrhost-core vrhost-compositor "-framework Metal" "-framework IOSurface" "-framework Foundation")
 add_test(NAME vd_foveation COMMAND test_vd_foveation)
 set_tests_properties(vd_foveation PROPERTIES TIMEOUT 120)
+# the encode thread of SessionEncoderSink: encode() does not wait for the session's submit; latest frame wins
+add_executable(test_encoder_sink tests/test_encoder_sink.mm)
+set_source_files_properties(tests/test_encoder_sink.mm PROPERTIES COMPILE_FLAGS -fobjc-arc)
+target_link_libraries(test_encoder_sink PRIVATE vrhost-core vrhost-compositor "-framework Metal" "-framework IOSurface" "-framework Foundation")
+add_test(NAME encoder_sink COMMAND test_encoder_sink)
+set_tests_properties(encoder_sink PROPERTIES TIMEOUT 30)
 # synthetic Virtual Desktop headset (real-headset conditions) for a running steamac-vrhost --adapter vd
 add_executable(vrhost-test-vd tests/test_vd_tool.mm tests/fake_vd_client.cpp tests/vt_decode.mm)
 set_source_files_properties(tests/test_vd_tool.mm PROPERTIES COMPILE_FLAGS -fobjc-arc)
