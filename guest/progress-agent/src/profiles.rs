@@ -1,4 +1,5 @@
 //! Serialized host requests keep disk I/O and systemctl off the port's serve loop.
+use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::os::fd::RawFd;
 use std::os::unix::{fs::OpenOptionsExt, process::CommandExt};
@@ -85,9 +86,11 @@ fn validate(bytes: &[u8]) -> io::Result<()> {
         if !valid_appid(appid) { return Err(bad()); }
         let profile = profile.as_object().ok_or_else(bad)?;
         for (key, value) in profile {
-            match (key.as_str(), value.as_str()) {
-                ("gfx", Some("dxmt" | "vulkan")) => {}
-                ("env", Some(env)) if valid_env(env) => {}
+            match key.as_str() {
+                "gfx" if matches!(value.as_str(), Some("dxmt" | "vulkan")) => {}
+                "env" if value.as_str().is_some_and(valid_env) => {}
+                "dxmt_upscale" if value.as_f64().is_some_and(|v| v.is_finite() && v > 1.0 && v <= 2.0) => {}
+                "dxmt_fps" if value.as_u64().is_some_and(|v| (1..=240).contains(&v)) => {}
                 _ => return Err(bad()),
             }
         }
@@ -114,20 +117,55 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     result
 }
 
+fn steam_projection(bytes: &[u8]) -> Option<BTreeMap<String, (Option<String>, Option<String>)>> {
+    if bytes.is_empty() {
+        return Some(BTreeMap::new());
+    }
+    let root: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    let games = root.get("games")?.as_object()?;
+    let mut projection = BTreeMap::new();
+    for (appid, profile) in games {
+        let profile = profile.as_object()?;
+        let gfx = profile.get("gfx").and_then(|v| v.as_str()).map(str::to_owned);
+        let env = profile.get("env").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(str::to_owned);
+        if gfx.is_some() || env.is_some() {
+            projection.insert(appid.clone(), (gfx, env));
+        }
+    }
+    Some(projection)
+}
+
 fn status(sha: &str, applied: &str, active: bool) -> &'static str {
     if active && sha != applied.trim() { "pending" } else { "applied" }
+}
+
+fn sync_status(bytes: &[u8], sha: &str, runtime: &Path, active: bool) -> &'static str {
+    let applied = std::fs::read_to_string(runtime.join("profiles-applied.sha256")).unwrap_or_default();
+    if status(sha, &applied, active) == "applied" {
+        return "applied";
+    }
+    if let Ok(snapshot) = std::fs::read(runtime.join("game-profiles.json")) {
+        if codec::sha256_hex(&snapshot) == applied.trim() {
+            if let (Some(want), Some(have)) = (steam_projection(bytes), steam_projection(&snapshot)) {
+                if want == have {
+                    return "applied";
+                }
+            }
+        }
+    }
+    "pending"
 }
 
 fn apply(encoded: &str) -> io::Result<String> {
     let bytes = codec::unbase64(encoded).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid base64"))?;
     validate(&bytes)?;
     let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/home/steamos"));
-    persist(&bytes, &home, &runtime())?;
+    let rt = runtime();
+    persist(&bytes, &home, &rt)?;
     let sha = codec::sha256_hex(&bytes);
     let active = Command::new("systemctl").args(["--user", "is-active", "--quiet", "steam.service"])
         .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success());
-    let applied = std::fs::read_to_string(runtime().join("profiles-applied.sha256")).unwrap_or_default();
-    Ok(format!("profiles-ok {sha} {}", status(&sha, &applied, active)))
+    Ok(format!("profiles-ok {sha} {}", sync_status(&bytes, &sha, &rt, active)))
 }
 
 fn persist(bytes: &[u8], home: &Path, runtime: &Path) -> io::Result<()> {
@@ -157,10 +195,36 @@ mod tests {
 
     #[test]
     fn profile_shape_and_words() {
-        for valid in [r#"{"v":1,"games":{}}"#, r#"{"v":1,"games":{"570":{"gfx":"dxmt","env":"FOO=1 BAR=;"},"12":{}}}"#] {
+        for valid in [
+            r#"{"v":1,"games":{}}"#,
+            r#"{"v":1,"games":{"570":{"gfx":"dxmt","env":"FOO=1 BAR=;"},"12":{}}}"#,
+            r#"{"v":1,"games":{"894020":{"gfx":"dxmt","dxmt_upscale":1.5,"dxmt_fps":60}}}"#,
+            r#"{"v":1,"games":{"894020":{"gfx":"dxmt","dxmt_upscale":2,"dxmt_fps":1}}}"#,
+            r#"{"v":1,"games":{"894020":{"gfx":"dxmt","dxmt_upscale":1.25,"dxmt_fps":240}}}"#,
+        ] {
             validate(valid.as_bytes()).unwrap();
         }
-        for bad in [r#"{"v":2,"games":{}}"#, r#"{"v":1,"games":[]}"#, r#"{"v":1,"games":{"../1":{}}}"#, r#"{"v":1,"games":{"1":{"gfx":"default"}}}"#, r#"{"v":1,"games":{"1":{"driver":"moltenvk"}}}"#, r#"{"v":1,"games":{"1":{"env":"FOO=1 command"}}}"#, r#"{"v":1,"games":{"1":{"env":"1BAD=x"}}}"#, r#"{"v":1,"games":{"1":{"env":"FOO=1\nBAR=2"}}}"#] {
+        for bad in [
+            r#"{"v":2,"games":{}}"#,
+            r#"{"v":1,"games":[]}"#,
+            r#"{"v":1,"games":{"../1":{}}}"#,
+            r#"{"v":1,"games":{"1":{"gfx":"default"}}}"#,
+            r#"{"v":1,"games":{"1":{"driver":"moltenvk"}}}"#,
+            r#"{"v":1,"games":{"1":{"env":"FOO=1 command"}}}"#,
+            r#"{"v":1,"games":{"1":{"env":"1BAD=x"}}}"#,
+            r#"{"v":1,"games":{"1":{"env":"FOO=1\nBAR=2"}}}"#,
+            r#"{"v":1,"games":{"1":{"gfx":"dxmt","dxmt_upscale":1.0}}}"#,
+            r#"{"v":1,"games":{"1":{"gfx":"dxmt","dxmt_upscale":0.75}}}"#,
+            r#"{"v":1,"games":{"1":{"gfx":"dxmt","dxmt_upscale":2.01}}}"#,
+            r#"{"v":1,"games":{"1":{"gfx":"dxmt","dxmt_upscale":true}}}"#,
+            r#"{"v":1,"games":{"1":{"gfx":"dxmt","dxmt_upscale":"1.5"}}}"#,
+            r#"{"v":1,"games":{"1":{"gfx":"dxmt","dxmt_fps":0}}}"#,
+            r#"{"v":1,"games":{"1":{"gfx":"dxmt","dxmt_fps":241}}}"#,
+            r#"{"v":1,"games":{"1":{"gfx":"dxmt","dxmt_fps":60.5}}}"#,
+            r#"{"v":1,"games":{"1":{"gfx":"dxmt","dxmt_fps":-1}}}"#,
+            r#"{"v":1,"games":{"1":{"gfx":"dxmt","dxmt_fps":false}}}"#,
+            r#"{"v":1,"games":{"1":{"gfx":"dxmt","dxmt_fps":"60"}}}"#,
+        ] {
             assert!(validate(bad.as_bytes()).is_err(), "{bad}");
         }
         for bad in ["", "-1", "12/3", "１２", "1 2"] { assert!(!valid_appid(bad)); }
@@ -171,6 +235,42 @@ mod tests {
         assert_eq!(status("abc", "abc\n", true), "applied");
         assert_eq!(status("abc", "", true), "pending");
         assert_eq!(status("abc", "def", false), "applied");
+    }
+
+    #[test]
+    fn dxmt_runtime_fields_do_not_require_steam_restart() {
+        let dir = std::env::temp_dir().join(format!("fx-profiles-sync-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let snap = br#"{"v":1,"games":{"894020":{"gfx":"dxmt","dxmt_upscale":1.5}}}"#;
+        std::fs::write(dir.join("game-profiles.json"), snap).unwrap();
+        std::fs::write(dir.join("profiles-applied.sha256"), format!("{}\n", codec::sha256_hex(snap))).unwrap();
+
+        let upscale_fps = br#"{"v":1,"games":{"894020":{"gfx":"dxmt","dxmt_upscale":2,"dxmt_fps":60}}}"#;
+        assert_eq!(sync_status(upscale_fps, &codec::sha256_hex(upscale_fps), &dir, true), "applied");
+
+        let cleared_dxmt_opts = br#"{"v":1,"games":{"894020":{"gfx":"dxmt"}}}"#;
+        assert_eq!(sync_status(cleared_dxmt_opts, &codec::sha256_hex(cleared_dxmt_opts), &dir, true), "applied");
+
+        let changed_gfx = br#"{"v":1,"games":{"894020":{"gfx":"vulkan"}}}"#;
+        assert_eq!(sync_status(changed_gfx, &codec::sha256_hex(changed_gfx), &dir, true), "pending");
+
+        let changed_env = br#"{"v":1,"games":{"894020":{"gfx":"dxmt","env":"PROTON_LOG=1"}}}"#;
+        assert_eq!(sync_status(changed_env, &codec::sha256_hex(changed_env), &dir, true), "pending");
+
+        // Empty snapshot from steam-profiles-wait matches empty games object
+        std::fs::write(dir.join("game-profiles.json"), b"").unwrap();
+        std::fs::write(dir.join("profiles-applied.sha256"), format!("{}\n", codec::sha256_hex(b""))).unwrap();
+        let empty = br#"{"v":1,"games":{}}"#;
+        assert_eq!(sync_status(empty, &codec::sha256_hex(empty), &dir, true), "applied");
+        assert_eq!(sync_status(upscale_fps, &codec::sha256_hex(upscale_fps), &dir, true), "pending");
+
+        // Corrupt or mismatched snapshot forces pending
+        std::fs::write(dir.join("profiles-applied.sha256"), "0000\n").unwrap();
+        assert_eq!(sync_status(empty, &codec::sha256_hex(empty), &dir, true), "pending");
+
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
