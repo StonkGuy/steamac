@@ -11,8 +11,13 @@
 #include "vd/vd_settings.h"
 #include "vd/vd_wire.h"
 
+#include <climits>
 #include <cmath>
 #include <cstddef>
+#include <limits>
+#include <lz4.h>
+#include <set>
+#include <stdexcept>
 #include <sys/socket.h>
 #include <thread>
 
@@ -163,6 +168,14 @@ static void big_endian_framing()
 	CHECK(get_varint(v, used) == 300u and used == 2);
 	uint8_t cut[] = {0x80};
 	CHECK(not get_varint(cut, used));
+	for (uint32_t x: {0u, 1u, 127u, 128u, 300u, 16383u, 16384u, 200'000u, 0xffffffffu})
+	{
+		std::vector<uint8_t> a;
+		put_varint(a, x);
+		uint8_t b[5];
+		size_t n = put_varint(b, x);
+		CHECK(n == a.size() and n == varint_size(x) and std::equal(a.begin(), a.end(), b));
+	}
 }
 
 static void stream_wrapper()
@@ -191,6 +204,17 @@ static void stream_wrapper()
 			CbcStream d(k, false);
 			auto plain = d.update(std::span(wire.data(), 96));
 			CHECK(plain[0] == 37 and plain[1] == 0x5a and plain[48] == 37 and plain[49] == 0x5a);
+			// the chain over pieces of any length is the chain over their concatenation
+			std::vector<uint8_t> piecewise(96 + 16);
+			CbcStream e(k, true);
+			size_t pos = 0;
+			size_t done = 0;
+			for (size_t len: {1, 17, 5, 40, 33})
+			{
+				done += e.update(std::span(plain.data() + pos, len), piecewise.data() + done);
+				pos += len;
+			}
+			CHECK(pos == 96 and done == 96 and std::equal(wire.begin(), wire.begin() + 96, piecewise.begin()));
 			close(raw);
 			// a peer Channel reads what a Channel writes, across chunk boundaries (fresh chains on both sides)
 			int sp[2];
@@ -209,6 +233,159 @@ static void stream_wrapper()
 			continue;
 		}
 		close(raw);
+	}
+}
+
+// The video channel's frame on the wire (send_video_frame): plain = the frame message then slice 1 exactly as
+// frame_message/slice_message build them; encrypted = one chunk per message (varint length + message + padding to
+// the block), the padding drawn fresh for every chunk; a peer Channel reads the same bytes back.
+static void video_frame_wire()
+{
+	std::vector<uint8_t> eye0(100 * 1024 + 3), eye1(77 * 1024 + 9);
+	for (size_t i = 0; i < eye0.size(); ++i)
+		eye0[i] = uint8_t(i * 13 + 1);
+	for (size_t i = 0; i < eye1.size(); ++i)
+		eye1[i] = uint8_t(i * 29 + 7);
+	FrameMetadata md{};
+	md.timestamp_us = 0x1122334455667788;
+	md.frame_index = 4242;
+	md.data_size = int32_t(eye0.size());
+	auto frame = frame_message(md, eye0);
+	auto slice = slice_message({.timestamp_us = md.timestamp_us, .stream_index = 1, .data_size = int32_t(eye1.size())}, eye1);
+	std::vector<uint8_t> expect = frame;
+	expect.insert(expect.end(), slice.begin(), slice.end());
+	auto aligned = [](size_t msg) {
+		std::vector<uint8_t> v;
+		put_varint(v, uint32_t(msg));
+		return (v.size() + msg + 15) / 16 * 16;
+	};
+	AesKey k = AesKey::random();
+	for (bool enc: {false, true})
+	{
+		int sv[2];
+		REQUIRE(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+		Channel a(sv[0]);
+		if (enc)
+			a.encrypt(k);
+		size_t wire_size = enc ? aligned(frame.size()) + aligned(slice.size()) : expect.size();
+		size_t n = 0;
+		std::thread t([&] { n = send_video_frame(a, md, eye0, eye1); });
+		std::vector<uint8_t> wire(wire_size);
+		CHECK(recv(sv[1], wire.data(), wire.size(), MSG_WAITALL) == ssize_t(wire.size()));
+		t.join();
+		CHECK(n == expect.size() and a.bytes_sent() == wire_size);
+		CHECK(recv(sv[1], wire.data(), 1, MSG_DONTWAIT) < 0); // nothing more
+		if (not enc)
+			CHECK(wire == expect);
+		else
+		{
+			CbcStream d(k, false);
+			auto plain = d.update(wire);
+			size_t pos = 0;
+			for (auto * m: {&frame, &slice})
+			{
+				size_t used = 0;
+				CHECK(get_varint(std::span(plain).subspan(pos), used) == uint32_t(m->size()));
+				CHECK(std::equal(m->begin(), m->end(), plain.begin() + pos + used));
+				pos += aligned(m->size());
+			}
+			CHECK(pos == plain.size());
+		}
+		close(sv[1]);
+	}
+
+	// round trip through a peer Channel, several frames (the chain continues across frames and sends)
+	int sp[2];
+	REQUIRE(socketpair(AF_UNIX, SOCK_STREAM, 0, sp) == 0);
+	{
+		Channel w(sp[0]), r(sp[1]);
+		w.encrypt(k);
+		r.encrypt(k);
+		std::thread t([&] {
+			for (int f = 0; f < 3; ++f)
+				send_video_frame(w, md, eye0, eye1);
+		});
+		for (int f = 0; f < 3; ++f)
+		{
+			std::vector<uint8_t> got(expect.size());
+			CHECK(r.read_exact(got.data(), got.size(), 5000));
+			CHECK(got == expect);
+		}
+		t.join();
+		// a small message after the big ones (the channel's buffer is reused, not resized down)
+		std::vector<uint8_t> hello{'h', 'i'}, got(2);
+		CHECK(w.send(hello) and r.read_exact(got.data(), 2, 2000) and got == hello);
+	}
+
+	// random padding: a 2-byte message leaves 13 pad bytes per chunk, never repeated across many sends
+	int pp[2];
+	REQUIRE(socketpair(AF_UNIX, SOCK_STREAM, 0, pp) == 0);
+	Channel pw(pp[0]);
+	pw.encrypt(k);
+	std::vector<uint8_t> tiny(2, 0xdd);
+	constexpr int sends = 1000;
+	std::thread ts([&] {
+		for (int i = 0; i < sends; ++i)
+			pw.send(tiny);
+	});
+	std::vector<uint8_t> all(sends * 16);
+	CHECK(recv(pp[1], all.data(), all.size(), MSG_WAITALL) == ssize_t(all.size()));
+	ts.join();
+	CbcStream pd(k, false);
+	auto plain = pd.update(all);
+	std::set<std::vector<uint8_t>> pads;
+	size_t zero = 0;
+	for (int i = 0; i < sends; ++i)
+	{
+		CHECK(plain[i * 16] == 2 and plain[i * 16 + 1] == 0xdd and plain[i * 16 + 2] == 0xdd);
+		std::vector<uint8_t> pad(plain.begin() + i * 16 + 3, plain.begin() + (i + 1) * 16);
+		zero += std::count(pad.begin(), pad.end(), 0);
+		pads.insert(pad);
+	}
+	CHECK(pads.size() == size_t(sends)); // 13 random bytes each: a repeat means reused randomness
+	CHECK(zero < size_t(sends) * 13 / 64); // ~1/256 of the bytes expected
+	close(pp[1]);
+}
+
+// send_messages edge cases: nothing to send leaves a live channel alive; an empty piece; a chunk that needs no
+// padding (varint + 15 bytes = one block); more pieces than writev takes at once (IOV_MAX); then a normal message.
+static void send_messages_edges()
+{
+	AesKey k = AesKey::random();
+	for (bool enc: {false, true})
+	{
+		int sv[2];
+		REQUIRE(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+		Channel a(sv[0]), b(sv[1]);
+		if (enc)
+			a.encrypt(k), b.encrypt(k);
+		CHECK(a.send_messages({}) and a.bytes_sent() == 0 and not a.closed());
+
+		std::vector<uint8_t> x(7, 0x11), y(8, 0x22);
+		std::span<const uint8_t> parts[] = {x, {}, y};
+		Channel::Parts no_pad[] = {parts};
+		CHECK(a.send_messages(no_pad));
+		CHECK(a.bytes_sent() == (enc ? 16u : 15u));
+
+		std::vector<uint8_t> many(1100);
+		std::vector<std::span<const uint8_t>> pieces;
+		for (size_t i = 0; i < many.size(); ++i)
+		{
+			many[i] = uint8_t(i * 3);
+			pieces.emplace_back(&many[i], 1);
+		}
+		static_assert(1100 > IOV_MAX);
+		Channel::Parts big[] = {pieces};
+		CHECK(a.send_messages(big));
+		std::vector<uint8_t> hello{'o', 'k'};
+		CHECK(a.send(hello));
+		CHECK(a.bytes_sent() == (enc ? 16u + 1104u + 16u : 15u + 1100u + 2u));
+
+		std::vector<uint8_t> got(15 + 1100 + 2), expect = x;
+		expect.insert(expect.end(), y.begin(), y.end());
+		expect.insert(expect.end(), many.begin(), many.end());
+		expect.insert(expect.end(), hello.begin(), hello.end());
+		CHECK(b.read_exact(got.data(), got.size(), 2000) and got == expect);
 	}
 }
 
@@ -279,6 +456,9 @@ static void discovery()
 	CHECK(not encode_reply(big.public_xml(), rec)); // the Streamer copies exactly 128 bytes: 1024-bit keys only
 	CHECK(not rsa_encrypt("<RSAKeyValue>junk</RSAKeyValue>", plain));
 	CHECK(base64(std::vector<uint8_t>{1, 2, 3, 4}) == "AQIDBA==" and unbase64("AQIDBA==") == std::vector<uint8_t>({1, 2, 3, 4}));
+	CHECK(unbase64("AQ==") == std::vector<uint8_t>({1}));
+	CHECK(not unbase64("====") and not unbase64("=AAA") and not unbase64("A===") and not unbase64("AA=A") and
+	      not unbase64("AA==AA==") and not unbase64("    ") and not unbase64("    AA==") and not unbase64("!!!!"));
 }
 
 static void settings()
@@ -321,14 +501,176 @@ static void pacing()
 	}
 }
 
+static void malformed_wire()
+{
+	// varint bounds, overflow past 32 bits, truncation, and round-trip boundaries
+	size_t used = 99;
+	CHECK(not get_varint({}, used) and used == 0);
+	for (uint32_t val: {0u, 1u, 0x7fu, 0x80u, 0x3fffu, 0x4000u, 0x7fffffffu, 0xffffffffu})
+	{
+		std::vector<uint8_t> enc;
+		put_varint(enc, val);
+		enc.push_back(0xee); // trailing byte must be ignored and reflected in used
+		size_t u = 0;
+		auto dec = get_varint(enc, u);
+		CHECK(dec == val and u == enc.size() - 1);
+	}
+	// 5th byte carrying bits >= 32 (0x10..0x7f) must be rejected instead of truncating to uint32_t
+	for (std::vector<uint8_t> bad: {
+	             std::vector<uint8_t>{0x80, 0x80, 0x80, 0x80, 0x10},
+	             std::vector<uint8_t>{0xff, 0xff, 0xff, 0xff, 0x7f},
+	             std::vector<uint8_t>{0x81, 0x80, 0x80, 0x80, 0x70},
+	             std::vector<uint8_t>{0x80, 0x80, 0x80, 0x80, 0x80},
+	             std::vector<uint8_t>{0x80, 0x80, 0x80, 0x80, 0x80, 0x01},
+	             std::vector<uint8_t>{0x80, 0x80, 0x80, 0x80},
+	     })
+	{
+		used = 77;
+		CHECK(not get_varint(bad, used) and used == 0);
+	}
+
+	// BeReader / BeWriter bounds and truncated payload checks
+	auto throws = [](auto fn) {
+		try
+		{
+			fn();
+			return false;
+		}
+		catch (const std::runtime_error &)
+		{
+			return true;
+		}
+	};
+	CHECK(throws([] { BeReader(std::span<const uint8_t>{}).u8(); }));
+	CHECK(throws([] { uint8_t b[] = {1}; BeReader(b).u16(); }));
+	CHECK(throws([] { uint8_t b[] = {1, 2, 3}; BeReader(b).u32(); }));
+	CHECK(throws([] { uint8_t b[] = {1, 2, 3, 4, 5, 6, 7}; BeReader(b).u64(); }));
+	CHECK(throws([] { uint8_t b[] = {1}; BeReader(b).raw(std::numeric_limits<size_t>::max()); }));
+	// string claiming 65535 bytes on a 4-byte span throws before allocating
+	CHECK(throws([] { uint8_t b[] = {0xff, 0xff, 'a', 'b'}; BeReader(b).str(); }));
+	// bad address family, truncated address, truncated port
+	CHECK(throws([] { uint8_t b[] = {5, 1, 2, 3, 4, 0, 0, 0, 1}; uint32_t p = 0; BeReader(b).address(p); }));
+	CHECK(throws([] { uint8_t b[] = {4, 1, 2, 3}; uint32_t p = 0; BeReader(b).address(p); }));
+	CHECK(throws([] { uint8_t b[] = {4, 1, 2, 3, 4, 0, 1, 2}; uint32_t p = 0; BeReader(b).address(p); }));
+	CHECK(throws([] { uint8_t b[17] = {16}; uint32_t p = 0; BeReader(b).address(p); }));
+	CHECK(throws([] { BeWriter w; w.str(std::string(0x10000, 'a')); }));
+	CHECK(throws([] { BeWriter w; uint8_t a[5]{}; w.address(a, 1); }));
+
+	// from_bytes short buffers
+	CHECK(throws([] { std::vector<uint8_t> s(sizeof(FrameMetadata) - 1); (void)from_bytes<FrameMetadata>(s); }));
+	CHECK(throws([] { std::vector<uint8_t> s(sizeof(SliceHeader) - 1); (void)from_bytes<SliceHeader>(s); }));
+	CHECK(throws([] { std::vector<uint8_t> s(sizeof(VideoFormat) - 1); (void)from_bytes<VideoFormat>(s); }));
+
+	// decode_tracking boundaries and non-finite/extreme fields
+	CHECK(not decode_tracking({}));
+	CHECK(not decode_tracking(std::vector<uint8_t>(frame_data_base - 1)));
+	{
+		TrackingSample s;
+		s.frame_index = std::numeric_limits<int32_t>::min();
+		s.latency_s = std::numeric_limits<float>::quiet_NaN();
+		s.head.position = {std::numeric_limits<float>::infinity(), 0, -std::numeric_limits<float>::infinity()};
+		auto raw = encode_tracking(s, 8192);
+		auto dec = decode_tracking(raw);
+		REQUIRE(dec);
+		CHECK(dec->frame_index == std::numeric_limits<int32_t>::min());
+		CHECK(std::isnan(dec->latency_s) and std::isinf(dec->head.position.x));
+		CHECK(dec->size == 8192);
+	}
+
+	// parse_game_id & parse_games bounds
+	for (size_t len = 0; len < 9; ++len)
+		CHECK(not parse_game_id(std::vector<uint8_t>(len, 1)));
+	{
+		auto max_id = game_id_payload(GamePlatform::viveport, std::numeric_limits<uint64_t>::max());
+		auto g = parse_game_id(max_id);
+		CHECK(g and g->platform == GamePlatform::viveport and g->id == std::numeric_limits<uint64_t>::max());
+	}
+	CHECK(not parse_games({}));
+	CHECK(not parse_games(std::vector<uint8_t>{0}));
+	CHECK(parse_games(std::vector<uint8_t>{0, 0})->empty());
+	CHECK(not parse_games(std::vector<uint8_t>{0, 1})); // missing entry
+	CHECK(not parse_games(std::vector<uint8_t>{0xff, 0xff})); // claims 65535 entries in 2 bytes
+	{
+		auto valid = games_payload(std::vector<GameEntry>{{GamePlatform::steam, 438100, true}});
+		REQUIRE(valid.size() == 12);
+		CHECK(parse_games(valid)->size() == 1);
+		CHECK(not parse_games(std::span(valid.data(), valid.size() - 1)));
+		valid.push_back(0);
+		CHECK(not parse_games(valid)); // trailing byte rejected
+	}
+
+	// encrypted chunk_unwrap with overflowing 5-byte varint or oversized chunk length must return nullopt
+	{
+		AesKey k = AesKey::random();
+		CbcStream enc(k, true);
+		std::vector<uint8_t> block(16, 0);
+		// varint 2^32 (overflow)
+		block[0] = 0x80;
+		block[1] = 0x80;
+		block[2] = 0x80;
+		block[3] = 0x80;
+		block[4] = 0x10;
+		CHECK(not chunk_unwrap(k, enc.update(block)));
+		// oversized chunk length (> available bytes and max_chunk_bytes)
+		std::vector<uint8_t> oversized(16, 0);
+		oversized[0] = 0xff;
+		oversized[1] = 0xff;
+		oversized[2] = 0xff;
+		oversized[3] = 0xff;
+		oversized[4] = 0x0f; // UINT32_MAX
+		CbcStream enc2(k, true);
+		CHECK(not chunk_unwrap(k, enc2.update(oversized)));
+		// non-block-aligned or empty ciphertext
+		CHECK(not chunk_unwrap(k, {}));
+		CHECK(not chunk_unwrap(k, std::vector<uint8_t>(17, 0)));
+	}
+
+	// encrypted Channel::next_chunk must reject overflowing varint and >64 MiB chunk lengths and mark channel closed
+	{
+		auto check_reject = [](std::span<const uint8_t> hdr) {
+			AesKey k = AesKey::random();
+			int sv[2];
+			REQUIRE(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+			Channel reader(sv[0]);
+			reader.encrypt(k);
+			std::vector<uint8_t> block(16, 0);
+			std::copy(hdr.begin(), hdr.end(), block.begin());
+			CbcStream enc(k, true);
+			auto ct = enc.update(block);
+			ssize_t wr = send(sv[1], ct.data(), ct.size(), 0);
+			CHECK(wr == ssize_t(ct.size()));
+			uint8_t byte = 0;
+			CHECK(not reader.read_exact(&byte, 1, 500));
+			CHECK(reader.closed());
+			close(sv[1]);
+		};
+		const uint8_t ovf[] = {0x80, 0x80, 0x80, 0x80, 0x10};       // 2^32 (varint overflow)
+		const uint8_t over64m[] = {0x81, 0x80, 0x80, 0x20};           // (64u << 20) + 1
+		const uint8_t max32[] = {0xff, 0xff, 0xff, 0xff, 0x0f};       // UINT32_MAX
+		check_reject(ovf);
+		check_reject(over64m);
+		check_reject(max32);
+	}
+
+	// LZ4_decompress_safe bounds on corrupt payload into fixed frame_data_face buffer
+	{
+		std::vector<uint8_t> out(frame_data_face);
+		std::vector<uint8_t> junk{0xff, 0xff, 0xff, 0xff, 0x00};
+		CHECK(LZ4_decompress_safe((const char *)junk.data(), (char *)out.data(), int(junk.size()), int(out.size())) < 0);
+	}
+}
+
 int main()
 {
 	pinned_constants();
 	pinned_layouts();
 	big_endian_framing();
 	stream_wrapper();
+	video_frame_wire();
+	send_messages_edges();
 	discovery();
 	settings();
+	malformed_wire();
 	pacing();
 	return test_result("vd_wire");
 }

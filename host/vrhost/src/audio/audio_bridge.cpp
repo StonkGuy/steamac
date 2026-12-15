@@ -41,6 +41,11 @@ vra_region * AudioBridge::map(int fd)
 AudioBridge::AudioBridge(vra_region * region, VrSession & s, SessionListener * n, bool run_thread) :
         r(region), session(s), next(n)
 {
+	// Pre-size scratch buffers for the maximum ring capacity so steady-state ticks never heap-allocate.
+	in.resize(VRA_PLAY_FRAMES * VRA_PLAY_CHANNELS);
+	mixed.resize(VRA_PLAY_FRAMES * 2);
+	out.reserve(VRA_PLAY_FRAMES * 4);
+	mic_mono.resize(VRA_MIC_FRAMES);
 	if (not run_thread)
 		return;
 	tick = std::thread([this] {
@@ -131,7 +136,7 @@ void AudioBridge::pump_speaker()
 	}
 	size_t avail = pcm::ring_available(r->play);
 	uint32_t rate = load32(r->play.rate);
-	if (not fmt or rate == 0 or not session.connected())
+	if (not fmt or fmt->channels == 0 or fmt->rate == 0 or rate == 0 or not session.connected())
 	{
 		// Nobody listens: keep the ring empty so a headset that connects starts with fresh audio.
 		st.speaker_discarded += pcm::ring_skip(r->play, avail);
@@ -146,22 +151,51 @@ void AudioBridge::pump_speaker()
 	}
 	if (avail == 0)
 		return;
-	in.resize(avail * VRA_PLAY_CHANNELS);
+
+	const size_t need_in = avail * VRA_PLAY_CHANNELS;
+	if (in.size() < need_in)
+		in.resize(need_in);
 	size_t n = pcm::ring_read(r->play, r->play_data, in.data(), avail);
-	mixed.resize(n * fmt->channels);
-	pcm::remix(in.data(), VRA_PLAY_CHANNELS, mixed.data(), fmt->channels, n);
-	out.clear();
+	if (n == 0)
+		return;
+
+	std::span<const int16_t> pcm_in;
+	if (fmt->channels == VRA_PLAY_CHANNELS)
+	{
+		pcm_in = std::span<const int16_t>(in.data(), n * VRA_PLAY_CHANNELS);
+	}
+	else
+	{
+		const size_t need_mixed = n * fmt->channels;
+		if (mixed.size() < need_mixed)
+			mixed.resize(need_mixed);
+		pcm::remix(in.data(), VRA_PLAY_CHANNELS, mixed.data(), fmt->channels, n);
+		pcm_in = std::span<const int16_t>(mixed.data(), need_mixed);
+	}
+
 	resampler.configure(rate, fmt->rate, fmt->channels);
-	resampler.process(mixed, out);
+	std::span<const int16_t> send_pcm;
+	if (resampler.passthrough())
+	{
+		send_pcm = pcm_in;
+	}
+	else
+	{
+		out.clear();
+		resampler.process(pcm_in, out);
+		send_pcm = out;
+	}
 
 	const size_t quantum = size_t(fmt->rate) * quantum_ms / 1000 * fmt->channels;
-	for (size_t off = 0; off < out.size(); off += quantum)
+	if (quantum == 0)
+		return;
+	for (size_t off = 0; off < send_pcm.size(); off += quantum)
 	{
-		size_t len = std::min(quantum, out.size() - off);
-		session.send_audio(std::span<const int16_t>(out.data() + off, len));
+		size_t len = std::min(quantum, send_pcm.size() - off);
+		session.send_audio(send_pcm.subspan(off, len));
 		st.speaker_packets++;
 	}
-	st.speaker_frames += out.size() / fmt->channels;
+	st.speaker_frames += send_pcm.size() / fmt->channels;
 }
 
 void AudioBridge::poll_microphone_state()
@@ -190,11 +224,23 @@ void AudioBridge::on_microphone(std::span<const int16_t> pcm, ns time)
 		return;
 	// The ring carries the headset's own rate (libkrun converts to the guest's); only the channels change.
 	std::atomic_ref<uint32_t>(r->mic.rate).store(fmt->rate, std::memory_order_release);
-	thread_local std::vector<int16_t> mono;
-	mono.resize(frames);
-	pcm::remix(pcm.data(), fmt->channels, mono.data(), VRA_MIC_CHANNELS, frames);
-	size_t n = pcm::ring_write(r->mic, r->mic_data, mono.data(), frames);
-	st.mic_frames += n;
-	st.mic_dropped += frames - n;
+	if (fmt->channels == VRA_MIC_CHANNELS)
+	{
+		size_t n = pcm::ring_write(r->mic, r->mic_data, pcm.data(), frames);
+		st.mic_frames += n;
+		st.mic_dropped += frames - n;
+		return;
+	}
+	std::lock_guard mic_lock(mic_mutex);
+	size_t off = 0;
+	while (off < frames)
+	{
+		size_t chunk = std::min(frames - off, mic_mono.size());
+		pcm::remix(pcm.data() + off * fmt->channels, fmt->channels, mic_mono.data(), VRA_MIC_CHANNELS, chunk);
+		size_t n = pcm::ring_write(r->mic, r->mic_data, mic_mono.data(), chunk);
+		st.mic_frames += n;
+		st.mic_dropped += chunk - n;
+		off += chunk;
+	}
 }
 } // namespace vrhost

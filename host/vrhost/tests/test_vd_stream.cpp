@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <climits>
 #include <cmath>
 #include <csignal>
 #include <filesystem>
@@ -420,6 +421,26 @@ int main()
 		CHECK(listener.left and not listener.left->orientation_valid and not listener.left->position_valid);
 		CHECK(listener.left and std::isfinite(listener.left->pose.position[0]) and listener.left->pose.orientation[3] == 1);
 		CHECK(not right or right->orientation_valid); // a good pose next to it stays tracked
+	}
+
+	// --- 5. extreme / non-finite TrackingSample::latency_s is finite and clamped in stats ------------------------
+	for (auto [lat_s, expect_us]: std::array<std::pair<float, int32_t>, 6>{
+	             {{NAN, 0}, {INFINITY, 0}, {-INFINITY, 0}, {1e10f, INT32_MAX}, {-1e10f, INT32_MIN}, {0.25f, 250000}}})
+	{
+		uint64_t t_before = session.stats().tracking.load();
+		FakeVdOptions o = base;
+		o.frames = 3;
+		o.tracking_fn = [lat_s](int32_t n) {
+			TrackingSample s = sample(n);
+			s.latency_s = lat_s;
+			return s;
+		};
+		auto r = run_fake_vd_client(o);
+		CHECK(r.error.empty());
+		for (int w = 0; w < 50 and session.stats().tracking.load() == t_before; w++)
+			std::this_thread::sleep_for(std::chrono::milliseconds(10));
+		CHECK(session.stats().tracking.load() > t_before);
+		CHECK(session.stats().last_latency_us == expect_us);
 	}
 
 	stop = true;

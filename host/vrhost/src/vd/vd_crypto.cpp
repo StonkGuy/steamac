@@ -53,6 +53,16 @@ std::vector<uint8_t> CbcStream::update(std::span<const uint8_t> in)
 	return out;
 }
 
+size_t CbcStream::update(std::span<const uint8_t> in, uint8_t * out)
+{
+	if (in.empty())
+		return 0;
+	int n = 0;
+	if (EVP_CipherUpdate(static_cast<EVP_CIPHER_CTX *>(ctx), out, &n, in.data(), int(in.size())) != 1)
+		throw std::runtime_error("vd: AES update failed");
+	return size_t(n);
+}
+
 std::vector<uint8_t> chunk_wrap(const AesKey & k, std::span<const std::vector<uint8_t>> payloads)
 {
 	CbcStream enc(k, true);
@@ -104,12 +114,19 @@ std::optional<std::vector<uint8_t>> unbase64(const std::string & s)
 {
 	if (s.empty() or s.size() % 4)
 		return std::nullopt;
+	size_t pad = s.ends_with("==") ? 2 : s.ends_with('=') ? 1 : 0;
+	for (size_t i = 0; i < s.size() - pad; i++)
+	{
+		auto c = static_cast<unsigned char>(s[i]);
+		bool ok = (c >= 'A' and c <= 'Z') or (c >= 'a' and c <= 'z') or (c >= '0' and c <= '9') or c == '+' or c == '/';
+		if (not ok)
+			return std::nullopt;
+	}
 	std::vector<uint8_t> out(s.size() / 4 * 3);
 	int n = EVP_DecodeBlock(out.data(), reinterpret_cast<const unsigned char *>(s.data()), int(s.size()));
-	if (n < 0)
-		return std::nullopt;
 	// EVP_DecodeBlock keeps the bytes of the '=' padding
-	size_t pad = s.ends_with("==") ? 2 : s.ends_with('=') ? 1 : 0;
+	if (n < 0 or size_t(n) < pad)
+		return std::nullopt;
 	out.resize(n - pad);
 	return out;
 }

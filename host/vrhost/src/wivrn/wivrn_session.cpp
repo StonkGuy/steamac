@@ -8,8 +8,10 @@
 
 #include "encoder/vt_encoder.h"
 #include "session/clock.h"
+#include "session/thread_qos.h"
 #include "wivrn/dnssd_publisher.h"
 #include "wivrn/known_keys.h"
+#include "wivrn/video_shards.h"
 
 #include "compositor/pacer.h"
 #include "crypto.h"
@@ -32,14 +34,13 @@
 #include <map>
 #include <poll.h>
 #include <random>
+#include <shared_mutex>
 #include <unistd.h>
 
 using namespace std::chrono_literals;
 
 namespace vrhost
 {
-using control_socket = wivrn::typed_socket<wivrn::TCP, wivrn::from_headset::packets, wivrn::to_headset::packets>;
-using stream_socket = wivrn::typed_socket<wivrn::UDP, wivrn::from_headset::packets, wivrn::to_headset::packets>;
 namespace fh = wivrn::from_headset;
 namespace th = wivrn::to_headset;
 
@@ -277,6 +278,14 @@ struct WivrnSession::impl
 
 	// connection state (valid while connected)
 	mutable std::mutex cnx_mutex;
+	// A video send uses control/stream outside cnx_mutex (one eye is ~150 datagrams, about 1 ms on loopback, and held
+	// cnx_mutex up to twice that per frame: the other eye's send, send_audio, haptics, set_microphone and the headset's
+	// battery packets waited behind it). Shared while a send runs, exclusive (then cnx_mutex) to replace or destroy the
+	// sockets, so a socket is never destroyed under a send and the stream socket's port (bound to the listening port)
+	// is free again before the next headset's handshake. Concurrent sends on one socket are WiVRn's own design:
+	// UDP::send_raw keeps its encrypter and iovecs thread_local and draws IV counters from an atomic, each datagram is
+	// one writev; TCP::send_raw serialises a whole packet (encryption + sendmsg) under the socket's own mutex.
+	std::shared_mutex sockets_mutex;
 	std::unique_ptr<control_socket> control;
 	std::unique_ptr<stream_socket> stream;
 	std::optional<HeadsetInfo> info;
@@ -940,6 +949,7 @@ void WivrnSession::impl::run_connection(wivrn::TCP && tcp)
 	if (not strm->get_fd() or cfg.tcp_only)
 		strm.reset();
 	{
+		std::unique_lock sockets(sockets_mutex);
 		std::lock_guard lock(cnx_mutex);
 		control = std::move(ctl);
 		stream = std::move(strm);
@@ -1013,6 +1023,7 @@ void WivrnSession::impl::accept_loop()
 		}
 		bool was = is_connected.exchange(false);
 		{
+			std::unique_lock sockets(sockets_mutex); // waits for a video send still using them
 			std::lock_guard lock(cnx_mutex);
 			control.reset();
 			stream.reset();
@@ -1047,7 +1058,17 @@ void WivrnSession::impl::send_frame_eye(int eye, const Frame & f, uint64_t wire,
 		ns now = now_ns();
 		if (cfg.keyframe_interval_s > 0 and now - last_idr_ns[eye] >= ns(cfg.keyframe_interval_s * 1e9))
 			idr_frame = true;
-		out = enc->encode(buf, f.display_time, idr_frame);
+		try
+		{
+			out = enc->encode(buf, f.display_time, idr_frame);
+		}
+		catch (...)
+		{
+			// the frame is lost for this eye (a stalled encoder starts a new stream): the next one is an IDR that
+			// IdrState waits for, not the up to 100 frames it would give the last one
+			idr[eye].request();
+			throw;
+		}
 		if (out.idr)
 			last_idr_ns[eye] = now;
 	}
@@ -1080,43 +1101,25 @@ void WivrnSession::impl::send_frame_eye(int eye, const Frame & f, uint64_t wire,
 	        .send_end = 0,
 	};
 
-	std::unique_lock lock(cnx_mutex);
-	if (not control)
+	// Only the pointers under cnx_mutex; the send itself under sockets_mutex (shared), see there.
+	std::shared_lock sockets(sockets_mutex);
+	control_socket * ctl;
+	stream_socket * strm;
+	{
+		std::lock_guard lock(cnx_mutex);
+		ctl = control.get();
+		strm = stream.get();
+	}
+	if (not ctl)
 		return; // disconnected while encoding
 	// All of a frame on one channel, as WiVRn's server does (its `control` SendData is only for the H.264 Vulkan
 	// parameter sets): the client drops shards older than its current frame, so an IDR on TCP that arrives after
 	// the next P frames on UDP was thrown away and the decoder fed P frames with no reference (live run with a
 	// d3d11bench --vr frame stream: "Drop shard for old frame 1 (current 4)", then avcodec_send_packet failed
 	// and the client closed the session). A lost IDR is re-requested by the feedback path (idr[]).
-	bool on_control = not stream or cfg.tcp_only;
-	ssize_t max_payload = on_control ? std::numeric_limits<uint32_t>::max() : th::video_stream_data_shard::max_payload_size;
-	auto begin = out.annexb.begin(), end = out.annexb.end();
-	while (begin != end)
-	{
-		size_t payload_size = std::max<ssize_t>(0, max_payload - ssize_t(wivrn::serialized_size(shard.view_info)));
-		auto next = end - begin > ssize_t(payload_size) ? begin + payload_size : end;
-		if (next == end)
-		{
-			timing.send_end = clock.to_headset(now_ns());
-			shard.timing_info = timing;
-		}
-		shard.payload = {&*begin, size_t(next - begin)};
-		try
-		{
-			if (on_control)
-				control->send(th::video_stream_data_shard{shard});
-			else
-				stream->send(th::video_stream_data_shard{shard});
-		}
-		catch (...)
-		{
-			// network errors are handled by the receive loop
-		}
-		stats.bytes_sent += next - begin;
-		++shard.shard_idx;
-		shard.view_info.reset();
-		begin = next;
-	}
+	bool on_control = not strm or cfg.tcp_only;
+	stats.bytes_sent += send_video_shards(ctl, on_control ? nullptr : strm, shard, out.annexb, timing,
+	                                      [this] { return clock.to_headset(now_ns()); });
 	stats.frames_sent++;
 	if (out.idr)
 		stats.idr_sent++;
@@ -1350,9 +1353,11 @@ void WivrnSession::submit(const Frame & f)
 		if (f.eye[eye].surface and CVPixelBufferCreateWithIOSurface(nullptr, f.eye[eye].surface, nullptr, &buf[eye]) != kCVReturnSuccess)
 			buf[eye] = nullptr;
 	// Both eyes are encoded concurrently (two VideoToolbox sessions); the media engine serialises them partly, but
-	// the second eye no longer waits for the first eye's send.
-	std::exception_ptr err;
+	// the second eye no longer waits for the first eye's send. Each eye's error has its own slot (both eyes can fail
+	// at once, e.g. both encoders' watchdogs); the first is passed on after the join.
+	std::exception_ptr err[2];
 	std::thread right([&] {
+		set_encode_thread_qos();
 		try
 		{
 			if (buf[1])
@@ -1360,7 +1365,7 @@ void WivrnSession::submit(const Frame & f)
 		}
 		catch (...)
 		{
-			err = std::current_exception();
+			err[1] = std::current_exception();
 		}
 	});
 	try
@@ -1370,15 +1375,24 @@ void WivrnSession::submit(const Frame & f)
 	}
 	catch (...)
 	{
-		if (not err)
-			err = std::current_exception();
+		err[0] = std::current_exception();
 	}
 	right.join();
 	for (auto b: buf)
 		if (b)
 			CVPixelBufferRelease(b);
-	if (err)
-		std::rethrow_exception(err);
+	if (err[0] or err[1])
+		std::rethrow_exception(err[0] ? err[0] : err[1]);
+}
+
+bool WivrnSession::test_delay_encoder_outputs(int frames, uint32_t ms)
+{
+	std::scoped_lock lock(p->encode_mutex, p->eye_mutex[0], p->eye_mutex[1]);
+	if (not p->encoders[0] or not p->encoders[1])
+		return false;
+	for (auto & e: p->encoders)
+		e->test_delay_outputs(frames, ms);
+	return true;
 }
 
 void WivrnSession::haptics(Device d, float duration_s, float frequency, float amplitude)

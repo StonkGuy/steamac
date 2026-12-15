@@ -196,6 +196,15 @@ private:
 
 // 7-bit varint (low groups first, high bit = more), as the stream wrapper's chunk length.
 void put_varint(std::vector<uint8_t> & out, uint32_t v);
+// The same into out (room for 5 bytes); returns the bytes written.
+size_t put_varint(uint8_t * out, uint32_t v);
+constexpr size_t varint_size(uint32_t v)
+{
+	size_t n = 1;
+	for (; v >= 0x80; v >>= 7)
+		++n;
+	return n;
+}
 // Parses at b; returns the value and sets `used`, or nullopt when b ends inside the varint / it is too long.
 std::optional<uint32_t> get_varint(std::span<const uint8_t> b, size_t & used);
 

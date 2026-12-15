@@ -41,19 +41,29 @@ inline bool vrl_swapchain_ok(const vrl_swapchain & s)
 // an image the vm side passed for a swapchain must hold what the description says
 inline bool vrl_surface_ok(const vrl_swapchain & s, size_t width, size_t height, size_t bytes_per_element)
 {
-	return width >= s.width and height >= s.height and bytes_per_element == vrl_format_bpe(s.pixel_format);
+	const uint32_t bpe = vrl_format_bpe(s.pixel_format);
+	return bpe != 0 and s.width >= 1 and s.width <= vrl_max_image_side and
+	       s.height >= 1 and s.height <= vrl_max_image_side and
+	       width >= s.width and width <= vrl_max_image_side and
+	       height >= s.height and height <= vrl_max_image_side and
+	       bytes_per_element == bpe;
 }
 
 // the eye's sub-rect lies inside the swapchain's images (64-bit sums: no wrap-around)
 inline bool vrl_eye_rect_ok(const vrl_eye & e, const vrl_swapchain & s)
 {
-	return e.w >= 1 and e.h >= 1 and uint64_t(e.x) + e.w <= s.width and uint64_t(e.y) + e.h <= s.height;
+	return s.width >= 1 and s.width <= vrl_max_image_side and
+	       s.height >= 1 and s.height <= vrl_max_image_side and
+	       e.w >= 1 and e.h >= 1 and
+	       uint64_t(e.x) + e.w <= s.width and uint64_t(e.y) + e.h <= s.height;
 }
 
 // left < right, down < up, all finite and inside +-90 degrees. A frame whose FOV fails this is composed with the
 // headset's own FOV (VrPipeline treats a zero FOV that way), not with the guest's values.
 inline bool vrl_fov_ok(const float f[4])
 {
+	if (not f)
+		return false;
 	const float lim = 1.5707f;
 	for (int i = 0; i < 4; i++)
 		if (not std::isfinite(f[i]) or std::fabs(f[i]) > lim)
@@ -63,9 +73,10 @@ inline bool vrl_fov_ok(const float f[4])
 
 inline bool vrl_poses_ok(const vrl_submit & s)
 {
+	// Keep finite and within 1e6 m so eye_offsets's squared distance cannot overflow float.
 	for (auto & eye: s.pose)
 		for (float v: eye)
-			if (not std::isfinite(v))
+			if (not std::isfinite(v) or std::fabs(v) > 1e6f)
 				return false;
 	return true;
 }

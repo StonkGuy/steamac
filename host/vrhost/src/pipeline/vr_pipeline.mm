@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #import <Foundation/Foundation.h>
 #include "vr_pipeline.h"
+#include "encoder/vt_encoder.h"
 #include "session/clock.h"
+#include "session/thread_qos.h"
 #include "vrlink.h"
 #include "wivrn/input_map.h"
 #include <algorithm>
@@ -14,8 +16,13 @@
 namespace vrhost
 {
 SessionEncoderSink::SessionEncoderSink(VrSession & session, uint32_t w, uint32_t h, Sent sent,
-                                       std::atomic<uint64_t> * superseded_to) :
-        session(session), sent(std::move(sent)), superseded_to(superseded_to)
+                                       std::atomic<uint64_t> * superseded_to, std::atomic<uint64_t> * stalls_to,
+                                       std::atomic<int64_t> * encode_ns_to) :
+        session(session),
+        sent(std::move(sent)),
+        superseded_to(superseded_to),
+        stalls_to(stalls_to),
+        encode_ns_to(encode_ns_to)
 {
 	NSDictionary * attrs = @{
 		(id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange),
@@ -95,6 +102,7 @@ void SessionEncoderSink::drain()
 void SessionEncoderSink::run()
 {
 	pthread_setname_np("vrhost-encode");
+	set_encode_thread_qos();
 	for (;;)
 	{
 		Job j;
@@ -123,9 +131,22 @@ void SessionEncoderSink::run()
 			}
 			try
 			{
+				int64_t t0 = now_ns();
 				session.submit(f); // encoded and sent
+				int64_t sent_t = now_ns();
+				int64_t dt = std::max<int64_t>(0, sent_t - t0);
+				last_submit_ns.store(dt, std::memory_order_relaxed);
+				if (encode_ns_to)
+					encode_ns_to->store(dt, std::memory_order_relaxed);
 				if (sent)
-					sent(lf, now_ns());
+					sent(lf, sent_t);
+			}
+			catch (const EncodeStalled &)
+			{
+				// the encoder replaced its session (logged there): only this frame is lost
+				n_stalls++;
+				if (stalls_to)
+					(*stalls_to)++;
 			}
 			catch (const std::exception & e)
 			{
@@ -401,7 +422,7 @@ void VrPipeline::on_frame(const LinkFrame & f)
 		sink.reset();
 		sink = std::make_unique<SessionEncoderSink>(session, info->eye_width, info->eye_height,
 		                                            [this](const LinkFrame & lf, int64_t sent) { on_sent(lf, sent); },
-		                                            &st.superseded);
+		                                            &st.superseded, &st.encode_stalls, &last_encode_ns);
 		bridge = std::make_unique<CompositorBridge>(info->eye_width, info->eye_height, *sink, o);
 		up_w = o.upscale_w;
 		vd_fov = o.vd_foveation;
@@ -431,14 +452,20 @@ void VrPipeline::on_frame(const LinkFrame & f)
 			fixed.fov[e] = {info->fov[e].left, info->fov[e].right, info->fov[e].up, info->fov[e].down};
 		frame = &fixed;
 	}
+	auto cache0 = bridge->out_cache_stats();
 	(*bridge)(*frame);
+	auto cache1 = bridge->out_cache_stats();
+	st.out_cache_hits += cache1.hits - cache0.hits;
+	st.out_cache_misses += cache1.misses - cache0.misses;
 	last_upscaler = bridge->last_upscaler();
 	last_compose_gpu_ns = bridge->last_timing().compose_gpu_ns;
+	in_flight.report_superseded(st.superseded.load(std::memory_order_relaxed), now_ns());
 	// the encode + send of this frame runs on the sink's thread (on_sent); the images are released on return
 }
 
 void VrPipeline::on_sent(const LinkFrame & f, int64_t sent)
 {
+	in_flight.encoded(sent, last_encode_ns.load(std::memory_order_relaxed));
 	st.submitted++;
 	int64_t gpu = last_compose_gpu_ns.load();
 	st.last_compose_gpu_ns = gpu;

@@ -257,49 +257,147 @@ void check_sharpness_and_srgb()
 	CFRelease(edge);
 }
 
+struct Rgb
+{
+	uint8_t r, g, b; // sRGB-encoded
+};
+struct Rect
+{
+	uint32_t x, y, w, h;
+};
+
+// a w x h BGRA image in `bg` with each rect filled with its own colour (eye rects of a double-wide texture)
+IOSurfaceRef rects_surface(uint32_t w, uint32_t h, Rgb bg, std::initializer_list<std::pair<Rect, Rgb>> fill)
+{
+	NSDictionary * props = @{(id)kIOSurfaceWidth: @(w), (id)kIOSurfaceHeight: @(h), (id)kIOSurfaceBytesPerElement: @4,
+	                         (id)kIOSurfacePixelFormat: @(uint32_t('BGRA'))};
+	IOSurfaceRef s = IOSurfaceCreate((__bridge CFDictionaryRef)props);
+	IOSurfaceLock(s, 0, nullptr);
+	auto * base = (uint8_t *)IOSurfaceGetBaseAddress(s);
+	for (uint32_t y = 0; y < h; y++)
+		for (uint32_t x = 0; x < w; x++)
+		{
+			Rgb c = bg;
+			for (auto & [r, col]: fill)
+				if (x >= r.x and x < r.x + r.w and y >= r.y and y < r.y + r.h)
+					c = col;
+			uint8_t * p = base + y * IOSurfaceGetBytesPerRow(s) + x * 4;
+			p[0] = c.b, p[1] = c.g, p[2] = c.r, p[3] = 255;
+		}
+	IOSurfaceUnlock(s, 0, nullptr);
+	return s;
+}
+
+// largest |Y - ref| over the luma plane and |Cb/Cr - ref| over the chroma plane of a buffer that must be one flat
+// colour (BT.709 full range on the sRGB values, as the kernel encodes)
+int flat_error(CVPixelBufferRef b, Rgb c)
+{
+	float r = c.r, g = c.g, bl = c.b;
+	int ry = int(std::lround(0.2126f * r + 0.7152f * g + 0.0722f * bl));
+	int rcb = int(std::lround(-0.1146f * r - 0.3854f * g + 0.5f * bl + 127.5f));
+	int rcr = int(std::lround(0.5f * r - 0.4542f * g - 0.0458f * bl + 127.5f));
+	int err = 0;
+	CVPixelBufferLockBaseAddress(b, kCVPixelBufferLock_ReadOnly);
+	for (int pl = 0; pl < 2; pl++)
+	{
+		auto * base = (const uint8_t *)CVPixelBufferGetBaseAddressOfPlane(b, pl);
+		size_t bpr = CVPixelBufferGetBytesPerRowOfPlane(b, pl);
+		for (size_t y = 0; y < CVPixelBufferGetHeightOfPlane(b, pl); y++)
+			for (size_t x = 0; x < CVPixelBufferGetWidthOfPlane(b, pl); x++)
+				if (pl == 0)
+					err = std::max(err, std::abs(int(base[y * bpr + x]) - ry));
+				else
+					err = std::max({err, std::abs(int(base[y * bpr + 2 * x]) - rcb), std::abs(int(base[y * bpr + 2 * x + 1]) - rcr)});
+	}
+	CVPixelBufferUnlockBaseAddress(b, kCVPixelBufferLock_ReadOnly);
+	return err;
+}
+
 // Upscale with eyes of different sizes: prepare_upscale() rebuilds the crop/upscale textures between the eyes, so the
 // first eye's commands must keep theirs alive (a retained command buffer on this path). Each eye's flat colour must
-// come out on its own output, frame after frame.
+// come out on its own output, frame after frame, on every pixel (luma and chroma within 1). Also a double-wide texture
+// with the eyes as sub-rects (OpenVR texture bounds): side by side, offset from the top, a white border around them,
+// in two colours, of equal and of different sizes; a wrong crop origin or a read past the eye's rect shows up as the
+// other eye's colour or the border in the output. MetalFX on a device without it (forced through the test seam) falls
+// back to the bilinear path, with the same result.
 void check_upscale_mixed_eyes()
 {
 	const uint32_t n = 64;
+	const Rgb grey200{200, 200, 200}, grey60{60, 60, 60}, white{255, 255, 255};
+	const Rgb red{200, 60, 90}, blue{40, 170, 220};
 	IOSurfaceRef bright = flat_surface(200, 40), dark = flat_surface(60, 48);
-	for (auto up: {CompositorOptions::Upscaler::metalfx, CompositorOptions::Upscaler::bilinear})
+	IOSurfaceRef wide = rects_surface(84, 48, white, {{{0, 4, 40, 40}, red}, {{40, 4, 40, 40}, blue}});
+	IOSurfaceRef wide_mixed = rects_surface(92, 52, white, {{{0, 4, 40, 40}, red}, {{40, 2, 46, 46}, blue}});
+	struct Case
 	{
-		CompositorOptions opt;
-		opt.upscaler = up;
-		opt.upscale_w = opt.upscale_h = 96;
-		EyeCompositor comp(n, n, opt);
-		CVPixelBufferPoolRef pool = nv12_pool(n, n);
-		EyeSource src[2] = {{bright, uint32_t(MTLPixelFormatBGRA8Unorm), true, 0, 0, 40, 40, false},
-		                    {dark, uint32_t(MTLPixelFormatBGRA8Unorm), true, 0, 0, 48, 48, false}};
-		EyeFov fov[2] = {{-0.8f, 0.8f, 0.8f, -0.8f}, {-0.8f, 0.8f, 0.8f, -0.8f}};
-		float ex[2] = {-0.032f, 0.032f};
-		FoveationParams params[2];
-		int bad = 0;
-		for (int i = 0; i < 20; i++)
+		const char * name;
+		EyeSource src[2];
+		Rgb colour[2];
+	} cases[] = {
+		{"separate 40x40 + 48x48",
+		 {{bright, uint32_t(MTLPixelFormatBGRA8Unorm), true, 0, 0, 40, 40, false},
+		  {dark, uint32_t(MTLPixelFormatBGRA8Unorm), true, 0, 0, 48, 48, false}},
+		 {grey200, grey60}},
+		{"double-wide sub-rects 40x40 + 40x40",
+		 {{wide, uint32_t(MTLPixelFormatBGRA8Unorm), true, 0, 4, 40, 40, false},
+		  {wide, uint32_t(MTLPixelFormatBGRA8Unorm), true, 40, 4, 40, 40, false}},
+		 {red, blue}},
+		{"double-wide sub-rects 40x40 + 46x46",
+		 {{wide_mixed, uint32_t(MTLPixelFormatBGRA8Unorm), true, 0, 4, 40, 40, false},
+		  {wide_mixed, uint32_t(MTLPixelFormatBGRA8Unorm), true, 40, 2, 46, 46, false}},
+		 {red, blue}},
+	};
+	struct Mode
+	{
+		CompositorOptions::Upscaler up;
+		bool unsupported;
+		const char * used;
+	} modes[] = {{CompositorOptions::Upscaler::metalfx, false, "metalfx"},
+	             {CompositorOptions::Upscaler::bilinear, false, "bilinear"},
+	             {CompositorOptions::Upscaler::metalfx, true, "bilinear"}};
+	for (auto & c: cases)
+		for (auto m: modes)
 		{
-			CVPixelBufferRef out[2] = {};
-			for (auto & b: out)
-				CVPixelBufferPoolCreatePixelBuffer(nullptr, pool, &b);
-			if (not comp.compose(src, fov, ex, out, params))
-				bad++;
-			for (int e = 0; e < 2; e++)
+			EyeCompositor::test_force_metalfx_unsupported(m.unsupported);
+			CompositorOptions opt;
+			opt.upscaler = m.up;
+			opt.upscale_w = opt.upscale_h = 96;
+			EyeCompositor comp(n, n, opt);
+			EyeCompositor::test_force_metalfx_unsupported(false);
+			CVPixelBufferPoolRef pool = nv12_pool(n, n);
+			EyeFov fov[2] = {{-0.8f, 0.8f, 0.8f, -0.8f}, {-0.8f, 0.8f, 0.8f, -0.8f}};
+			float ex[2] = {-0.032f, 0.032f};
+			FoveationParams params[2];
+			int bad = 0, worst = 0;
+			for (int i = 0; i < 20; i++)
 			{
-				CVPixelBufferLockBaseAddress(out[e], kCVPixelBufferLock_ReadOnly);
-				uint8_t y = ((uint8_t *)CVPixelBufferGetBaseAddressOfPlane(out[e], 0))[n / 2 * CVPixelBufferGetBytesPerRowOfPlane(out[e], 0) + n / 2];
-				CVPixelBufferUnlockBaseAddress(out[e], kCVPixelBufferLock_ReadOnly);
-				if (std::abs(int(y) - (e ? 60 : 200)) > 3)
+				CVPixelBufferRef out[2] = {};
+				for (auto & b: out)
+					CVPixelBufferPoolCreatePixelBuffer(nullptr, pool, &b);
+				REQUIRE(out[0] and out[1]);
+				bool ok = comp.compose(c.src, fov, ex, out, params);
+				if (not ok)
 					bad++;
-				CVPixelBufferRelease(out[e]);
+				for (int e = 0; e < 2; e++)
+				{
+					if (ok) // a failed compose leaves the buffers unwritten
+					{
+						int err = flat_error(out[e], c.colour[e]);
+						worst = std::max(worst, err);
+						if (err > 1)
+							bad++;
+					}
+					CVPixelBufferRelease(out[e]);
+				}
 			}
+			printf("upscale %s (%s%s): %d bad of 40, worst pixel error %d\n", c.name, comp.last_upscaler(),
+			       m.unsupported ? ", MetalFX unsupported" : "", bad, worst);
+			CHECK(std::string(comp.last_upscaler()) == m.used);
+			CHECK(bad == 0);
+			CVPixelBufferPoolRelease(pool);
 		}
-		printf("upscale with eyes %ux%u and %ux%u (%s): %d bad of 40\n", 40, 40, 48, 48, comp.last_upscaler(), bad);
-		CHECK(bad == 0);
-		CVPixelBufferPoolRelease(pool);
-	}
-	CFRelease(bright);
-	CFRelease(dark);
+	for (auto s: {bright, dark, wide, wide_mixed})
+		CFRelease(s);
 }
 
 // The parameters (and the per-pixel source ranges) depend on the eye's x offset in head space. CompositorBridge
@@ -492,8 +590,13 @@ void check_pixel_accuracy()
 	verify_case("id_srgb_flip_wide", 128, 128, 128, 128, true, true, 0.0f, true, false);
 	verify_case("id_srgb_sharp", 128, 128, 128, 128, true, false, 0.5f, false, false);
 	verify_case("id_lin8", 128, 128, 128, 128, false, false, 0.0f, false, false);
+	verify_case("id_f16", 128, 128, 128, 128, false, false, 0.0f, false, true);
 	verify_case("fov_srgb", 256, 256, 128, 128, true, false, 0.0f, false, false);
+	verify_case("fov_lin8", 256, 256, 128, 128, false, false, 0.0f, false, false);
+	verify_case("fov_srgb_odd_chroma", 260, 260, 130, 130, true, false, 0.0f, false, false);
+	verify_case("fov_srgb_sharp_odd_flip", 260, 260, 130, 130, true, true, 0.75f, false, false);
 	verify_case("fov_srgb_sharp_flip_wide", 256, 256, 128, 128, true, true, 0.5f, true, false);
+	verify_case("fov_srgb_4x", 512, 512, 128, 128, true, false, 0.0f, false, false);
 	verify_case("fov_f16", 256, 256, 128, 128, false, false, 0.0f, false, true);
 }
 } // namespace

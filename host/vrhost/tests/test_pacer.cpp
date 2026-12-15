@@ -81,5 +81,42 @@ int main()
 	// refresh change
 	pacer.set_frame_duration(13'888'889);
 	CHECK(pacer.get_frame_duration() == 13'888'889u);
+
+	// throttled cadence / skipped frames (e.g. half of predicted frames superseded before submit):
+	// feedback for delivered frames still phase-locks predicted display times to the headset vsync grid
+	{
+		wivrn::pacer throttled(period);
+		int64_t tid = 0, twake = 0, tpresent = 0, tslop = 0, tdisplay = 0;
+		for (int f = 1; f <= 400; ++f)
+		{
+			throttled.predict(tid, twake, tpresent, tslop, tdisplay);
+			if (f % 2 == 0)
+			{
+				// simulate frame superseded before encode: no feedback arrives for this id
+				continue;
+			}
+			int64_t decoded_host = tpresent + decode;
+			int64_t blit_host = (decoded_host - phase) / period * period + period + phase;
+			wivrn::from_headset::feedback fb{};
+			fb.frame_index = uint64_t(tid);
+			fb.stream_index = 0;
+			fb.received_from_decoder = offset.to_headset(decoded_host);
+			fb.blitted = offset.to_headset(blit_host);
+			fb.displayed = fb.blitted + period;
+			fb.times_displayed = 1;
+			throttled.on_feedback(fb, offset);
+			fb.stream_index = 1;
+			fb.received_from_decoder += 500'000;
+			throttled.on_feedback(fb, offset);
+			if (f % 100 == 1)
+				std::this_thread::sleep_for(std::chrono::milliseconds(40));
+		}
+		throttled.predict(tid, twake, tpresent, tslop, tdisplay);
+		double phase_err_ms = std::abs(mod(tdisplay - phase + period / 2, period) - period / 2) / 1e6;
+		printf("throttled/skipped pacer: present->display %.3f ms, display phase %.3f ms off vsync\n",
+		       (tdisplay - tpresent) / 1e6, phase_err_ms);
+		CHECK(phase_err_ms < 0.5);
+		CHECK(std::abs((tdisplay - tpresent) / 1e6 - expect) < 0.5);
+	}
 	return test_result("pacer");
 }

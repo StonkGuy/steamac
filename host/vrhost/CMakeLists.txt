@@ -106,6 +106,7 @@ add_library(vrhost-core STATIC
 	src/audio/pcm.cpp
 	src/audio/audio_bridge.cpp
 	src/wivrn/wivrn_session.cpp
+	src/wivrn/video_shards.cpp
 	src/wivrn/known_keys.cpp
 	src/wivrn/dnssd_publisher.cpp
 	src/wivrn/annexb.cpp
@@ -146,7 +147,7 @@ add_custom_command(TARGET steamac-vrhost POST_BUILD
 option(VRHOST_TESTS "Build the tests" ON)
 if(VRHOST_TESTS)
 enable_testing()
-foreach(t protocol annexb pose_history encoder loopback pacer frames_in_flight adaptive_release crypto audio control vd_wire vd_loopback vd_key vd_stream vd_games)
+foreach(t protocol annexb pose_history encoder loopback pacer frames_in_flight adaptive_release crypto audio control vd_wire vd_loopback vd_key vd_stream vd_games wivrn_shards)
 	add_executable(test_${t} tests/test_${t}.cpp)
 	target_link_libraries(test_${t} PRIVATE vrhost-core)
 	add_test(NAME ${t} COMMAND test_${t})
@@ -160,6 +161,11 @@ target_sources(test_vd_loopback PRIVATE tests/fake_vd_client.cpp tests/vt_decode
 target_sources(test_vd_stream PRIVATE tests/fake_vd_client.cpp tests/vt_decode.mm)
 target_sources(test_vd_games PRIVATE tests/fake_vd_client.cpp tests/vt_decode.mm)
 set_tests_properties(encoder loopback control vd_wire vd_loopback vd_key vd_stream vd_games PROPERTIES TIMEOUT 60)
+# per-frame cost of the WiVRn and VD senders on loopback (tests/bench_net.cpp); ctest only runs it briefly
+add_executable(bench_net tests/bench_net.cpp)
+target_link_libraries(bench_net PRIVATE vrhost-core)
+add_test(NAME bench_net_smoke COMMAND bench_net --frames 5)
+set_tests_properties(bench_net_smoke PROPERTIES TIMEOUT 60 LABELS bench)
 # VD fixed foveated encoding: picture geometry as the Quest shows it (Metal compositor, no DXMT checkout needed)
 add_executable(test_vd_foveation tests/test_vd_foveation.mm)
 set_source_files_properties(tests/test_vd_foveation.mm PROPERTIES COMPILE_FLAGS -fobjc-arc)
@@ -172,6 +178,31 @@ set_source_files_properties(tests/test_encoder_sink.mm PROPERTIES COMPILE_FLAGS 
 target_link_libraries(test_encoder_sink PRIVATE vrhost-core vrhost-compositor "-framework Metal" "-framework IOSurface" "-framework Foundation")
 add_test(NAME encoder_sink COMMAND test_encoder_sink)
 set_tests_properties(encoder_sink PROPERTIES TIMEOUT 30)
+# the compositor's eye-image texture cache drops a replaced swapchain's surfaces and stays bounded
+add_executable(test_compositor_cache tests/test_compositor_cache.mm)
+set_source_files_properties(tests/test_compositor_cache.mm PROPERTIES COMPILE_FLAGS -fobjc-arc)
+target_link_libraries(test_compositor_cache PRIVATE vrhost-core vrhost-compositor "-framework Metal" "-framework IOSurface" "-framework Foundation")
+add_test(NAME compositor_cache COMMAND test_compositor_cache)
+set_tests_properties(compositor_cache PROPERTIES TIMEOUT 30)
+# compositor benchmark (wall/GPU p50/p99 per stream configuration): not run by plain ctest, only with
+# `ctest -C Bench -L bench` or directly; the smoke run (2 frames per workload) keeps it building and working
+add_executable(bench_compositor tests/bench_compositor.mm)
+set_source_files_properties(tests/bench_compositor.mm PROPERTIES COMPILE_FLAGS -fobjc-arc)
+target_link_libraries(bench_compositor PRIVATE vrhost-core vrhost-compositor "-framework Metal" "-framework IOSurface" "-framework Foundation")
+add_test(NAME bench_compositor COMMAND bench_compositor CONFIGURATIONS Bench)
+set_tests_properties(bench_compositor PROPERTIES LABELS bench TIMEOUT 300 RUN_SERIAL TRUE)
+add_test(NAME bench_compositor_smoke COMMAND bench_compositor --frames 2 --warmup 1 --interval-us 0)
+set_tests_properties(bench_compositor_smoke PROPERTIES TIMEOUT 60)
+# opt-in GPU-bound producer benchmark (Wave 2 eager compose vs sync / idle-gated / superseded-throttled)
+option(VRHOST_BENCH "Register benchmark targets with ctest (LABEL bench)" OFF)
+add_executable(bench_pacer_gpu tests/bench_pacer_gpu.mm)
+set_source_files_properties(tests/bench_pacer_gpu.mm PROPERTIES COMPILE_FLAGS -fobjc-arc)
+target_compile_options(bench_pacer_gpu PRIVATE -Wall -Wextra -Wno-unused-parameter)
+target_link_libraries(bench_pacer_gpu PRIVATE vrhost-core vrhost-compositor "-framework Metal" "-framework IOSurface" "-framework CoreVideo" "-framework Foundation")
+if(VRHOST_BENCH)
+	add_test(NAME pacer_gpu_bench COMMAND bench_pacer_gpu)
+	set_tests_properties(pacer_gpu_bench PROPERTIES LABELS bench TIMEOUT 300)
+endif()
 # synthetic Virtual Desktop headset (real-headset conditions) for a running steamac-vrhost --adapter vd
 add_executable(vrhost-test-vd tests/test_vd_tool.mm tests/fake_vd_client.cpp tests/vt_decode.mm)
 set_source_files_properties(tests/test_vd_tool.mm PROPERTIES COMPILE_FLAGS -fobjc-arc)
@@ -179,6 +210,14 @@ target_link_libraries(vrhost-test-vd PRIVATE vrhost-core "-framework Foundation"
 add_executable(test_vrlink_validate tests/test_vrlink_validate.cpp src/compositor/foveation_params.cpp)
 target_link_libraries(test_vrlink_validate PRIVATE vrhost-core)
 add_test(NAME vrlink_validate COMMAND test_vrlink_validate)
+# Annex-B and audio PCM benchmark (5 interleaved before/after rounds, p50/p99): excluded from default ctest
+# (CONFIGURATIONS Bench, label bench); smoke check keeps it building and verified
+add_executable(bench_annexb_audio tests/bench_annexb_audio.cpp)
+target_link_libraries(bench_annexb_audio PRIVATE vrhost-core)
+add_test(NAME bench_annexb_audio COMMAND bench_annexb_audio CONFIGURATIONS Bench)
+set_tests_properties(bench_annexb_audio PROPERTIES LABELS bench TIMEOUT 60 RUN_SERIAL TRUE)
+add_test(NAME bench_annexb_audio_smoke COMMAND bench_annexb_audio --rounds 1 --iters 5)
+set_tests_properties(bench_annexb_audio_smoke PROPERTIES TIMEOUT 30)
 # the test headset as a tool, for a running steamac-vrhost (docs/vr.md "Testing without a headset")
 add_executable(vrhost-test-headset tests/test_headset_tool.mm tests/fake_headset.cpp tests/vt_decode.mm)
 set_source_files_properties(tests/test_headset_tool.mm PROPERTIES COMPILE_FLAGS -fobjc-arc)
@@ -238,11 +277,12 @@ endif()
 
 # --- fuzzing (libFuzzer; needs an LLVM clang, not Apple's); each target describes itself in its header ---
 # cmake -DVRHOST_FUZZ=ON -DCMAKE_CXX_COMPILER=$(brew --prefix llvm)/bin/clang++ ... builds every library with
-# ASan + UBSan and the targets fuzz_packets (headset message decoder), fuzz_session (TCP stream into a live session)
-# and fuzz_seeds (seed corpus writer).
+# ASan + UBSan and the targets fuzz_packets (headset message decoder), fuzz_session (TCP stream into a live session),
+# fuzz_control (ControlServer parser/status), fuzz_vd_wire (VD wire/JSON/LZ4 decoders), fuzz_vrlink_validate
+# (VR link geometry/pose checks) and fuzz_seeds (seed corpus writer).
 option(VRHOST_FUZZ "Build the libFuzzer targets (instruments everything with ASan + UBSan)" OFF)
 if(VRHOST_FUZZ)
-	foreach(t fuzz_packets fuzz_session)
+	foreach(t fuzz_packets fuzz_session fuzz_control fuzz_vd_wire fuzz_vrlink_validate)
 		add_executable(${t} tests/fuzz/${t}.cpp)
 		target_link_libraries(${t} PRIVATE vrhost-core)
 		target_link_options(${t} PRIVATE -fsanitize=fuzzer)

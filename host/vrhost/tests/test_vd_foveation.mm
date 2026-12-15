@@ -227,12 +227,148 @@ Errors run(const char * label, bool vd_foveation, const Pose & p)
 	}
 	return e;
 }
+
+// CPU reference for VD fixed foveated encoding + BT.709 full-range NV12, verifying both the central 1:1 raw path
+// and the outer curve path (including odd chroma dimensions, flip_y, wide layout, linear input, and sharpening).
+void check_vd_pixel_accuracy()
+{
+	auto srgb_to_lin = [](float c) -> float {
+		return c <= 0.04045f ? c / 12.92f : std::pow((c + 0.055f) / 1.055f, 2.4f);
+	};
+	auto lin_to_srgb = [](float v) -> float {
+		v = std::clamp(v, 0.0f, 1.0f);
+		return v < 0.0031308f ? 12.92f * v : 1.055f * std::pow(v, 1.0f / 2.4f) - 0.055f;
+	};
+	auto verify = [&](const char * name, uint32_t sw, uint32_t sh, uint32_t ow, uint32_t oh, bool srgb, bool flip,
+	                  float sharpness, bool wide) {
+		uint32_t tex_w = wide ? 2 * sw : sw;
+		NSDictionary * props = @{
+			(id)kIOSurfaceWidth: @(tex_w),
+			(id)kIOSurfaceHeight: @(sh),
+			(id)kIOSurfaceBytesPerElement: @4,
+			(id)kIOSurfacePixelFormat: @(uint32_t('BGRA')),
+		};
+		IOSurfaceRef surf = IOSurfaceCreate((__bridge CFDictionaryRef)props);
+		IOSurfaceLock(surf, 0, nullptr);
+		auto * base = (uint8_t *)IOSurfaceGetBaseAddress(surf);
+		size_t bpr = IOSurfaceGetBytesPerRow(surf);
+		std::vector<float> img_rgb(tex_w * sh * 3);
+		for (uint32_t y = 0; y < sh; y++)
+			for (uint32_t x = 0; x < tex_w; x++)
+			{
+				uint8_t r = uint8_t((x * 13 + y * 7) % 256);
+				uint8_t g = uint8_t((x * 5 + y * 19 + 40) % 256);
+				uint8_t b = uint8_t((x * 23 + y * 3 + 90) % 256);
+				uint8_t * p = base + y * bpr + x * 4;
+				p[0] = b, p[1] = g, p[2] = r, p[3] = 255;
+				float rf = r / 255.0f, gf = g / 255.0f, bf = b / 255.0f;
+				img_rgb[(y * tex_w + x) * 3 + 0] = srgb ? srgb_to_lin(rf) : rf;
+				img_rgb[(y * tex_w + x) * 3 + 1] = srgb ? srgb_to_lin(gf) : gf;
+				img_rgb[(y * tex_w + x) * 3 + 2] = srgb ? srgb_to_lin(bf) : bf;
+			}
+		IOSurfaceUnlock(surf, 0, nullptr);
+
+		CompositorOptions opt;
+		opt.vd_foveation = true;
+		opt.sharpness = sharpness;
+		EyeCompositor comp(ow, oh, opt);
+		CVPixelBufferRef out[2] = {nv12(ow, oh), nv12(ow, oh)};
+		EyeSource src[2] = {
+			{surf, uint32_t(MTLPixelFormatBGRA8Unorm), srgb, 0, 0, sw, sh, flip},
+			{surf, uint32_t(MTLPixelFormatBGRA8Unorm), srgb, wide ? sw : 0, 0, sw, sh, flip},
+		};
+		float ex[2] = {-0.032f, 0.032f};
+		FoveationParams params[2];
+		REQUIRE(comp.compose(src, kFov, ex, out, params));
+
+		int max_y_err = 0, max_c_err = 0;
+		for (int e = 0; e < 2; e++)
+		{
+			auto bx = vd_foveation_boundaries(false, src[e].x, sw, ow);
+			auto by = vd_foveation_boundaries(flip, src[e].y, sh, oh);
+			CVPixelBufferLockBaseAddress(out[e], kCVPixelBufferLock_ReadOnly);
+			auto * y_ptr = (const uint8_t *)CVPixelBufferGetBaseAddressOfPlane(out[e], 0);
+			auto * c_ptr = (const uint8_t *)CVPixelBufferGetBaseAddressOfPlane(out[e], 1);
+			size_t y_bpr = CVPixelBufferGetBytesPerRowOfPlane(out[e], 0);
+			size_t c_bpr = CVPixelBufferGetBytesPerRowOfPlane(out[e], 1);
+			std::vector<float> cb_grid(ow * oh, 0.5f), cr_grid(ow * oh, 0.5f);
+			for (uint32_t iy = 0; iy < oh; iy++)
+			{
+				uint32_t ymin = std::min(by[iy], by[iy + 1]), ymax = std::max(by[iy], by[iy + 1]);
+				uint32_t ystep = std::max((ymax - ymin + 3u) / 4u, 1u);
+				for (uint32_t ix = 0; ix < ow; ix++)
+				{
+					uint32_t xmin = std::min(bx[ix], bx[ix + 1]), xmax = std::max(bx[ix], bx[ix + 1]);
+					uint32_t xstep = std::max((xmax - xmin + 3u) / 4u, 1u);
+					float col[3]{};
+					uint32_t cnt = 0;
+					for (uint32_t y = ymin; y < ymax; y += ystep)
+						for (uint32_t x = xmin; x < xmax; x += xstep)
+						{
+							for (int k = 0; k < 3; k++)
+								col[k] += img_rgb[(y * tex_w + x) * 3 + k];
+							cnt++;
+						}
+					for (int k = 0; k < 3; k++)
+						col[k] /= std::max(cnt, 1u);
+					if (sharpness > 0)
+					{
+						int xm = int(xmin + xmax) / 2, ym = int(ymin + ymax) / 2;
+						auto samp = [&](int sx, int sy, int k) {
+							sx = std::clamp(sx, 0, int(tex_w) - 1);
+							sy = std::clamp(sy, 0, int(sh) - 1);
+							return img_rgb[(sy * tex_w + sx) * 3 + k];
+						};
+						for (int k = 0; k < 3; k++)
+						{
+							float n = samp(int(xmin) - 1, ym, k) + samp(int(xmax), ym, k) +
+							          samp(xm, int(ymin) - 1, k) + samp(xm, int(ymax), k);
+							col[k] = std::clamp(col[k] + sharpness * (col[k] - n / 4.0f), 0.0f, 1.0f);
+						}
+					}
+					float rr = lin_to_srgb(col[0]), gg = lin_to_srgb(col[1]), bb = lin_to_srgb(col[2]);
+					float yy = 0.2126f * rr + 0.7152f * gg + 0.0722f * bb;
+					float cb = -0.1146f * rr - 0.3854f * gg + 0.5f * bb + 0.5f;
+					float cr = 0.5f * rr - 0.4542f * gg - 0.0458f * bb + 0.5f;
+					cb_grid[iy * ow + ix] = cb;
+					cr_grid[iy * ow + ix] = cr;
+					int ref_y = int(std::lround(std::clamp(yy, 0.0f, 1.0f) * 255.0f));
+					max_y_err = std::max(max_y_err, std::abs(int(y_ptr[iy * y_bpr + ix]) - ref_y));
+				}
+			}
+			for (uint32_t cy = 0; cy < oh / 2; cy++)
+				for (uint32_t cx = 0; cx < ow / 2; cx++)
+				{
+					float cb = 0.25f * (cb_grid[(2 * cy) * ow + 2 * cx] + cb_grid[(2 * cy) * ow + 2 * cx + 1] +
+					                    cb_grid[(2 * cy + 1) * ow + 2 * cx] + cb_grid[(2 * cy + 1) * ow + 2 * cx + 1]);
+					float cr = 0.25f * (cr_grid[(2 * cy) * ow + 2 * cx] + cr_grid[(2 * cy) * ow + 2 * cx + 1] +
+					                    cr_grid[(2 * cy + 1) * ow + 2 * cx] + cr_grid[(2 * cy + 1) * ow + 2 * cx + 1]);
+					int ref_cb = int(std::lround(std::clamp(cb, 0.0f, 1.0f) * 255.0f));
+					int ref_cr = int(std::lround(std::clamp(cr, 0.0f, 1.0f) * 255.0f));
+					max_c_err = std::max(max_c_err, std::abs(int(c_ptr[cy * c_bpr + 2 * cx]) - ref_cb));
+					max_c_err = std::max(max_c_err, std::abs(int(c_ptr[cy * c_bpr + 2 * cx + 1]) - ref_cr));
+				}
+			CVPixelBufferUnlockBaseAddress(out[e], kCVPixelBufferLock_ReadOnly);
+		}
+		printf("vd pixel accuracy [%s]: max_y_err=%d max_c_err=%d\n", name, max_y_err, max_c_err);
+		CHECK(max_y_err <= 1 and max_c_err <= 1);
+		for (auto b: out)
+			CVPixelBufferRelease(b);
+		CFRelease(surf);
+	};
+
+	verify("vd_srgb", 192, 192, 128, 128, true, false, 0.0f, false);
+	verify("vd_lin8_flip_wide", 192, 192, 128, 128, false, true, 0.0f, true);
+	verify("vd_srgb_sharp", 192, 192, 128, 128, true, false, 0.5f, false);
+	verify("vd_srgb_odd_chroma", 198, 194, 130, 126, true, false, 0.0f, false);
+}
 } // namespace
 
 int main()
 {
 	@autoreleasepool
 	{
+		check_vd_pixel_accuracy();
 		// the curve itself: continuous, monotonic, inverse of each other, 1.5x in the centre
 		double worst = 0;
 		for (int i = 0; i <= 1000; i++)
@@ -248,6 +384,7 @@ int main()
 		// boundaries: monotonic, cover the source, flip mirrors
 		auto b = vd_foveation_boundaries(false, 0, 1728, 1152);
 		auto bf = vd_foveation_boundaries(true, 0, 1728, 1152);
+		CHECK(vd_foveation_boundaries(false, 0, 1728, 0).empty());
 		CHECK(b.front() == 0 and b.back() == 1728 and bf.front() == 1728 and bf.back() == 0);
 		bool mono = true;
 		for (size_t i = 1; i < b.size(); i++)

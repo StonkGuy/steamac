@@ -4,7 +4,9 @@
 #include "vd/vd_wire.h"
 
 #include <arpa/inet.h>
+#include <algorithm>
 #include <cerrno>
+#include <climits>
 #include <cstring>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -38,26 +40,36 @@ void Channel::shutdown()
 
 bool Channel::send(std::span<const uint8_t> msg)
 {
-	std::lock_guard lock(send_mutex);
-	if (dead)
-		return false;
-	std::vector<uint8_t> wire;
-	std::span<const uint8_t> out = msg;
-	if (enc)
+	std::span<const uint8_t> part[] = {msg};
+	Parts m[] = {part};
+	return send_messages(m);
+}
+
+// Chunk padding comes from a pool refilled with RAND_bytes 512 bytes at a time instead of one RAND_bytes call per
+// send; every byte is handed out once (the position only moves forward until the whole pool is redrawn).
+void Channel::take_padding(uint8_t * out, size_t n)
+{
+	if (n == 0)
+		return;
+	if (n > pad_pool.size())
 	{
-		std::vector<uint8_t> chunk;
-		put_varint(chunk, uint32_t(msg.size()));
-		chunk.insert(chunk.end(), msg.begin(), msg.end());
-		size_t pad = (16 - chunk.size() % 16) % 16;
-		chunk.resize(chunk.size() + pad);
-		random_bytes(std::span(chunk).last(pad));
-		wire = enc->update(chunk);
-		out = wire;
+		random_bytes({out, n});
+		return;
 	}
-	size_t done = 0;
-	while (done < out.size())
+	if (pad_pos + n > pad_pool.size())
 	{
-		ssize_t n = ::send(sock, out.data() + done, out.size() - done, 0);
+		random_bytes(pad_pool);
+		pad_pos = 0;
+	}
+	memcpy(out, pad_pool.data() + pad_pos, n);
+	pad_pos += n;
+}
+
+bool Channel::write_all(iovec * v, size_t count, size_t total)
+{
+	while (count > 0)
+	{
+		ssize_t n = ::writev(sock, v, int(std::min<size_t>(count, IOV_MAX)));
 		if (n < 0 and errno == EINTR)
 			continue;
 		if (n <= 0)
@@ -65,10 +77,75 @@ bool Channel::send(std::span<const uint8_t> msg)
 			dead = true;
 			return false;
 		}
-		done += size_t(n);
+		size_t k = size_t(n);
+		while (count > 0 and k >= v->iov_len)
+		{
+			k -= v->iov_len;
+			++v;
+			--count;
+		}
+		if (count > 0)
+		{
+			v->iov_base = static_cast<uint8_t *>(v->iov_base) + k;
+			v->iov_len -= k;
+		}
 	}
-	sent += out.size();
+	sent += total;
 	return true;
+}
+
+bool Channel::send_messages(std::span<const Parts> messages)
+{
+	std::lock_guard lock(send_mutex);
+	if (dead)
+		return false;
+	if (messages.empty())
+		return true; // nothing to write (a 0-byte writev would read as a closed peer)
+	iov.clear();
+	if (not enc)
+	{
+		size_t total = 0;
+		for (auto & m: messages)
+			for (auto & p: m)
+				if (not p.empty())
+				{
+					iov.push_back({const_cast<uint8_t *>(p.data()), p.size()});
+					total += p.size();
+				}
+		return write_all(iov.data(), iov.size(), total);
+	}
+	// Encrypted: per message one chunk = varint length + message + random padding to the block, encrypted piece by
+	// piece straight into the reused output buffer (the CBC chain is the same as over the assembled chunk).
+	auto chunk_size = [](size_t len, size_t varint) { return (varint + len + 15) / 16 * 16; };
+	size_t need = 0;
+	for (auto & m: messages)
+	{
+		size_t len = 0;
+		for (auto & p: m)
+			len += p.size();
+		need += chunk_size(len, varint_size(uint32_t(len)));
+	}
+	if (wire.size() < need + 16)
+		wire.resize(need + 16);
+	size_t done = 0;
+	for (auto & m: messages)
+	{
+		size_t len = 0;
+		for (auto & p: m)
+			len += p.size();
+		uint8_t head[5], pad[16];
+		size_t varint = put_varint(head, uint32_t(len));
+		size_t pad_len = chunk_size(len, varint) - varint - len;
+		take_padding(pad, pad_len);
+		done += enc->update(std::span<const uint8_t>(head, varint), wire.data() + done);
+		for (auto & p: m)
+			done += enc->update(p, wire.data() + done);
+		done += enc->update(std::span<const uint8_t>(pad, pad_len), wire.data() + done);
+	}
+	if (done != need)
+		throw std::logic_error("vd: chunk not block aligned");
+	iov.push_back({wire.data(), need});
+	return write_all(iov.data(), iov.size(), need);
 }
 
 bool Channel::recv_raw(uint8_t * out, size_t n, int timeout_ms)
@@ -109,8 +186,12 @@ bool Channel::next_chunk(int timeout_ms)
 	auto block = dec->update(first);
 	size_t used = 0;
 	auto len = get_varint(block, used);
-	if (not len)
+	constexpr uint32_t max_chunk_bytes = 64u << 20;
+	if (not len or *len > max_chunk_bytes)
+	{
+		dead = true;
 		return false;
+	}
 	size_t total = used + *len;
 	total += (16 - total % 16) % 16;
 	std::vector<uint8_t> rest(total - 16);
@@ -138,6 +219,19 @@ bool Channel::read_exact(void * out, size_t n, int timeout_ms)
 	memcpy(o, plain.data() + plain_pos, n);
 	plain_pos += n;
 	return true;
+}
+
+size_t send_video_frame(Channel & c, const FrameMetadata & md, std::span<const uint8_t> eye0, std::span<const uint8_t> eye1)
+{
+	// the same bytes as frame_message + slice_message, sent from the encoder's buffers in one write
+	static constexpr uint8_t frame_tag = tag_frame, slice_tag = tag_slice;
+	SliceHeader sh{.timestamp_us = md.timestamp_us, .stream_index = 1, .data_size = int32_t(eye1.size())};
+	std::span<const uint8_t> frame[] = {{&frame_tag, 1}, bytes_of(md), eye0};
+	std::span<const uint8_t> slice[] = {{&slice_tag, 1}, bytes_of(sh), eye1};
+	Channel::Parts messages[] = {frame, slice};
+	if (not c.send_messages(messages))
+		return 0;
+	return 1 + sizeof md + eye0.size() + 1 + sizeof sh + eye1.size();
 }
 
 void tune_socket(int fd, bool keepalive)

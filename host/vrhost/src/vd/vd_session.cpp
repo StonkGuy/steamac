@@ -4,6 +4,7 @@
 #include "encoder/vt_encoder.h"
 #include "session/clock.h"
 #include "session/pose_history.h"
+#include "session/thread_qos.h"
 #include "vd/vd_accounts.h"
 #include "vd/vd_channel.h"
 #include "vd/vd_discovery.h"
@@ -25,6 +26,7 @@ static_assert(XXH_VERSION_NUMBER >= 800, "XXH3 needs xxHash >= 0.8 (lz4's bundle
 #include <condition_variable>
 #include <cstdlib>
 #include <deque>
+#include <exception>
 #include <fstream>
 #include <ifaddrs.h>
 #include <map>
@@ -309,7 +311,8 @@ struct VdSession::impl
 	struct Outgoing
 	{
 		std::shared_ptr<Channel> chan;
-		std::vector<uint8_t> frame, slice;
+		FrameMetadata md;
+		std::array<std::vector<uint8_t>, 2> bits; // eye 0 in the frame message, eye 1 as slice 1
 		bool idr;
 	};
 	std::mutex send_mutex;
@@ -331,13 +334,12 @@ struct VdSession::impl
 			send_queue.pop_front();
 			sending = true;
 			lock.unlock();
-			bool ok = o.chan->send(o.frame) and o.chan->send(o.slice);
-			if (ok)
+			if (size_t n = send_video_frame(*o.chan, o.md, o.bits[0], o.bits[1]))
 			{
 				stats.frames_sent++;
 				if (o.idr)
 					stats.idr_sent++;
-				stats.bytes_sent += o.frame.size() + o.slice.size();
+				stats.bytes_sent += n;
 			}
 			lock.lock();
 			sending = false;
@@ -986,7 +988,9 @@ struct VdSession::impl
 	void on_tracking_sample(const TrackingSample & s)
 	{
 		ns t = now_ns(); // VD-FACT(clock): no clock sync; the sample time is the arrival time
-		stats.last_latency_us = int32_t(s.latency_s * 1e6f);
+		stats.last_latency_us = std::isfinite(s.latency_s)
+		                              ? int32_t(std::clamp(double(s.latency_s) * 1e6, double(INT32_MIN), double(INT32_MAX)))
+		                              : 0;
 		auto & hd = s.head;
 		auto ctl = [&](Device d, int i) {
 			auto & c = s.controller[i];
@@ -1256,11 +1260,36 @@ void VdSession::submit(const Frame & f)
 	// run: 80% skipped, ~1.6 MB frames, latency 1 s+; skipping fed itself).
 	ns period = ns(1e9 / p->refresh.load());
 	int64_t pts = int64_t(p->encoded_frames++) * int64_t(d * period);
-	std::thread right([&] { out[1] = p->encoders[1]->encode(buf[1], pts, idr); });
-	out[0] = p->encoders[0]->encode(buf[0], pts, idr);
+	// An encode error (or the watchdog's EncodeStalled) of either eye is passed on after both are done; both eyes then
+	// restart on an IDR together (a stalled encoder starts a new stream).
+	std::exception_ptr err[2];
+	std::thread right([&] {
+		set_encode_thread_qos();
+		try
+		{
+			out[1] = p->encoders[1]->encode(buf[1], pts, idr);
+		}
+		catch (...)
+		{
+			err[1] = std::current_exception();
+		}
+	});
+	try
+	{
+		out[0] = p->encoders[0]->encode(buf[0], pts, idr);
+	}
+	catch (...)
+	{
+		err[0] = std::current_exception();
+	}
 	right.join();
 	for (auto b: buf)
 		CVPixelBufferRelease(b);
+	if (err[0] or err[1])
+	{
+		p->idr_pending = true;
+		std::rethrow_exception(err[0] ? err[0] : err[1]);
+	}
 
 	ns now = now_ns();
 	FrameMetadata md;
@@ -1294,10 +1323,8 @@ void VdSession::submit(const Frame & f)
 	for (int e = 0; e < 2; ++e)
 		bits[e] = annexb_out ? std::move(out[e].annexb) : length_prefixed(out[e].annexb);
 	md.data_size = int32_t(bits[0].size());
-	auto frame = frame_message(md, bits[0]);
-	auto slice = slice_message({.timestamp_us = md.timestamp_us, .stream_index = 1, .data_size = int32_t(bits[1].size())}, bits[1]);
 	p->stats.last_encode_ns = encode_ns;
-	if (not p->queue_frame({std::move(v), std::move(frame), std::move(slice), md.is_sync_frame != 0}))
+	if (not p->queue_frame({std::move(v), md, std::move(bits), md.is_sync_frame != 0}))
 	{
 		p->idr_pending = true; // the headset fell behind: restart the stream with a key frame
 		if (now - p->last_drop_log > 1'000'000'000)

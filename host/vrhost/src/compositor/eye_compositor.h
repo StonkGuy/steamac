@@ -27,7 +27,7 @@ struct CompositorOptions
 {
 	enum class Upscaler
 	{
-		metalfx,  // MetalFX spatial scaler (MTLFXSpatialScaler)
+		metalfx,  // MetalFX spatial scaler (MTLFXSpatialScaler); bilinear where the device does not support it
 		bilinear, // MPSImageBilinearScale
 	} upscaler = Upscaler::metalfx;
 	uint32_t upscale_w = 0, upscale_h = 0; // 0 = never upscale (eyes larger than this are not touched)
@@ -58,6 +58,21 @@ public:
 
 	// GPU time of the last compose() in ns (MTLCommandBuffer GPUEndTime - GPUStartTime)
 	int64_t last_gpu_ns() const;
+
+	// Eye-image IOSurfaces currently mapped as Metal textures (at most 24; one per surface and view format). A
+	// mapping unused for 16 compose() calls is dropped (the game replaced its swapchain).
+	size_t cached_inputs() const;
+
+	// Output buffers whose Metal textures came from the cache (the encoder's pool handed back a buffer this compositor
+	// wrote before) vs. ones mapped anew, since construction
+	struct OutCacheStats
+	{
+		uint64_t hits = 0, misses = 0;
+	};
+	OutCacheStats out_cache_stats() const;
+
+	// Test seam: compositors made from now on act as if the device had no MetalFX spatial scaler (bilinear fallback).
+	static void test_force_metalfx_unsupported(bool);
 
 private:
 	struct impl;

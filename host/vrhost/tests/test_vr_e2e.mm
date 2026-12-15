@@ -7,7 +7,8 @@
 //   VideoToolbox decode).
 // Checks: decoded frames carry the producer's frame number (index blocks, identity foveation) and the eye's colour
 // (left red, right green, like d3d11bench --vr); with a stream smaller than the eye image the foveation parameters
-// in view_info are the compositor's (WiVRn-consistent) and the eye colours survive. Prints submit -> decoded latency.
+// in view_info are the compositor's (WiVRn-consistent) and the eye colours survive; the compositor finds the textures
+// of the encoder pool's buffers in its output cache (hits counted). Prints submit -> decoded latency.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include "check.h"
@@ -535,7 +536,15 @@ int main()
 		printf("exporter: submits %llu sent %llu dropped %llu errors %llu; pipeline: received %llu submitted %llu no-headset %llu superseded %llu\n",
 		       st.submits, st.sent, st.dropped, st.errors, (unsigned long long)ps.received, (unsigned long long)ps.submitted,
 		       (unsigned long long)ps.no_headset, (unsigned long long)ps.superseded);
+		printf("compositor output cache: %llu hits, %llu misses (encoder pool buffers reused / mapped anew)\n",
+		       (unsigned long long)ps.out_cache_hits, (unsigned long long)ps.out_cache_misses);
 		CHECK(st.errors == 0);
+		// the sink's pool hands its buffers back and the compositor finds their textures: misses only while the pool
+		// fills after each (re)connect, hits from then on (measured 12-16 misses vs 270-500 hits over the two headsets;
+		// more than the cache's 16 entries per headset would be the pool cycling through more buffers than it holds)
+		CHECK(ps.out_cache_hits > 0);
+		CHECK(ps.out_cache_misses < ps.out_cache_hits);
+		CHECK(ps.out_cache_misses <= 2 * 16);
 		// 3. teardown as steamac-vm does it: closing the exporter closes the link, the host sees it
 		wmtr_vr_destroy(vr);
 		int64_t t_close = now_ns();

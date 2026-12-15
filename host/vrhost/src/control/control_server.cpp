@@ -9,11 +9,15 @@
 
 #include <cerrno>
 #include <cinttypes>
+#include <cmath>
+#include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <poll.h>
 #include <stdexcept>
+#include <string_view>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -21,6 +25,80 @@
 
 namespace vrhost
 {
+namespace
+{
+bool parse_uint64(std::string_view sv, uint64_t & out)
+{
+	if (sv.empty())
+		return false;
+	uint64_t v = 0;
+	for (unsigned char c: sv)
+	{
+		if (c < '0' or c > '9')
+			return false;
+		uint64_t d = c - '0';
+		if (v > (std::numeric_limits<uint64_t>::max() - d) / 10)
+			return false;
+		v = v * 10 + d;
+	}
+	out = v;
+	return true;
+}
+
+bool parse_positive_decimal(std::string_view sv, float & out)
+{
+	if (sv.empty())
+		return false;
+	bool saw_dot = false, saw_digit_after_dot = false;
+	for (size_t i = 0; i < sv.size(); ++i)
+	{
+		unsigned char c = sv[i];
+		if (c >= '0' and c <= '9')
+		{
+			if (saw_dot)
+				saw_digit_after_dot = true;
+		}
+		else if (c == '.' and not saw_dot and i > 0)
+			saw_dot = true;
+		else
+			return false;
+	}
+	if (saw_dot and not saw_digit_after_dot)
+		return false;
+	std::string tmp(sv);
+	errno = 0;
+	char * end = nullptr;
+	float v = std::strtof(tmp.c_str(), &end);
+	if (errno == ERANGE or end != tmp.c_str() + tmp.size() or not std::isfinite(v) or not(v > 0.f))
+		return false;
+	out = v;
+	return true;
+}
+
+double finite_or(double v, double fallback = 0.0)
+{
+	return std::isfinite(v) ? v : fallback;
+}
+
+__attribute__((format(printf, 2, 3))) void append_fmt(std::string & out, const char * fmt, ...)
+{
+	va_list ap, ap2;
+	va_start(ap, fmt);
+	va_copy(ap2, ap);
+	char buf[512];
+	int n = std::vsnprintf(buf, sizeof buf, fmt, ap);
+	va_end(ap);
+	if (n >= 0 and size_t(n) < sizeof buf)
+		out.append(buf, size_t(n));
+	else if (n > 0)
+	{
+		std::string big(size_t(n) + 1, '\0');
+		std::vsnprintf(big.data(), big.size(), fmt, ap2);
+		out.append(big.data(), size_t(n));
+	}
+	va_end(ap2);
+}
+} // namespace
 std::string ControlServer::json_string(const std::string & s)
 {
 	std::string out = "\"";
@@ -90,17 +168,44 @@ void ControlServer::loop()
 		setsockopt(c, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
 		std::string req;
 		char buf[256];
-		while (req.find('\n') == std::string::npos and req.size() < 1024)
+		bool too_long = false;
+		while (req.find('\n') == std::string::npos)
 		{
-			ssize_t n = recv(c, buf, sizeof buf, 0);
+			if (req.size() > max_request_bytes)
+			{
+				too_long = true;
+				break;
+			}
+			size_t want = std::min(sizeof buf, max_request_bytes + 1 - req.size());
+			ssize_t n = recv(c, buf, want, 0);
+			if (n < 0 and errno == EINTR)
+				continue;
 			if (n <= 0)
 				break;
-			req.append(buf, n);
+			req.append(buf, size_t(n));
 		}
 		if (auto nl = req.find('\n'); nl != std::string::npos)
-			req.resize(nl);
-		std::string rep = handle(req) + "\n";
-		(void)send(c, rep.data(), rep.size(), 0);
+		{
+			if (nl > max_request_bytes)
+				too_long = true;
+			else
+				req.resize(nl);
+		}
+		else if (req.size() > max_request_bytes)
+		{
+			too_long = true;
+		}
+		std::string rep = (too_long ? "{\"v\":" + std::to_string(protocol_version) + ",\"error\":\"request too long\"}" : handle(req)) + "\n";
+		size_t sent = 0;
+		while (sent < rep.size())
+		{
+			ssize_t n = send(c, rep.data() + sent, rep.size() - sent, 0);
+			if (n < 0 and errno == EINTR)
+				continue;
+			if (n <= 0)
+				break;
+			sent += size_t(n);
+		}
 		close(c);
 	}
 }
@@ -110,6 +215,10 @@ std::string ControlServer::handle(const std::string & req)
 	auto error = [](const std::string & what) {
 		return "{\"v\":" + std::to_string(protocol_version) + ",\"error\":" + json_string(what) + "}";
 	};
+	if (req.size() > max_request_bytes)
+		return error("request too long");
+	if (req.find('\0') != std::string::npos)
+		return error("invalid request");
 	if (req == "status")
 		return status();
 	if (req == "headsets")
@@ -125,20 +234,25 @@ std::string ControlServer::handle(const std::string & req)
 	}
 	if (req.starts_with("frames-in-flight "))
 	{
-		char * end = nullptr;
-		long n = req.substr(17) == "auto" ? long(FramesInFlight::adaptive) : strtol(req.c_str() + 17, &end, 10);
-		if ((end and *end) or (n != long(FramesInFlight::adaptive) and (n < 0 or n > 8)))
+		std::string_view arg(req.data() + 17, req.size() - 17);
+		uint64_t v = 0;
+		uint32_t n = 0;
+		if (arg == "auto")
+			n = FramesInFlight::adaptive;
+		else if (parse_uint64(arg, v) and v <= 8)
+			n = uint32_t(v);
+		else
 			return error("frames-in-flight: 0 (off) to 8, or auto");
-		if (not hooks.set_frames_in_flight or not hooks.set_frames_in_flight(uint32_t(n)))
+		if (not hooks.set_frames_in_flight or not hooks.set_frames_in_flight(n))
 			return error("frames-in-flight: no game link");
 		return status();
 	}
 	if (req.starts_with("bitrate "))
 	{
 		// total Mbit/s, the range Settings > VR offers
-		char * end = nullptr;
-		long mbps = strtol(req.c_str() + 8, &end, 10);
-		if (*end or mbps < 1 or mbps > 400)
+		std::string_view arg(req.data() + 8, req.size() - 8);
+		uint64_t mbps = 0;
+		if (not parse_uint64(arg, mbps) or mbps < 1 or mbps > 400)
 			return error("bitrate: Mbit/s, 1 to 400");
 		if (not control.set_bitrate(uint32_t(mbps) * 1'000'000u))
 			return error("bitrate: not supported by this adapter");
@@ -146,9 +260,9 @@ std::string ControlServer::handle(const std::string & req)
 	}
 	if (req.starts_with("refresh "))
 	{
-		char * end = nullptr;
-		float hz = strtof(req.c_str() + 8, &end);
-		if (*end or not (hz > 0))
+		std::string_view arg(req.data() + 8, req.size() - 8);
+		float hz = 0;
+		if (not parse_positive_decimal(arg, hz))
 			return error("refresh: rate in Hz");
 		if (not control.request_refresh_rate(hz))
 			return error("refresh: no headset connected, or it does not offer this rate");
@@ -165,12 +279,14 @@ std::string ControlServer::handle(const std::string & req)
 				i++;
 				continue;
 			}
-			char * end = nullptr;
-			unsigned long long v = strtoull(req.c_str() + i, &end, 10);
-			if (end == req.c_str() + i or (*end and *end != ' ') or v == 0 or req[i] == '-' or req[i] == '+')
+			size_t j = req.find(' ', i);
+			if (j == std::string::npos)
+				j = req.size();
+			uint64_t v = 0;
+			if (not parse_uint64(std::string_view(req.data() + i, j - i), v) or v == 0)
 				return error("apps: Steam app ids");
 			ids.push_back(v);
-			i = end - req.c_str();
+			i = j;
 		}
 		if (not control.set_installed_apps(ids))
 			return error("apps: not supported by this adapter");
@@ -205,22 +321,26 @@ std::string ControlServer::status()
 	auto c = control.counters();
 	ns now = now_ns();
 	uint64_t bytes = c.bytes_sent;
-	if (last_sample_ns and now - last_sample_ns > 100'000'000)
-		last_mbps = (bytes - last_bytes) * 8.0 / ((now - last_sample_ns) / 1e9) / 1e6;
-	if (not last_sample_ns or now - last_sample_ns > 100'000'000)
+	double mbps = 0;
 	{
-		last_sample_ns = now;
-		last_bytes = bytes;
+		std::lock_guard lock(rate_mutex);
+		if (last_sample_ns and now - last_sample_ns > 100'000'000)
+			last_mbps = bytes >= last_bytes ? (bytes - last_bytes) * 8.0 / ((now - last_sample_ns) / 1e9) / 1e6 : 0.0;
+		if (not last_sample_ns or now - last_sample_ns > 100'000'000)
+		{
+			last_sample_ns = now;
+			last_bytes = bytes;
+		}
+		mbps = finite_or(last_mbps);
 	}
 	VrSession & session = control.session();
 	auto info = session.connected() ? session.headset() : std::nullopt;
 	const char * state = info ? "connected" : control.pairing_state() == SessionControl::PairingState::pairing ? "pairing" : "waiting";
-	char num[512];
 	std::string out = "{\"v\":" + std::to_string(protocol_version) + ",\"state\":\"" + state + "\"";
 	out += ",\"adapter\":" + json_string(control.protocol());
 	for (auto & p: control.params())
 	{
-		out += ",\"" + p.key + "\":";
+		out += "," + json_string(p.key) + ":";
 		if (auto i = std::get_if<int64_t>(&p.value))
 			out += std::to_string(*i);
 		else
@@ -231,22 +351,21 @@ std::string ControlServer::status()
 		std::string rates;
 		for (float r: info->refresh_rates)
 		{
-			snprintf(num, sizeof num, "%s%.0f", rates.empty() ? "" : ",", r);
-			rates += num;
+			if (not std::isfinite(r))
+				continue;
+			append_fmt(rates, "%s%.0f", rates.empty() ? "" : ",", r);
 		}
 		float current = control.refresh_rate();
-		snprintf(num, sizeof num,
-		         ",\"headset\":{\"name\":%s,\"eye_width\":%u,\"eye_height\":%u,\"render_width\":%u,\"render_height\":%u,"
-		         "\"refresh_hz\":%.1f,\"refresh_rates\":[%s],\"codec\":\"%s\"",
-		         json_string(info->name).c_str(), info->eye_width, info->eye_height, info->render_eye_width,
-		         info->render_eye_height, current > 0 ? current : info->preferred_refresh_rate, rates.c_str(),
-		         control.codec_name().c_str());
-		out += num;
+		double shown_hz = current > 0 and std::isfinite(current) ? current : finite_or(info->preferred_refresh_rate);
+		out += ",\"headset\":{\"name\":" + json_string(info->name);
+		append_fmt(out,
+		           ",\"eye_width\":%u,\"eye_height\":%u,\"render_width\":%u,\"render_height\":%u,"
+		           "\"refresh_hz\":%.1f,\"refresh_rates\":[",
+		           info->eye_width, info->eye_height, info->render_eye_width, info->render_eye_height, shown_hz);
+		out += rates + "],\"codec\":" + json_string(control.codec_name());
 		if (auto b = control.battery())
-		{
-			snprintf(num, sizeof num, ",\"battery\":{\"charge\":%.2f,\"charging\":%s}", b->charge, b->charging ? "true" : "false");
-			out += num;
-		}
+			append_fmt(out, ",\"battery\":{\"charge\":%.2f,\"charging\":%s}",
+			           finite_or(b->charge), b->charging ? "true" : "false");
 		out += "}";
 	}
 	else
@@ -259,14 +378,14 @@ std::string ControlServer::status()
 	auto app = control.app_request();
 	out += ",\"app_request\":{\"id\":" + json_string(app.id) + ",\"seq\":" + std::to_string(app.seq) + "}";
 	double pipeline = hooks.pipeline_latency_ms ? hooks.pipeline_latency_ms() : 0;
-	snprintf(num, sizeof num,
-	         ",\"stream\":{\"frames\":%" PRIu64 ",\"bitrate_mbps\":%.1f,\"target_mbps\":%.1f,\"encode_ms\":%.2f,"
-	         "\"decode_ms\":%.2f,\"pipeline_ms\":%.2f",
-	         c.frames_sent, last_mbps, control.bitrate_bps() / 1e6, c.last_encode_ns / 1e6, c.last_decode_ns / 1e6,
-	         pipeline);
-	out += num;
-	snprintf(num, sizeof num, ",\"idr_requests\":%" PRIu64 "}", c.idr_requests);
-	out += (hooks.stream_json ? hooks.stream_json() : std::string()) + num;
+	append_fmt(out,
+	           ",\"stream\":{\"frames\":%" PRIu64 ",\"bitrate_mbps\":%.1f,\"target_mbps\":%.1f,\"encode_ms\":%.2f,"
+	           "\"decode_ms\":%.2f,\"pipeline_ms\":%.2f",
+	           c.frames_sent, mbps, control.bitrate_bps() / 1e6, finite_or(c.last_encode_ns / 1e6),
+	           finite_or(c.last_decode_ns / 1e6), finite_or(pipeline));
+	if (hooks.stream_json)
+		out += hooks.stream_json();
+	append_fmt(out, ",\"idr_requests\":%" PRIu64 "}", c.idr_requests);
 	return out + "}";
 }
 } // namespace vrhost

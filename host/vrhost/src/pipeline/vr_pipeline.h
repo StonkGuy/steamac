@@ -41,15 +41,19 @@ class SessionEncoderSink final : public EyeEncoderSink
 public:
 	// sent: on the sink's thread after each submit (the frame and the host ns it was handed to the session's sender)
 	using Sent = std::function<void(const LinkFrame &, int64_t sent)>;
-	// superseded_to: also counted there (the pipeline's live stats)
+	// superseded_to, stalls_to, encode_ns_to: also recorded there (the pipeline's live stats)
 	SessionEncoderSink(VrSession & session, uint32_t w, uint32_t h, Sent sent = {},
-	                   std::atomic<uint64_t> * superseded_to = nullptr);
+	                   std::atomic<uint64_t> * superseded_to = nullptr, std::atomic<uint64_t> * stalls_to = nullptr,
+	                   std::atomic<int64_t> * encode_ns_to = nullptr);
 	~SessionEncoderSink() override;
 	CVPixelBufferRef acquire(int eye) override;
 	void encode(int eye, CVPixelBufferRef buffer, const LinkFrame & frame, const FoveationParams & params) override;
 	// blocks until no frame waits or encodes (tests, shutdown)
 	void drain();
 	uint64_t superseded() const { return n_superseded; }
+	// frames the encoder's watchdog gave up (EncodeStalled: dropped, the encoder recovered, not a failure)
+	uint64_t stalls() const { return n_stalls; }
+	int64_t last_encode_ns() const { return last_submit_ns.load(std::memory_order_relaxed); }
 	bool failed() const { return has_failed; }
 
 private:
@@ -64,13 +68,16 @@ private:
 	VrSession & session;
 	Sent sent;
 	std::atomic<uint64_t> * superseded_to;
+	std::atomic<uint64_t> * stalls_to;
+	std::atomic<int64_t> * encode_ns_to;
 	CVPixelBufferPoolRef pool = nullptr;
 	Job building;
 	std::mutex jm;
 	std::condition_variable jcv;
 	Job queued;
 	bool has_job = false, busy = false, stop = false;
-	std::atomic<uint64_t> n_superseded{0};
+	std::atomic<uint64_t> n_superseded{0}, n_stalls{0};
+	std::atomic<int64_t> last_submit_ns{0};
 	std::atomic<bool> has_failed{false};
 	std::thread worker;
 };
@@ -79,6 +86,9 @@ struct PipelineStats
 {
 	std::atomic<uint64_t> received{0}, submitted{0}, no_headset{0};
 	std::atomic<uint64_t> superseded{0}; // composed, then replaced by a newer frame before its encode started
+	std::atomic<uint64_t> encode_stalls{0}; // given up by the encoder's watchdog (VtEncoder, EncodeStalled)
+	// the compositor's output texture cache: buffers the sink's pool handed back (hit) vs. mapped anew (miss)
+	std::atomic<uint64_t> out_cache_hits{0}, out_cache_misses{0};
 	std::atomic<int64_t> last_compose_gpu_ns{0}, last_latency_ns{0}; // app submit -> encoded + sent
 };
 
@@ -133,11 +143,9 @@ private:
 	uint32_t w = 0, h = 0, up_w = 0;
 	bool vd_fov = false;
 	std::array<uint32_t, 6> last_geometry{}; // eye image sizes, format, flags of the last frame (logged on change)
-	std::unique_ptr<SessionEncoderSink> sink;
-	std::unique_ptr<CompositorBridge> bridge;
 	CompositorOptions opt;
 	std::atomic<const char *> last_upscaler{""};
-	std::atomic<int64_t> last_compose_gpu_ns{0};
+	std::atomic<int64_t> last_compose_gpu_ns{0}, last_encode_ns{0};
 	PipelineStats st;
 	std::mutex lat_mutex;
 	PipelineLatency lat;
@@ -148,6 +156,8 @@ private:
 	std::atomic<uint64_t> timings{0}, haptics{0};
 	std::atomic<float> refresh{0};
 	FramesInFlight in_flight;
+	std::unique_ptr<SessionEncoderSink> sink;
+	std::unique_ptr<CompositorBridge> bridge;
 	std::unique_ptr<VrLinkServer> server; // after the state its threads use
 	std::thread clock;                     // last: started when everything else exists
 };

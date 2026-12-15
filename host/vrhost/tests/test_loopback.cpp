@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // End-to-end over loopback: WivrnSession + test pattern (as in `steamac-vrhost --testpattern`) against the fake
 // headset: handshake, stream description, tracking control, timesync, all video shards over UDP (IDRs too, as WiVRn), decode, frame
-// identity, IDR after a lost frame, and the incompatible-version path; then the same with WiVRn's encryption on:
+// identity, IDR after a lost frame, both encoders stalled at once (watchdog), and the incompatible-version path; then
+// the same with WiVRn's encryption on:
 // PIN pairing (SMP), reconnect of a paired headset, wrong PIN, pairing disabled; and audio both ways plus haptics
 // through the VR audio region (a simulated libkrun side on the other end of the shared memory).
 #include "audio/audio_bridge.h"
@@ -411,6 +412,30 @@ int main()
 		// an audio format the bridge cannot serve (50 Hz: 0-frame packets) is not taken: no audio stream at all
 		auto slow = run_fake_headset({.port = srv.session.port(), .frames = 5, .speaker_channels = 2, .speaker_rate = 50});
 		CHECK(slow.error.empty() and not slow.got_audio_description);
+	}
+	{
+		// 10. both eyes' encoders stall at once (outputs held back past the 500 ms watchdog): submit passes EncodeStalled on
+		// (each eye's error in its own slot), both eyes restart on an IDR and the headset decodes the right frames on
+		std::atomic<bool> delayed{false};
+		Server srv({.encryption = WivrnConfig::Encryption::disabled});
+		std::thread staller([&] {
+			for (int i = 0; i < 1000 and not delayed; ++i)
+			{
+				if (srv.session.stats().frames_sent >= 40)
+					delayed = srv.session.test_delay_encoder_outputs(1, 800);
+				std::this_thread::sleep_for(std::chrono::milliseconds(10));
+			}
+		});
+		auto r = run_fake_headset({.port = srv.session.port(), .frames = 90});
+		staller.join();
+		print("both encoders stalled", r);
+		printf("both encoders stalled: %d submit(s) passed EncodeStalled on\n", srv.stalled.load());
+		CHECK(delayed);
+		CHECK(srv.stalled >= 1 and srv.stalled <= 2); // 2: the delay took effect between the eyes of one frame
+		CHECK(r.error.empty() and r.decoded[0] >= 90 and r.decoded[1] >= 90);
+		CHECK(r.index_mismatch[0] == 0 and r.index_mismatch[1] == 0);
+		CHECK(r.idr[0] >= 2 and r.idr[1] >= 2); // the first frame and the new stream after the stall
+		srv.wait_disconnect();
 	}
 	return test_result("loopback");
 }

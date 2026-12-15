@@ -71,16 +71,20 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t * data, size_t size)
 	for (int tries = 0;; ++tries)
 	{
 		fd = socket(AF_INET6, SOCK_STREAM, 0);
-		linger lg{1, 0};
-		setsockopt(fd, SOL_SOCKET, SO_LINGER, &lg, sizeof lg);
-		if (connect(fd, (sockaddr *)&a, sizeof a) == 0)
-			break;
-		if (errno != EAGAIN or tries == 3000)
+		if (fd >= 0)
+		{
+			linger lg{1, 0};
+			setsockopt(fd, SOL_SOCKET, SO_LINGER, &lg, sizeof lg);
+			if (connect(fd, (sockaddr *)&a, sizeof a) == 0)
+				break;
+		}
+		if ((fd >= 0 and errno != EAGAIN) or (fd < 0 and errno != EMFILE and errno != ENFILE) or tries == 3000)
 		{
 			perror("fuzz_session: connect");
 			abort();
 		}
-		close(fd);
+		if (fd >= 0)
+			close(fd);
 		usleep(10000);
 	}
 	int one = 1;
