@@ -13,6 +13,9 @@
 
 #include <cmath>
 #include <cstddef>
+#include <limits>
+#include <lz4.h>
+#include <stdexcept>
 #include <sys/socket.h>
 #include <thread>
 
@@ -321,6 +324,129 @@ static void pacing()
 	}
 }
 
+static void malformed_wire()
+{
+	// varint bounds, overflow past 32 bits, truncation, and round-trip boundaries
+	size_t used = 99;
+	CHECK(not get_varint({}, used) and used == 0);
+	for (uint32_t val: {0u, 1u, 0x7fu, 0x80u, 0x3fffu, 0x4000u, 0x7fffffffu, 0xffffffffu})
+	{
+		std::vector<uint8_t> enc;
+		put_varint(enc, val);
+		enc.push_back(0xee); // trailing byte must be ignored and reflected in used
+		size_t u = 0;
+		auto dec = get_varint(enc, u);
+		CHECK(dec == val and u == enc.size() - 1);
+	}
+	// 5th byte carrying bits >= 32 (0x10..0x7f) must be rejected instead of truncating to uint32_t
+	for (std::vector<uint8_t> bad: {
+	             std::vector<uint8_t>{0x80, 0x80, 0x80, 0x80, 0x10},
+	             std::vector<uint8_t>{0xff, 0xff, 0xff, 0xff, 0x7f},
+	             std::vector<uint8_t>{0x81, 0x80, 0x80, 0x80, 0x70},
+	             std::vector<uint8_t>{0x80, 0x80, 0x80, 0x80, 0x80},
+	             std::vector<uint8_t>{0x80, 0x80, 0x80, 0x80, 0x80, 0x01},
+	             std::vector<uint8_t>{0x80, 0x80, 0x80, 0x80},
+	     })
+	{
+		used = 77;
+		CHECK(not get_varint(bad, used) and used == 0);
+	}
+
+	// BeReader / BeWriter bounds and truncated payload checks
+	auto throws = [](auto fn) {
+		try
+		{
+			fn();
+			return false;
+		}
+		catch (const std::runtime_error &)
+		{
+			return true;
+		}
+	};
+	CHECK(throws([] { BeReader(std::span<const uint8_t>{}).u8(); }));
+	CHECK(throws([] { uint8_t b[] = {1}; BeReader(b).u16(); }));
+	CHECK(throws([] { uint8_t b[] = {1, 2, 3}; BeReader(b).u32(); }));
+	CHECK(throws([] { uint8_t b[] = {1, 2, 3, 4, 5, 6, 7}; BeReader(b).u64(); }));
+	CHECK(throws([] { uint8_t b[] = {1}; BeReader(b).raw(std::numeric_limits<size_t>::max()); }));
+	// string claiming 65535 bytes on a 4-byte span throws before allocating
+	CHECK(throws([] { uint8_t b[] = {0xff, 0xff, 'a', 'b'}; BeReader(b).str(); }));
+	// bad address family, truncated address, truncated port
+	CHECK(throws([] { uint8_t b[] = {5, 1, 2, 3, 4, 0, 0, 0, 1}; uint32_t p = 0; BeReader(b).address(p); }));
+	CHECK(throws([] { uint8_t b[] = {4, 1, 2, 3}; uint32_t p = 0; BeReader(b).address(p); }));
+	CHECK(throws([] { uint8_t b[] = {4, 1, 2, 3, 4, 0, 1, 2}; uint32_t p = 0; BeReader(b).address(p); }));
+	CHECK(throws([] { uint8_t b[17] = {16}; uint32_t p = 0; BeReader(b).address(p); }));
+	CHECK(throws([] { BeWriter w; w.str(std::string(0x10000, 'a')); }));
+	CHECK(throws([] { BeWriter w; uint8_t a[5]{}; w.address(a, 1); }));
+
+	// from_bytes short buffers
+	CHECK(throws([] { std::vector<uint8_t> s(sizeof(FrameMetadata) - 1); (void)from_bytes<FrameMetadata>(s); }));
+	CHECK(throws([] { std::vector<uint8_t> s(sizeof(SliceHeader) - 1); (void)from_bytes<SliceHeader>(s); }));
+	CHECK(throws([] { std::vector<uint8_t> s(sizeof(VideoFormat) - 1); (void)from_bytes<VideoFormat>(s); }));
+
+	// decode_tracking boundaries and non-finite/extreme fields
+	CHECK(not decode_tracking({}));
+	CHECK(not decode_tracking(std::vector<uint8_t>(frame_data_base - 1)));
+	{
+		TrackingSample s;
+		s.frame_index = std::numeric_limits<int32_t>::min();
+		s.latency_s = std::numeric_limits<float>::quiet_NaN();
+		s.head.position = {std::numeric_limits<float>::infinity(), 0, -std::numeric_limits<float>::infinity()};
+		auto raw = encode_tracking(s, 8192);
+		auto dec = decode_tracking(raw);
+		REQUIRE(dec);
+		CHECK(dec->frame_index == std::numeric_limits<int32_t>::min());
+		CHECK(std::isnan(dec->latency_s) and std::isinf(dec->head.position.x));
+		CHECK(dec->size == 8192);
+	}
+
+	// parse_game_id & parse_games bounds
+	for (size_t len = 0; len < 9; ++len)
+		CHECK(not parse_game_id(std::vector<uint8_t>(len, 1)));
+	{
+		auto max_id = game_id_payload(GamePlatform::viveport, std::numeric_limits<uint64_t>::max());
+		auto g = parse_game_id(max_id);
+		CHECK(g and g->platform == GamePlatform::viveport and g->id == std::numeric_limits<uint64_t>::max());
+	}
+	CHECK(not parse_games({}));
+	CHECK(not parse_games(std::vector<uint8_t>{0}));
+	CHECK(parse_games(std::vector<uint8_t>{0, 0})->empty());
+	CHECK(not parse_games(std::vector<uint8_t>{0, 1})); // missing entry
+	CHECK(not parse_games(std::vector<uint8_t>{0xff, 0xff})); // claims 65535 entries in 2 bytes
+	{
+		auto valid = games_payload(std::vector<GameEntry>{{GamePlatform::steam, 438100, true}});
+		REQUIRE(valid.size() == 12);
+		CHECK(parse_games(valid)->size() == 1);
+		CHECK(not parse_games(std::span(valid.data(), valid.size() - 1)));
+		valid.push_back(0);
+		CHECK(not parse_games(valid)); // trailing byte rejected
+	}
+
+	// encrypted chunk_unwrap with overflowing 5-byte varint or oversized chunk length must return nullopt
+	{
+		AesKey k = AesKey::random();
+		CbcStream enc(k, true);
+		std::vector<uint8_t> block(16, 0);
+		// varint 2^32 (overflow)
+		block[0] = 0x80;
+		block[1] = 0x80;
+		block[2] = 0x80;
+		block[3] = 0x80;
+		block[4] = 0x10;
+		CHECK(not chunk_unwrap(k, enc.update(block)));
+		// non-block-aligned or empty ciphertext
+		CHECK(not chunk_unwrap(k, {}));
+		CHECK(not chunk_unwrap(k, std::vector<uint8_t>(17, 0)));
+	}
+
+	// LZ4_decompress_safe bounds on corrupt payload into fixed frame_data_face buffer
+	{
+		std::vector<uint8_t> out(frame_data_face);
+		std::vector<uint8_t> junk{0xff, 0xff, 0xff, 0xff, 0x00};
+		CHECK(LZ4_decompress_safe((const char *)junk.data(), (char *)out.data(), int(junk.size()), int(out.size())) < 0);
+	}
+}
+
 int main()
 {
 	pinned_constants();
@@ -329,6 +455,7 @@ int main()
 	stream_wrapper();
 	discovery();
 	settings();
+	malformed_wire();
 	pacing();
 	return test_result("vd_wire");
 }
