@@ -14,13 +14,10 @@
 #include <climits>
 #include <cmath>
 #include <cstddef>
-<<<<<<< HEAD
-=======
 #include <limits>
 #include <lz4.h>
 #include <set>
 #include <stdexcept>
->>>>>>> agy-vr/fuzz-hardening
 #include <sys/socket.h>
 #include <thread>
 
