@@ -7,14 +7,16 @@ user sets to any stock Proton keeps DXVK. Without either tool and without Proton
 to Proton 10.0 (proton_10, appid 3658110) itself so that Steam downloads it: that run has DXVK,
 and the next Steam start builds the x86-64 tool and moves the games to it. With Proton 10.0 in
 place but no tool (one rejected or in use), DXMT games stay on Steam's default tool.
-Games in X86_ONLY (anti-cheat that needs the patched x86-64 FEX) take only the x86-64 tool.
-Stock Proton 11 ARM64 stays on DXVK/Venus for all other games. Selection runs
-before Steam starts, only on a steamac.gfx=dxmt boot, using priority 250 (the
-priority of a tool chosen in Steam's Properties). Eligible appinfo entries are
-game/demo/application with Windows but not Linux in oslist. Installed games are
-read from libraryfolders.vdf. A game installed while Steam runs is mapped at the
-next Steam start. Our mappings move to the best available tool at each start;
-a user's explicit tool choice is preserved.
+Games in X86_ONLY or detected as anti-cheat/FEX-seccomp titles take only the x86-64 tool (never
+the ARM64EC tool, whose Wine cannot load x86-64 Linux anti-cheat modules and whose FEX is Valve's).
+This rule applies regardless of steamac.fex_eac=1 so that manual fex-eac installs stay supported
+and toggling Experimental game support never moves an existing prefix onto ARM64EC. Stock
+Proton 11 ARM64 stays on DXVK/Venus for all other games. Selection runs before Steam starts,
+only on a steamac.gfx=dxmt boot, using priority 250 (the priority of a tool chosen in Steam's
+Properties). Eligible appinfo entries are game/demo/application with Windows but not Linux in
+oslist. Installed games are read from libraryfolders.vdf. A game installed while Steam runs is
+mapped at the next Steam start. Our mappings move to the best available tool at each start; a
+user's explicit tool choice is preserved.
 
 Never the wildcard ("0"): Steam applies a high-priority wildcard to its tools too, mapped the FEX
 tool (3127680) to Proton, "updated" it to zero depots and emptied it, after which every x86-64 Proton
@@ -30,17 +32,32 @@ Test overrides: STEAMAC_STEAM_ROOT, STEAMAC_GFX_STATE, STEAMAC_DXMT_DIR.
 import json
 import os
 from pathlib import Path
+import shlex
 import struct
 import subprocess
 import sys
 
-from steam_vdf import atomic_write, vdf_entries, vdf_quote
+from steam_vdf import VDF_TOKEN, atomic_write, vdf_entries, vdf_quote, vdf_unquote
 
 # Thin DXMT tools (steam-dxmt-tool variant, Steam tool name), best first.
 TOOLS = (("arm64ec", "steamac_dxmt_arm64ec"), ("x86_64", "steamac_dxmt_x86_64"))
-# Games whose anti-cheat runs only under steamac's patched x86-64 FEX (Experimental game support):
-# never the ARM64EC tool, whose emulator is Valve's. They go to the x86-64 tool or stay unmapped.
+# Games whose anti-cheat runs only under steamac's patched x86-64 FEX (never the ARM64EC tool, whose
+# Wine cannot load x86-64 Linux anti-cheat modules and whose FEX is Valve's). Built-in entries cover
+# titles without static launch/install markers (VRChat launches launch.exe).
 X86_ONLY = {"438100"}  # VRChat (Easy Anti-Cheat)
+ANTI_CHEAT_LAUNCH = ("easyanticheat", "start_protected_game", "battleye", "belauncher", "beservice")
+ANTI_CHEAT_FILES = ("EasyAntiCheat", "EasyAntiCheat_EOS", "BattlEye", "start_protected_game.exe")
+ANTI_CHEAT_FILES_LOWER = {name.lower() for name in ANTI_CHEAT_FILES} | {
+    "beservice.exe", "beservice_x64.exe", "belauncher.ini",
+}
+PREFIX_MARKERS = (
+    "drive_c/users/steamuser/AppData/Roaming/EasyAntiCheat",
+    "drive_c/users/steamuser/AppData/Roaming/EasyAntiCheat_EOS",
+    "drive_c/Program Files (x86)/EasyAntiCheat",
+    "drive_c/Program Files (x86)/EasyAntiCheat_EOS",
+    "drive_c/Program Files (x86)/Common Files/BattlEye",
+)
+X86_LAUNCH_VARS = ("EAC_LAUNCHERDIR", "PROTON_EAC_RUNTIME", "PROTON_BATTLEYE_RUNTIME", "FEX_NEEDSSECCOMP")
 # Proton 10.0: mapped only for Steam to download the x86-64 tool's source.
 BOOTSTRAP = "proton_10"
 BOOTSTRAP_DIR = "Proton 10.0"
@@ -106,13 +123,24 @@ def set_mapping(text, appid, entry):
     return text
 
 
-def installed_apps(steam):
-    """Appids of libraryfolders.vdf's "apps" in every library."""
+def library_apps(steam):
+    """appid -> list of library root Paths from libraryfolders.vdf."""
     folders = steam / "steamapps/libraryfolders.vdf"
     if not folders.exists():
-        return set()
+        return {}
     values, _, _ = vdf_entries(folders.read_text())
-    return {path[3] for path in values if len(path) == 4 and path[0] == "libraryfolders" and path[2] == "apps"}
+    libs = {path[1]: Path(value) for path, (value, _, _, _) in values.items()
+            if len(path) == 3 and path[0] == "libraryfolders" and path[2] == "path"}
+    apps = {}
+    for path in values:
+        if len(path) == 4 and path[0] == "libraryfolders" and path[2] == "apps":
+            apps.setdefault(path[3], []).append(libs.get(path[1], steam))
+    return apps
+
+
+def installed_apps(steam):
+    """Appids of libraryfolders.vdf's "apps" in every library."""
+    return set(library_apps(steam))
 
 
 def read_appinfo(path, wanted):
@@ -176,28 +204,198 @@ def read_appinfo(path, wanted):
         pos += 8 + size
 
 
-def windows_games(steam):
-    apps = installed_apps(steam)
+def _windows_appinfo(steam, apps):
     info = steam / "appcache/appinfo.vdf"
     if not apps or not info.exists():
-        return set()
-    games = set()
+        return {}
+    games = {}
     for appid, kv in read_appinfo(info, apps).items():
         common = kv.get("appinfo", {}).get("common", {})
         oslist = {os_name.strip() for os_name in str(common.get("oslist", "")).lower().split(",")}
         if str(common.get("type", "")).lower() in GAME_TYPES and "windows" in oslist and "linux" not in oslist:
-            games.add(appid)
+            games[appid] = kv
     return games
 
 
-def profile_dxmt():
+def windows_games(steam):
+    return set(_windows_appinfo(steam, installed_apps(steam)))
+
+
+def profile_games():
     persisted = Path.home() / ".config/steamac/game-profiles.json"
     runtime = Path(os.environ.get("XDG_RUNTIME_DIR") or "/run/user/" + str(os.getuid())) / "steamac/game-profiles.json"
     path = runtime if runtime.exists() else persisted
     if not path.exists() or not path.stat().st_size:
-        return set()
+        return {}
     profiles = json.loads(path.read_text())
-    return {appid for appid, profile in profiles["games"].items() if profile.get("gfx") == "dxmt"}
+    return {appid: profile for appid, profile in profiles["games"].items() if isinstance(profile, dict)}
+
+
+def profile_dxmt():
+    return {appid for appid, profile in profile_games().items() if profile.get("gfx") == "dxmt"}
+
+
+def _has_x86_launch_words(text):
+    if not text:
+        return False
+    try:
+        words = shlex.split(text)
+    except ValueError:
+        words = text.split()
+    for word in words:
+        if word == "eac-launch" or word.endswith("/eac-launch"):
+            return True
+        if "=" in word:
+            key, value = word.split("=", 1)
+            if key in X86_LAUNCH_VARS and value not in ("", "0"):
+                return True
+    return False
+
+
+def _launch_options(steam, appids):
+    """appid -> list of LaunchOptions strings across userdata/*/config/localconfig.vdf."""
+    found = {appid: [] for appid in appids}
+    wanted = set(appids)
+    if not wanted:
+        return found
+    prefix = ("userlocalconfigstore", "software", "valve", "steam", "apps")
+    for config in sorted((steam / "userdata").glob("*/config/localconfig.vdf")):
+        if not config.is_file():
+            continue
+        try:
+            text = config.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        # Tolerant read-only scan: Steam's localconfig.vdf can hold duplicate sibling keys.
+        stack = []
+        tokens = [m[0] for m in VDF_TOKEN.finditer(text) if not m[0].startswith("//")]
+        i = 0
+        while i < len(tokens):
+            tok = tokens[i]
+            if tok == "}":
+                if not stack:
+                    break
+                stack.pop()
+                i += 1
+                continue
+            if tok == "{" or i + 1 == len(tokens):
+                break
+            key = vdf_unquote(tok).lower()
+            val = tokens[i + 1]
+            if val == "{":
+                stack.append(key)
+            elif val != "}" and len(stack) == len(prefix) + 1 and tuple(stack[:len(prefix)]) == prefix \
+                    and stack[-1] in wanted and key == "launchoptions":
+                found[stack[-1]].append(vdf_unquote(val))
+            i += 2
+    return found
+
+
+def _has_anticheat_appinfo(kv):
+    launch = kv.get("appinfo", {}).get("config", {}).get("launch", {})
+    if not isinstance(launch, dict):
+        return False
+    for entry in launch.values():
+        if not isinstance(entry, dict):
+            continue
+        text = " ".join(str(entry.get(k, "")) for k in ("executable", "arguments")).lower()
+        if any(marker in text for marker in ANTI_CHEAT_LAUNCH):
+            return True
+    return False
+
+
+def _has_anticheat_install(steam, libs, appid):
+    for lib in dict.fromkeys([*libs, steam]):
+        pfx = lib / "steamapps/compatdata" / appid / "pfx"
+        if any((pfx / rel).exists() for rel in PREFIX_MARKERS):
+            return True
+        manifest = lib / "steamapps" / f"appmanifest_{appid}.acf"
+        if not manifest.is_file():
+            continue
+        try:
+            values, _, _ = vdf_entries(manifest.read_text(encoding="utf-8", errors="replace"))
+        except (OSError, ValueError):
+            continue
+        installdir = (values.get(("appstate", "installdir")) or ("",))[0]
+        if not installdir or "/" in installdir or "\\" in installdir or installdir in (".", ".."):
+            continue
+        game_dir = lib / "steamapps/common" / installdir
+        if not game_dir.is_dir():
+            continue
+        try:
+            with os.scandir(game_dir) as entries:
+                for entry in entries:
+                    low = entry.name.lower()
+                    if low in ANTI_CHEAT_FILES_LOWER or low.startswith("easyanticheat"):
+                        return True
+                    if entry.is_dir(follow_symlinks=False):
+                        subdir = Path(entry.path)
+                        if any((subdir / marker).exists() for marker in ANTI_CHEAT_FILES):
+                            return True
+        except OSError:
+            continue
+    return False
+
+
+def x86_only_games(steam, candidates, apps, appinfos, profiles):
+    """Subset of `candidates` that must never take the ARM64EC tool."""
+    if not candidates:
+        return set()
+    launch_opts = _launch_options(steam, candidates)
+    return {
+        appid for appid in candidates
+        if appid in X86_ONLY
+        or _has_anticheat_appinfo(appinfos.get(appid, {}))
+        or _has_x86_launch_words(profiles.get(appid, {}).get("env", ""))
+        or any(_has_x86_launch_words(opt) for opt in launch_opts.get(appid, ()))
+        or _has_anticheat_install(steam, apps.get(appid, ()), appid)
+    }
+
+
+def default_state_dir():
+    return Path(os.environ.get("STEAMAC_GFX_STATE")
+                or Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share") / "steamac/gfx-path")
+
+
+def _previous_mapping(previous, appid):
+    return {**OURS, "name": previous.get("tools", {}).get(appid, previous.get("tool", BOOTSTRAP))}
+
+
+def _load_marker(state_dir=None):
+    marker = (state_dir or default_state_dir()) / "compat-default.json"
+    if not marker.is_file():
+        return marker, None
+    try:
+        data = json.loads(marker.read_text())
+    except (OSError, ValueError):
+        return marker, None
+    return marker, data if isinstance(data, dict) else None
+
+
+def owned_mapping(text, appid, state_dir=None):
+    """True if compat-default.json still owns `appid`'s current CompatToolMapping entry."""
+    _, previous = _load_marker(state_dir)
+    if previous is None:
+        return False
+    return appid in previous.get("mapped", []) and mappings(text).get(appid) == _previous_mapping(previous, appid)
+
+
+def release_owned(appid, state_dir=None):
+    """Drop `appid` from compat-default.json after another hook reclaimed it."""
+    marker, previous = _load_marker(state_dir)
+    if previous is None:
+        return
+    mapped = [a for a in previous.get("mapped", []) if a != appid]
+    if len(mapped) == len(previous.get("mapped", [])):
+        return
+    if not mapped:
+        marker.unlink(missing_ok=True)
+        return
+    tools = {a: name for a, name in previous.get("tools", {}).items() if a != appid}
+    data = {"mapped": mapped, "tool": previous.get("tool")}
+    if tools:
+        data["tools"] = tools
+    atomic_write(marker, json.dumps(data) + "\n")
 
 
 def dxmt_tool(steam, variants=None):
@@ -216,23 +414,18 @@ def dxmt_tool(steam, variants=None):
 
 def main(mode):
     steam = Path(os.environ.get("STEAMAC_STEAM_ROOT") or Path.home() / ".local/share/Steam")
-    state_dir = Path(os.environ.get("STEAMAC_GFX_STATE")
-                     or Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share") / "steamac/gfx-path")
+    state_dir = default_state_dir()
     config = steam / "config/config.vdf"
     marker = state_dir / "compat-default.json"
     previous = json.loads(marker.read_text()) if marker.exists() else {}
     mapped = set(previous.get("mapped", []))
-    previous_tools = previous.get("tools", {})
 
     def previous_mapping(appid):
-        return {**OURS, "name": previous_tools.get(appid, previous.get("tool", BOOTSTRAP))}
+        return _previous_mapping(previous, appid)
 
     tool = dxmt_tool(steam) if mode == "dxmt" else None
-    # An X86_ONLY game keeps a bootstrap mapping (Proton 10.0, x86-64) but never takes the ARM64EC tool.
+    # X86-only / EAC games keep a bootstrap mapping (Proton 10.0, x86-64) and never take the ARM64EC tool.
     x86_tool = tool if tool in (None, BOOTSTRAP, dict(TOOLS)["x86_64"]) else dxmt_tool(steam, ("x86_64",))
-
-    def tool_for(appid):
-        return x86_tool if appid in X86_ONLY else tool
     if not config.exists():
         if mode == "dxmt":
             log("no " + str(config) + " yet; games are mapped at the next start")
@@ -247,7 +440,22 @@ def main(mode):
 
     if mode == "dxmt" and tool is None:
         log("no DXMT compatibility tool available; DXMT games stay on Steam's default tool")
-    wanted = {appid for appid in windows_games(steam) & profile_dxmt() if tool_for(appid)} if tool else set()
+    if tool:
+        apps = library_apps(steam)
+        appinfos = _windows_appinfo(steam, set(apps))
+        profiles = profile_games()
+        candidates = {a for a, p in profiles.items() if p.get("gfx") == "dxmt"} & set(appinfos)
+        x86_only = x86_only_games(steam, candidates, apps, appinfos, profiles) if tool != x86_tool else set()
+    else:
+        candidates, x86_only = set(), set()
+
+    def tool_for(appid):
+        return x86_tool if appid in x86_only else tool
+
+    skipped_x86 = sorted(a for a in candidates if tool_for(a) is None)
+    if skipped_x86 and tool is not None:
+        log("no x86-64 DXMT compatibility tool available; leaving " + " ".join(skipped_x86))
+    wanted = {appid for appid in candidates if tool_for(appid)}
     removed = sorted(mapped - wanted)
     for appid in removed:
         text = set_mapping(text, appid, None)

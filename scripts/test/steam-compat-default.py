@@ -84,8 +84,12 @@ def appinfo_v29(apps):
         return out + b"\x08"
 
     body = b""
-    for appid, (kind, oslist) in apps.items():
-        data = kv({"appinfo": {"appid": int(appid), "common": {"name": "x", "type": kind, "oslist": oslist}}})
+    for appid, spec in apps.items():
+        kind, oslist = spec[0], spec[1]
+        app_kv = {"appinfo": {"appid": int(appid), "common": {"name": "x", "type": kind, "oslist": oslist}}}
+        if len(spec) > 2:
+            app_kv["appinfo"]["config"] = {"launch": spec[2]}
+        data = kv(app_kv)
         entry = struct.pack("<IIQ", 2, 0, 0) + b"\0" * 20 + struct.pack("<I", 1) + b"\0" * 20 + data
         body += struct.pack("<II", int(appid), len(entry)) + entry
     body += struct.pack("<I", 0)
@@ -365,6 +369,114 @@ class CompatDefaultTests(unittest.TestCase):
         self.thin_tool("arm64ec")
         self.run_mode("dxmt")
         self.assertEqual(self.mapped()["894020"]["name"], NATIVE)
+
+    def _setup_apps(self, apps, extra_library=None, profiles=None):
+        (self.steam / "appcache/appinfo.vdf").write_bytes(appinfo_v29(apps))
+        extra_set = set(extra_library[1]) if extra_library else set()
+        main_rows = "".join('\t\t\t"%s"\t\t"1"\n' % a for a in apps if a not in extra_set)
+        libs = '\t"0"\n\t{\n\t\t"path"\t\t"%s"\n\t\t"apps"\n\t\t{\n%s\t\t}\n\t}\n' % (self.steam, main_rows)
+        if extra_library:
+            extra_path, extra_apps = extra_library
+            extra_rows = "".join('\t\t\t"%s"\t\t"1"\n' % a for a in extra_apps)
+            libs += '\t"1"\n\t{\n\t\t"path"\t\t"%s"\n\t\t"apps"\n\t\t{\n%s\t\t}\n\t}\n' % (extra_path, extra_rows)
+        (self.steam / "steamapps/libraryfolders.vdf").write_text('"libraryfolders"\n{\n' + libs + '}\n')
+        if profiles is None:
+            profiles = {a: {"gfx": "dxmt"} for a in apps}
+        self.profiles.write_text(json.dumps({"v": 1, "games": profiles}))
+
+    def test_detected_eac_and_fex_titles_never_take_arm64ec(self):
+        share_lib = Path(self.tmp.name) / "ShareLib"
+        apps = {
+            **APPS,
+            "1657090": ("Game", "windows", {"0": {"executable": "start_protected_game.exe"}}),
+            "381210": ("Game", "windows"),
+            "2221490": ("Game", "windows"),
+            "578080": ("Game", "windows"),
+            "1245620": ("Game", "windows"),
+            "999001": ("Game", "windows"),
+        }
+        profiles = {a: {"gfx": "dxmt"} for a in apps}
+        profiles["999001"] = {"gfx": "dxmt", "env": "PROTON_EAC_RUNTIME=/eac/runtime"}
+        self._setup_apps(apps, extra_library=(share_lib, ("381210",)), profiles=profiles)
+
+        # 381210: EasyAntiCheat directory inside a secondary library's installdir
+        (share_lib / "steamapps/common/DBD/EasyAntiCheat").mkdir(parents=True)
+        (share_lib / "steamapps/appmanifest_381210.acf").write_text(
+            '"AppState"\n{\n\t"appid"\t\t"381210"\n\t"installdir"\t\t"DBD"\n}\n')
+        # 1245620: nested subdirectory marker (e.g. Game/start_protected_game.exe)
+        (self.steam / "steamapps/common/Elden/Game").mkdir(parents=True)
+        (self.steam / "steamapps/common/Elden/Game/start_protected_game.exe").write_bytes(b"")
+        (self.steam / "steamapps/appmanifest_1245620.acf").write_text(
+            '"AppState"\n{\n\t"appid"\t\t"1245620"\n\t"installdir"\t\t"Elden"\n}\n')
+        # 2221490: EasyAntiCheat folder already present in compatdata prefix
+        (self.steam / "steamapps/compatdata/2221490/pfx/drive_c/users/steamuser/AppData/Roaming/EasyAntiCheat").mkdir(parents=True)
+        # 578080: LaunchOptions in localconfig.vdf (with duplicate sibling VDF keys elsewhere in file)
+        localcfg = self.steam / "userdata/1/config/localconfig.vdf"
+        localcfg.parent.mkdir(parents=True)
+        localcfg.write_text(
+            '"UserLocalConfigStore"\n{\n\t"Friends"\n\t{\n\t\t"PersonaName"\t\t"a"\n\t\t"PersonaName"\t\t"b"\n\t}\n'
+            '\t"Software"\n\t{\n\t\t"Valve"\n\t\t{\n\t\t\t"Steam"\n\t\t\t{\n\t\t\t\t"apps"\n\t\t\t\t{\n'
+            '\t\t\t\t\t"578080"\n\t\t\t\t\t{\n\t\t\t\t\t\t"LaunchOptions"\t\t"PROTON_BATTLEYE_RUNTIME=1 %command%"\n\t\t\t\t\t}\n'
+            '\t\t\t\t\t"894020"\n\t\t\t\t\t{\n\t\t\t\t\t\t"LaunchOptions"\t\t"FEX_NEEDSSECCOMP=0 %command%"\n\t\t\t\t\t}\n'
+            '\t\t\t\t}\n\t\t\t}\n\t\t}\n\t}\n}\n')
+
+        self.write(CONFIG % USER_TOOL)
+        self.thin_tool("arm64ec")
+        self.run_mode("dxmt")
+        mapped = self.mapped()
+        self.assertEqual(mapped["894020"]["name"], NATIVE)
+        self.assertEqual(mapped["3564860"]["name"], NATIVE)
+        eac_apps = ("1657090", "381210", "2221490", "578080", "1245620", "999001")
+        for appid in eac_apps:
+            self.assertEqual(mapped[appid], compat.OURS, appid)
+
+        self.thin_tool("x86_64")
+        self.run_mode("dxmt")
+        mapped = self.mapped()
+        self.assertEqual(mapped["894020"]["name"], NATIVE)
+        for appid in eac_apps:
+            self.assertEqual(mapped[appid]["name"], X86, appid)
+        self.assertEqual(json.loads(self.marker.read_text())["tools"], {a: X86 for a in sorted(eac_apps)})
+        self.run_mode("vulkan")
+        self.assertEqual(set(self.mapped()), {"883710"})
+
+    def test_missing_x86_tool_leaves_x86_only_unmapped_while_arm64ec_works(self):
+        apps = {**APPS, "438100": ("Game", "windows"), "381210": ("Game", "windows")}
+        self._setup_apps(apps)
+        (self.steam / "steamapps/common/DBD/EasyAntiCheat").mkdir(parents=True)
+        (self.steam / "steamapps/appmanifest_381210.acf").write_text(
+            '"AppState"\n{\n\t"appid"\t\t"381210"\n\t"installdir"\t\t"DBD"\n}\n')
+        self.write(CONFIG % USER_TOOL)
+        self.thin_tool("arm64ec")
+        x86_tool = self.thin_tool("x86_64")
+        shutil.rmtree(x86_tool)  # Proton 10.0 exists, x86-64 thin tool missing
+        stderr = self.run_mode("dxmt")
+        self.assertIn("no x86-64 DXMT compatibility tool", stderr)
+        mapped = self.mapped()
+        self.assertEqual(mapped["894020"]["name"], NATIVE)
+        self.assertNotIn("438100", mapped)
+        self.assertNotIn("381210", mapped)
+
+    def test_fex_eac_cmdline_off_still_keeps_eac_games_off_arm64ec(self):
+        apps = {**APPS, "438100": ("Game", "windows"), "381210": ("Game", "windows")}
+        self._setup_apps(apps)
+        (self.steam / "steamapps/common/DBD/EasyAntiCheat").mkdir(parents=True)
+        (self.steam / "steamapps/appmanifest_381210.acf").write_text(
+            '"AppState"\n{\n\t"appid"\t\t"381210"\n\t"installdir"\t\t"DBD"\n}\n')
+        cmdline = Path(self.tmp.name) / "cmdline"
+        cmdline.write_text("steamac.fex_eac=0 steamac.gfx=dxmt\n")
+        self.env["STEAMAC_CMDLINE"] = str(cmdline)
+        self.write(CONFIG % USER_TOOL)
+        self.thin_tool("arm64ec")
+        self.thin_tool("x86_64")
+        self.run_mode("dxmt")
+        self.assertEqual(self.mapped()["894020"]["name"], NATIVE)
+        self.assertEqual(self.mapped()["438100"]["name"], X86)
+        self.assertEqual(self.mapped()["381210"]["name"], X86)
+        cmdline.write_text("steamac.fex_eac=1 steamac.gfx=dxmt\n")
+        self.run_mode("dxmt")
+        self.assertEqual(self.mapped()["438100"]["name"], X86)
+        self.assertEqual(self.mapped()["381210"]["name"], X86)
 
 
 if __name__ == "__main__":
