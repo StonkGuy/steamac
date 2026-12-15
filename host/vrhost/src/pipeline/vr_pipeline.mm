@@ -107,33 +107,36 @@ void SessionEncoderSink::run()
 			has_job = false;
 			busy = true;
 		}
-		const LinkFrame & lf = j.frame;
-		Frame f;
-		f.frame_id = lf.frame_id;
-		f.display_time = lf.display_time;
-		for (int e = 0; e < 2; ++e)
+		@autoreleasepool // VideoToolbox / Metal objects autoreleased by the submit
 		{
-			f.pose[e].orientation = {lf.pose[e][0], lf.pose[e][1], lf.pose[e][2], lf.pose[e][3]};
-			f.pose[e].position = {lf.pose[e][4], lf.pose[e][5], lf.pose[e][6]};
-			f.fov[e] = {lf.fov[e].left, lf.fov[e].right, lf.fov[e].up, lf.fov[e].down};
-			f.eye[e].surface = CVPixelBufferGetIOSurface(j.buf[e]);
-			f.foveation[e] = {j.params[e].x, j.params[e].y};
-		}
-		try
-		{
-			session.submit(f); // encoded and sent
-			if (sent)
-				sent(lf, now_ns());
-		}
-		catch (const std::exception & e)
-		{
-			fprintf(stderr, "vrhost: frame %llu dropped: %s\n", (unsigned long long)lf.frame_id, e.what());
-			has_failed = true;
-		}
-		catch (...)
-		{
-			fprintf(stderr, "vrhost: frame %llu dropped: unknown error\n", (unsigned long long)lf.frame_id);
-			has_failed = true;
+			const LinkFrame & lf = j.frame;
+			Frame f;
+			f.frame_id = lf.frame_id;
+			f.display_time = lf.display_time;
+			for (int e = 0; e < 2; ++e)
+			{
+				f.pose[e].orientation = {lf.pose[e][0], lf.pose[e][1], lf.pose[e][2], lf.pose[e][3]};
+				f.pose[e].position = {lf.pose[e][4], lf.pose[e][5], lf.pose[e][6]};
+				f.fov[e] = {lf.fov[e].left, lf.fov[e].right, lf.fov[e].up, lf.fov[e].down};
+				f.eye[e].surface = CVPixelBufferGetIOSurface(j.buf[e]);
+				f.foveation[e] = {j.params[e].x, j.params[e].y};
+			}
+			try
+			{
+				session.submit(f); // encoded and sent
+				if (sent)
+					sent(lf, now_ns());
+			}
+			catch (const std::exception & e)
+			{
+				fprintf(stderr, "vrhost: frame %llu dropped: %s\n", (unsigned long long)lf.frame_id, e.what());
+				has_failed = true;
+			}
+			catch (...)
+			{
+				fprintf(stderr, "vrhost: frame %llu dropped: unknown error\n", (unsigned long long)lf.frame_id);
+				has_failed = true;
+			}
 		}
 		clear(j);
 		{

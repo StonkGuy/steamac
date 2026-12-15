@@ -481,7 +481,7 @@ void check_pixel_accuracy()
 			CVPixelBufferUnlockBaseAddress(out[e], kCVPixelBufferLock_ReadOnly);
 		}
 		printf("pixel accuracy [%s]: max_y_err=%d max_c_err=%d\n", name, max_y_err, max_c_err);
-		CHECK(max_y_err <= 2 and max_c_err <= 2);
+		CHECK(max_y_err <= 1 and max_c_err <= 1);
 		for (auto b: out)
 			CVPixelBufferRelease(b);
 		CVPixelBufferPoolRelease(pool);
