@@ -208,6 +208,7 @@ static NTSTATUS f_command_buffer(void *a) { /* queue 0x98 fails; a real queue gi
 }
 /* WMTQueryDisplaySettingForLayer: counts what reaches the host; the answer follows display_now */
 static int display_asked; static uint32_t display_now = 3;
+static NTSTATUS f_update_display(void *a) { display_now = 5; return 0; }
 static NTSTATUS f_display(void *a) {
   struct unixcall_query_display_setting_for_layer *p = a;
   struct WMTHDRMetadata *m = p->hdr_metadata.ptr;
@@ -260,7 +261,7 @@ static NTSTATUS f_render_enc(void *a) {
 }
 static NTSTATUS f_end_encoding(void *a) { enc_note(33, ((struct unixcall_generic_obj_noret *)a)->handle); return 0; }
 static NTSTATUS f_compute_encode(void *a) { enc_note(37, ((struct unixcall_generic_obj_cmd_noret *)a)->encoder); return 0; }
-const void *wmtr_impl_funcs[WMTR_NCALLS] = {[120] = f_newshared, [123] = f_eventport, [124] = f_eventwithport, [12] = f_commit, [1] = f_release, [17] = f_signal, [25] = f_newlibrary, [76] = f_sm50compile, [11] = f_command_buffer, [101] = f_display, [13] = f_cb_wait, [14] = f_cb_status, [102] = f_cb_wait_event, [30] = f_blit_enc, [31] = f_compute_enc, [32] = f_render_enc,
+const void *wmtr_impl_funcs[WMTR_NCALLS] = {[120] = f_newshared, [123] = f_eventport, [124] = f_eventwithport, [12] = f_commit, [1] = f_release, [17] = f_signal, [25] = f_newlibrary, [76] = f_sm50compile, [11] = f_command_buffer, [101] = f_display, [100] = f_update_display, [13] = f_cb_wait, [14] = f_cb_status, [102] = f_cb_wait_event, [30] = f_blit_enc, [31] = f_compute_enc, [32] = f_render_enc,
                                     [33] = f_end_encoding, [37] = f_compute_encode, [8] = f_getcstring, [26] = f_newfunction, [38] = f_render_encode,
                                     [21] = f_newtexture, [24] = f_align, [40] = f_width, [41] = f_height, [29] = f_compile, [42] = f_slow, [39] = f_pixelformat, [47] = f_noop, [48] = f_noop, [53] = f_autoreleased, [5] = f_fault, [66] = f_drawable_tex, [67] = f_next_drawable, [88] = f_argsinfo, [45] = f_replace, [145] = f_getbytes};
 
@@ -959,6 +960,15 @@ int main(void) {
       remote(1, &h); remote(26, &fb);
       for (int i = 0; i < 1000 && R->free_head == fh; i++) usleep(1000);
       CHECK(R->free_head == fh + 1, "buffer range not returned (free_head %llu)", R->free_head);
+      /* the range comes back for the next buffer of that size: it reads as zeros, as a new Metal buffer does */
+      void *old = bi.memory.ptr;
+      struct WMTBufferInfo bi2 = {100000, WMTResourceStorageModeShared, {NULL}, 0};
+      struct unixcall_mtldevice_newbuffer nb2 = {(obj_handle_t)dev, {&bi2}, 0};
+      remote(18, &nb2);
+      int nonzero = 0;
+      for (int i = 0; bi2.memory.ptr && i < 100000; i++) nonzero += ((uint8_t *)bi2.memory.ptr)[i] != 0;
+      CHECK(nb2.ret && bi2.memory.ptr == old && !nonzero, "reused arena range: same %d, %d nonzero bytes", bi2.memory.ptr == old, nonzero);
+      if (nb2.ret) { obj_handle_t h2 = nb2.ret; remote(1, &h2); remote(26, &fb); }
     }
     /* 6. caller-placed memory (DXMT CpuPlaced): initial bytes kept, pointer replaced by arena memory */
     {
@@ -1186,6 +1196,27 @@ int main(void) {
       present.handle = (obj_handle_t)[q commandBuffer];
       present.arg = (obj_handle_t)drawable; remote(48, &present); remote(39, &flush);
       CHECK(ASK(layer) == 0 && ANSWER(8u, layer), "display setting after a change: version %llu", dq.version);
+      /* WMTUpdateDisplaySetting changes it at once: the client asks the host until the next present */
+      struct WMTHDRMetadata um = {0};
+      struct unixcall_update_display_setting upd = {.display_id = 1, .colorspace = (enum WMTColorSpace)1, .hdr_metadata = {&um}};
+      remote(100, &upd);
+      host_side = display_asked;
+      CHECK(ASK(layer) == 0 && ANSWER(5u, layer) && display_asked == host_side + 1, "after WMTUpdateDisplaySetting: version %llu, asked %d",
+            dq.version, display_asked - host_side);
+      CHECK(ASK(layer) == 0 && ANSWER(5u, layer) && display_asked == host_side + 2, "until the next present: asked %d", display_asked - host_side);
+      present.handle = (obj_handle_t)[q commandBuffer];
+      remote(47, &present); remote(39, &flush);
+      host_side = display_asked;
+      CHECK(ASK(layer) == 0 && ANSWER(5u, layer) && display_asked == host_side + (on ? 0 : 1), "published again after the present");
+      /* ReleaseMetalView: the layer's address may come back for another view */
+      struct unixcall_generic_obj_noret rv = {.handle = 0x9999};
+      remote(73, &rv); remote(39, &flush);
+      host_side = display_asked;
+      CHECK(ASK(layer) == 0 && ANSWER(5u, layer) && display_asked == host_side + 1, "after ReleaseMetalView: asked %d", display_asked - host_side);
+      display_now = 8;
+      present.handle = (obj_handle_t)[q commandBuffer];
+      remote(47, &present); remote(39, &flush);
+      CHECK(ASK(layer) == 0 && ANSWER(8u, layer), "republished: version %llu", dq.version);
       /* a layer that has not presented last is not answered from another's setting */
       host_side = display_asked;
       CHECK(ASK(other) == 0 && ANSWER(8u, other) && display_asked == host_side + 1, "another layer: asked %d", display_asked - host_side);

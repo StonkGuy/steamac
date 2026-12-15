@@ -107,7 +107,8 @@ struct wmtr_display_state {
   volatile uint64_t seq;
   volatile uint64_t layer; /* 0: nothing published yet */
   volatile uint64_t version;
-  volatile uint32_t colorspace, reserved;
+  volatile uint32_t colorspace;
+  volatile uint32_t updates;         /* WMTUpdateDisplaySetting calls the host has executed */
   volatile uint8_t hdr_metadata[32]; /* struct WMTHDRMetadata */
   volatile float edr[2];             /* struct WMTEDRValue */
 };
