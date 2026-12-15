@@ -410,7 +410,11 @@ bool EyeCompositor::impl::prepare_upscale(MTLPixelFormat fmt, uint32_t w, uint32
 		}
 	}
 	if (!fx && !bilinear)
+	{
 		bilinear = [[MPSImageBilinearScale alloc] initWithDevice:dev];
+		// the default (zero) blends transparent black into the outermost row and column of the eye
+		bilinear.edgeMode = MPSImageEdgeModeClamp;
+	}
 	MTLTextureDescriptor * u = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:out_fmt width:opt.upscale_w
 	                                                                             height:opt.upscale_h mipmapped:NO];
 	u.usage = up_usage;
