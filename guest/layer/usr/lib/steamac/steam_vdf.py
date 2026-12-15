@@ -4,6 +4,9 @@ import re
 import tempfile
 
 
+VDF_TOKEN = re.compile(r'//[^\n]*|"(?:\\.|[^"\\])*"|[{}]|[^\s{}"]+')
+
+
 def vdf_unquote(token):
     if not token.startswith('"'):
         return token
@@ -21,7 +24,7 @@ def vdf_entries(text, *, strict=False):
     one or both values are blocks; otherwise only repeated scalars are rejected.
     """
     tokens, end = [], 0
-    for m in re.finditer(r'//[^\n]*|"(?:\\.|[^"\\])*"|[{}]|[^\s{}"]+', text):
+    for m in VDF_TOKEN.finditer(text):
         # finditer skips unmatched quotes. Never rewrite a partially tokenized file.
         if text[end:m.start()].strip():
             raise ValueError("invalid VDF token")

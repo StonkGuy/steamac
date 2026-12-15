@@ -76,6 +76,11 @@ def configure_vrchat():
         return
     vdf = runpy.run_path(str(Path(__file__).with_name("mac-clock-format")))
 
+    def ensure_backup(path):
+        backup = Path(str(path) + ".steamac-fex-backup")
+        if not backup.exists():
+            shutil.copy2(path, backup)
+
     def set_missing(path, key, value):
         text = path.read_bytes().decode("utf-8")
         values, _, _ = vdf["vdf_entries"](text)
@@ -84,9 +89,7 @@ def configure_vrchat():
             return current[0] == value
         changed = vdf["vdf_set"](text, key, value)
         if changed != text:
-            backup = Path(str(path) + ".steamac-fex-backup")
-            if not backup.exists():
-                shutil.copy2(path, backup)
+            ensure_backup(path)
             vdf["atomic_write"](path, changed)
         return True
 
@@ -96,28 +99,42 @@ def configure_vrchat():
     key = ("InstallConfigStore", "Software", "Valve", "Steam", "CompatToolMapping", "438100")
     # The Proton Experimental mapping this hook wrote, so that a later DXMT profile can take it back.
     ours = STATE / "vrchat-compat-tool"
-    values, _, _ = vdf["vdf_entries"](config.read_bytes().decode("utf-8"))
+    handed_off = STATE / "vrchat-compat-handed-off"
+
+    def mark_ours():
+        ours.parent.mkdir(parents=True, exist_ok=True)
+        ours.write_text("proton_experimental\n")
+        handed_off.unlink(missing_ok=True)
+
+    config_text = config.read_bytes().decode("utf-8")
+    values, _, _ = vdf["vdf_entries"](config_text)
     current = (values.get(tuple(part.lower() for part in (*key, "name"))) or [""])[0]
-    # Older versions of this hook did not record their mapping; their config backup marks it.
-    written = ours.exists() or Path(str(config) + ".steamac-fex-backup").exists()
-    compat = runpy.run_path(str(Path(__file__).with_name("steam-compat-default"))) \
-        if cmdline_value("steamac.gfx", "vulkan") == "dxmt" else None
-    if compat and "438100" in compat["profile_dxmt"]():
+    # Older versions of this hook did not record their mapping; their config backup marks it before a handoff.
+    written = ours.exists() or (not handed_off.exists() and Path(str(config) + ".steamac-fex-backup").exists())
+    compat = runpy.run_path(str(Path(__file__).with_name("steam-compat-default")))
+    if cmdline_value("steamac.gfx", "vulkan") == "dxmt" and "438100" in compat["profile_dxmt"]():
         # steam-compat-default (a later ExecStartPre) maps games whose profile selects DXMT, but only
         # when they have no mapping: hand ours back, keep one the user chose in Steam.
         if current == "proton_experimental" and written:
-            vdf["atomic_write"](config, compat["set_mapping"](config.read_text(), "438100", None))
+            vdf["atomic_write"](config, compat["set_mapping"](config_text, "438100", None))
+            handed_off.parent.mkdir(parents=True, exist_ok=True)
+            handed_off.write_text("dxmt\n")
             print("steam-fex-eac: VRChat's profile selects DXMT; its compatibility tool is left to the DXMT setup.")
         ours.unlink(missing_ok=True)
+    elif current and current != "proton_experimental" and compat["owned_mapping"](config_text, "438100"):
+        ensure_backup(config)
+        reclaimed = compat["set_mapping"](config_text, "438100", {"name": "proton_experimental", "config": "", "priority": "250"})
+        vdf["atomic_write"](config, reclaimed)
+        compat["release_owned"]("438100")
+        mark_ours()
     else:
         if not set_missing(config, (*key, "name"), "proton_experimental"):
             print("steam-fex-eac: Keeping the user's VRChat compatibility tool.")
-            return
-        if not current:
-            ours.parent.mkdir(parents=True, exist_ok=True)
-            ours.write_text("proton_experimental\n")
-        set_missing(config, (*key, "config"), "")
-        set_missing(config, (*key, "priority"), "250")
+        else:
+            if not current:
+                mark_ours()
+            set_missing(config, (*key, "config"), "")
+            set_missing(config, (*key, "priority"), "250")
     for account in sorted((STEAM / "userdata").glob("*/config/localconfig.vdf")):
         set_missing(account, ("UserLocalConfigStore", "Software", "Valve", "Steam", "apps", "438100", "LaunchOptions"), OPTIONS)
 
