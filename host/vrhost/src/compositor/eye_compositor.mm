@@ -7,6 +7,7 @@
 #import <MetalPerformanceShaders/MetalPerformanceShaders.h>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <stdexcept>
@@ -255,6 +256,7 @@ struct EyeCompositor::impl
 	MTLPixelFormat crop_fmt = MTLPixelFormatInvalid;
 	MTLPixelFormat up_fmt = MTLPixelFormatInvalid;
 	uint32_t crop_w = 0, crop_h = 0;
+	bool metalfx_supported = false; // MTLFXSpatialScalerDescriptor supportsDevice:
 	const char * used = "";
 
 	// Cached IOSurface -> MTLTexture mappings (avoids per-frame descriptor/texture/CVMetalTextureCache churn)
@@ -285,6 +287,7 @@ struct EyeCompositor::impl
 	};
 	std::array<OutEntry, 16> out_cache{};
 	uint64_t cache_stamp = 0;
+	OutCacheStats out_stats;
 
 	id<MTLTexture> acquire_input_texture(IOSurfaceRef surface, MTLPixelFormat fmt);
 	bool acquire_output_textures(CVPixelBufferRef out, id<MTLTexture> __strong & luma, id<MTLTexture> __strong & chroma,
@@ -349,6 +352,7 @@ bool EyeCompositor::impl::acquire_output_textures(CVPixelBufferRef out, id<MTLTe
 			auto & e = out_cache[i];
 			if (e.sid == sid && e.w == lw && e.h == lh && e.luma && e.chroma)
 			{
+				out_stats.hits++;
 				e.stamp = stamp;
 				luma = e.luma;
 				chroma = e.chroma;
@@ -357,6 +361,7 @@ bool EyeCompositor::impl::acquire_output_textures(CVPixelBufferRef out, id<MTLTe
 			if (!e.luma || e.stamp < out_cache[lru].stamp)
 				lru = i;
 		}
+		out_stats.misses++;
 		uint32_t cw = uint32_t(CVPixelBufferGetWidthOfPlane(out, 1));
 		uint32_t ch = uint32_t(CVPixelBufferGetHeightOfPlane(out, 1));
 		MTLTextureDescriptor * ld = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm
@@ -375,6 +380,8 @@ bool EyeCompositor::impl::acquire_output_textures(CVPixelBufferRef out, id<MTLTe
 			return true;
 		}
 	}
+	if (sid == 0)
+		out_stats.misses++;
 	for (int pl = 0; pl < 2; pl++)
 	{
 		if (CVMetalTextureCacheCreateTextureFromImage(nullptr, cache, out, nullptr,
@@ -397,10 +404,13 @@ bool EyeCompositor::impl::prepare_upscale(MTLPixelFormat fmt, uint32_t w, uint32
 	d.usage = MTLTextureUsageShaderRead;
 	d.storageMode = MTLStorageModePrivate;
 	bool srgb_in = is_8bit_srgb(fmt);
+	// MetalFX only on a device that supports it (every newSpatialScalerWithDevice: below is behind that check); else,
+	// and when no scaler can be made, the bilinear path with its RGBA16Float output, as if bilinear had been chosen.
+	bool use_fx = opt.upscaler == CompositorOptions::Upscaler::metalfx && metalfx_supported;
 	// Match sRGB input with Perceptual sRGB output so MetalFX avoids mixed sRGB/linear fallback; linear input uses RGBA16Float
-	MTLPixelFormat out_fmt = (opt.upscaler == CompositorOptions::Upscaler::metalfx && srgb_in) ? fmt : MTLPixelFormatRGBA16Float;
+	MTLPixelFormat out_fmt = (use_fx && srgb_in) ? fmt : MTLPixelFormatRGBA16Float;
 	MTLTextureUsage up_usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget;
-	if (opt.upscaler == CompositorOptions::Upscaler::metalfx)
+	if (use_fx)
 	{
 		MTLFXSpatialScalerDescriptor * sd = [MTLFXSpatialScalerDescriptor new];
 		sd.inputWidth = w;
@@ -411,8 +421,7 @@ bool EyeCompositor::impl::prepare_upscale(MTLPixelFormat fmt, uint32_t w, uint32
 		sd.outputTextureFormat = out_fmt;
 		sd.colorProcessingMode = srgb_in ? MTLFXSpatialScalerColorProcessingModePerceptual
 		                                 : MTLFXSpatialScalerColorProcessingModeLinear;
-		if ([MTLFXSpatialScalerDescriptor supportsDevice:dev])
-			fx = [sd newSpatialScalerWithDevice:dev];
+		fx = [sd newSpatialScalerWithDevice:dev];
 		if (!fx && out_fmt != MTLPixelFormatRGBA16Float)
 		{
 			out_fmt = MTLPixelFormatRGBA16Float;
@@ -451,6 +460,13 @@ bool EyeCompositor::impl::prepare_upscale(MTLPixelFormat fmt, uint32_t w, uint32
 	return true;
 }
 
+static std::atomic<bool> g_metalfx_unsupported{false};
+
+void EyeCompositor::test_force_metalfx_unsupported(bool on)
+{
+	g_metalfx_unsupported = on;
+}
+
 EyeCompositor::EyeCompositor(uint32_t out_w, uint32_t out_h, CompositorOptions opt) : p(std::make_unique<impl>())
 {
 	p->opt = opt;
@@ -468,6 +484,7 @@ EyeCompositor::EyeCompositor(uint32_t out_w, uint32_t out_h, CompositorOptions o
 	p->pso_identity = [p->dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"foveate_identity"] error:&err];
 	if (!p->pso || !p->pso_identity)
 		throw std::runtime_error("foveation pipeline");
+	p->metalfx_supported = !g_metalfx_unsupported && [MTLFXSpatialScalerDescriptor supportsDevice:p->dev];
 	if (CVMetalTextureCacheCreate(nullptr, nullptr, p->dev, nullptr, &p->cache) != kCVReturnSuccess)
 		throw std::runtime_error("CVMetalTextureCache");
 	for (auto & eye: p->bounds)
@@ -486,6 +503,11 @@ EyeCompositor::~EyeCompositor()
 int64_t EyeCompositor::last_gpu_ns() const
 {
 	return p->gpu_ns;
+}
+
+EyeCompositor::OutCacheStats EyeCompositor::out_cache_stats() const
+{
+	return p->out_stats;
 }
 
 const char * EyeCompositor::last_upscaler() const

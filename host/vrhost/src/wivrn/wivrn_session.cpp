@@ -8,6 +8,7 @@
 
 #include "encoder/vt_encoder.h"
 #include "session/clock.h"
+#include "session/thread_qos.h"
 #include "wivrn/dnssd_publisher.h"
 #include "wivrn/known_keys.h"
 #include "wivrn/video_shards.h"
@@ -1057,7 +1058,17 @@ void WivrnSession::impl::send_frame_eye(int eye, const Frame & f, uint64_t wire,
 		ns now = now_ns();
 		if (cfg.keyframe_interval_s > 0 and now - last_idr_ns[eye] >= ns(cfg.keyframe_interval_s * 1e9))
 			idr_frame = true;
-		out = enc->encode(buf, f.display_time, idr_frame);
+		try
+		{
+			out = enc->encode(buf, f.display_time, idr_frame);
+		}
+		catch (...)
+		{
+			// the frame is lost for this eye (a stalled encoder starts a new stream): the next one is an IDR that
+			// IdrState waits for, not the up to 100 frames it would give the last one
+			idr[eye].request();
+			throw;
+		}
 		if (out.idr)
 			last_idr_ns[eye] = now;
 	}
@@ -1342,9 +1353,11 @@ void WivrnSession::submit(const Frame & f)
 		if (f.eye[eye].surface and CVPixelBufferCreateWithIOSurface(nullptr, f.eye[eye].surface, nullptr, &buf[eye]) != kCVReturnSuccess)
 			buf[eye] = nullptr;
 	// Both eyes are encoded concurrently (two VideoToolbox sessions); the media engine serialises them partly, but
-	// the second eye no longer waits for the first eye's send.
-	std::exception_ptr err;
+	// the second eye no longer waits for the first eye's send. Each eye's error has its own slot (both eyes can fail
+	// at once, e.g. both encoders' watchdogs); the first is passed on after the join.
+	std::exception_ptr err[2];
 	std::thread right([&] {
+		set_encode_thread_qos();
 		try
 		{
 			if (buf[1])
@@ -1352,7 +1365,7 @@ void WivrnSession::submit(const Frame & f)
 		}
 		catch (...)
 		{
-			err = std::current_exception();
+			err[1] = std::current_exception();
 		}
 	});
 	try
@@ -1362,15 +1375,24 @@ void WivrnSession::submit(const Frame & f)
 	}
 	catch (...)
 	{
-		if (not err)
-			err = std::current_exception();
+		err[0] = std::current_exception();
 	}
 	right.join();
 	for (auto b: buf)
 		if (b)
 			CVPixelBufferRelease(b);
-	if (err)
-		std::rethrow_exception(err);
+	if (err[0] or err[1])
+		std::rethrow_exception(err[0] ? err[0] : err[1]);
+}
+
+bool WivrnSession::test_delay_encoder_outputs(int frames, uint32_t ms)
+{
+	std::scoped_lock lock(p->encode_mutex, p->eye_mutex[0], p->eye_mutex[1]);
+	if (not p->encoders[0] or not p->encoders[1])
+		return false;
+	for (auto & e: p->encoders)
+		e->test_delay_outputs(frames, ms);
+	return true;
 }
 
 void WivrnSession::haptics(Device d, float duration_s, float frequency, float amplitude)

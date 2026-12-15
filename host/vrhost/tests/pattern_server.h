@@ -4,6 +4,7 @@
 #pragma once
 #include "audio/audio_bridge.h"
 #include "pattern/test_pattern.h"
+#include "encoder/vt_encoder.h"
 #include "session/clock.h"
 #include "wivrn/wivrn_session.h"
 
@@ -37,6 +38,7 @@ struct Server
 	std::unique_ptr<AudioBridge> audio; // optional, wraps the session listener as in steamac-vrhost --audio-fd
 	std::atomic<bool> stop{false};
 	std::atomic<int> skip_every{0}; // > 0: every n-th frame timing gets no submit
+	std::atomic<int> stalled{0};    // submits that passed on EncodeStalled (the frame is lost, the stream goes on)
 	int timings = 0;
 	std::thread producer;
 
@@ -79,7 +81,14 @@ struct Server
 					pattern.render(bufs[i], f.pose[i], f.fov[i], f.frame_id);
 					f.eye[i].surface = CVPixelBufferGetIOSurface(bufs[i]);
 				}
-				session.submit(f);
+				try
+				{
+					session.submit(f);
+				}
+				catch (const EncodeStalled &)
+				{
+					stalled++;
+				}
 			}
 			for (auto b: bufs)
 				if (b)

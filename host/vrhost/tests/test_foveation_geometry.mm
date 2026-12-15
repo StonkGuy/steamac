@@ -318,7 +318,8 @@ int flat_error(CVPixelBufferRef b, Rgb c)
 // come out on its own output, frame after frame, on every pixel (luma and chroma within 1). Also a double-wide texture
 // with the eyes as sub-rects (OpenVR texture bounds): side by side, offset from the top, a white border around them,
 // in two colours, of equal and of different sizes; a wrong crop origin or a read past the eye's rect shows up as the
-// other eye's colour or the border in the output.
+// other eye's colour or the border in the output. MetalFX on a device without it (forced through the test seam) falls
+// back to the bilinear path, with the same result.
 void check_upscale_mixed_eyes()
 {
 	const uint32_t n = 64;
@@ -346,13 +347,23 @@ void check_upscale_mixed_eyes()
 		  {wide_mixed, uint32_t(MTLPixelFormatBGRA8Unorm), true, 40, 2, 46, 46, false}},
 		 {red, blue}},
 	};
+	struct Mode
+	{
+		CompositorOptions::Upscaler up;
+		bool unsupported;
+		const char * used;
+	} modes[] = {{CompositorOptions::Upscaler::metalfx, false, "metalfx"},
+	             {CompositorOptions::Upscaler::bilinear, false, "bilinear"},
+	             {CompositorOptions::Upscaler::metalfx, true, "bilinear"}};
 	for (auto & c: cases)
-		for (auto up: {CompositorOptions::Upscaler::metalfx, CompositorOptions::Upscaler::bilinear})
+		for (auto m: modes)
 		{
+			EyeCompositor::test_force_metalfx_unsupported(m.unsupported);
 			CompositorOptions opt;
-			opt.upscaler = up;
+			opt.upscaler = m.up;
 			opt.upscale_w = opt.upscale_h = 96;
 			EyeCompositor comp(n, n, opt);
+			EyeCompositor::test_force_metalfx_unsupported(false);
 			CVPixelBufferPoolRef pool = nv12_pool(n, n);
 			EyeFov fov[2] = {{-0.8f, 0.8f, 0.8f, -0.8f}, {-0.8f, 0.8f, 0.8f, -0.8f}};
 			float ex[2] = {-0.032f, 0.032f};
@@ -379,8 +390,9 @@ void check_upscale_mixed_eyes()
 					CVPixelBufferRelease(out[e]);
 				}
 			}
-			printf("upscale %s (%s): %d bad of 40, worst pixel error %d\n", c.name, comp.last_upscaler(), bad, worst);
-			CHECK(std::string(comp.last_upscaler()) == (up == CompositorOptions::Upscaler::metalfx ? "metalfx" : "bilinear"));
+			printf("upscale %s (%s%s): %d bad of 40, worst pixel error %d\n", c.name, comp.last_upscaler(),
+			       m.unsupported ? ", MetalFX unsupported" : "", bad, worst);
+			CHECK(std::string(comp.last_upscaler()) == m.used);
 			CHECK(bad == 0);
 			CVPixelBufferPoolRelease(pool);
 		}
