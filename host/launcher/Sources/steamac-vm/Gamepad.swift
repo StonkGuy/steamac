@@ -653,7 +653,10 @@ private final class PadSlot {
             log("\(tag): the guest's pad service is ready")
             serviceReady = true
             hidCapable = false
-            if let d = guestHID { hid?.deactivate(d, owner: self) }
+            if let d = guestHID {
+                hid?.deactivate(d, owner: self)
+                Self.hidQueue.sync {}
+            }
             guestPad = nil
             guestHID = nil
             rumble.set(strong: 0, weak: 0)

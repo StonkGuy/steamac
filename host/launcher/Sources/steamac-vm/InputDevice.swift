@@ -72,6 +72,7 @@ final class InputDevice {
         defer { os_unfair_lock_unlock(&lock) }
         guard active else { return }
         let needed = events.count + 1
+        guard needed <= InputDevice.capacity else { return }
         if count + needed > InputDevice.capacity {
             evictForRoom(needed)
             // The protected eviction stopped at a queued release and the batch still does not fit:
@@ -254,12 +255,17 @@ final class InputDevice {
         check(fbEvents.suffix(3).elementsEqual(expectedFbTail, by: ==),
               "incoming release batch admitted")
 
-        // 4. Oversized batch (> capacity) is dropped without corrupting queue.
+        // 4. Oversized batch (> capacity) is dropped without wiping queued protected releases.
         let bigDev = InputDevices.keyboard()
         bigDev.activate()
         let oversized = [(UInt16, UInt16, Int32)](repeating: (EV.KEY, KEY.A, 1), count: capacity)
         bigDev.send(oversized) // needed = capacity + 1 > capacity
-        check(bigDev.count == 0 && drainAll(bigDev).isEmpty, "oversized batch dropped cleanly")
+        check(bigDev.count == 0 && drainAll(bigDev).isEmpty, "oversized batch dropped cleanly on empty queue")
+        bigDev.send([(EV.KEY, KEY.A, 0)])
+        bigDev.send(oversized)
+        let expectedPreserved: [(UInt16, UInt16, Int32)] = [(EV.KEY, KEY.A, 0), (EV.SYN, SYN.REPORT, 0)]
+        check(drainAll(bigDev).elementsEqual(expectedPreserved, by: ==),
+              "oversized batch preserves queued key release")
 
         log("input selftest: InputDevice: \(checks) checks, \(failures.isEmpty ? "PASS" : failures.joined(separator: "; "))")
         return failures
