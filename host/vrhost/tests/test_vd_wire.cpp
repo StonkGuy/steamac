@@ -11,6 +11,7 @@
 #include "vd/vd_settings.h"
 #include "vd/vd_wire.h"
 
+#include <climits>
 #include <cmath>
 #include <cstddef>
 #include <set>
@@ -164,6 +165,14 @@ static void big_endian_framing()
 	CHECK(get_varint(v, used) == 300u and used == 2);
 	uint8_t cut[] = {0x80};
 	CHECK(not get_varint(cut, used));
+	for (uint32_t x: {0u, 1u, 127u, 128u, 300u, 16383u, 16384u, 200'000u, 0xffffffffu})
+	{
+		std::vector<uint8_t> a;
+		put_varint(a, x);
+		uint8_t b[5];
+		size_t n = put_varint(b, x);
+		CHECK(n == a.size() and n == varint_size(x) and std::equal(a.begin(), a.end(), b));
+	}
 }
 
 static void stream_wrapper()
@@ -192,6 +201,17 @@ static void stream_wrapper()
 			CbcStream d(k, false);
 			auto plain = d.update(std::span(wire.data(), 96));
 			CHECK(plain[0] == 37 and plain[1] == 0x5a and plain[48] == 37 and plain[49] == 0x5a);
+			// the chain over pieces of any length is the chain over their concatenation
+			std::vector<uint8_t> piecewise(96 + 16);
+			CbcStream e(k, true);
+			size_t pos = 0;
+			size_t done = 0;
+			for (size_t len: {1, 17, 5, 40, 33})
+			{
+				done += e.update(std::span(plain.data() + pos, len), piecewise.data() + done);
+				pos += len;
+			}
+			CHECK(pos == 96 and done == 96 and std::equal(wire.begin(), wire.begin() + 96, piecewise.begin()));
 			close(raw);
 			// a peer Channel reads what a Channel writes, across chunk boundaries (fresh chains on both sides)
 			int sp[2];
@@ -289,6 +309,9 @@ static void video_frame_wire()
 			CHECK(got == expect);
 		}
 		t.join();
+		// a small message after the big ones (the channel's buffer is reused, not resized down)
+		std::vector<uint8_t> hello{'h', 'i'}, got(2);
+		CHECK(w.send(hello) and r.read_exact(got.data(), 2, 2000) and got == hello);
 	}
 
 	// random padding: a 2-byte message leaves 13 pad bytes per chunk, never repeated across many sends
@@ -319,6 +342,48 @@ static void video_frame_wire()
 	CHECK(pads.size() == size_t(sends)); // 13 random bytes each: a repeat means reused randomness
 	CHECK(zero < size_t(sends) * 13 / 64); // ~1/256 of the bytes expected
 	close(pp[1]);
+}
+
+// send_messages edge cases: nothing to send leaves a live channel alive; an empty piece; a chunk that needs no
+// padding (varint + 15 bytes = one block); more pieces than writev takes at once (IOV_MAX); then a normal message.
+static void send_messages_edges()
+{
+	AesKey k = AesKey::random();
+	for (bool enc: {false, true})
+	{
+		int sv[2];
+		REQUIRE(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+		Channel a(sv[0]), b(sv[1]);
+		if (enc)
+			a.encrypt(k), b.encrypt(k);
+		CHECK(a.send_messages({}) and a.bytes_sent() == 0 and not a.closed());
+
+		std::vector<uint8_t> x(7, 0x11), y(8, 0x22);
+		std::span<const uint8_t> parts[] = {x, {}, y};
+		Channel::Parts no_pad[] = {parts};
+		CHECK(a.send_messages(no_pad));
+		CHECK(a.bytes_sent() == (enc ? 16u : 15u));
+
+		std::vector<uint8_t> many(1100);
+		std::vector<std::span<const uint8_t>> pieces;
+		for (size_t i = 0; i < many.size(); ++i)
+		{
+			many[i] = uint8_t(i * 3);
+			pieces.emplace_back(&many[i], 1);
+		}
+		static_assert(1100 > IOV_MAX);
+		Channel::Parts big[] = {pieces};
+		CHECK(a.send_messages(big));
+		std::vector<uint8_t> hello{'o', 'k'};
+		CHECK(a.send(hello));
+		CHECK(a.bytes_sent() == (enc ? 16u + 1104u + 16u : 15u + 1100u + 2u));
+
+		std::vector<uint8_t> got(15 + 1100 + 2), expect = x;
+		expect.insert(expect.end(), y.begin(), y.end());
+		expect.insert(expect.end(), many.begin(), many.end());
+		expect.insert(expect.end(), hello.begin(), hello.end());
+		CHECK(b.read_exact(got.data(), got.size(), 2000) and got == expect);
+	}
 }
 
 static void discovery()
@@ -437,6 +502,7 @@ int main()
 	big_endian_framing();
 	stream_wrapper();
 	video_frame_wire();
+	send_messages_edges();
 	discovery();
 	settings();
 	pacing();

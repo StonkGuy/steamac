@@ -33,6 +33,9 @@ public:
 	CbcStream & operator=(const CbcStream &) = delete;
 	// in.size() must be a multiple of 16
 	std::vector<uint8_t> update(std::span<const uint8_t> in);
+	// Encrypts or decrypts into out, which has room for in.size() + 15 bytes; returns the bytes written. Any length:
+	// a partial block is held for the next call (the chain is the same as one call over the concatenated input).
+	size_t update(std::span<const uint8_t> in, uint8_t * out);
 
 private:
 	void * ctx;
