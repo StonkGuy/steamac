@@ -61,16 +61,17 @@ rc=$?
 cat "$tmp/patched/app.out"
 log=$tmp/patched/host.log
 [[ $rc == 0 ]] || { grep -v '^$' "$tmp/patched/app.err" | tail -15; fail "vrclient_dxmt_test.exe exit $rc"; }
-# host side: 60 frames of two textures (handles 0x1000/0x1001, left whole and gamma, right a flipped half), each
-# waiting for the later eye's completion value on event 0x2000; then one array texture, one slice per eye
+# host side: 60 frames through copy-ring (slot handles 0x3001..0x3008, cropped right eye -> rect [0,0,0,0],
+# signal fences 0x4001..0x4008), one 2-slice MSAA array submit (fences 0x4009..0x400a), and one GetDevice()==NULL direct fallback
 grep -q '"ok":false' "$log" && { grep '"ok":false' "$log" | head -3; fail "bad submit"; }
-n=$(grep -c '"texture":\[4096,4097\],"rect0":\[0,0,0,0\],"flags":\[2,3\],"slice":\[0,0\],"wait":\[8192,' "$log")
-[[ $n == 60 ]] || { grep '"ev":"submit"' "$log" | head -3; fail "$n of 60 two-texture submits arrived as expected"; }
-grep -q '"texture":\[4096,4097\],.*"wait":\[8192,60\]' "$log" || fail "completion value of the last frame"
-grep -q '"texture":\[4352,4352\],"rect0":\[0,0,0,0\],"flags":\[2,2\],"slice":\[1,0\],"wait":\[8192,2\]' "$log" ||
-    { grep '4352' "$log"; fail "array texture submit (SubmitWithArrayIndex)"; }
+n=$(grep -cE '"rect0":\[0,0,0,0\],"flags":\[2,3\],"slice":\[0,0\],"wait":\[8192,[0-9]+\],"rect1":\[0,0,0,0\],"signal":\[(1638[5-9]|1639[0-2]),(1638[5-9]|1639[0-2])\]' "$log")
+[[ $n == 60 ]] || { grep '"ev":"submit"' "$log" | head -3; fail "$n of 60 copy-ring two-texture submits arrived as expected"; }
+grep -q '"rect0":\[0,0,0,0\],"flags":\[0,0\],"slice":\[0,0\],"wait":\[8192,1\],"rect1":\[0,0,0,0\],"signal":\[16393,16394\]' "$log" ||
+    { grep '16393' "$log"; fail "array MSAA copy-ring submit"; }
+grep -q '"texture":\[4864,4864\],"rect0":\[0,0,0,0\],"flags":\[2,2\],"slice":\[0,0\],"wait":\[8192,2\],"rect1":\[0,0,0,0\],"signal":\[0,0\]' "$log" ||
+    { grep '4864' "$log"; fail "direct GetDevice()==NULL fallback submit"; }
 summary=$(grep '"ev":"summary"' "$log")
-case $summary in *'"submits":61,"submit_errors":0'*) ;; *) fail "host summary: $summary" ;; esac
+case $summary in *'"submits":62,"submit_errors":0'*) ;; *) fail "host summary: $summary" ;; esac
 echo "host: $summary"
 
 if [[ -n $stock ]]; then

@@ -136,6 +136,7 @@ struct svr_frame_rep {
  * transport hands to winemetal call 146 (WMTVRSubmit) unchanged; the socket transport sends it as SVR_SUBMIT. */
 #define SVR_EYE_FLIP_Y 1u /* = WMTVR_EYE_FLIP_Y: source rows are bottom-up */
 #define SVR_EYE_SRGB 2u   /* = WMTVR_EYE_SRGB: data is gamma encoded in a UNORM texture */
+#define SVR_SUBMIT_SIGNAL_ONLY 1u /* = WMTVR_SUBMIT_SIGNAL_ONLY: signal signal_event[e] without presenting */
 struct svr_wmtvr_eye {
   uint64_t texture;    /* MTLTexture handle (IMTLD3D11ExportableTexture::GetMetalTexture) */
   uint32_t x, y, w, h; /* sub-rect in texels; w == 0 means the whole texture */
@@ -150,6 +151,10 @@ struct svr_wmtvr_submit {
   float fov[2][4];  /* per eye: left, right, up, down in radians */
   uint64_t wait_event; /* MTLSharedEvent the export waits on (0: none) */
   uint64_t wait_value;
+  uint64_t signal_event[2]; /* per-eye MTLSharedEvent signaled when host finishes reading eye[e].texture (0: none) */
+  uint64_t signal_value[2];
+  uint32_t flags; /* SVR_SUBMIT_* */
+  uint32_t reserved;
 };
 #define SVR_WMTVR_SUBMIT_CALL 146 /* winemetal unix call index of WMTVRSubmit */
 
@@ -168,6 +173,7 @@ struct svr_haptic_req {
  * eType = TextureType_Metal for a DXMT texture: handle, event and value from DXMT's
  * IMTLD3D11ExportableTexture::GetMetalTexture, the rest from D3D11_TEXTURE2D_DESC. */
 #define SVR_METAL_TEXTURE_MAGIC 0x54525653u /* "SVRT" */
+#define SVR_METAL_TEXTURE_V1_SIZE 56u
 struct svr_metal_texture {
   uint32_t magic; /* SVR_METAL_TEXTURE_MAGIC */
   uint32_t size;  /* sizeof(struct svr_metal_texture) */
@@ -178,6 +184,8 @@ struct svr_metal_texture {
   uint32_t dxgi_format; /* DXGI_FORMAT of the D3D11 texture */
   uint32_t array_size, sample_count;
   uint32_t array_index; /* slice for this eye (SubmitWithArrayIndex; else the eye for an array texture, 0 otherwise) */
+  uint64_t signal_event; /* MTLSharedEvent signaled when host finishes reading this eye's texture (0: none) */
+  uint64_t signal_value;
 };
 
 #endif

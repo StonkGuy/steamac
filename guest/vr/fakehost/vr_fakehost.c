@@ -282,6 +282,16 @@ static int handle(int fd, const void *buf, size_t n) {
     }
     case SVR_SUBMIT: {
       const struct svr_wmtvr_submit *q = &((const struct svr_submit_req *)buf)->info;
+      if (q->flags & SVR_SUBMIT_SIGNAL_ONLY) {
+        if (logf_)
+          fprintf(logf_,
+                  "{\"ev\":\"signal_only\",\"frame\":%llu,\"signal\":[[%llu,%llu],[%llu,%llu]]}\n",
+                  (unsigned long long)q->frame_id, (unsigned long long)q->signal_event[0],
+                  (unsigned long long)q->signal_value[0], (unsigned long long)q->signal_event[1],
+                  (unsigned long long)q->signal_value[1]);
+        struct svr_ack a = {{SVR_SUBMIT, sizeof(a)}, 0, 0};
+        return send(fd, &a, sizeof(a), MSG_NOSIGNAL) == sizeof(a) ? 0 : -1;
+      }
       const char *why = NULL;
       uint64_t f = q->frame_id;
       if (hist[f % HIST].frame != f) why = "unknown frame";
@@ -313,10 +323,12 @@ static int handle(int fd, const void *buf, size_t n) {
       if (logf_)
         fprintf(logf_,
                 "{\"ev\":\"submit\",\"frame\":%llu,\"texture\":[%llu,%llu],\"rect0\":[%u,%u,%u,%u],\"flags\":[%u,%u],"
-                "\"slice\":[%u,%u],\"wait\":[%llu,%llu],\"ok\":%s%s%s%s}\n",
+                "\"slice\":[%u,%u],\"wait\":[%llu,%llu],\"rect1\":[%u,%u,%u,%u],\"signal\":[%llu,%llu],\"ok\":%s%s%s%s}\n",
                 (unsigned long long)f, (unsigned long long)q->eye[0].texture, (unsigned long long)q->eye[1].texture,
                 q->eye[0].x, q->eye[0].y, q->eye[0].w, q->eye[0].h, q->eye[0].flags, q->eye[1].flags, q->eye[0].slice,
                 q->eye[1].slice, (unsigned long long)q->wait_event, (unsigned long long)q->wait_value,
+                q->eye[1].x, q->eye[1].y, q->eye[1].w, q->eye[1].h,
+                (unsigned long long)q->signal_event[0], (unsigned long long)q->signal_event[1],
                 why ? "false" : "true", why ? ",\"why\":\"" : "", why ? why : "", why ? "\"" : "");
       struct svr_ack a = {{SVR_SUBMIT, sizeof(a)}, why ? -EINVAL : 0, 0};
       return send(fd, &a, sizeof(a), MSG_NOSIGNAL) == sizeof(a) ? 0 : -1;

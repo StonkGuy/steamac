@@ -317,6 +317,8 @@ static int objects_WMTVRSubmitInfo(struct object_walk *w, struct WMTVRSubmitInfo
   if (output == 0 && !object_field(w, &p->eye[0].texture)) return 0;
   if (output == 0 && !object_field(w, &p->eye[1].texture)) return 0;
   if (output == 0 && !object_field(w, &p->wait_event)) return 0;
+  if (output == 0 && !object_field(w, &p->signal_event[0])) return 0;
+  if (output == 0 && !object_field(w, &p->signal_event[1])) return 0;
   return 1;
 }
 static int objects_unixcall_generic_obj_ret(struct object_walk *w, struct unixcall_generic_obj_ret *p, int output) {
@@ -617,6 +619,8 @@ static int objects_unixcall_wmtvr_submit(struct object_walk *w, struct unixcall_
   if (output == 0 && !object_field(w, &p->info.eye[0].texture)) return 0;
   if (output == 0 && !object_field(w, &p->info.eye[1].texture)) return 0;
   if (output == 0 && !object_field(w, &p->info.wait_event)) return 0;
+  if (output == 0 && !object_field(w, &p->info.signal_event[0])) return 0;
+  if (output == 0 && !object_field(w, &p->info.signal_event[1])) return 0;
   return 1;
 }
 #endif

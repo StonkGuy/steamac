@@ -158,10 +158,10 @@ bool Runtime::init_secondary_locked() {
 void Runtime::shutdown() {
   svr_wmtvr_submit to_flush{};
   std::shared_ptr<Transport> t;
-  bool send = false;
+  PendingAction act = PendingAction::None;
   {
     std::lock_guard<std::mutex> g(m_);
-    send = take_pending_locked(&to_flush, &t);
+    act = take_pending_locked(&to_flush, &t);
     transport_.reset();
     trk_.close();
     trk_view_ = TrackerView{};
@@ -185,7 +185,7 @@ void Runtime::shutdown() {
     events_.clear();
     memset(connected_, 0, sizeof(connected_));
   }
-  if (send) submit_now(to_flush, t);
+  flush_pending_action(act, to_flush, t);
 }
 
 svr_hello_rep Runtime::hello() const {
@@ -376,19 +376,20 @@ bool Runtime::wait_frame(vr::TrackedDevicePose_t *render, uint32_t nrender, vr::
                          uint32_t ngame, int64_t *frame_start) {
   svr_wmtvr_submit to_flush{};
   std::shared_ptr<Transport> flush_t, t;
-  bool send_flush = false, sec = false, need_view = false;
+  PendingAction flush_act = PendingAction::None;
+  bool sec = false, need_view = false;
   uint64_t last_fid = 0;
   float sec_hz = 90.0f;
   {
     std::lock_guard<std::mutex> g(m_);
-    send_flush = take_pending_locked(&to_flush, &flush_t);
+    flush_act = take_pending_locked(&to_flush, &flush_t);
     sec = secondary_;
     t = transport_;
     last_fid = frame_.frame_id;
     need_view = !hello_view_;
     sec_hz = latest_.refresh_hz > 0 ? latest_.refresh_hz : hello_.refresh_hz > 0 ? hello_.refresh_hz : 90.0f;
   }
-  if (send_flush) submit_now(to_flush, flush_t);
+  flush_pending_action(flush_act, to_flush, flush_t);
   svr_frame_rep rep{};
   if (sec) {
     sleep_until(now_ns() + (int64_t)(1e9f / sec_hz));  // no host frame clock: pace at refresh
@@ -707,14 +708,30 @@ vr::EVRCompositorError Runtime::submit(vr::EVREye eye, const vr::Texture_t *tex,
     return vr::VRCompositorError_TextureUsesUnsupportedFormat;
   }
   auto *mt = (const svr_metal_texture *)tex->handle;
-  if (mt->magic != SVR_METAL_TEXTURE_MAGIC || mt->size < sizeof(*mt) || !mt->handle || !mt->width || !mt->height) {
+  static_assert(offsetof(svr_metal_texture, signal_event) == SVR_METAL_TEXTURE_V1_SIZE,
+                "svr_metal_texture v1 prefix size mismatch");
+  if (mt->magic != SVR_METAL_TEXTURE_MAGIC || mt->size < SVR_METAL_TEXTURE_V1_SIZE || !mt->handle || !mt->width ||
+      !mt->height) {
     SVR_ERR("TextureType_Metal handle is not a steamac DXMT texture description");
     return vr::VRCompositorError_InvalidTexture;
   }
   if (mt->sample_count > 1) return vr::VRCompositorError_TextureUsesUnsupportedFormat;  // must be resolved
+  float u0 = 0, v0 = 0, u1 = 1, v1 = 1;
+  if (bounds) u0 = bounds->uMin, v0 = bounds->vMin, u1 = bounds->uMax, v1 = bounds->vMax;
+  bool flip = v0 > v1;
+  if (flip) std::swap(v0, v1);
+  if (!(u0 <= u1) || !(v0 <= v1)) return vr::VRCompositorError_InvalidBounds;
+  u0 = std::clamp(u0, 0.0f, 1.0f);
+  u1 = std::clamp(u1, 0.0f, 1.0f);
+  v0 = std::clamp(v0, 0.0f, 1.0f);
+  v1 = std::clamp(v1, 0.0f, 1.0f);
+  if (!(u0 < u1 && v0 < v1)) return vr::VRCompositorError_InvalidBounds;
+  uint32_t x0 = (uint32_t)lroundf(u0 * mt->width), x1 = (uint32_t)lroundf(u1 * mt->width);
+  uint32_t y0 = (uint32_t)lroundf(v0 * mt->height), y1 = (uint32_t)lroundf(v1 * mt->height);
+  if (x1 <= x0 || y1 <= y0 || x1 > mt->width || y1 > mt->height) return vr::VRCompositorError_InvalidBounds;
   svr_wmtvr_submit to_flush{}, to_send{};
   std::shared_ptr<Transport> flush_t, send_t;
-  bool do_flush = false, do_send = false;
+  PendingAction do_flush = PendingAction::None, do_send = PendingAction::None;
   {
     std::lock_guard<std::mutex> g(m_);
     if (!transport_) return vr::VRCompositorError_DoNotHaveFocus;
@@ -743,13 +760,9 @@ vr::EVRCompositorError Runtime::submit(vr::EVREye eye, const vr::Texture_t *tex,
       pending_valid_ = true;
     }
     svr_wmtvr_eye &e = pending_.eye[eye];
-    float u0 = 0, v0 = 0, u1 = 1, v1 = 1;
-    if (bounds) u0 = bounds->uMin, v0 = bounds->vMin, u1 = bounds->uMax, v1 = bounds->vMax;
-    bool flip = v0 > v1;
-    if (flip) std::swap(v0, v1);
     e.texture = mt->handle;
-    e.x = (uint32_t)lroundf(u0 * mt->width), e.y = (uint32_t)lroundf(v0 * mt->height);
-    e.w = (uint32_t)lroundf((u1 - u0) * mt->width), e.h = (uint32_t)lroundf((v1 - v0) * mt->height);
+    e.x = x0, e.y = y0;
+    e.w = x1 - x0, e.h = y1 - y0;
     if (e.x == 0 && e.y == 0 && e.w == mt->width && e.h == mt->height) e.w = e.h = 0;  // whole texture
     e.flags = (flip ? SVR_EYE_FLIP_Y : 0) |
               (is_unorm8(mt->dxgi_format) && tex->eColorSpace != vr::ColorSpace_Linear ? SVR_EYE_SRGB : 0);
@@ -771,47 +784,83 @@ vr::EVRCompositorError Runtime::submit(vr::EVREye eye, const vr::Texture_t *tex,
       pending_.wait_event = mt->event_handle;
       pending_.wait_value = mt->event_value;
     }
+    bool has_sig = mt->size >= offsetof(svr_metal_texture, signal_value) + sizeof(mt->signal_value);
+    pending_.signal_event[eye] = has_sig ? mt->signal_event : 0;
+    pending_.signal_value[eye] = has_sig ? mt->signal_value : 0;
     pending_eye_[eye] = true;
     if (pending_eye_[0] && pending_eye_[1]) do_send = take_pending_locked(&to_send, &send_t);
   }
-  if (do_flush) submit_now(to_flush, flush_t);
-  if (do_send) submit_now(to_send, send_t);
-  return vr::VRCompositorError_None;
+  flush_pending_action(do_flush, to_flush, flush_t);
+  return flush_pending_action(do_send, to_send, send_t);
 }
 
-bool Runtime::take_pending_locked(svr_wmtvr_submit *out, std::shared_ptr<Transport> *t) {
-  if (!pending_valid_) return false;
+Runtime::PendingAction Runtime::take_pending_locked(svr_wmtvr_submit *out, std::shared_ptr<Transport> *t) {
+  if (!pending_valid_) return PendingAction::None;
   pending_valid_ = false;
   if (!pending_eye_[0] || !pending_eye_[1]) {
     SVR_TRACE("frame %llu dropped: only one eye submitted", (unsigned long long)pending_.frame_id);
-    return false;
+    bool has_signal = (pending_.signal_event[0] && pending_.signal_value[0]) ||
+                      (pending_.signal_event[1] && pending_.signal_value[1]);
+    if (!has_signal) return PendingAction::None;
+    *out = {};
+    out->frame_id = pending_.frame_id;
+    out->signal_event[0] = pending_.signal_event[0];
+    out->signal_event[1] = pending_.signal_event[1];
+    out->signal_value[0] = pending_.signal_value[0];
+    out->signal_value[1] = pending_.signal_value[1];
+    out->flags = SVR_SUBMIT_SIGNAL_ONLY;
+    *t = transport_;
+    return PendingAction::SignalOnly;
   }
   *out = pending_;
   *t = transport_;
-  return true;
+  return PendingAction::Submit;
 }
 
-void Runtime::submit_now(const svr_wmtvr_submit &info, const std::shared_ptr<Transport> &t) {
+vr::EVRCompositorError Runtime::flush_pending_action(PendingAction act, const svr_wmtvr_submit &info,
+                                                     const std::shared_ptr<Transport> &t) {
+  if (act == PendingAction::Submit) return submit_now(info, t);
+  if (act == PendingAction::SignalOnly) signal_now(info, t);
+  return vr::VRCompositorError_None;
+}
+
+vr::EVRCompositorError Runtime::submit_now(const svr_wmtvr_submit &info, const std::shared_ptr<Transport> &t) {
   std::lock_guard<std::mutex> sg(submit_m_);
   int r = t ? t->submit(info) : -ENOTCONN;
-  if (r) SVR_ERR("submit of frame %llu failed (%d)", (unsigned long long)info.frame_id, r);
-  else frames_presented_.fetch_add(1, std::memory_order_relaxed);
+  if (!r) {
+    frames_presented_.fetch_add(1, std::memory_order_relaxed);
+    return vr::VRCompositorError_None;
+  }
+  SVR_ERR("submit of frame %llu failed (%d)", (unsigned long long)info.frame_id, r);
+  return r == -ENOTCONN ? vr::VRCompositorError_DoNotHaveFocus : vr::VRCompositorError_RequestFailed;
+}
+
+void Runtime::signal_now(const svr_wmtvr_submit &info, const std::shared_ptr<Transport> &t) {
+  std::lock_guard<std::mutex> sg(submit_m_);
+  int r = t ? t->signal_only(info) : -ENOTCONN;
+  if (r) SVR_ERR("signal_only of frame %llu failed (%d)", (unsigned long long)info.frame_id, r);
 }
 
 void Runtime::post_present_handoff() {
   svr_wmtvr_submit info{};
   std::shared_ptr<Transport> t;
-  bool send = false;
+  PendingAction act = PendingAction::None;
   {
     std::lock_guard<std::mutex> g(m_);
-    send = take_pending_locked(&info, &t);
+    act = take_pending_locked(&info, &t);
   }
-  if (send) submit_now(info, t);
+  flush_pending_action(act, info, t);
 }
 
 void Runtime::clear_frame() {
-  std::lock_guard<std::mutex> g(m_);
-  pending_valid_ = false;
+  svr_wmtvr_submit info{};
+  std::shared_ptr<Transport> t;
+  PendingAction act = PendingAction::None;
+  {
+    std::lock_guard<std::mutex> g(m_);
+    act = take_pending_locked(&info, &t);
+  }
+  flush_pending_action(act, info, t);
 }
 
 void Runtime::haptic(int hand, float duration_s, float frequency, float amplitude) {

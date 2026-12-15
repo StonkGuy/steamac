@@ -59,12 +59,16 @@ typedef uint32_t (*unix_call_fn)(void *);
 class WmtrTransport : public Transport {
  public:
   WmtrTransport(wmtr_vr_call_fn fn, unix_call_fn submit) : fn_(fn), submit_(submit) {}
-  int submit(const svr_wmtvr_submit &info) override {
-    if (!submit_) return -ENOSYS;
-    svr_wmtvr_submit params = info;  // struct unixcall_wmtvr_submit { struct WMTVRSubmitInfo info; }
-    uint32_t st = submit_(&params);
-    if (st) SVR_ERR("WMTVRSubmit: status %#x", st);
-    return st ? -EIO : 0;
+  int submit(const svr_wmtvr_submit &info) override { return send_submit(info); }
+  int signal_only(const svr_wmtvr_submit &info) override {
+    svr_wmtvr_submit sig{};
+    sig.frame_id = info.frame_id;
+    sig.signal_event[0] = info.signal_event[0];
+    sig.signal_event[1] = info.signal_event[1];
+    sig.signal_value[0] = info.signal_value[0];
+    sig.signal_value[1] = info.signal_value[1];
+    sig.flags = SVR_SUBMIT_SIGNAL_ONLY;
+    return send_submit(sig);
   }
   int call(const svr_hdr *req, svr_hdr *rep, uint32_t rep_cap) override {
     int r = fn_(req, req->size, rep, rep_cap);
@@ -75,6 +79,13 @@ class WmtrTransport : public Transport {
   const char *name() const override { return "wmtr"; }
 
  private:
+  int send_submit(const svr_wmtvr_submit &info) {
+    if (!submit_) return -ENOSYS;
+    svr_wmtvr_submit params = info;  // struct unixcall_wmtvr_submit { struct WMTVRSubmitInfo info; }
+    uint32_t st = submit_(&params);
+    if (st) SVR_ERR("WMTVRSubmit%s: status %#x", (info.flags & SVR_SUBMIT_SIGNAL_ONLY) ? "(SIGNAL_ONLY)" : "", st);
+    return st ? -EIO : 0;
+  }
   wmtr_vr_call_fn fn_;
   unix_call_fn submit_;
 };
