@@ -170,6 +170,7 @@ struct wmtr_host {
   _Atomic uint32_t nil_present_logs;
   /* client-assigned encoder handles (WMTR_F_CLIENT_HANDLE): entry handle_slot(handle) */
   struct wmtr_handle { _Atomic uint64_t id; _Atomic uint64_t obj; } *handles;
+  pthread_mutex_t handle_locks[64];
   pthread_mutex_t object_lock;
   struct object_entry *objects;
   uint32_t object_capacity, object_count;
@@ -284,16 +285,16 @@ static pthread_mutex_t frames_lock = PTHREAD_MUTEX_INITIALIZER;
 static FILE *
 frames_out(void) {
   static FILE *f;
-  static int tried;
-  if (!tried) {
+  static _Atomic int tried;
+  if (!atomic_load_explicit(&tried, memory_order_acquire)) {
     pthread_mutex_lock(&frames_lock);
-    if (!tried) {
+    if (!atomic_load_explicit(&tried, memory_order_relaxed)) {
       const char *p = getenv("WMTR_FRAMES");
       if (p && *p) {
         f = fopen(p, "a");
         if (f) setvbuf(f, NULL, _IOLBF, 0);
       }
-      __atomic_store_n(&tried, 1, __ATOMIC_RELEASE);
+      atomic_store_explicit(&tried, 1, memory_order_release);
     }
     pthread_mutex_unlock(&frames_lock);
   }
@@ -596,9 +597,13 @@ layer_policy_on_present(id<MTLCommandBuffer> cb, id drawable) {
  * No executor/context capture: Metal may deliver this after the guest exits. */
 static void
 trace_drawable_present(id drawable, double duration) {
-  static int enabled = -1;
-  if (enabled < 0) enabled = getenv("WMTR_PRESENT_TRACE") != NULL;
-  if (!enabled || !drawable) return;
+  static _Atomic int enabled = -1;
+  int on = atomic_load_explicit(&enabled, memory_order_relaxed);
+  if (on < 0) {
+    on = getenv("WMTR_PRESENT_TRACE") != NULL;
+    atomic_store_explicit(&enabled, on, memory_order_relaxed);
+  }
+  if (!on || !drawable) return;
   double submitted = CACurrentMediaTime();
   [drawable addPresentedHandler:^(id<MTLDrawable> shown) {
     double t = shown.presentedTime;
@@ -1149,6 +1154,48 @@ qr_serving(struct wmtr_host *h, id<MTLCommandQueue> client) {
   return s;
 }
 
+static inline uint32_t
+handle_slot(uint64_t v) {
+  uint32_t half = WMTR_HANDLE_SLOTS / 2;
+  return (v & WMTR_HANDLE_CB) ? half + (uint32_t)(v % half) : (uint32_t)(v % half);
+}
+
+/* Resolve a single value that may be a client-assigned handle.
+ * Returns 1 if not a client handle, or if resolved (setting *known_nil = 1 when creation returned nil).
+ * Returns 0 if the client handle is unknown/expired. */
+static int
+resolve_client_handle(struct wmtr_host *h, uint64_t v, uint64_t *obj_out, int *known_nil) {
+  *known_nil = 0;
+  if ((v & WMTR_REF_MASK) != WMTR_HANDLE_TAG) { *obj_out = v; return 1; }
+  if (v & WMTR_HANDLE_POOL) {
+    uint64_t obj = vpool_find(h, v);
+    *obj_out = obj;
+    return obj != 0;
+  }
+  uint32_t slot = handle_slot(v);
+  pthread_mutex_lock(&h->handle_locks[slot & 63]);
+  struct wmtr_handle *e = &h->handles[slot];
+  int match = atomic_load_explicit(&e->id, memory_order_acquire) == v;
+  uint64_t obj = match ? atomic_load_explicit(&e->obj, memory_order_acquire) : 0;
+  pthread_mutex_unlock(&h->handle_locks[slot & 63]);
+  if (!match) { *obj_out = 0; return 0; }
+  *obj_out = obj;
+  if (!obj) *known_nil = 1;
+  return 1;
+}
+
+static void
+handle_store(struct wmtr_host *h, uint64_t cid, uint64_t obj) {
+  if (!cid || (cid & WMTR_HANDLE_POOL)) return;
+  uint32_t slot = handle_slot(cid);
+  pthread_mutex_lock(&h->handle_locks[slot & 63]);
+  struct wmtr_handle *e = &h->handles[slot];
+  atomic_store_explicit(&e->id, 0, memory_order_release);
+  atomic_store_explicit(&e->obj, obj, memory_order_release);
+  atomic_store_explicit(&e->id, cid, memory_order_release);
+  pthread_mutex_unlock(&h->handle_locks[slot & 63]);
+}
+
 #include "wmtr_objects.h"
 
 /* ------------------------------------------------------------------------------------------- *
@@ -1291,12 +1338,13 @@ ready_layer_set(struct wmtr_host *h, uint64_t layer) {
   int empty = -1;
   uint32_t cnt = 0;
   for (uint32_t i = 0; i < WMTR_READY_LAYERS; i++) {
-    if (rl[i] == layer) { pthread_mutex_unlock(&h->display_lock); return; }
-    if (rl[i]) cnt++;
+    uint64_t cur = __atomic_load_n(&rl[i], __ATOMIC_RELAXED);
+    if (cur == layer) { pthread_mutex_unlock(&h->display_lock); return; }
+    if (cur) cnt++;
     else if (empty < 0) empty = (int)i;
   }
   uint32_t idx = empty >= 0 ? (uint32_t)empty : (h->ready_layer_next++ % WMTR_READY_LAYERS);
-  if (!rl[idx]) cnt++;
+  if (!__atomic_load_n(&rl[idx], __ATOMIC_RELAXED)) cnt++;
   __atomic_store_n(&rl[idx], layer, __ATOMIC_RELEASE);
   atomic_store_explicit(&h->ready_layer_count, cnt, memory_order_release);
   pthread_mutex_unlock(&h->display_lock);
@@ -1310,8 +1358,9 @@ ready_layer_clear(struct wmtr_host *h, uint64_t layer) {
   volatile uint64_t *rl = h->ring->ready_layers;
   uint32_t cnt = 0;
   for (uint32_t i = 0; i < WMTR_READY_LAYERS; i++) {
-    if (!rl[i]) continue;
-    if (!layer || rl[i] == layer) __atomic_store_n(&rl[i], 0, __ATOMIC_RELEASE);
+    uint64_t cur = __atomic_load_n(&rl[i], __ATOMIC_RELAXED);
+    if (!cur) continue;
+    if (!layer || cur == layer) __atomic_store_n(&rl[i], 0, __ATOMIC_RELEASE);
     else cnt++;
   }
   atomic_store_explicit(&h->ready_layer_count, cnt, memory_order_release);
@@ -1575,43 +1624,8 @@ handle_ret_off(uint16_t call) {
   }
 }
 
-static inline uint32_t
-handle_slot(uint64_t v) {
-  return (uint32_t)((v ^ ((v & WMTR_HANDLE_CB) ? (WMTR_HANDLE_SLOTS / 2) : 0)) % WMTR_HANDLE_SLOTS);
-}
-
-/* Resolve a single value that may be a client-assigned handle.
- * Returns 1 if not a client handle, or if resolved (setting *known_nil = 1 when creation returned nil).
- * Returns 0 if the client handle is unknown/expired. */
-static int
-resolve_client_handle(struct wmtr_host *h, uint64_t v, uint64_t *obj_out, int *known_nil) {
-  *known_nil = 0;
-  if ((v & WMTR_REF_MASK) != WMTR_HANDLE_TAG) { *obj_out = v; return 1; }
-  if (v & WMTR_HANDLE_POOL) {
-    uint64_t obj = vpool_find(h, v);
-    *obj_out = obj;
-    return obj != 0;
-  }
-  struct wmtr_handle *e = &h->handles[handle_slot(v)];
-  if (atomic_load_explicit(&e->id, memory_order_acquire) != v) { *obj_out = 0; return 0; }
-  uint64_t obj = atomic_load_explicit(&e->obj, memory_order_acquire);
-  if (atomic_load_explicit(&e->id, memory_order_acquire) != v) { *obj_out = 0; return 0; }
-  *obj_out = obj;
-  if (!obj) *known_nil = 1;
-  return 1;
-}
-
-static void
-handle_store(struct wmtr_host *h, uint64_t cid, uint64_t obj) {
-  if (!cid || (cid & WMTR_HANDLE_POOL)) return;
-  struct wmtr_handle *e = &h->handles[handle_slot(cid)];
-  atomic_store_explicit(&e->id, 0, memory_order_release);
-  atomic_store_explicit(&e->obj, obj, memory_order_release);
-  atomic_store_explicit(&e->id, cid, memory_order_release);
-}
-
 /* before the call: note the handle a creation carries (*cid), and give a call whose receiver (or drawable/render-pass
- * texture argument) is a client handle the host object (*w0 keeps word 0 for the reply).
+ * texture/command-list/scaler/residency-set/VR arguments) is a client handle the host object (*w0 keeps word 0 for reply).
  * Returns 0 if a required handle names no object (fail with STATUS_INVALID_HANDLE); sets *skip_nil = 1 when a
  * nil-drawable propagation skips the Metal call cleanly with STATUS_SUCCESS. */
 static int
@@ -1635,16 +1649,29 @@ handles_in(struct wmtr_host *h, const struct wmtr_req_ext *r, uint8_t *payload, 
       uint64_t obj = 0;
       int knil = 0;
       if (!resolve_client_handle(h, v, &obj, &knil) || !obj) {
-        if (knil && r->h.call == 66) {
-          /* MetalDrawable_texture on a nil drawable: propagate nil to the texture handle cleanly */
-          if (*cid) handle_store(h, *cid, 0);
-          memset(payload + offsetof(struct unixcall_generic_obj_obj_ret, ret), 0, 8);
-          *skip_nil = 1;
-          return 1;
-        }
-        if (knil && (r->h.call == 0 || r->h.call == 1)) {
-          *skip_nil = 1;
-          return 1;
+        if (knil) {
+          switch (r->h.call) {
+          case 66: /* MetalDrawable_texture on nil drawable: store known-nil texture handle cleanly */
+            if (*cid) handle_store(h, *cid, 0);
+            memset(payload + offsetof(struct unixcall_generic_obj_obj_ret, ret), 0, 8);
+            *skip_nil = 1;
+            return 1;
+          case 23: /* MTLTexture_newTextureView on nil texture: store known-nil view handle cleanly */
+            if (*cid) handle_store(h, *cid, 0);
+            memset(payload + offsetof(struct unixcall_mtltexture_newtextureview, ret), 0, 8);
+            *skip_nil = 1;
+            return 1;
+          case 39: case 40: case 41: case 42: case 43: case 44: /* MTLTexture_* queries on nil texture -> 0 */
+            memset(payload + offsetof(struct unixcall_generic_obj_uint64_ret, ret), 0, 8);
+            *skip_nil = 1;
+            return 1;
+          case 0: case 1: case 33: case 36: case 37: case 38: case 45: case 86: case 145:
+            /* retain/release, skipped-encoder uses, texture upload/readback on known-nil: skip cleanly */
+            *skip_nil = 1;
+            return 1;
+          default:
+            break;
+          }
         }
         LOG(1, "call %u: client handle %llx names no object (its creation failed); call skipped\n", r->h.call,
             (unsigned long long)v);
@@ -1654,61 +1681,40 @@ handles_in(struct wmtr_host *h, const struct wmtr_req_ext *r, uint8_t *payload, 
       memcpy(payload, &obj, 8);
     }
   }
-  /* presentDrawable / presentDrawableAfterMinimumDuration: word 1 (arg) may be a client-assigned drawable handle */
-  if ((r->h.call == 47 || r->h.call == 48) && r->h.params_size >= 16) {
-    uint64_t arg;
-    memcpy(&arg, payload + 8, 8);
-    if ((arg & WMTR_REF_MASK) == WMTR_HANDLE_TAG) {
-      uint64_t obj = 0;
-      int knil = 0;
-      if (!resolve_client_handle(h, arg, &obj, &knil)) {
-        LOG(1, "call %u: client drawable handle %llx unknown; call skipped\n", r->h.call, (unsigned long long)arg);
-        return 0;
-      }
-      /* known-nil drawable becomes 0 so host_call skips presentation without faulting */
-      memcpy(payload + 8, &obj, 8);
+  switch (r->h.call) {
+  case 32: case 36: case 37: case 38: case 47: case 48: case 58: case 59: case 133: case 134: case 146: {
+    struct object_walk walk = {h, payload, r->payload_size, OBJECT_RESOLVE_CLIENT, r->h.call};
+    if (!objects_walk(&walk, payload, 0)) {
+      LOG(1, "call %u: client handle %llx unknown; call skipped\n", r->h.call, (unsigned long long)walk.bad_handle);
+      return 0;
     }
-  }
-  /* renderCommandEncoder: attachment textures in WMTRenderPassInfo may be client-assigned drawable textures */
-  if (r->h.call == 32 && r->h.params_size >= sizeof(struct unixcall_generic_obj_uint64_obj_ret)) {
-    uintptr_t p = (uintptr_t)((struct unixcall_generic_obj_uint64_obj_ret *)payload)->arg;
-    uintptr_t base = (uintptr_t)payload;
-    if (p && p >= base && p - base <= r->payload_size && sizeof(struct WMTRenderPassInfo) <= r->payload_size - (p - base)) {
-      struct WMTRenderPassInfo *info = (void *)p;
-      int had_nil = 0, had_live = 0;
-      obj_handle_t *fields[18];
-      int nf = 0;
-      for (int i = 0; i < 8; i++) {
-        fields[nf++] = &info->colors[i].texture;
-        fields[nf++] = &info->colors[i].resolve_texture;
-      }
-      fields[nf++] = &info->depth.texture;
-      fields[nf++] = &info->stencil.texture;
-      for (int i = 0; i < nf; i++) {
-        uint64_t t = *fields[i];
-        if (!t) continue;
-        if ((t & WMTR_REF_MASK) == WMTR_HANDLE_TAG) {
-          uint64_t obj = 0;
-          int knil = 0;
-          if (!resolve_client_handle(h, t, &obj, &knil)) {
-            LOG(1, "call 32: client texture handle %llx unknown; call skipped\n", (unsigned long long)t);
-            return 0;
-          }
-          *fields[i] = obj;
-          if (obj) had_live = 1;
-          else had_nil = 1;
-        } else {
-          had_live = 1;
-        }
-      }
-      if (had_nil && !had_live) {
-        /* present pass targeting an unavailable drawable: skip creating an attachment-less Metal encoder */
+    if (r->h.call == 32 && walk.saw_nil) {
+      struct WMTRenderPassInfo *info = (void *)(uintptr_t)((struct unixcall_generic_obj_uint64_obj_ret *)payload)->arg;
+      int any_live = info->depth.texture != 0 || info->stencil.texture != 0;
+      for (int i = 0; i < 8 && !any_live; i++)
+        any_live = info->colors[i].texture != 0 || info->colors[i].resolve_texture != 0;
+      if (!any_live) {
         if (*cid) handle_store(h, *cid, 0);
         memset(payload + offsetof(struct unixcall_generic_obj_uint64_obj_ret, ret), 0, 8);
         *skip_nil = 1;
         return 1;
       }
+    } else if ((r->h.call == 58 || r->h.call == 59) && walk.saw_nil) {
+      *skip_nil = 1;
+      return 1;
+    } else if ((r->h.call == 133 || r->h.call == 134) && walk.saw_nil &&
+               ((struct unixcall_mtlresidencyset_addallocations *)payload)->count == 0) {
+      *skip_nil = 1;
+      return 1;
+    } else if (r->h.call == 36 && walk.saw_nil &&
+               !((struct unixcall_generic_obj_cmd_noret *)payload)->cmd_head.ptr) {
+      *skip_nil = 1;
+      return 1;
     }
+    break;
+  }
+  default:
+    break;
   }
   return 1;
 }
@@ -1788,7 +1794,7 @@ display_publish(struct wmtr_host *h, id drawable) {
 }
 
 /* ------------------------------------------------------------------------------------------- */
-struct job { struct wmtr_host *h; uint8_t *copy; uint32_t len; int compile; };
+struct job { struct wmtr_host *h; uint8_t *copy; uint32_t len; uint32_t slot; uint8_t compile, dec_slot; };
 
 /* 74 is tracked after it succeeds, 75 before it runs: once SM50Destroy has freed the shader, a concurrent
  * SM50Initialize (compile queue) can get the same address back */
@@ -2000,17 +2006,36 @@ job_run(void *arg) {
   struct job *j = arg;
   execute(j->h, j->copy, j->len);
   if (j->compile) atomic_fetch_sub(&j->h->compile_inflight, 1);
+  if (j->dec_slot && j->slot < WMTR_SLOTS)
+    atomic_fetch_sub_explicit(&j->h->slot_deferred[j->slot], 1, memory_order_release);
   free(j->copy);
   free(j);
 }
 
-struct present_job { struct wmtr_host *h; uint8_t *copy; uint32_t len; uint32_t slot; uint8_t dec_slot; };
+struct present_job { struct wmtr_host *h; uint8_t *copy; uint32_t len; uint32_t slot; uint8_t cls, is_async_drawable, dec_slot; };
 static void
 present_job_run(void *arg) {
   struct present_job *j = arg;
-  execute(j->h, j->copy, j->len);
-  if (j->dec_slot && j->slot < WMTR_SLOTS) atomic_fetch_sub_explicit(&j->h->slot_deferred[j->slot], 1, memory_order_release);
-  atomic_fetch_sub_explicit(&j->h->present_inflight, 1, memory_order_release);
+  struct wmtr_host *h = j->h;
+  if ((j->cls == WMTR_CLASS_B && !j->is_async_drawable) || j->cls == WMTR_CLASS_C) {
+    /* Once prior present_q work finishes, hand off blocking waits (13/109/126/sync-67) and compiles to
+     * block_q / compile_q and immediately free present_q so other slots' present/signal work never stalls. */
+    struct job *hj = malloc(sizeof *hj);
+    hj->h = h;
+    hj->copy = j->copy;
+    hj->len = j->len;
+    hj->slot = j->slot;
+    hj->compile = j->cls == WMTR_CLASS_C;
+    hj->dec_slot = j->dec_slot;
+    if (hj->compile) { atomic_fetch_add(&h->n_compile, 1); atomic_fetch_add(&h->compile_inflight, 1); }
+    atomic_fetch_sub_explicit(&h->present_inflight, 1, memory_order_release);
+    dispatch_async_f(hj->compile ? h->compile_q : h->block_q, hj, job_run);
+    free(j);
+    return;
+  }
+  execute(h, j->copy, j->len);
+  if (j->dec_slot && j->slot < WMTR_SLOTS) atomic_fetch_sub_explicit(&h->slot_deferred[j->slot], 1, memory_order_release);
+  atomic_fetch_sub_explicit(&h->present_inflight, 1, memory_order_release);
   free(j->copy);
   free(j);
 }
@@ -2024,7 +2049,7 @@ executor(void *arg) {
   uint32_t scratch_dirty = 0; /* invariant: scratch[scratch_dirty .. scratch_cap + WMTR_COPY_SLACK) is zero */
   pthread_setname_np("wmtr-executor");
   for (;;) {
-    uint64_t tail = R->tail;
+    uint64_t tail = __atomic_load_n(&R->tail, __ATOMIC_RELAXED);
     uint64_t head = __atomic_load_n(&R->head, __ATOMIC_ACQUIRE);
     if (tail == head) {
       /* poll for the spin budget, then sleep until kicked: a sleeping executor costs the next request a kick
@@ -2086,7 +2111,7 @@ executor(void *arg) {
                         (hdr.slot < WMTR_SLOTS && atomic_load_explicit(&h->slot_deferred[hdr.slot], memory_order_acquire) > 0);
     if (!defer_present && !(hdr.flags & WMTR_F_CONTROL) &&
         atomic_load_explicit(&h->present_inflight, memory_order_acquire) > 0 &&
-        (hdr.call == 1 || hdr.call == 70 || hdr.call == 71 || hdr.call == 73 || hdr.call == 93 ||
+        (hdr.call == 0 || hdr.call == 1 || hdr.call == 70 || hdr.call == 71 || hdr.call == 73 || hdr.call == 93 ||
          hdr.call == 100 || hdr.call == 13 || hdr.call == 14 || hdr.call == 89 || hdr.call == 90 ||
          hdr.call == 130)) {
       defer_present = 1;
@@ -2094,6 +2119,7 @@ executor(void *arg) {
     if (defer_present) {
       struct present_job *j = malloc(sizeof *j);
       j->h = h; j->len = hdr.size; j->slot = hdr.slot;
+      j->cls = cls; j->is_async_drawable = (uint8_t)is_async_drawable;
       /* Every deferred request orders its slot's later requests behind it (e.g. a deferred NSAutoreleasePool
        * drain on another slot must not run after that slot's next pool opens inline). */
       j->dec_slot = 1;
@@ -2107,7 +2133,8 @@ executor(void *arg) {
     }
     if (cls == WMTR_CLASS_B || cls == WMTR_CLASS_C) {
       struct job *j = malloc(sizeof *j);
-      j->h = h; j->len = hdr.size; j->compile = cls == WMTR_CLASS_C; j->copy = calloc(1, hdr.size + WMTR_COPY_SLACK);
+      j->h = h; j->len = hdr.size; j->slot = hdr.slot; j->compile = cls == WMTR_CLASS_C; j->dec_slot = 0;
+      j->copy = calloc(1, hdr.size + WMTR_COPY_SLACK);
       memcpy(j->copy, scratch, hdr.size);
       atomic_fetch_add(&h->n_worker, 1);
       if (j->compile) { atomic_fetch_add(&h->n_compile, 1); atomic_fetch_add(&h->compile_inflight, 1); }
@@ -2220,6 +2247,7 @@ wmtr_host_create(void *ring, const struct wmtr_host_ops *ops, void *ctx) {
   pthread_mutex_init(&h->cache_lock, NULL);
   pthread_mutex_init(&h->display_lock, NULL);
   pthread_mutex_init(&h->fr_lock, NULL);
+  for (size_t i = 0; i < 64; i++) pthread_mutex_init(&h->handle_locks[i], NULL);
   h->sm50_live = CFSetCreateMutable(NULL, 0, NULL);
   h->compile_q = dispatch_queue_create("wmtr.compile", DISPATCH_QUEUE_CONCURRENT);
   h->block_q = dispatch_queue_create("wmtr.block", DISPATCH_QUEUE_CONCURRENT);
@@ -2274,10 +2302,10 @@ wmtr_host_destroy(struct wmtr_host *h) {
   pthread_mutex_unlock(&h->lock);
   pthread_join(h->thread, NULL);
   callstats_dump();
-  /* let queued compile/blocking/present jobs finish: they call back into the embedder */
+  /* drain present_q first since it can hand off class B/C work onto block_q/compile_q */
+  dispatch_sync(h->present_q, ^{});
   dispatch_barrier_sync(h->compile_q, ^{});
   dispatch_barrier_sync(h->block_q, ^{});
-  dispatch_sync(h->present_q, ^{});
   if (h->queues) { /* before callbacks goes: object_drop below finds no queue state */
     CFDictionaryApplyFunction(h->queues, qr_free, NULL);
     CFRelease(h->queues);
@@ -2350,6 +2378,7 @@ wmtr_host_destroy(struct wmtr_host *h) {
   free(h->objects);
   pthread_mutex_destroy(&h->display_lock);
   pthread_mutex_destroy(&h->fr_lock);
+  for (size_t i = 0; i < 64; i++) pthread_mutex_destroy(&h->handle_locks[i]);
   pthread_mutex_destroy(&h->view_lock);
   pthread_cond_destroy(&h->cond);
   pthread_mutex_destroy(&h->lock);

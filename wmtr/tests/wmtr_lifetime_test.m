@@ -83,7 +83,8 @@ static NTSTATUS drawable_texture(void *p) {
   a->ret = (obj_handle_t)[(id)a->handle texture];
   return 0;
 }
-const void *wmtr_impl_funcs[WMTR_NCALLS] = {[12]=commit_buffer, [13]=wait_buffer, [74]=sm50_init, [75]=sm50_destroy, [0]=retain_object, [1]=release_object, [4]=make_owned, [5]=query, [6]=fault_call, [47]=noop, [53]=make_probe, [62]=queue, [66]=drawable_texture, [67]=next_drawable, [70]=noop, [73]=noop, [11]=command_buffer, [9]=new_queue, [137]=add_residency_set, [30]=blit_encoder, [38]=noop, [8]=bad_string, [92]=query};
+static NTSTATUS end_encoder(void *p) { [(id<MTLCommandEncoder>)((struct unixcall_generic_obj_noret *)p)->handle endEncoding]; return 0; }
+const void *wmtr_impl_funcs[WMTR_NCALLS] = {[12]=commit_buffer, [13]=wait_buffer, [74]=sm50_init, [75]=sm50_destroy, [0]=retain_object, [1]=release_object, [4]=make_owned, [5]=query, [6]=fault_call, [47]=noop, [53]=make_probe, [62]=queue, [66]=drawable_texture, [67]=next_drawable, [70]=noop, [73]=noop, [11]=command_buffer, [9]=new_queue, [137]=add_residency_set, [30]=blit_encoder, [33]=end_encoder, [38]=noop, [8]=bad_string, [92]=query};
 uint64_t wmtr_test_present_create_view(void *c, uint64_t hwnd, void *dev, uint64_t *layer) { return 0; }
 void wmtr_test_present_release_view(void *c, uint64_t v) {}
 static void *blob(void *ctx, uint32_t n, uint64_t *size) { *size = WMTR_RING_BLOB_BYTES; return n ? NULL : ctx; }
@@ -575,6 +576,71 @@ int main(void) { @autoreleasepool {
     CHECK(ring_wait(a, 0, rn0, &rel_nq0, 8) == 0 && ring_wait(a, 2, rn2, &rel_nq2, 8) == 0);
     uint64_t ping0 = ring_push(a, 0, WMTR_CTL_PING, WMTR_F_CONTROL | WMTR_F_SYNC, NULL, 0);
     CHECK(ring_wait(a, 0, ping0, NULL, 0) == 0 && !a->faulted);
+    destroy_host(a);
+    CHECK(alive == 0);
+    dispatch_release(drawable_hold_enter);
+    dispatch_release(drawable_hold_release);
+  }
+  { /* Blocker 2: handle_slot() strict disjointness + concurrent present_q/executor handle_store + cross-slot call 0 */
+    uint64_t nh = WMTR_HANDLE_TAG | 0x1234;
+    uint64_t ch = WMTR_HANDLE_TAG | WMTR_HANDLE_CB | 0x1234;
+    uint64_t nh_wrap = WMTR_HANDLE_TAG | (0x1234 + WMTR_HANDLE_SLOTS / 2);
+    CHECK(handle_slot(nh) < WMTR_HANDLE_SLOTS / 2);
+    CHECK(handle_slot(ch) >= WMTR_HANDLE_SLOTS / 2 && handle_slot(ch) < WMTR_HANDLE_SLOTS);
+    CHECK(handle_slot(nh_wrap) == handle_slot(nh));
+    a = new_host();
+    struct unixcall_generic_obj_ret p0 = {WMTR_HANDLE_TAG | WMTR_HANDLE_POOL | 1};
+    struct unixcall_generic_obj_ret p2 = {WMTR_HANDLE_TAG | WMTR_HANDLE_POOL | (2ull << 32) | 1};
+    ring_push(a, 0, 10, WMTR_F_CLIENT_HANDLE, &p0, sizeof p0);
+    ring_push(a, 2, 10, WMTR_F_CLIENT_HANDLE, &p2, sizeof p2);
+    struct unixcall_generic_obj_ret lyr = {0};
+    uint64_t ls = ring_push(a, 0, 53, WMTR_F_SYNC, &lyr, sizeof lyr);
+    CHECK(ring_wait(a, 0, ls, &lyr, sizeof lyr) == 0 && lyr.ret);
+    /* Create a non-CB handle dh_keep and a CB handle sharing raw low bits: cb must not clobber dh_keep */
+    uint64_t dh_keep = WMTR_HANDLE_TAG | 0x2222, cb_sep = WMTR_HANDLE_TAG | WMTR_HANDLE_CB | 0x2222;
+    struct unixcall_generic_obj_obj_ret dk = {lyr.ret, dh_keep};
+    uint64_t dks = ring_push(a, 0, 67, WMTR_F_CLIENT_HANDLE | WMTR_F_SYNC, &dk, sizeof dk);
+    CHECK(ring_wait(a, 0, dks, &dk, sizeof dk) == 0);
+    struct unixcall_generic_obj_uint64_obj_ret nq2 = {0, 8, 0};
+    uint64_t nq2_s = ring_push(a, 2, 9, WMTR_F_SYNC, &nq2, sizeof nq2);
+    CHECK(ring_wait(a, 2, nq2_s, &nq2, sizeof nq2) == 0 && nq2.ret);
+    struct unixcall_generic_obj_obj_ret cb_d = {nq2.ret, cb_sep};
+    uint64_t cbs = ring_push(a, 2, 11, WMTR_F_CLIENT_HANDLE | WMTR_F_SYNC, &cb_d, sizeof cb_d);
+    CHECK(ring_wait(a, 2, cbs, &cb_d, sizeof cb_d) == 0);
+    uint64_t resolved = 0; int knil = 0;
+    CHECK(resolve_client_handle(a, dh_keep, &resolved, &knil) && resolved && !knil);
+    /* Hold present_q while queuing async 67 (present_q) and racing executor async 66 on colliding handle_slot indices
+     * plus cross-slot call 0 retain on dh_keep */
+    drawable_hold_enter = dispatch_semaphore_create(0);
+    drawable_hold_release = dispatch_semaphore_create(0);
+    atomic_store_explicit(&drawable_hold_armed, 1, memory_order_release);
+    struct unixcall_generic_obj_obj_ret nd_hold = {lyr.ret, WMTR_HANDLE_TAG | 0x2223};
+    ring_push(a, 0, 67, WMTR_F_CLIENT_HANDLE, &nd_hold, sizeof nd_hold);
+    CHECK(dispatch_semaphore_wait(drawable_hold_enter, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) == 0);
+    /* Cross-slot call 0 retain while present_inflight > 0 */
+    uint64_t ret_h = dh_keep;
+    uint64_t ret_s = ring_push(a, 1, 0, WMTR_F_SYNC, &ret_h, 8);
+    /* Queue 64 async 67s on slot 0 (present_q) and release present_q while slot 2 executes 64 colliding 66s inline */
+    for (uint32_t i = 0; i < 64; i++) {
+      struct unixcall_generic_obj_obj_ret nd_r = {lyr.ret, WMTR_HANDLE_TAG | (0x100u + i)};
+      ring_push(a, 0, 67, WMTR_F_CLIENT_HANDLE, &nd_r, sizeof nd_r);
+    }
+    dispatch_semaphore_signal(drawable_hold_release);
+    for (uint32_t i = 0; i < 64; i++) {
+      struct unixcall_generic_obj_obj_ret dt_r = {dh_keep, WMTR_HANDLE_TAG | (0x100u + WMTR_HANDLE_SLOTS / 2 + i)};
+      ring_push(a, 2, 66, WMTR_F_CLIENT_HANDLE, &dt_r, sizeof dt_r);
+    }
+    CHECK(ring_wait(a, 1, ret_s, &ret_h, 8) == 0);
+    uint64_t rel_dh = dh_keep;
+    uint64_t rds = ring_push(a, 1, 1, WMTR_F_SYNC, &rel_dh, 8);
+    CHECK(ring_wait(a, 1, rds, &rel_dh, 8) == 0);
+    uint64_t rel_p0 = p0.ret, rel_p2 = p2.ret;
+    uint64_t s0_w = ring_push(a, 0, 1, WMTR_F_SYNC, &rel_p0, 8);
+    uint64_t s2_w = ring_push(a, 2, 1, WMTR_F_SYNC, &rel_p2, 8);
+    CHECK(ring_wait(a, 0, s0_w, &rel_p0, 8) == 0 && ring_wait(a, 2, s2_w, &rel_p2, 8) == 0);
+    uint64_t rel_nq2 = nq2.ret;
+    uint64_t q2_w = ring_push(a, 2, 1, WMTR_F_SYNC, &rel_nq2, 8);
+    CHECK(ring_wait(a, 2, q2_w, &rel_nq2, 8) == 0 && !a->faulted);
     destroy_host(a);
     CHECK(alive == 0);
     dispatch_release(drawable_hold_enter);

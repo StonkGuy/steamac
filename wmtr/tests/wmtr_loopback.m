@@ -181,6 +181,7 @@ static void *cache_get_thread(void *arg) {
   (void)arg;
   return (void *)(intptr_t)remote_call(116, &g);
 }
+static NTSTATUS f_retain(void *a) { [(id)*(obj_handle_t *)a retain]; return 0; }
 static NTSTATUS f_release(void *a) { [(id)*(obj_handle_t *)a release]; return 0; }
 static NTSTATUS f_newfunction(void *a) {
   struct unixcall_generic_obj_uint64_obj_ret *p = a;
@@ -302,10 +303,32 @@ static NTSTATUS f_render_enc(void *a) {
   if (i && i->colors[0].texture) atomic_store(&last_render_color0_tex, i->colors[0].texture);
   return f_new_encoder(&p->ret, 32, !i || (i->render_target_width != 640 && i->render_target_width != 16));
 }
+static _Atomic int blit_dst_calls, scale_calls;
+static _Atomic uint64_t last_blit_dst, residency_added;
+static NTSTATUS f_blit_encode(void *a) {
+  struct unixcall_generic_obj_cmd_noret *p = a;
+  for (const struct wmtcmd_base *c = p->cmd_head.ptr; c; c = c->next.ptr) {
+    if (c->type == WMTBlitCommandCopyFromBufferToTexture) {
+      atomic_store(&last_blit_dst, ((const struct wmtcmd_blit_copy_from_buffer_to_texture *)c)->dst);
+      atomic_fetch_add(&blit_dst_calls, 1);
+    } else if (c->type == WMTBlitCommandCopyFromTextureToTexture) {
+      atomic_store(&last_blit_dst, ((const struct wmtcmd_blit_copy_from_texture_to_texture *)c)->dst);
+      atomic_fetch_add(&blit_dst_calls, 1);
+    }
+  }
+  return 0;
+}
+static NTSTATUS f_tex_view(void *a) { ((struct unixcall_mtltexture_newtextureview *)a)->ret = 0x5300; return 0; }
+static NTSTATUS f_temporal_scale(void *a) { (void)a; atomic_fetch_add(&scale_calls, 1); return 0; }
+static NTSTATUS f_residency_add(void *a) {
+  struct unixcall_mtlresidencyset_addallocations *p = a;
+  atomic_store(&residency_added, p->count);
+  return 0;
+}
 static NTSTATUS f_end_encoding(void *a) { enc_note(33, ((struct unixcall_generic_obj_noret *)a)->handle); return 0; }
 static NTSTATUS f_compute_encode(void *a) { enc_note(37, ((struct unixcall_generic_obj_cmd_noret *)a)->encoder); return 0; }
-const void *wmtr_impl_funcs[WMTR_NCALLS] = {[120] = f_newshared, [123] = f_eventport, [124] = f_eventwithport, [12] = f_commit, [1] = f_release, [17] = f_signal, [25] = f_newlibrary, [76] = f_sm50compile, [11] = f_command_buffer, [101] = f_display, [100] = f_update_display, [13] = f_cb_wait, [14] = f_cb_status, [102] = f_cb_wait_event, [30] = f_blit_enc, [31] = f_compute_enc, [32] = f_render_enc,
-                                    [33] = f_end_encoding, [37] = f_compute_encode, [8] = f_getcstring, [26] = f_newfunction, [38] = f_render_encode, [4] = f_slack_probe, [65] = f_slack_dirty_async,
+const void *wmtr_impl_funcs[WMTR_NCALLS] = {[0] = f_retain, [120] = f_newshared, [123] = f_eventport, [124] = f_eventwithport, [12] = f_commit, [1] = f_release, [17] = f_signal, [23] = f_tex_view, [25] = f_newlibrary, [76] = f_sm50compile, [11] = f_command_buffer, [101] = f_display, [100] = f_update_display, [13] = f_cb_wait, [14] = f_cb_status, [102] = f_cb_wait_event, [30] = f_blit_enc, [31] = f_compute_enc, [32] = f_render_enc,
+                                    [33] = f_end_encoding, [36] = f_blit_encode, [37] = f_compute_encode, [8] = f_getcstring, [26] = f_newfunction, [38] = f_render_encode, [4] = f_slack_probe, [58] = f_temporal_scale, [59] = f_noop, [65] = f_slack_dirty_async, [86] = f_noop, [133] = f_residency_add, [134] = f_residency_add,
                                     [21] = f_newtexture, [24] = f_align, [40] = f_width, [41] = f_height, [29] = f_compile, [116] = f_cache_get, [42] = f_slow, [39] = f_pixelformat, [47] = f_present, [48] = f_present, [53] = f_autoreleased, [5] = f_fault, [66] = f_drawable_tex, [67] = f_next_drawable, [88] = f_argsinfo, [45] = f_replace, [145] = f_getbytes};
 
 /* ---------------- loopback transport ---------------- */
@@ -792,8 +815,8 @@ raw_request(uint16_t call, uint32_t params_size, uint32_t payload_size, const ui
   uint32_t poff = wmtr_req_payload_offset(&hdr);
   uint32_t total = WMTR_ALIGN8(poff + payload_bytes);
   hdr.h.size = total;
-  while (R->tail != R->head) sched_yield(); /* the client's own requests are consumed */
-  uint64_t head = R->head;
+  while (__atomic_load_n(&R->tail, __ATOMIC_ACQUIRE) != __atomic_load_n(&R->head, __ATOMIC_ACQUIRE)) sched_yield(); /* the client's own requests are consumed */
+  uint64_t head = __atomic_load_n(&R->head, __ATOMIC_RELAXED);
   uint32_t pos = (uint32_t)(head % WMTR_RING_BYTES), to_end = WMTR_RING_BYTES - pos;
   if (to_end < total) {
     struct wmtr_req w = {0}; w.size = to_end; w.flags = WMTR_F_WRAP;
@@ -1729,6 +1752,68 @@ int main(void) {
           struct unixcall_generic_obj_noret wt = {cb.ret};
           CHECK(remote(13, &wt) == 0, "wait after unblocked present_q");
         }
+        /* Blocker 1 regression: Slot 1 waitUntilCompleted (call 13) while Slot 0 holds present_q; Slot 0 then
+         * queues 11->17(signal ev)->12 behind Slot 1's 13. present_q must hand 13 off to block_q without deadlocking. */
+        if (ch_on && ps_on && ad_on) {
+          id<MTLCommandQueue> q_wait = [dev newCommandQueue];
+          id<MTLSharedEvent> ev_blk = [dev newSharedEvent];
+          struct unixcall_generic_obj_obj_ret cbw = {(obj_handle_t)q_wait, 0};
+          CHECK(remote(11, &cbw) == 0 && cbw.ret, "blk1 cb_wait");
+          struct unixcall_generic_obj_obj_uint64_noret wv = {cbw.ret, (obj_handle_t)ev_blk, 1};
+          remote(102, &wv);
+          struct unixcall_generic_obj_noret cmw = {cbw.ret};
+          remote(12, &cmw);
+          { struct unixcall_generic_obj_uint64_ret sync_q = {0}; remote(39, &sync_q); }
+          atomic_store(&drawable_in_flight, 0);
+          atomic_store(&drawable_hold, 1);
+          struct unixcall_generic_obj_ret pool_b = {0};
+          remote(10, &pool_b);
+          struct unixcall_generic_obj_obj_ret dr_b = {(obj_handle_t)layer, 0};
+          remote(67, &dr_b);
+          for (int i = 0; i < 2000 && !atomic_load(&drawable_in_flight); i++) usleep(1000);
+          CHECK(atomic_load(&drawable_in_flight) == 1, "blk1 nextDrawable did not enter present_q");
+          /* Slot 1 calls waitUntilCompleted on cbw (waiting on ev_blk); enters present_q behind dr_b */
+          __block _Atomic int wait_done = 0;
+          __block NTSTATUS wait_st = -1;
+          dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            struct unixcall_generic_obj_noret wt = {cbw.ret};
+            wait_st = remote(13, &wt);
+            atomic_store(&wait_done, 1);
+          });
+          /* Wait for executor to consume Slot 1's call 13 onto present_q, plus exercise cross-slot call 0 */
+          usleep(20000);
+          __block _Atomic int ret_done = 0;
+          __block NTSTATUS ret_st = -1;
+          dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            obj_handle_t rh = dr_b.ret;
+            ret_st = remote(0, &rh);
+            struct unixcall_generic_obj_uint64_ret q = {0};
+            remote(39, &q);
+            remote(1, &rh);
+            remote(39, &q);
+            atomic_store(&ret_done, 1);
+          });
+          usleep(10000);
+          /* Slot 0 queues 11->17(ev_blk)->12 behind Slot 1's 13 on present_q */
+          struct unixcall_generic_obj_obj_ret cbs = {(obj_handle_t)real_cb_queue, 0};
+          remote(11, &cbs);
+          struct unixcall_generic_obj_obj_uint64_noret sig = {cbs.ret, (obj_handle_t)ev_blk, 1};
+          remote(17, &sig);
+          struct unixcall_generic_obj_noret cms = {cbs.ret};
+          remote(12, &cms);
+          atomic_store(&drawable_hold, 0);
+          for (int i = 0; i < 2000 && (!atomic_load(&wait_done) || !atomic_load(&ret_done)); i++) usleep(1000);
+          CHECK(atomic_load(&wait_done) == 1 && wait_st == 0 && atomic_load(&ret_done) == 1 && ret_st == 0,
+                "present_q vs call 13/call 0 handoff: wait_done=%d st=%x ret_done=%d rst=%x",
+                atomic_load(&wait_done), wait_st, atomic_load(&ret_done), ret_st);
+          struct unixcall_generic_obj_noret wts = {cbs.ret};
+          CHECK(remote(13, &wts) == 0, "wait blk1 signal cb");
+          obj_handle_t pbh = pool_b.ret;
+          remote(1, &pbh);
+          { struct unixcall_generic_obj_uint64_ret sync_q = {0}; remote(39, &sync_q); }
+          [ev_blk release];
+          [q_wait release];
+        }
         /* mid-flight nil drawable transition: forced nil skips present cleanly, clears ready_layers, then recovers */
         atomic_store(&force_nil_drawable, 1);
         uint64_t pres_before = atomic_load(&present_calls);
@@ -1742,9 +1827,51 @@ int main(void) {
           rpi.render_target_width = 16; rpi.render_target_height = 16;
           rpi.colors[0].texture = tx.ret;
           struct unixcall_generic_obj_uint64_obj_ret enc = {cb.ret, (uint64_t)(uintptr_t)&rpi, 0};
-          remote(32, &enc);
+          CHECK(remote(32, &enc) == 0, "nil-transition renderEncoder");
+          struct wmtcmd_base nop = {.type = WMTRenderCommandNop};
+          struct unixcall_generic_obj_cmd_noret re_cmd = {enc.ret, {&nop}};
+          struct unixcall_generic_obj_obj_noret lbl = {enc.ret, 0};
           struct unixcall_generic_obj_noret end = {enc.ret};
-          remote(33, &end);
+          CHECK(remote(38, &re_cmd) == 0 && remote(86, &lbl) == 0 && remote(33, &end) == 0,
+                "nil-transition render skipped encoder calls (38/86/33)");
+          if (ch_on && ps_on && ad_on) {
+            /* Blocker 3 nil propagation: blit (36), queries (40/41), view (23), temporal scale (58), residency (133) */
+            int b_before = atomic_load(&blit_dst_calls), s_before = atomic_load(&scale_calls);
+            struct unixcall_generic_obj_obj_ret be = {cb.ret, 0};
+            remote(30, &be);
+            struct wmtcmd_base bnop = {.type = WMTBlitCommandNop};
+            struct wmtcmd_blit_copy_from_buffer_to_texture bc = {
+              .type = WMTBlitCommandCopyFromBufferToTexture, .src = 0x77, .dst = tx.ret,
+            };
+            bnop.next.ptr = &bc;
+            struct unixcall_generic_obj_cmd_noret bcmd = {be.ret, {&bnop}};
+            CHECK(remote(36, &bcmd) == 0, "nil-transition blit 36");
+            struct unixcall_generic_obj_noret bend = {be.ret};
+            CHECK(remote(33, &bend) == 0, "nil-transition blit endEncoding");
+            struct unixcall_generic_obj_uint64_ret qw = {tx.ret, 99}, qh = {tx.ret, 99};
+            CHECK(remote(40, &qw) == 0 && qw.ret == 0 && remote(41, &qh) == 0 && qh.ret == 0,
+                  "nil texture width/height (%llu x %llu)", qw.ret, qh.ret);
+            struct unixcall_mtltexture_newtextureview tv = {.texture = tx.ret, .ret = 99};
+            CHECK(remote(23, &tv) == 0 && tv.ret == 0, "nil texture newTextureView (%llx)", tv.ret);
+            struct WMTFXTemporalScalerProps tsp = {0};
+            struct unixcall_mtlcommandbuffer_temporal_scale ts = {
+              .cmdbuf = cb.ret, .scaler = 0x77, .color = 0x77, .output = tx.ret, .props = {&tsp},
+            };
+            CHECK(remote(58, &ts) == 0, "nil texture temporalScale");
+            obj_handle_t allocs_nil[1] = {tx.ret};
+            struct unixcall_mtlresidencyset_addallocations ra_nil = {0x77, {allocs_nil}, 1};
+            CHECK(remote(133, &ra_nil) == 0, "nil texture residency add (all nil)");
+            obj_handle_t allocs_mix[2] = {tx.ret, 0x77};
+            struct unixcall_mtlresidencyset_addallocations ra_mix = {0x77, {allocs_mix}, 2};
+            atomic_store(&residency_added, 0);
+            CHECK(remote(133, &ra_mix) == 0, "nil texture residency add (mixed)");
+            { struct unixcall_generic_obj_uint64_ret sync_q = {0}; remote(39, &sync_q); }
+            CHECK(atomic_load(&blit_dst_calls) == b_before && atomic_load(&scale_calls) == s_before &&
+                  atomic_load(&residency_added) == 1,
+                  "nil propagation counts: blit=%d/%d scale=%d/%d residency=%llu",
+                  atomic_load(&blit_dst_calls), b_before, atomic_load(&scale_calls), s_before,
+                  atomic_load(&residency_added));
+          }
           struct unixcall_generic_obj_obj_noret pres = {cb.ret, dr.ret};
           CHECK(remote(47, &pres) == 0, "nil-transition present");
           struct unixcall_generic_obj_noret cm = {cb.ret}, wt = {cb.ret};
@@ -1756,10 +1883,37 @@ int main(void) {
         /* next call 67 while unavailable must now be sync and return 0 (ready_layers cleared) */
         struct unixcall_generic_obj_obj_ret dnil = {(obj_handle_t)layer, 0xdead};
         CHECK(remote(67, &dnil) == 0 && dnil.ret == 0, "post-nil nextDrawable returned %llx (want 0)", dnil.ret);
-        /* restore availability and verify recovery */
+        /* restore availability and verify recovery + live async 67->66->36 blit translation */
         atomic_store(&force_nil_drawable, 0);
+        struct unixcall_generic_obj_ret rpool = {0};
+        if (ch_on && ps_on && ad_on) remote(10, &rpool);
         struct unixcall_generic_obj_obj_ret drec = {(obj_handle_t)layer, 0};
         CHECK(remote(67, &drec) == 0 && drec.ret != 0, "recovered nextDrawable failed");
+        if (ch_on && ps_on && ad_on) {
+          struct unixcall_generic_obj_obj_ret dr_live = {(obj_handle_t)layer, 0};
+          CHECK(remote(67, &dr_live) == 0 && (dr_live.ret & WMTR_REF_MASK) == WMTR_HANDLE_TAG, "recovered async 67");
+          struct unixcall_generic_obj_obj_ret tx_live = {dr_live.ret, 0};
+          CHECK(remote(66, &tx_live) == 0 && (tx_live.ret & WMTR_REF_MASK) == WMTR_HANDLE_TAG, "recovered async 66");
+          struct unixcall_generic_obj_obj_ret cb_bl = {(obj_handle_t)real_cb_queue, 0};
+          remote(11, &cb_bl);
+          struct unixcall_generic_obj_obj_ret be_bl = {cb_bl.ret, 0};
+          remote(30, &be_bl);
+          atomic_store(&last_blit_dst, 0);
+          struct wmtcmd_blit_copy_from_buffer_to_texture bc_live = {
+            .type = WMTBlitCommandCopyFromBufferToTexture, .src = 0x77, .dst = tx_live.ret,
+          };
+          struct unixcall_generic_obj_cmd_noret bcmd_live = {be_bl.ret, {&bc_live}};
+          CHECK(remote(36, &bcmd_live) == 0, "live 67->66->36 blit");
+          struct unixcall_generic_obj_noret bend_live = {be_bl.ret}, cm_bl = {cb_bl.ret}, wt_bl = {cb_bl.ret};
+          remote(33, &bend_live);
+          remote(12, &cm_bl);
+          CHECK(remote(13, &wt_bl) == 0, "wait live 67->66->36 cb");
+          uint64_t bdst = atomic_load(&last_blit_dst);
+          CHECK(bdst && (bdst & WMTR_REF_MASK) != WMTR_HANDLE_TAG, "67->66->36 blit dst not translated: %llx", bdst);
+          obj_handle_t rph = rpool.ret;
+          remote(1, &rph);
+          { struct unixcall_generic_obj_uint64_ret sync_q = {0}; remote(39, &sync_q); }
+        }
         /* CB slot collision + out-of-order publish + failed CB error publish safety */
         if (ch_on && ps_on) {
           id<MTLCommandQueue> q2 = [dev newCommandQueue];
