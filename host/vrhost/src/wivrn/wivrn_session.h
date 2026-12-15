@@ -127,6 +127,9 @@ public:
 	AppRequest app_request() const;
 	const WivrnStats & stats() const;
 	static uint64_t protocol_version();
+	// Test seam: both eyes' encoders hand the outputs of their next `frames` encodes over `ms` late
+	// (VtEncoder::test_delay_outputs); false when no headset is connected.
+	bool test_delay_encoder_outputs(int frames, uint32_t ms);
 
 private:
 	struct impl;
