@@ -342,7 +342,7 @@ impl Store {
         let writer_shared = shared.clone();
         let writer = std::thread::Builder::new()
             .name("shader-store writer".into())
-            .spawn(move || Writer { shared: writer_shared, conn: writer_conn, stage_seq: 0 }.run(rx))?;
+            .spawn(move || Writer { shared: writer_shared, conn: writer_conn }.run(rx))?;
         let store = Store { shared, tx: Mutex::new(tx), writer: Mutex::new(Some(writer)) };
         store.send(Op::Evict);
         Ok(store)
@@ -593,24 +593,32 @@ fn check(ns: &str, key: &[u8], value_len: usize) -> Result<()> {
     Ok(())
 }
 
+static STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
+
 struct StagedBlob {
     path: PathBuf,
     moved: bool,
 }
 
 impl StagedBlob {
-    fn stage(dir: &Path, seq: u64, value: &[u8]) -> io::Result<Self> {
-        let path = dir.join("tmp").join(format!("stage.{}.{seq}", std::process::id()));
-        let write = || -> io::Result<()> {
-            let mut f = fs::File::create(&path)?;
-            f.write_all(value)?;
-            Ok(())
-        };
-        if let Err(e) = write() {
-            let _ = fs::remove_file(&path);
-            return Err(e);
+    fn stage(dir: &Path, value: &[u8]) -> io::Result<Self> {
+        let tmp_dir = dir.join("tmp");
+        let pid = std::process::id();
+        loop {
+            let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = tmp_dir.join(format!("stage.{pid}.{seq}"));
+            let mut f = match fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(f) => f,
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            };
+            if let Err(e) = f.write_all(value) {
+                drop(f);
+                let _ = fs::remove_file(&path);
+                return Err(e);
+            }
+            return Ok(StagedBlob { path, moved: false });
         }
-        Ok(StagedBlob { path, moved: false })
     }
 
     fn move_to(&mut self, dest: &Path) -> io::Result<()> {
@@ -659,7 +667,6 @@ fn restore_touches(shared: &Shared, touches: Vec<(i64, Touch)>) {
 struct Writer {
     shared: Arc<Shared>,
     conn: Connection,
-    stage_seq: u64,
 }
 
 impl Writer {
@@ -737,8 +744,7 @@ impl Writer {
                     let size = value.len();
                     let crc = crc32fast::hash(&value);
                     let payload = if size > INLINE_MAX {
-                        self.stage_seq = self.stage_seq.wrapping_add(1);
-                        match StagedBlob::stage(&self.shared.dir, self.stage_seq, &value) {
+                        match StagedBlob::stage(&self.shared.dir, &value) {
                             Ok(blob) => StagedPayload::Staged(blob),
                             Err(e) => {
                                 staging_err = Some(e.into());

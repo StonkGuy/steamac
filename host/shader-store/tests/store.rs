@@ -790,6 +790,53 @@ fn usage_reuses_reader_pool() {
     assert_eq!(s.usage_by_namespace_cached().unwrap().len(), 3);
 }
 
+#[test]
+fn concurrent_stores_stage_large_blobs_without_collision() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = Arc::new(open(dir.path(), GB));
+    let b = Arc::new(open(dir.path(), GB));
+
+    let ta = {
+        let a = a.clone();
+        std::thread::spawn(move || {
+            for i in 0..16u8 {
+                let key = [b'a', i];
+                let val = value(INLINE_MAX + 4096 + i as usize * 17, i.wrapping_add(1));
+                a.put("kk-msl", &key, &val).unwrap();
+            }
+            assert!(a.flush());
+        })
+    };
+    let tb = {
+        let b = b.clone();
+        std::thread::spawn(move || {
+            for i in 0..16u8 {
+                let key = [b'b', i];
+                let val = value(INLINE_MAX + 8192 + i as usize * 19, i.wrapping_add(101));
+                b.put("dxmt", &key, &val).unwrap();
+            }
+            assert!(b.flush());
+        })
+    };
+    ta.join().unwrap();
+    tb.join().unwrap();
+
+    for i in 0..16u8 {
+        assert_eq!(
+            b.get("kk-msl", &[b'a', i]).unwrap(),
+            Some(value(INLINE_MAX + 4096 + i as usize * 17, i.wrapping_add(1)))
+        );
+        assert_eq!(
+            a.get("dxmt", &[b'b', i]).unwrap(),
+            Some(value(INLINE_MAX + 8192 + i as usize * 19, i.wrapping_add(101)))
+        );
+    }
+    assert_eq!(blob_files(dir.path()), 32);
+    assert_eq!(fs::read_dir(dir.path().join("tmp")).unwrap().count(), 0);
+    assert_eq!(a.stats().corrupt, 0);
+    assert_eq!(b.stats().corrupt, 0);
+}
+
 mod ffi {
     use std::ffi::{c_char, CString};
     use std::ptr;

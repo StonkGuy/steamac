@@ -256,7 +256,8 @@ enum UnixSocketHTTP {
         var one: Int32 = 1
         _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
 
-        let clamped = max(0.001, timeout)
+        let finiteTimeout = timeout.isFinite ? timeout : 3.0
+        let clamped = min(max(0.001, finiteTimeout), 3600.0)
         let whole = floor(clamped)
         var sec = Int(whole)
         var usec = Int32(((clamped - whole) * 1_000_000).rounded())
@@ -280,15 +281,7 @@ enum UnixSocketHTTP {
         }
         addr.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
 
-        let rc = withUnsafePointer(to: &addr) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
-            }
-        }
-        guard rc == 0 else {
-            let err = errno
-            throw Error(description: "connect \(socketPath): \(String(cString: strerror(err))) (errno \(err))")
-        }
+        try connectSocket(fd: fd, addr: &addr, socketPath: socketPath, timeout: clamped)
 
         var header = "\(method) \(path) HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n"
         if let body {
@@ -300,6 +293,47 @@ enum UnixSocketHTTP {
         try writeAll(fd: fd, data: wire)
 
         return try readResponse(fd: fd, maxResponseBytes: maxResponseBytes)
+    }
+
+    private static func connectSocket(fd: Int32, addr: inout sockaddr_un, socketPath: String, timeout: TimeInterval) throws {
+        let rc = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        if rc == 0 { return }
+        let err = errno
+        guard err == EINTR else {
+            throw Error(description: "connect \(socketPath): \(String(cString: strerror(err))) (errno \(err))")
+        }
+
+        // An interrupted connect(2) may continue asynchronously; wait for POLLOUT and inspect SO_ERROR.
+        let deadlineNs = DispatchTime.now().uptimeNanoseconds &+ UInt64(timeout * 1_000_000_000)
+        while true {
+            let now = DispatchTime.now().uptimeNanoseconds
+            guard deadlineNs > now else {
+                throw Error(description: "connect \(socketPath): timed out")
+            }
+            let remMs = Int32(min(Int64(Int32.max), Int64((deadlineNs - now + 999_999) / 1_000_000)))
+            var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+            let pr = Darwin.poll(&pfd, 1, remMs)
+            if pr < 0 {
+                let perr = errno
+                if perr == EINTR { continue }
+                throw Error(description: "connect \(socketPath): \(String(cString: strerror(perr))) (errno \(perr))")
+            }
+            if pr == 0 {
+                throw Error(description: "connect \(socketPath): timed out")
+            }
+            var soErr: Int32 = 0
+            var soLen = socklen_t(MemoryLayout<Int32>.size)
+            guard getsockopt(fd, SOL_SOCKET, SO_ERROR, &soErr, &soLen) == 0 else {
+                let gerr = errno
+                throw Error(description: "connect \(socketPath): \(String(cString: strerror(gerr))) (errno \(gerr))")
+            }
+            if soErr == 0 || soErr == EISCONN { return }
+            throw Error(description: "connect \(socketPath): \(String(cString: strerror(soErr))) (errno \(soErr))")
+        }
     }
 
     private static func writeAll(fd: Int32, data: Data) throws {
@@ -346,7 +380,8 @@ enum UnixSocketHTTP {
     }
 
     private static func readResponse(fd: Int32, maxResponseBytes: Int) throws -> Response {
-        let maxTotal = maxResponseBytes + 16_384
+        let limit = max(0, maxResponseBytes)
+        let maxTotal = limit + 16_384
         let crlfcrlf = Data("\r\n\r\n".utf8)
         var raw = Data()
         var headerRange: Range<Data.Index>?
@@ -388,11 +423,10 @@ enum UnixSocketHTTP {
         if isChunked {
             let crlf = Data("\r\n".utf8)
             var decoded = Data()
-            var cursor = 0
             while true {
                 var lineRange: Range<Data.Index>?
                 while true {
-                    if let found = bodyBuffer[cursor...].range(of: crlf) {
+                    if let found = bodyBuffer.range(of: crlf) {
                         lineRange = found
                         break
                     }
@@ -400,36 +434,53 @@ enum UnixSocketHTTP {
                         throw Error(description: "truncated HTTP chunked header")
                     }
                 }
-                let sizeLine = String(decoding: bodyBuffer[cursor..<lineRange!.lowerBound], as: UTF8.self)
+                let sizeLine = String(decoding: bodyBuffer[..<lineRange!.lowerBound], as: UTF8.self)
                 let hexPart = sizeLine.split(separator: ";", maxSplits: 1).first.map(String.init) ?? ""
                 guard let chunkSize = Int(hexPart.trimmingCharacters(in: .whitespaces), radix: 16), chunkSize >= 0 else {
                     throw Error(description: "invalid HTTP chunk size: \(sizeLine)")
                 }
-                cursor = lineRange!.upperBound
+                bodyBuffer.removeSubrange(..<lineRange!.upperBound)
                 if chunkSize == 0 {
+                    // Consume trailing CRLF (or optional trailer headers + CRLF) cleanly.
+                    while bodyBuffer.count < 2 {
+                        if !(try readMore(fd: fd, into: &bodyBuffer, maxTotalBytes: maxTotal)) { break }
+                    }
+                    if bodyBuffer.starts(with: crlf) {
+                        bodyBuffer.removeSubrange(..<bodyBuffer.index(bodyBuffer.startIndex, offsetBy: 2))
+                    } else if !bodyBuffer.isEmpty {
+                        while bodyBuffer.range(of: crlfcrlf) == nil {
+                            if !(try readMore(fd: fd, into: &bodyBuffer, maxTotalBytes: maxTotal)) { break }
+                        }
+                        if let trailerEnd = bodyBuffer.range(of: crlfcrlf)?.upperBound {
+                            bodyBuffer.removeSubrange(..<trailerEnd)
+                        }
+                    }
                     break
                 }
-                guard decoded.count + chunkSize <= maxResponseBytes else {
-                    throw Error(description: "HTTP response exceeded \(maxResponseBytes) bytes")
+                guard chunkSize <= limit - decoded.count else {
+                    throw Error(description: "HTTP response exceeded \(limit) bytes")
                 }
-                let neededEnd = cursor + chunkSize + 2
-                while bodyBuffer.count < neededEnd {
+                let needed = chunkSize + 2
+                while bodyBuffer.count < needed {
                     if !(try readMore(fd: fd, into: &bodyBuffer, maxTotalBytes: maxTotal)) {
                         throw Error(description: "truncated HTTP chunked body")
                     }
                 }
-                decoded.append(bodyBuffer[cursor..<(cursor + chunkSize)])
-                guard bodyBuffer[cursor + chunkSize] == 0x0d, bodyBuffer[cursor + chunkSize + 1] == 0x0a else {
+                let payloadEnd = bodyBuffer.index(bodyBuffer.startIndex, offsetBy: chunkSize)
+                let crIndex = payloadEnd
+                let lfIndex = bodyBuffer.index(after: crIndex)
+                guard bodyBuffer[crIndex] == 0x0d, bodyBuffer[lfIndex] == 0x0a else {
                     throw Error(description: "malformed HTTP chunk terminator")
                 }
-                cursor = neededEnd
+                decoded.append(bodyBuffer[..<payloadEnd])
+                bodyBuffer.removeSubrange(..<bodyBuffer.index(after: lfIndex))
             }
             return Response(status: status, body: decoded)
         }
 
         if let len = contentLength {
-            guard len <= maxResponseBytes else {
-                throw Error(description: "HTTP Content-Length \(len) exceeded \(maxResponseBytes) bytes")
+            guard len <= limit else {
+                throw Error(description: "HTTP Content-Length \(len) exceeded \(limit) bytes")
             }
             while bodyBuffer.count < len {
                 if !(try readMore(fd: fd, into: &bodyBuffer, maxTotalBytes: maxTotal)) {
@@ -442,8 +493,15 @@ enum UnixSocketHTTP {
         if status == 204 || status == 304 {
             return Response(status: status, body: Data())
         }
-        while try readMore(fd: fd, into: &bodyBuffer, maxTotalBytes: maxTotal) {}
-        return Response(status: status, body: Data(bodyBuffer.prefix(maxResponseBytes)))
+        guard bodyBuffer.count <= limit else {
+            throw Error(description: "HTTP response exceeded \(limit) bytes")
+        }
+        while try readMore(fd: fd, into: &bodyBuffer, maxTotalBytes: maxTotal) {
+            if bodyBuffer.count > limit {
+                throw Error(description: "HTTP response exceeded \(limit) bytes")
+            }
+        }
+        return Response(status: status, body: bodyBuffer)
     }
 }
 
@@ -454,7 +512,8 @@ enum ProcessWait {
     /// Returns `true` if the process exited (including if already gone / `ESRCH`), `false` on timeout.
     static func waitForExit(pid: pid_t, timeout: TimeInterval) -> Bool {
         guard pid > 0 else { return true }
-        let timeoutNs = UInt64(max(0, timeout) * 1_000_000_000)
+        let finiteTimeout = timeout.isFinite ? max(0, timeout) : 0
+        let timeoutNs = UInt64(min(finiteTimeout, 86_400.0) * 1_000_000_000)
         let deadlineNs = DispatchTime.now().uptimeNanoseconds &+ timeoutNs
 
         let kq = kqueue()
@@ -534,6 +593,10 @@ enum ProcessWait {
 
     private static func fallbackPollExit(pid: pid_t, deadlineNs: UInt64) -> Bool {
         while true {
+            var info = siginfo_t()
+            if waitid(P_PID, id_t(pid), &info, WEXITED | WNOHANG | WNOWAIT) == 0 && info.si_pid == pid {
+                return true
+            }
             if kill(pid, 0) != 0 && errno == ESRCH { return true }
             if DispatchTime.now().uptimeNanoseconds >= deadlineNs { return false }
             usleep(10_000)

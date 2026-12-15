@@ -1,6 +1,6 @@
 // Standalone swiftc verification suite for Network (UnixSocketHTTP, ProcessWait),
 // VRHost.wait, and ShaderStore (fetchRows buffer growth, ShadersModel async coalescing).
-// Run via `swiftc` with stubbed external launcher types/modules (see host-stack-audit-tests.log).
+// Run via `swiftc` with stubbed external launcher types/modules.
 
 import Combine
 import Darwin
@@ -162,12 +162,19 @@ func testUnixSocketHTTP() {
     let dir = makeTempDir("stack-audit-http")
     defer { try? FileManager.default.removeItem(atPath: dir) }
 
-    // 1. ENOENT on missing socket
+    // 1. ENOENT on missing socket and sun_path >= 104 rejection
     do {
         _ = try UnixSocketHTTP.request(socket: dir + "/missing.sock", method: "GET", path: "/all", timeout: 1)
         check(false, "UnixSocketHTTP ENOENT should throw")
     } catch {
         check("\(error)".contains("No such file") || "\(error)".contains("errno 2"), "UnixSocketHTTP ENOENT error: \(error)")
+    }
+    let exactLimitPath = "/" + String(repeating: "a", count: 103) // 104 bytes == sizeof(sun_path), lacks NUL room
+    do {
+        _ = try UnixSocketHTTP.request(socket: exactLimitPath, method: "GET", path: "/all", timeout: 1)
+        check(false, "UnixSocketHTTP sun_path >= 104 should throw")
+    } catch {
+        check("\(error)".contains("socket path too long"), "UnixSocketHTTP rejects sun_path length >= 104: \(error)")
     }
     let diagMissing = Gvproxy.forwardingDiagnostics(runDir: dir)
     check(diagMissing.contains("gvproxy forward API unavailable:"), "Gvproxy.forwardingDiagnostics missing socket")
@@ -231,6 +238,15 @@ func testUnixSocketHTTP() {
                     usleep(5_000)
                 }
                 close(client)
+            } else if reqStr.hasPrefix("GET /chunk-overflow ") {
+                let resp = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\ntest\r\n7fffffffffffffff\r\n"
+                sendAll(client, Data(resp.utf8))
+                close(client)
+            } else if reqStr.hasPrefix("GET /eof-oversize ") {
+                let payload = String(repeating: "x", count: 256)
+                let resp = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n" + payload
+                sendAll(client, Data(resp.utf8))
+                close(client)
             } else if reqStr.hasPrefix("GET /slow ") {
                 usleep(400_000)
                 close(client)
@@ -275,6 +291,26 @@ func testUnixSocketHTTP() {
     } catch {
         check("\(error)".contains("port not forwarded"), "Gvproxy.forward throws non-2xx error body: \(error)")
     }
+
+    // Oversized hex chunk length after initial non-empty chunk must throw without integer-overflow trap
+    do {
+        _ = try UnixSocketHTTP.request(socket: sock, method: "GET", path: "/chunk-overflow", timeout: 2)
+        check(false, "UnixSocketHTTP chunk-overflow should throw")
+    } catch {
+        check("\(error)".contains("exceeded"), "UnixSocketHTTP chunked overflow threw cleanly: \(error)")
+    }
+
+    // EOF-delimited body exceeding maxResponseBytes must throw rather than silently truncate
+    do {
+        _ = try UnixSocketHTTP.request(socket: sock, method: "GET", path: "/eof-oversize", timeout: 2, maxResponseBytes: 64)
+        check(false, "UnixSocketHTTP eof-oversize should throw")
+    } catch {
+        check("\(error)".contains("exceeded"), "UnixSocketHTTP EOF oversize threw cleanly: \(error)")
+    }
+
+    // Non-finite timeouts must clamp safely instead of trapping
+    check(ProcessWait.waitForExit(pid: 999_999_999, timeout: .nan), "ProcessWait handles NaN timeout safely")
+    check(ProcessWait.waitForExit(pid: 999_999_999, timeout: .infinity), "ProcessWait handles infinity timeout safely")
 
     // SO_RCVTIMEO timeout
     let t0 = DispatchTime.now().uptimeNanoseconds
