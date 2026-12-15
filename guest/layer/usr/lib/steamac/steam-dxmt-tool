@@ -30,7 +30,7 @@ plus DXMT's own files; the stock Proton is never written, so a game on it keeps 
 
 Usage: steam-dxmt-tool                  build or update each tool whose payload the layer carries
        steam-dxmt-tool --check VARIANT  exit 0 when that tool matches its Proton and payload
-Test overrides: STEAMAC_STEAM_ROOT, STEAMAC_DXMT_DIR.
+Test overrides: STEAMAC_STEAM_ROOT, STEAMAC_DXMT_DIR, STEAMAC_DXMT_ENV.
 """
 from dataclasses import dataclass
 import hashlib
@@ -45,14 +45,15 @@ import tempfile
 DXVK = ("d3d11", "dxgi", "d3d10core")
 DLLS = DXVK + ("winemetal",)
 RECEIPT = ".steamac-dxmt-tool.json"
-RECEIPT_VERSION = 5
+RECEIPT_VERSION = 6
 # what steam-dxmt-arm64ec, this builder's predecessor, left in the ARM64EC tool it built
 OLD_RECEIPT = ".steamac-arm64ec.json"
 MARK = "files/lib/wine/.steamac-dxmt"
+ENV_HELPER = "steam-dxmt-env"
 # Not linked: fixups are applied to private entries at build time; proton truncates dist.lock.
 # Omitting user_settings.py also suppresses Proton's existence guard: Python imports would otherwise
 # resolve from the stock script's directory (sys.path[0] follows the proton symlink).
-SKIP = {"toolmanifest.vdf", "steampipe_fixups.json", "user_settings.py", "dist.lock", "__pycache__"}
+SKIP = {"toolmanifest.vdf", "steampipe_fixups.json", "user_settings.py", "dist.lock", "__pycache__", "run", ENV_HELPER}
 # What the tools rely on in the stock proton script and manifest.
 ARGV0_BASE = "Proton(os.path.dirname(sys.argv[0]))"
 COMMANDLINE = '"/proton %verb%"'
@@ -74,7 +75,7 @@ here=${0%/*}
         rm -f "$s/winemetal.dll" && cp "$here/@WINEMETAL@" "$s/winemetal.dll"
     fi
 fi
-exec "$here/proton" "$@"
+exec "$here/steam-dxmt-env" "$here/proton" "$@"
 """
 
 
@@ -183,14 +184,20 @@ def source_receipt(variant, source):
             "layout": {rel: sorted(p.name for p in (source / rel).iterdir()) for rel in ("",) + variant.real}}
 
 
+def env_helper():
+    return Path(os.environ.get("STEAMAC_DXMT_ENV") or Path(__file__).with_name(ENV_HELPER))
+
+
 def available(variant, source, destination):
     try:
+        helper = env_helper()
         receipt = json.loads((destination / RECEIPT).read_text())
         if receipt.get("v") != RECEIPT_VERSION or receipt.get("variant") != variant.name \
+                or not helper.is_file() or receipt.get("env") != digest(helper) \
                 or any(receipt.get(k) != v for k, v in source_receipt(variant, source.resolve()).items()):
             return False
         tool = destination / "tool"
-        paths = variant.required + ("run", MARK) + variant.winemetal_files()
+        paths = variant.required + ("run", ENV_HELPER, MARK) + variant.winemetal_files()
         paths += tuple("files/lib/wine/dxvk/" + variant.arch + "-windows/" + dll + ".dll" for dll in DXVK)
         return (destination / "compatibilitytool.vdf").is_file() and all((tool / p).is_file() for p in paths)
     except (OSError, ValueError, AttributeError):
@@ -264,9 +271,13 @@ def install(variant, source, payload, destination):
         remove_managed(destination)
         raise
     manifest = (source / "toolmanifest.vdf").read_text()
+    helper = env_helper()
+    if not helper.is_file():
+        raise ValueError("missing DXMT env helper: " + str(helper))
     files = payload_files(variant, payload)
     receipt = {"v": RECEIPT_VERSION, "variant": variant.name, **stock,
-               "payload": {str(f.relative_to(payload)): digest(f) for f in files}}
+               "payload": {str(f.relative_to(payload)): digest(f) for f in files},
+               "env": digest(helper)}
     existing = destination / RECEIPT
     if destination.exists():
         if not managed(destination):
@@ -304,6 +315,8 @@ def install(variant, source, payload, destination):
         apply_fixups(source, tool)
         (tool / "run").write_text(variant.run_script())
         (tool / "run").chmod(0o755)
+        shutil.copyfile(helper, tool / ENV_HELPER)
+        (tool / ENV_HELPER).chmod(0o755)
         (tool / "toolmanifest.vdf").write_text(manifest.replace(COMMANDLINE, '"/run %verb%"'))
         (stage / "compatibilitytool.vdf").write_text(
             '"compatibilitytools" { "compat_tools" { "' + variant.name + '" {\n'
