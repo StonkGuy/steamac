@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // VideoToolbox low-latency encoder (hardware only). One instance per eye stream. Output is Annex-B with the
-// parameter sets in-band before each IDR, as WiVRn clients expect.
+// parameter sets in-band before each IDR by default (or 4-byte BE length-prefixed NALs when requested).
 #pragma once
+#include <CoreMedia/CMSampleBuffer.h>
 #include <CoreVideo/CoreVideo.h>
 #include <cstdint>
 #include <memory>
@@ -41,7 +42,7 @@ struct EncodeStalled : std::runtime_error
 
 struct EncodedFrame
 {
-	std::vector<uint8_t> annexb;
+	std::vector<uint8_t> annexb; // Annex-B by default, or 4-byte BE length-prefixed NALs for BitstreamFormat::length_prefixed_4b
 	bool idr = false;
 	int64_t encode_begin = 0, encode_end = 0; // host clock ns
 };
@@ -49,6 +50,12 @@ struct EncodedFrame
 class VtEncoder
 {
 public:
+	enum class BitstreamFormat
+	{
+		annexb,
+		length_prefixed_4b,
+	};
+
 	// Throws std::runtime_error when no hardware encoder with low-latency rate control is available.
 	explicit VtEncoder(const EncoderConfig &);
 	~VtEncoder();
@@ -57,7 +64,7 @@ public:
 
 	// Synchronous: returns when the frame's bitstream is available. Input: '420f' CVPixelBuffer of the configured size.
 	// Throws EncodeStalled when the output does not come within the watchdog timeout (the session is replaced).
-	EncodedFrame encode(CVPixelBufferRef, int64_t pts_ns, bool force_idr);
+	EncodedFrame encode(CVPixelBufferRef, int64_t pts_ns, bool force_idr, BitstreamFormat = BitstreamFormat::annexb);
 	void set_bitrate(uint32_t bps);
 
 	bool hardware() const;
@@ -71,6 +78,8 @@ public:
 	uint64_t stalls() const;
 	// Test seam: the outputs of the next `frames` encodes are handed over `ms` late, as by a hung VideoToolbox callback.
 	void test_delay_outputs(int frames, uint32_t ms);
+	// Test seam: converts a CMSampleBuffer through the same path as encode().
+	static EncodedFrame test_convert_sample(EncoderConfig::Codec, BitstreamFormat, CMSampleBufferRef);
 
 private:
 	struct impl;

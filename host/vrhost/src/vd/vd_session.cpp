@@ -10,7 +10,6 @@
 #include "vd/vd_discovery.h"
 #include "vd/vd_settings.h"
 #include "vd/vd_wire.h"
-#include "wivrn/annexb.h"
 #include "wivrn/input_map.h"
 #include "wivrn/known_keys.h"
 
@@ -21,6 +20,7 @@ static_assert(XXH_VERSION_NUMBER >= 800, "XXH3 needs xxHash >= 0.8 (lz4's bundle
 
 #include <CoreVideo/CoreVideo.h>
 #include <algorithm>
+#include <array>
 #include <arpa/inet.h>
 #include <cmath>
 #include <condition_variable>
@@ -37,7 +37,9 @@ static_assert(XXH_VERSION_NUMBER >= 800, "XXH3 needs xxHash >= 0.8 (lz4's bundle
 #include <poll.h>
 #include <sys/socket.h>
 #include <thread>
+#include <type_traits>
 #include <unistd.h>
+#include <utility>
 
 namespace vrhost
 {
@@ -93,18 +95,125 @@ bool quest_family(int32_t t)
 	return t >= int32_t(HmdType::quest) and t <= int32_t(HmdType::quest3s);
 }
 
-std::vector<uint8_t> length_prefixed(std::span<const uint8_t> annexb_stream)
+// Persistent eye-1 encode worker thread so submit() does not spawn/join a pthread per frame.
+struct EyeWorker
 {
-	std::vector<uint8_t> out;
-	for (auto nal: annexb::split(annexb_stream))
+	std::mutex mutex;
+	std::condition_variable cv;
+	std::thread thread;
+	void (*task)(void *) = nullptr;
+	void * ctx = nullptr;
+	bool busy = false;
+	bool done = false;
+	bool stopping = false;
+	std::exception_ptr err;
+
+	void start()
 	{
-		uint32_t n = uint32_t(nal.size());
-		uint8_t len[4] = {uint8_t(n >> 24), uint8_t(n >> 16), uint8_t(n >> 8), uint8_t(n)};
-		out.insert(out.end(), len, len + 4);
-		out.insert(out.end(), nal.begin(), nal.end());
+		std::lock_guard lock(mutex);
+		if (thread.joinable())
+			return;
+		stopping = false;
+		task = nullptr;
+		ctx = nullptr;
+		busy = false;
+		done = false;
+		err = nullptr;
+		thread = std::thread([this] { loop(); });
 	}
-	return out;
-}
+
+	void stop()
+	{
+		std::thread t;
+		{
+			std::lock_guard lock(mutex);
+			stopping = true;
+			t = std::move(thread);
+			cv.notify_all();
+		}
+		if (t.joinable())
+			t.join();
+	}
+
+	~EyeWorker() { stop(); }
+
+	template <class Eye1Fn, class Eye0Fn>
+	[[nodiscard]] std::exception_ptr run_parallel(Eye1Fn && eye1_fn, Eye0Fn && eye0_fn)
+	{
+		auto invoke1 = +[](void * p) { (*static_cast<std::remove_reference_t<Eye1Fn> *>(p))(); };
+		bool dispatched = false;
+		{
+			std::lock_guard lock(mutex);
+			if (not stopping and thread.joinable() and not busy)
+			{
+				task = invoke1;
+				ctx = &eye1_fn;
+				busy = true;
+				done = false;
+				err = nullptr;
+				dispatched = true;
+				cv.notify_one();
+			}
+		}
+		std::exception_ptr err0, err1;
+		try
+		{
+			eye0_fn();
+		}
+		catch (...)
+		{
+			err0 = std::current_exception();
+		}
+		if (dispatched)
+		{
+			std::unique_lock lock(mutex);
+			cv.wait(lock, [&] { return done; });
+			err1 = std::exchange(err, nullptr);
+			busy = false;
+		}
+		else
+		{
+			try
+			{
+				eye1_fn();
+			}
+			catch (...)
+			{
+				err1 = std::current_exception();
+			}
+		}
+		return err0 ? err0 : err1;
+	}
+
+private:
+	void loop()
+	{
+		set_encode_thread_qos();
+		std::unique_lock lock(mutex);
+		while (true)
+		{
+			cv.wait(lock, [&] { return stopping or task != nullptr; });
+			if (stopping and task == nullptr)
+				return;
+			auto t = std::exchange(task, nullptr);
+			auto c = std::exchange(ctx, nullptr);
+			lock.unlock();
+			std::exception_ptr e;
+			try
+			{
+				t(c);
+			}
+			catch (...)
+			{
+				e = std::current_exception();
+			}
+			lock.lock();
+			err = e;
+			done = true;
+			cv.notify_all();
+		}
+	}
+};
 
 std::string host_name()
 {
@@ -220,6 +329,7 @@ struct VdSession::impl
 	std::atomic<bool> reset_encoders{false};
 	uint64_t encoded_frames = 0; // under encode_mutex
 	std::array<std::unique_ptr<VtEncoder>, 2> encoders;
+	EyeWorker eye_worker;
 	std::atomic<bool> idr_pending{true};
 	ns last_submit = 0;
 
@@ -394,6 +504,11 @@ struct VdSession::impl
 		streamer.set(key_allow_extrapolation, true);
 		streamer.set(key_auto_bitrate, false);
 		streamer.set(key_can_launch_steamvr, false);
+	}
+
+	~impl()
+	{
+		eye_worker.stop();
 	}
 
 	void log(const std::string & s)
@@ -1064,6 +1179,7 @@ struct VdSession::impl
 	{
 		try
 		{
+			std::vector<int16_t> pcm;
 			while (not quit)
 			{
 				int32_t n;
@@ -1071,7 +1187,7 @@ struct VdSession::impl
 					break;
 				if (n < 0 or n > (1 << 20) or n % 2)
 					throw std::runtime_error("bad audio packet");
-				std::vector<int16_t> pcm(size_t(n) / 2);
+				pcm.resize(size_t(n) / 2);
 				if (n and not chan->read_exact(pcm.data(), size_t(n)))
 					break;
 				stats.mic_packets++;
@@ -1107,6 +1223,7 @@ void VdSession::start(SessionListener * l)
 		p->udp_fd = bind_udp(p->cfg.discovery_port, p->bound.discovery);
 	else
 		p->log("vd: no discovery key: discovery responder off (the headset cannot find this computer)");
+	p->eye_worker.start();
 	p->accept_thread = std::thread([this] { p->accept_loop(); });
 	p->sender = std::thread([this] { p->sender_loop(); });
 }
@@ -1115,6 +1232,7 @@ void VdSession::stop()
 {
 	if (p->quit.exchange(true))
 		return;
+	p->eye_worker.stop();
 	if (p->accept_thread.joinable())
 		p->accept_thread.join();
 	p->drop_session("host stopping");
@@ -1262,33 +1380,16 @@ void VdSession::submit(const Frame & f)
 	int64_t pts = int64_t(p->encoded_frames++) * int64_t(d * period);
 	// An encode error (or the watchdog's EncodeStalled) of either eye is passed on after both are done; both eyes then
 	// restart on an IDR together (a stalled encoder starts a new stream).
-	std::exception_ptr err[2];
-	std::thread right([&] {
-		set_encode_thread_qos();
-		try
-		{
-			out[1] = p->encoders[1]->encode(buf[1], pts, idr);
-		}
-		catch (...)
-		{
-			err[1] = std::current_exception();
-		}
-	});
-	try
-	{
-		out[0] = p->encoders[0]->encode(buf[0], pts, idr);
-	}
-	catch (...)
-	{
-		err[0] = std::current_exception();
-	}
-	right.join();
+	const auto fmt = annexb_out ? VtEncoder::BitstreamFormat::annexb : VtEncoder::BitstreamFormat::length_prefixed_4b;
+	std::exception_ptr err = p->eye_worker.run_parallel(
+	        [&] { out[1] = p->encoders[1]->encode(buf[1], pts, idr, fmt); },
+	        [&] { out[0] = p->encoders[0]->encode(buf[0], pts, idr, fmt); });
 	for (auto b: buf)
 		CVPixelBufferRelease(b);
-	if (err[0] or err[1])
+	if (err)
 	{
 		p->idr_pending = true;
-		std::rethrow_exception(err[0] ? err[0] : err[1]);
+		std::rethrow_exception(err);
 	}
 
 	ns now = now_ns();
@@ -1321,7 +1422,7 @@ void VdSession::submit(const Frame & f)
 	// VD-FACT(eye-delivery, annexb-default): eye 0 in the frame message, eye 1 as slice 1, same timestamp.
 	std::array<std::vector<uint8_t>, 2> bits;
 	for (int e = 0; e < 2; ++e)
-		bits[e] = annexb_out ? std::move(out[e].annexb) : length_prefixed(out[e].annexb);
+		bits[e] = std::move(out[e].annexb);
 	md.data_size = int32_t(bits[0].size());
 	p->stats.last_encode_ns = encode_ns;
 	if (not p->queue_frame({std::move(v), md, std::move(bits), md.is_sync_frame != 0}))
@@ -1365,18 +1466,40 @@ void VdSession::send_audio(std::span<const int16_t> pcm)
 		return;
 	// VD-FACT(audio-format): LE i32 byte count + S16 PCM, in packets of at most 1152 bytes like the Streamer's.
 	auto bytes = std::span(reinterpret_cast<const uint8_t *>(pcm.data()), pcm.size_bytes());
-	while (not bytes.empty())
+	if (bytes.empty())
+		return;
+	const size_t n_chunks = (bytes.size() + speaker_packet_bytes - 1) / speaker_packet_bytes;
+	struct ChunkStorage
+	{
+		std::array<uint8_t, 4> hdr;
+		std::array<std::span<const uint8_t>, 2> spans;
+	};
+	constexpr size_t kStackChunks = 16;
+	std::array<ChunkStorage, kStackChunks> stack_chunks;
+	std::array<Channel::Parts, kStackChunks> stack_msgs;
+	std::vector<ChunkStorage> heap_chunks;
+	std::vector<Channel::Parts> heap_msgs;
+	ChunkStorage * chunks = stack_chunks.data();
+	Channel::Parts * msgs = stack_msgs.data();
+	if (n_chunks > kStackChunks)
+	{
+		heap_chunks.resize(n_chunks);
+		heap_msgs.resize(n_chunks);
+		chunks = heap_chunks.data();
+		msgs = heap_msgs.data();
+	}
+	for (size_t i = 0; i < n_chunks; ++i)
 	{
 		auto part = bytes.first(std::min<size_t>(bytes.size(), speaker_packet_bytes));
 		bytes = bytes.subspan(part.size());
-		std::vector<uint8_t> msg(4 + part.size());
 		int32_t n = int32_t(part.size());
-		memcpy(msg.data(), &n, 4);
-		memcpy(msg.data() + 4, part.data(), part.size());
-		if (not a->send(msg))
-			return;
-		p->stats.audio_packets++;
+		memcpy(chunks[i].hdr.data(), &n, 4);
+		chunks[i].spans = {std::span<const uint8_t>(chunks[i].hdr), part};
+		msgs[i] = chunks[i].spans;
 	}
+	if (not a->send_messages({msgs, n_chunks}))
+		return;
+	p->stats.audio_packets += n_chunks;
 }
 
 void VdSession::set_microphone(bool on)

@@ -26,16 +26,20 @@
 #include <CoreVideo/CoreVideo.h>
 #include <arpa/inet.h>
 #include <algorithm>
+#include <array>
 #include <cinttypes>
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
 #include <ctime>
+#include <exception>
 #include <map>
 #include <poll.h>
 #include <random>
 #include <shared_mutex>
+#include <type_traits>
 #include <unistd.h>
+#include <utility>
 
 using namespace std::chrono_literals;
 
@@ -262,6 +266,126 @@ static XrFovf to_xr(const Fov & f)
 	return XrFovf{f.left, f.right, f.up, f.down};
 }
 
+// Persistent eye-1 worker thread so submit() does not spawn/join a pthread per frame.
+struct EyeWorker
+{
+	std::mutex mutex;
+	std::condition_variable cv;
+	std::thread thread;
+	void (*task)(void *) = nullptr;
+	void * ctx = nullptr;
+	bool busy = false;
+	bool done = false;
+	bool stopping = false;
+	std::exception_ptr err;
+
+	void start()
+	{
+		std::lock_guard lock(mutex);
+		if (thread.joinable())
+			return;
+		stopping = false;
+		task = nullptr;
+		ctx = nullptr;
+		busy = false;
+		done = false;
+		err = nullptr;
+		thread = std::thread([this] { loop(); });
+	}
+
+	void stop()
+	{
+		std::thread t;
+		{
+			std::lock_guard lock(mutex);
+			stopping = true;
+			t = std::move(thread);
+			cv.notify_all();
+		}
+		if (t.joinable())
+			t.join();
+	}
+
+	~EyeWorker() { stop(); }
+
+	template <class Eye1Fn, class Eye0Fn>
+	[[nodiscard]] std::exception_ptr run_parallel(Eye1Fn && eye1_fn, Eye0Fn && eye0_fn)
+	{
+		auto invoke1 = +[](void * p) { (*static_cast<std::remove_reference_t<Eye1Fn> *>(p))(); };
+		bool dispatched = false;
+		{
+			std::lock_guard lock(mutex);
+			if (not stopping and thread.joinable() and not busy)
+			{
+				task = invoke1;
+				ctx = &eye1_fn;
+				busy = true;
+				done = false;
+				err = nullptr;
+				dispatched = true;
+				cv.notify_one();
+			}
+		}
+		std::exception_ptr err0, err1;
+		try
+		{
+			eye0_fn();
+		}
+		catch (...)
+		{
+			err0 = std::current_exception();
+		}
+		if (dispatched)
+		{
+			std::unique_lock lock(mutex);
+			cv.wait(lock, [&] { return done; });
+			err1 = std::exchange(err, nullptr);
+			busy = false;
+		}
+		else
+		{
+			try
+			{
+				eye1_fn();
+			}
+			catch (...)
+			{
+				err1 = std::current_exception();
+			}
+		}
+		return err0 ? err0 : err1;
+	}
+
+private:
+	void loop()
+	{
+		set_encode_thread_qos();
+		std::unique_lock lock(mutex);
+		while (true)
+		{
+			cv.wait(lock, [&] { return stopping or task != nullptr; });
+			if (stopping and task == nullptr)
+				return;
+			auto t = std::exchange(task, nullptr);
+			auto c = std::exchange(ctx, nullptr);
+			lock.unlock();
+			std::exception_ptr e;
+			try
+			{
+				t(c);
+			}
+			catch (...)
+			{
+				e = std::current_exception();
+			}
+			lock.lock();
+			err = e;
+			done = true;
+			cv.notify_all();
+		}
+	}
+};
+
 struct WivrnSession::impl
 {
 	WivrnConfig cfg;
@@ -303,6 +427,13 @@ struct WivrnSession::impl
 	mutable std::mutex encode_mutex;          // encoder (re)creation
 	std::array<std::mutex, 2> eye_mutex; // per-eye encode
 	std::array<std::unique_ptr<VtEncoder>, 2> encoders;
+	struct DefaultFoveation
+	{
+		std::vector<uint16_t> x;
+		std::vector<uint16_t> y;
+	};
+	std::array<DefaultFoveation, 2> default_foveation;
+	EyeWorker eye_worker;
 	std::array<IdrState, 2> idr;
 	EncoderConfig::Codec codec = EncoderConfig::Codec::hevc;
 	std::array<ns, 2> last_idr_ns{}; // keyframe_interval_s (under eye_mutex)
@@ -395,6 +526,11 @@ struct WivrnSession::impl
 	void on_headset_info(const fh::headset_info_packet &);
 	void handle(fh::packets && packet);
 	void send_frame_eye(int eye, const Frame & f, uint64_t wire, CVPixelBufferRef buf);
+
+	~impl()
+	{
+		eye_worker.stop();
+	}
 };
 
 // The sender of a datagram on the dual-stack (AF_INET6) stream socket as a sockaddr_in6. macOS reports an IPv4 sender
@@ -744,6 +880,8 @@ void WivrnSession::impl::on_headset_info(const fh::headset_info_packet & hi)
 			        .bitrate_bps = cfg.bitrate_bps / 2,
 			        .prioritize_speed = cfg.prioritize_speed,
 			});
+			default_foveation[i].x = {uint16_t(h.eye_width)};
+			default_foveation[i].y = {uint16_t(h.eye_height)};
 			idr[i].reset();
 		}
 	}
@@ -1044,14 +1182,15 @@ void WivrnSession::impl::send_frame_eye(int eye, const Frame & f, uint64_t wire,
 	VtEncoder * enc;
 	bool idr_frame;
 	EncodedFrame out;
-	uint16_t width, height;
+	th::video_stream_data_shard shard{};
+	shard.stream_item_idx = uint8_t(eye);
+	shard.frame_idx = wire;
+	shard.shard_idx = 0;
 	{
 		std::lock_guard lock(eye_mutex[eye]);
 		enc = encoders[eye].get();
 		if (not enc)
 			return;
-		width = uint16_t(enc->config().width);
-		height = uint16_t(enc->config().height);
 		idr_frame = idr[eye].frame_is_idr(wire);
 		// periodic refresh (keyframe interval): VideoToolbox's low-latency rate control ignores
 		// MaxKeyFrameIntervalDuration, so the IDR is forced here
@@ -1071,28 +1210,23 @@ void WivrnSession::impl::send_frame_eye(int eye, const Frame & f, uint64_t wire,
 		}
 		if (out.idr)
 			last_idr_ns[eye] = now;
-	}
-	if (out.annexb.empty())
-		return; // dropped by the encoder
-	stats.last_encode_ns = out.encode_end - out.encode_begin;
+		if (out.annexb.empty())
+			return; // dropped by the encoder
 
-	th::video_stream_data_shard shard{};
-	shard.stream_item_idx = uint8_t(eye);
-	shard.frame_idx = wire;
-	shard.shard_idx = 0;
-	th::video_stream_data_shard::view_info_t vi{};
-	vi.display_time = clock.to_headset(f.display_time);
-	for (int i = 0; i < 2; ++i)
-	{
-		vi.pose[i] = to_xr(f.pose[i]);
-		vi.fov[i] = to_xr(f.fov[i]);
-		// The compositor's foveation (WiVRn foveation_parameter), or identity: one 1:1 band covering the whole axis
-		// (stream_defoveator::defoveated_size = W x H).
-		vi.foveation[i].x = f.foveation[i].x.empty() ? std::vector<uint16_t>{width} : f.foveation[i].x;
-		vi.foveation[i].y = f.foveation[i].y.empty() ? std::vector<uint16_t>{height} : f.foveation[i].y;
+		auto & vi = shard.view_info.emplace();
+		vi.display_time = clock.to_headset(f.display_time);
+		for (int i = 0; i < 2; ++i)
+		{
+			vi.pose[i] = to_xr(f.pose[i]);
+			vi.fov[i] = to_xr(f.fov[i]);
+			// The compositor's foveation (WiVRn foveation_parameter), or identity: one 1:1 band covering the whole axis
+			// (stream_defoveator::defoveated_size = W x H).
+			vi.foveation[i].x = f.foveation[i].x.empty() ? default_foveation[eye].x : f.foveation[i].x;
+			vi.foveation[i].y = f.foveation[i].y.empty() ? default_foveation[eye].y : f.foveation[i].y;
+		}
+		vi.alpha = false;
 	}
-	vi.alpha = false;
-	shard.view_info = vi;
+	stats.last_encode_ns = out.encode_end - out.encode_begin;
 
 	th::video_stream_data_shard::timing_info_t timing{
 	        .encode_begin = clock.to_headset(out.encode_begin),
@@ -1174,12 +1308,14 @@ void WivrnSession::start(SessionListener * l)
 		                                                });
 	}
 	p->quit = false;
+	p->eye_worker.start();
 	p->accept_thread = std::thread([this] { p->accept_loop(); });
 }
 
 void WivrnSession::stop()
 {
 	p->quit = true;
+	p->eye_worker.stop();
 	if (p->accept_thread.joinable())
 		p->accept_thread.join();
 	p->publisher.reset();
@@ -1354,35 +1490,21 @@ void WivrnSession::submit(const Frame & f)
 			buf[eye] = nullptr;
 	// Both eyes are encoded concurrently (two VideoToolbox sessions); the media engine serialises them partly, but
 	// the second eye no longer waits for the first eye's send. Each eye's error has its own slot (both eyes can fail
-	// at once, e.g. both encoders' watchdogs); the first is passed on after the join.
-	std::exception_ptr err[2];
-	std::thread right([&] {
-		set_encode_thread_qos();
-		try
-		{
-			if (buf[1])
-				p->send_frame_eye(1, f, wire, buf[1]);
-		}
-		catch (...)
-		{
-			err[1] = std::current_exception();
-		}
-	});
-	try
-	{
-		if (buf[0])
-			p->send_frame_eye(0, f, wire, buf[0]);
-	}
-	catch (...)
-	{
-		err[0] = std::current_exception();
-	}
-	right.join();
+	// at once, e.g. both encoders' watchdogs); the first is returned and rethrown after both complete.
+	std::exception_ptr err = p->eye_worker.run_parallel(
+	        [&] {
+		        if (buf[1])
+			        p->send_frame_eye(1, f, wire, buf[1]);
+	        },
+	        [&] {
+		        if (buf[0])
+			        p->send_frame_eye(0, f, wire, buf[0]);
+	        });
 	for (auto b: buf)
 		if (b)
 			CVPixelBufferRelease(b);
-	if (err[0] or err[1])
-		std::rethrow_exception(err[0] ? err[0] : err[1]);
+	if (err)
+		std::rethrow_exception(err);
 }
 
 bool WivrnSession::test_delay_encoder_outputs(int frames, uint32_t ms)
