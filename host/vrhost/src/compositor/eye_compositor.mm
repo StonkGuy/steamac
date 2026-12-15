@@ -279,6 +279,7 @@ struct EyeCompositor::impl
 	};
 	std::array<OutEntry, 16> out_cache{};
 	uint64_t cache_stamp = 0;
+	OutCacheStats out_stats;
 
 	id<MTLTexture> acquire_input_texture(IOSurfaceRef surface, MTLPixelFormat fmt);
 	bool acquire_output_textures(CVPixelBufferRef out, id<MTLTexture> __strong & luma, id<MTLTexture> __strong & chroma,
@@ -334,6 +335,7 @@ bool EyeCompositor::impl::acquire_output_textures(CVPixelBufferRef out, id<MTLTe
 			auto & e = out_cache[i];
 			if (e.sid == sid && e.w == lw && e.h == lh && e.luma && e.chroma)
 			{
+				out_stats.hits++;
 				e.stamp = stamp;
 				luma = e.luma;
 				chroma = e.chroma;
@@ -342,6 +344,7 @@ bool EyeCompositor::impl::acquire_output_textures(CVPixelBufferRef out, id<MTLTe
 			if (!e.luma || e.stamp < out_cache[lru].stamp)
 				lru = i;
 		}
+		out_stats.misses++;
 		uint32_t cw = uint32_t(CVPixelBufferGetWidthOfPlane(out, 1));
 		uint32_t ch = uint32_t(CVPixelBufferGetHeightOfPlane(out, 1));
 		MTLTextureDescriptor * ld = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm
@@ -360,6 +363,8 @@ bool EyeCompositor::impl::acquire_output_textures(CVPixelBufferRef out, id<MTLTe
 			return true;
 		}
 	}
+	if (sid == 0)
+		out_stats.misses++;
 	for (int pl = 0; pl < 2; pl++)
 	{
 		if (CVMetalTextureCacheCreateTextureFromImage(nullptr, cache, out, nullptr,
@@ -477,6 +482,11 @@ EyeCompositor::~EyeCompositor()
 int64_t EyeCompositor::last_gpu_ns() const
 {
 	return p->gpu_ns;
+}
+
+EyeCompositor::OutCacheStats EyeCompositor::out_cache_stats() const
+{
+	return p->out_stats;
 }
 
 const char * EyeCompositor::last_upscaler() const

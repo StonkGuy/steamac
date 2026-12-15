@@ -59,6 +59,14 @@ public:
 	// GPU time of the last compose() in ns (MTLCommandBuffer GPUEndTime - GPUStartTime)
 	int64_t last_gpu_ns() const;
 
+	// Output buffers whose Metal textures came from the cache (the encoder's pool handed back a buffer this compositor
+	// wrote before) vs. ones mapped anew, since construction
+	struct OutCacheStats
+	{
+		uint64_t hits = 0, misses = 0;
+	};
+	OutCacheStats out_cache_stats() const;
+
 	// Test seam: compositors made from now on act as if the device had no MetalFX spatial scaler (bilinear fallback).
 	static void test_force_metalfx_unsupported(bool);
 

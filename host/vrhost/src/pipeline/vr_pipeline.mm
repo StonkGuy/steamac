@@ -441,7 +441,11 @@ void VrPipeline::on_frame(const LinkFrame & f)
 			fixed.fov[e] = {info->fov[e].left, info->fov[e].right, info->fov[e].up, info->fov[e].down};
 		frame = &fixed;
 	}
+	auto cache0 = bridge->out_cache_stats();
 	(*bridge)(*frame);
+	auto cache1 = bridge->out_cache_stats();
+	st.out_cache_hits += cache1.hits - cache0.hits;
+	st.out_cache_misses += cache1.misses - cache0.misses;
 	last_upscaler = bridge->last_upscaler();
 	last_compose_gpu_ns = bridge->last_timing().compose_gpu_ns;
 	// the encode + send of this frame runs on the sink's thread (on_sent); the images are released on return

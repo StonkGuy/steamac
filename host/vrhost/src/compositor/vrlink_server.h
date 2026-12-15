@@ -67,6 +67,7 @@ class CompositorBridge
 public:
 	CompositorBridge(uint32_t out_w, uint32_t out_h, EyeEncoderSink & encoder, CompositorOptions = {});
 	const char * last_upscaler() const { return compositor.last_upscaler(); }
+	EyeCompositor::OutCacheStats out_cache_stats() const { return compositor.out_cache_stats(); }
 	void operator()(const LinkFrame & frame);
 	// timings of the last frame (host ns)
 	struct Timing

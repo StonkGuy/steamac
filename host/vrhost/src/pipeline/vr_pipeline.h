@@ -83,6 +83,8 @@ struct PipelineStats
 	std::atomic<uint64_t> received{0}, submitted{0}, no_headset{0};
 	std::atomic<uint64_t> superseded{0}; // composed, then replaced by a newer frame before its encode started
 	std::atomic<uint64_t> encode_stalls{0}; // given up by the encoder's watchdog (VtEncoder, EncodeStalled)
+	// the compositor's output texture cache: buffers the sink's pool handed back (hit) vs. mapped anew (miss)
+	std::atomic<uint64_t> out_cache_hits{0}, out_cache_misses{0};
 	std::atomic<int64_t> last_compose_gpu_ns{0}, last_latency_ns{0}; // app submit -> encoded + sent
 };
 
