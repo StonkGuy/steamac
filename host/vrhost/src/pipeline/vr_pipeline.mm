@@ -78,7 +78,7 @@ void SessionEncoderSink::encode(int eye, CVPixelBufferRef buffer, const LinkFram
 		queued = std::exchange(building, Job{});
 		has_job = true;
 	}
-	jcv.notify_one();
+	jcv.notify_all(); // drain() waits on the same condition variable
 }
 
 void SessionEncoderSink::drain()
