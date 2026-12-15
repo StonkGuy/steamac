@@ -3,6 +3,7 @@
 #include "vr_pipeline.h"
 #include "encoder/vt_encoder.h"
 #include "session/clock.h"
+#include "session/thread_qos.h"
 #include "vrlink.h"
 #include "wivrn/input_map.h"
 #include <algorithm>
@@ -96,6 +97,7 @@ void SessionEncoderSink::drain()
 void SessionEncoderSink::run()
 {
 	pthread_setname_np("vrhost-encode");
+	set_encode_thread_qos();
 	for (;;)
 	{
 		Job j;

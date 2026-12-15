@@ -4,6 +4,7 @@
 #include "encoder/vt_encoder.h"
 #include "session/clock.h"
 #include "session/pose_history.h"
+#include "session/thread_qos.h"
 #include "vd/vd_accounts.h"
 #include "vd/vd_channel.h"
 #include "vd/vd_discovery.h"
@@ -1261,6 +1262,7 @@ void VdSession::submit(const Frame & f)
 	// restart on an IDR together (a stalled encoder starts a new stream).
 	std::exception_ptr err[2];
 	std::thread right([&] {
+		set_encode_thread_qos();
 		try
 		{
 			out[1] = p->encoders[1]->encode(buf[1], pts, idr);

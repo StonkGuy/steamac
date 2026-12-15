@@ -2,10 +2,12 @@
 // SessionEncoderSink hands the composed frame to its own encode thread: encode() returns while the session still
 // encodes and sends the frame before (the link thread releases the game's images and composes the next frame meanwhile),
 // one frame waits at most and a newer one replaces it, and every submitted frame keeps its id, poses and buffers. A frame
-// the encoder's watchdog gave up is counted and dropped without failing the sink.
+// the encoder's watchdog gave up is counted and dropped without failing the sink. The encode thread runs at
+// user-interactive QoS.
 #include "pipeline/vr_pipeline.h"
 #include "encoder/vt_encoder.h"
 #include "session/clock.h"
+#include "session/thread_qos.h"
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -34,6 +36,7 @@ struct GateSession final : VrSession
 	int open = 0, entered = 0;
 	std::vector<uint64_t> ids;
 	std::vector<bool> surfaces_ok;
+	std::vector<qos_class_t> qos; // of the thread that called submit()
 	uint64_t stall_id = ~0ull; // submit() of this frame throws EncodeStalled, as WivrnSession/VdSession pass it on
 	void start(SessionListener *) override {}
 	void stop() override {}
@@ -50,6 +53,10 @@ struct GateSession final : VrSession
 		cv.wait(l, [&] { return open > 0; });
 		open--;
 		ids.push_back(f.frame_id);
+		qos_class_t q = QOS_CLASS_UNSPECIFIED;
+		int rel = 0;
+		pthread_get_qos_class_np(pthread_self(), &q, &rel);
+		qos.push_back(q);
 		surfaces_ok.push_back(f.eye[0].surface and f.eye[1].surface and f.eye[0].surface != f.eye[1].surface and
 		                      f.pose[1].position[0] == float(f.frame_id));
 		if (f.frame_id == stall_id)
@@ -88,6 +95,26 @@ static void push(SessionEncoderSink & sink, uint64_t id)
 
 int main()
 {
+	// set_encode_thread_qos() (also the per-eye threads of WivrnSession/VdSession::submit): a new std::thread does not
+	// inherit its creator's class, so it has to be asked for on every encode thread
+	{
+		qos_class_t before = QOS_CLASS_UNSPECIFIED, after = QOS_CLASS_UNSPECIFIED, child = QOS_CLASS_UNSPECIFIED;
+		auto get = [] {
+			qos_class_t q = QOS_CLASS_UNSPECIFIED;
+			int rel = 0;
+			pthread_get_qos_class_np(pthread_self(), &q, &rel);
+			return q;
+		};
+		std::thread t([&] {
+			before = get();
+			set_encode_thread_qos();
+			after = get();
+			std::thread([&] { child = get(); }).join();
+		});
+		t.join();
+		printf("thread QoS: new thread %#x, after set_encode_thread_qos %#x, its new thread %#x\n", before, after, child);
+		CHECK(after == QOS_CLASS_USER_INTERACTIVE); // (child: macOS behaviour, printed only)
+	}
 	GateSession s;
 	std::vector<uint64_t> sent;
 	std::mutex sm;
@@ -113,6 +140,10 @@ int main()
 		CHECK((s.ids == std::vector<uint64_t>{1, 4}));
 		for (bool ok: s.surfaces_ok)
 			CHECK(ok);
+		// the encode thread runs at user-interactive QoS (session/thread_qos.h)
+		CHECK(s.qos.size() == 2);
+		for (qos_class_t q: s.qos)
+			CHECK(q == QOS_CLASS_USER_INTERACTIVE);
 		std::lock_guard l(sm);
 		CHECK((sent == std::vector<uint64_t>{1, 4}));
 	}

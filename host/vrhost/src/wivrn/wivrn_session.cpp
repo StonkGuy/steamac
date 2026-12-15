@@ -8,6 +8,7 @@
 
 #include "encoder/vt_encoder.h"
 #include "session/clock.h"
+#include "session/thread_qos.h"
 #include "wivrn/dnssd_publisher.h"
 #include "wivrn/known_keys.h"
 
@@ -1353,6 +1354,7 @@ void WivrnSession::submit(const Frame & f)
 	// the second eye no longer waits for the first eye's send.
 	std::exception_ptr err;
 	std::thread right([&] {
+		set_encode_thread_qos();
 		try
 		{
 			if (buf[1])
