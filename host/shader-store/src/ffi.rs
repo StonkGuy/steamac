@@ -177,25 +177,21 @@ pub unsafe extern "C" fn steamac_store_put(
     })
 }
 
-/// Waits until everything queued is committed
+/// Waits until everything queued is committed. 0 on success, -1 on failure or without a store.
 #[no_mangle]
-pub extern "C" fn steamac_store_flush() {
-    guard((), || {
-        if let Some(s) = current() {
-            s.flush()
-        }
+pub extern "C" fn steamac_store_flush() -> i32 {
+    guard(-1, || match current() {
+        Some(s) if s.flush() => 0,
+        _ => -1,
     })
 }
 
-/// Removes every entry. 0, or -1 without a store.
+/// Removes every entry. 0 on success, -1 on failure or without a store.
 #[no_mangle]
 pub extern "C" fn steamac_store_clear() -> i32 {
     guard(-1, || match current() {
-        Some(s) => {
-            s.clear();
-            0
-        }
-        None => -1,
+        Some(s) if s.clear() => 0,
+        _ => -1,
     })
 }
 
@@ -237,6 +233,24 @@ pub struct NamespaceUsage {
     pub bytes: u64,
 }
 
+unsafe fn write_app_usage(out: *mut AppUsage, cap: usize, rows: &[(u32, crate::store::Usage)]) -> i64 {
+    for (i, (app, u)) in rows.iter().take(if out.is_null() { 0 } else { cap }).enumerate() {
+        unsafe { *out.add(i) = AppUsage { app: *app, entries: u.entries, bytes: u.bytes } };
+    }
+    rows.len() as i64
+}
+
+unsafe fn write_namespace_usage(out: *mut NamespaceUsage, cap: usize, rows: &[(String, crate::store::Usage)]) -> i64 {
+    for (i, (ns, u)) in rows.iter().take(if out.is_null() { 0 } else { cap }).enumerate() {
+        let mut name = [0 as c_char; crate::store::NAMESPACE_MAX + 1];
+        for (dst, src) in name.iter_mut().zip(ns.bytes().take(crate::store::NAMESPACE_MAX)) {
+            *dst = src as c_char;
+        }
+        unsafe { *out.add(i) = NamespaceUsage { ns: name, entries: u.entries, bytes: u.bytes } };
+    }
+    rows.len() as i64
+}
+
 /// Fills up to `cap` entries of `out`, largest first, and returns how many there are (more than
 /// `cap` when `out` was too small); -1 without a store.
 ///
@@ -247,10 +261,20 @@ pub unsafe extern "C" fn steamac_store_usage_by_app(out: *mut AppUsage, cap: usi
     guard(-1, || {
         let Some(store) = current() else { return -1 };
         let Ok(rows) = store.usage_by_app() else { return -1 };
-        for (i, (app, u)) in rows.iter().take(if out.is_null() { 0 } else { cap }).enumerate() {
-            unsafe { *out.add(i) = AppUsage { app: *app, entries: u.entries, bytes: u.bytes } };
-        }
-        rows.len() as i64
+        unsafe { write_app_usage(out, cap, &rows) }
+    })
+}
+
+/// As steamac_store_usage_by_app, without flushing pending writes (for live UI telemetry).
+///
+/// # Safety
+/// `out` points to `cap` writable entries (or is NULL with `cap` 0).
+#[no_mangle]
+pub unsafe extern "C" fn steamac_store_usage_by_app_cached(out: *mut AppUsage, cap: usize) -> i64 {
+    guard(-1, || {
+        let Some(store) = current() else { return -1 };
+        let Ok(rows) = store.usage_by_app_cached() else { return -1 };
+        unsafe { write_app_usage(out, cap, &rows) }
     })
 }
 
@@ -263,25 +287,28 @@ pub unsafe extern "C" fn steamac_store_usage_by_namespace(out: *mut NamespaceUsa
     guard(-1, || {
         let Some(store) = current() else { return -1 };
         let Ok(rows) = store.usage_by_namespace() else { return -1 };
-        for (i, (ns, u)) in rows.iter().take(if out.is_null() { 0 } else { cap }).enumerate() {
-            let mut name = [0 as c_char; crate::store::NAMESPACE_MAX + 1];
-            for (dst, src) in name.iter_mut().zip(ns.bytes().take(crate::store::NAMESPACE_MAX)) {
-                *dst = src as c_char;
-            }
-            unsafe { *out.add(i) = NamespaceUsage { ns: name, entries: u.entries, bytes: u.bytes } };
-        }
-        rows.len() as i64
+        unsafe { write_namespace_usage(out, cap, &rows) }
     })
 }
 
-/// Removes the entries a game used last (0: those used outside a game). 0, or -1 without a store.
+/// As steamac_store_usage_by_namespace, without flushing pending writes (for live UI telemetry).
+///
+/// # Safety
+/// `out` points to `cap` writable entries (or is NULL with `cap` 0).
+#[no_mangle]
+pub unsafe extern "C" fn steamac_store_usage_by_namespace_cached(out: *mut NamespaceUsage, cap: usize) -> i64 {
+    guard(-1, || {
+        let Some(store) = current() else { return -1 };
+        let Ok(rows) = store.usage_by_namespace_cached() else { return -1 };
+        unsafe { write_namespace_usage(out, cap, &rows) }
+    })
+}
+
+/// Removes the entries a game used last (0: those used outside a game). 0 on success, -1 on failure or without a store.
 #[no_mangle]
 pub extern "C" fn steamac_store_clear_app(app: u32) -> i32 {
     guard(-1, || match current() {
-        Some(s) => {
-            s.clear_app(app);
-            0
-        }
-        None => -1,
+        Some(s) if s.clear_app(app) => 0,
+        _ => -1,
     })
 }

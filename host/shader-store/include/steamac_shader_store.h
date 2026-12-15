@@ -53,6 +53,9 @@ int32_t steamac_store_stats(struct steamac_store_stats *out);
 /* Fill up to cap entries, largest first; return how many there are (-1 without a store) */
 int64_t steamac_store_usage_by_app(struct steamac_store_app_usage *out, size_t cap);
 int64_t steamac_store_usage_by_namespace(struct steamac_store_namespace_usage *out, size_t cap);
+/* Non-flushing variants for live UI telemetry; return how many entries exist (-1 without a store) */
+int64_t steamac_store_usage_by_app_cached(struct steamac_store_app_usage *out, size_t cap);
+int64_t steamac_store_usage_by_namespace_cached(struct steamac_store_namespace_usage *out, size_t cap);
 
 /* Engines */
 int32_t steamac_store_available(void);
@@ -63,7 +66,8 @@ void steamac_store_free(uint8_t *value, size_t len);
 /* 0 queued (or no store), -1 invalid arguments; namespace <= 64 bytes, key 1..4096 bytes */
 int32_t steamac_store_put(const char *ns, const uint8_t *key, size_t key_len, const uint8_t *value,
                           size_t value_len);
-void steamac_store_flush(void);
+/* 0 on success, -1 on failure or without a store */
+int32_t steamac_store_flush(void);
 
 #ifdef __cplusplus
 }
