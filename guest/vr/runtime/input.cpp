@@ -12,9 +12,9 @@
 
 #include <algorithm>
 #include <cstdio>
-#include <map>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "input_bindings.h"
@@ -33,6 +33,17 @@ std::string lower(std::string s) {
   return s;
 }
 
+enum class ActionKind : uint8_t { None = 0, Boolean, Vector, Pose, Skeleton, Vibration, Unknown };
+
+ActionKind parse_action_kind(const std::string &type) {
+  if (type == "boolean") return ActionKind::Boolean;
+  if (type == "vector1" || type == "vector2" || type == "vector3") return ActionKind::Vector;
+  if (type == "pose") return ActionKind::Pose;
+  if (type == "skeleton") return ActionKind::Skeleton;
+  if (type == "vibration") return ActionKind::Vibration;
+  return ActionKind::Unknown;
+}
+
 struct ActionState {
   bool digital = false, prev_digital = false, active = false;
   float v[3] = {}, prev_v[3] = {};
@@ -45,7 +56,35 @@ struct ActionState {
 struct Slot {
   std::string path;
   int action = -1;
+  ActionKind kind = ActionKind::None;
+  int8_t skel_hand = -1;
+  int8_t pose_dev[3] = {-1, -1, -1};   // by restrict source: 0 any, 1 left, 2 right
+  int8_t pose_hand[3] = {-1, -1, -1};
+  uint8_t haptic_mask = 0;
   ActionState st[3];
+};
+
+struct CompiledBinding {
+  const Binding *b;
+  size_t set_slot;
+  size_t out_slot;
+};
+
+struct CompiledChord {
+  struct Input {
+    int hand;
+    InputComp comp_id;
+    InputSlot sub_id;
+  };
+  size_t set_slot;
+  size_t out_slot;
+  uint8_t first_hand;
+  std::vector<Input> inputs;
+};
+
+struct CompiledHead {
+  size_t set_slot;
+  size_t out_slot;
 };
 const char *const kHandPath[2] = {"/user/hand/left", "/user/hand/right"};
 
@@ -65,15 +104,84 @@ class Input : public StubIVRInput {
       return VRInputError_InvalidParam;
     }
     if (!err.empty()) SVR_ERR("action manifest %s: %s (actions stay unbound)", path, err.c_str());
-    for (Slot &s : slots_) s.action = -1, s.st[0] = s.st[1] = s.st[2] = ActionState{};
+    clear_slots_locked();
     manifest_ = std::move(m);
-    manifest_path_ = path;
-    action_slots_.clear();
+    manifest_path_ = path ? path : "";
     for (size_t i = 0; i < manifest_.actions.size(); i++) {
       uint64_t h = handle(manifest_.actions[i].name);
-      slots_[h - 1].action = (int)i;
+      Slot &s = slots_[h - 1];
+      s.action = (int)i;
+      s.kind = parse_action_kind(manifest_.actions[i].type);
+      if (manifest_.actions[i].skeleton == "/skeleton/hand/left") s.skel_hand = 0;
+      else if (manifest_.actions[i].skeleton == "/skeleton/hand/right") s.skel_hand = 1;
       action_slots_.push_back(h - 1);
     }
+    for (const auto &sk : manifest_.skeletons) {
+      auto it = handles_.find(sk.output);
+      if (it == handles_.end()) continue;
+      Slot &s = slots_[it->second - 1];
+      if (s.action >= 0 && s.skel_hand < 0) s.skel_hand = (int8_t)sk.hand;
+    }
+    for (size_t idx : action_slots_) {
+      Slot &s = slots_[idx];
+      if (s.kind == ActionKind::Skeleton && s.skel_hand >= 0) {
+        int8_t dev = s.skel_hand ? SVR_DEV_RIGHT_GRIP : SVR_DEV_LEFT_GRIP;
+        s.pose_dev[0] = dev;
+        s.pose_hand[0] = s.skel_hand;
+        s.pose_dev[1 + s.skel_hand] = dev;
+        s.pose_hand[1 + s.skel_hand] = s.skel_hand;
+      }
+    }
+    for (const auto &p : manifest_.poses) {
+      auto it = handles_.find(p.output);
+      if (it == handles_.end()) continue;
+      Slot &s = slots_[it->second - 1];
+      if (s.action < 0 || s.kind != ActionKind::Pose) continue;
+      int8_t dev = p.aim ? (p.hand ? SVR_DEV_RIGHT_AIM : SVR_DEV_LEFT_AIM)
+                         : (p.hand ? SVR_DEV_RIGHT_GRIP : SVR_DEV_LEFT_GRIP);
+      if (s.pose_dev[0] < 0) s.pose_dev[0] = dev, s.pose_hand[0] = (int8_t)p.hand;
+      if (s.pose_dev[1 + p.hand] < 0) s.pose_dev[1 + p.hand] = dev, s.pose_hand[1 + p.hand] = (int8_t)p.hand;
+    }
+    for (const auto &hb : manifest_.haptics) {
+      auto it = handles_.find(hb.output);
+      if (it != handles_.end() && slots_[it->second - 1].action >= 0)
+        slots_[it->second - 1].haptic_mask |= (uint8_t)(1u << hb.hand);
+    }
+    compiled_bindings_.reserve(manifest_.bindings.size());
+    for (const Binding &b : manifest_.bindings) {
+      auto it = handles_.find(b.output);
+      if (it == handles_.end() || slots_[it->second - 1].action < 0) continue;
+      size_t out_slot = (size_t)(it->second - 1);
+      size_t set_slot = (size_t)(handle(b.set) - 1);
+      compiled_bindings_.push_back({&b, set_slot, out_slot});
+    }
+    compiled_chords_.reserve(manifest_.chords.size());
+    for (const ChordBinding &cb : manifest_.chords) {
+      auto it = handles_.find(cb.output);
+      if (it == handles_.end() || slots_[it->second - 1].action < 0 || cb.inputs.empty()) continue;
+      CompiledChord cc;
+      cc.out_slot = (size_t)(it->second - 1);
+      cc.set_slot = (size_t)(handle(cb.set) - 1);
+      cc.first_hand = (uint8_t)cb.inputs[0].hand;
+      cc.inputs.reserve(cb.inputs.size());
+      for (const auto &ci : cb.inputs) {
+        InputComp comp = ci.comp_id != InputComp::Unset ? ci.comp_id : parse_input_comp(ci.component);
+        InputSlot sub = (ci.slot_id != InputSlot::Unset ? ci.slot_id : parse_input_slot(ci.slot)) == InputSlot::Touch
+                            ? InputSlot::Touch
+                            : InputSlot::Click;
+        cc.inputs.push_back({ci.hand, comp, sub});
+      }
+      compiled_chords_.push_back(std::move(cc));
+    }
+    for (const auto &hb : manifest_.head) {
+      if (hb.component != "proximity") continue;
+      auto it = handles_.find(hb.output);
+      if (it == handles_.end() || slots_[it->second - 1].action < 0) continue;
+      size_t out_slot = (size_t)(it->second - 1);
+      size_t set_slot = (size_t)(handle(hb.set) - 1);
+      compiled_head_.push_back({set_slot, out_slot});
+    }
+    active_set_hands_.assign(slots_.size(), 0);
     SVR_INFO("action manifest %s: %zu actions, %zu bindings for %s", path, manifest_.actions.size(),
              manifest_.bindings.size(), manifest_.binding_controller.c_str());
     return VRInputError_None;
@@ -102,22 +210,29 @@ class Input : public StubIVRInput {
     if (set_size < offsetof(VRActiveActionSet_t, ulSecondaryActionSet) || (count && !sets))
       return VRInputError_InvalidParam;
     Runtime &rt = Runtime::get();
-    rt.poll();
+    rt.poll_recent(1000000);
+    InputSnapshot snap;
+    bool hmd_connected = false;
+    rt.input_snapshot(snap.v, &hmd_connected);
+    int64_t now = now_ns();
     std::lock_guard<std::mutex> g(m_);
-    std::vector<ActiveSet> active;
+    if (!active_set_hands_.empty()) memset(active_set_hands_.data(), 0, active_set_hands_.size());
+    bool any_active = false;
     bool with_secondary = set_size >= offsetof(VRActiveActionSet_t, ulSecondaryActionSet) + sizeof(VRActionSetHandle_t);
     for (uint32_t i = 0; i < count; i++) {
       auto *s = (const VRActiveActionSet_t *)((const char *)sets + (size_t)i * set_size);
       // restricted to a device that is not a hand: no controller binding of the set applies
       int src = source(s->ulRestrictedToDevice);
       unsigned hands = src == 0 ? 3u : src > 0 ? 1u << (src - 1) : 0u;
-      if (s->ulActionSet && s->ulActionSet <= slots_.size() && hands) active.push_back({slots_[s->ulActionSet - 1].path, hands});
-      if (with_secondary && src > 0 && s->ulSecondaryActionSet && s->ulSecondaryActionSet <= slots_.size())
-        active.push_back({slots_[s->ulSecondaryActionSet - 1].path, 3u & ~hands});
+      if (s->ulActionSet && s->ulActionSet <= slots_.size() && hands) {
+        size_t idx = (size_t)(s->ulActionSet - 1);
+        if (idx < active_set_hands_.size()) active_set_hands_[idx] |= (uint8_t)hands, any_active = true;
+      }
+      if (with_secondary && src > 0 && s->ulSecondaryActionSet && s->ulSecondaryActionSet <= slots_.size()) {
+        size_t idx = (size_t)(s->ulSecondaryActionSet - 1);
+        if (idx < active_set_hands_.size()) active_set_hands_[idx] |= (uint8_t)(3u & ~hands), any_active = true;
+      }
     }
-    InputSnapshot snap;
-    for (int h = 0; h < 2; h++)
-      for (int k = 0; k < SVR_IN_COUNT; k++) snap.v[h][k] = rt.input(h, k);
     for (size_t i : action_slots_)
       for (ActionState &st : slots_[i].st) {
         st.prev_digital = st.digital;
@@ -126,30 +241,52 @@ class Input : public StubIVRInput {
         memset(st.v, 0, sizeof(st.v));
         st.origin = 0;
       }
-    int64_t now = now_ns();
-    evaluate(manifest_, active, snap, now, [&](const std::string &action, int hand, const ActionValue &v) {
-      auto it = handles_.find(action);  // binding outputs are lower-case, like the handle table
-      if (it == handles_.end() || slots_[it->second - 1].action < 0) return;  // bound to an action the manifest lacks
-      for (ActionState *st : {&slots_[it->second - 1].st[0], &slots_[it->second - 1].st[1 + hand]}) {
-        st->active = true;
-        bool stronger = v.digital > st->digital || fabsf(v.v[0]) + fabsf(v.v[1]) > fabsf(st->v[0]) + fabsf(st->v[1]);
-        if (!st->origin || stronger) st->origin = hand_handle_[hand];
-        st->digital = st->digital || v.digital;
-        for (int i = 0; i < 3; i++)
-          if (fabsf(v.v[i]) > fabsf(st->v[i])) st->v[i] = v.v[i];
+    if (any_active) {
+      for (const CompiledBinding &cb : compiled_bindings_) {
+        const Binding &b = *cb.b;
+        if (!((active_set_hands_[cb.set_slot] >> b.hand) & 1u)) continue;
+        ActionValue v;
+        if (!eval_binding(b, snap, &v)) continue;
+        Slot &slot = slots_[cb.out_slot];
+        const uint64_t hh = hand_handle_[b.hand];
+        for (int idx : {0, 1 + b.hand}) {
+          ActionState &st = slot.st[idx];
+          st.active = true;
+          bool stronger = v.digital > st.digital || fabsf(v.v[0]) + fabsf(v.v[1]) > fabsf(st.v[0]) + fabsf(st.v[1]);
+          if (!st.origin || stronger) st.origin = hh;
+          st.digital = st.digital || v.digital;
+          for (int k = 0; k < 3; k++)
+            if (fabsf(v.v[k]) > fabsf(st.v[k])) st.v[k] = v.v[k];
+        }
       }
-    });
-    // headset bindings (VRChat's HeadsetOnHead = /user/head/proximity): a connected headset is worn
-    for (auto &hb : manifest_.head) {
-      if (hb.component != "proximity") continue;
-      bool set_active = false;
-      for (auto &a : active) set_active |= a.name == hb.set;
-      auto it = handles_.find(hb.output);
-      if (!set_active || it == handles_.end() || slots_[it->second - 1].action < 0) continue;
-      ActionState &st = slots_[it->second - 1].st[0];
-      st.active = true;
-      st.digital = st.digital || rt.device_connected(kHmd);
-      if (st.digital) st.v[0] = 1;
+      for (const CompiledChord &cc : compiled_chords_) {
+        bool all = true, set_active = true;
+        const uint8_t sh = active_set_hands_[cc.set_slot];
+        for (const auto &ci : cc.inputs) {
+          set_active = set_active && ((sh >> ci.hand) & 1u);
+          all = all && read_raw_input(snap, ci.hand, ci.comp_id, ci.sub_id) > 0.5f;
+        }
+        if (!set_active) continue;
+        Slot &slot = slots_[cc.out_slot];
+        const uint64_t hh = hand_handle_[cc.first_hand];
+        for (int idx : {0, 1 + (int)cc.first_hand}) {
+          ActionState &st = slot.st[idx];
+          st.active = true;
+          bool stronger = all > st.digital;
+          if (!st.origin || stronger) st.origin = hh;
+          st.digital = st.digital || all;
+          float fv = all ? 1.0f : 0.0f;
+          if (fabsf(fv) > fabsf(st.v[0])) st.v[0] = fv;
+        }
+      }
+      // headset bindings (VRChat's HeadsetOnHead = /user/head/proximity): a connected headset is worn
+      for (const CompiledHead &ch : compiled_head_) {
+        if (!active_set_hands_[ch.set_slot]) continue;
+        ActionState &st = slots_[ch.out_slot].st[0];
+        st.active = true;
+        st.digital = st.digital || hmd_connected;
+        if (st.digital) st.v[0] = 1;
+      }
     }
     for (size_t i : action_slots_)
       for (ActionState &st : slots_[i].st)
@@ -164,9 +301,9 @@ class Input : public StubIVRInput {
     std::lock_guard<std::mutex> g(m_);
     if (!valid(a)) return VRInputError_InvalidHandle;
     memset(d, 0, sizeof(*d));
-    const Action *act = action(a);
-    if (!act) return VRInputError_None;  // not in the manifest: inactive
-    if (act->type != "boolean") return VRInputError_WrongType;
+    const Slot &s = slots_[a - 1];
+    if (s.action < 0) return VRInputError_None;  // not in the manifest: inactive
+    if (s.kind != ActionKind::Boolean) return VRInputError_WrongType;
     const ActionState *st = restricted(a, restrict_to);
     if (!st || !st->active) return VRInputError_None;
     d->bActive = true;
@@ -183,9 +320,9 @@ class Input : public StubIVRInput {
     std::lock_guard<std::mutex> g(m_);
     if (!valid(a)) return VRInputError_InvalidHandle;
     memset(d, 0, sizeof(*d));
-    const Action *act = action(a);
-    if (!act) return VRInputError_None;  // not in the manifest: inactive
-    if (act->type != "vector1" && act->type != "vector2" && act->type != "vector3") return VRInputError_WrongType;
+    const Slot &s = slots_[a - 1];
+    if (s.action < 0) return VRInputError_None;  // not in the manifest: inactive
+    if (s.kind != ActionKind::Vector) return VRInputError_WrongType;
     const ActionState *st = restricted(a, restrict_to);
     if (!st || !st->active) return VRInputError_None;
     d->bActive = true;
@@ -199,21 +336,26 @@ class Input : public StubIVRInput {
   EVRInputError GetPoseActionDataRelativeToNow(VRActionHandle_t a, ETrackingUniverseOrigin, float seconds,
                                                InputPoseActionData_t *d, uint32_t size,
                                                VRInputValueHandle_t restrict_to) override {
-    return pose_data(a, now_ns() + (int64_t)(seconds * 1e9f), d, size, restrict_to);
+    return pose_data(a, false, seconds, d, size, restrict_to);
   }
   EVRInputError GetPoseActionDataForNextFrame(VRActionHandle_t a, ETrackingUniverseOrigin, InputPoseActionData_t *d,
                                               uint32_t size, VRInputValueHandle_t restrict_to) override {
-    return pose_data(a, Runtime::get().frame_display_guest(), d, size, restrict_to);
+    return pose_data(a, true, 0.0f, d, size, restrict_to);
   }
 
   EVRInputError GetSkeletalActionData(VRActionHandle_t a, InputSkeletalActionData_t *d, uint32_t size) override {
     if (!d || size < sizeof(*d)) return VRInputError_InvalidParam;
-    std::lock_guard<std::mutex> g(m_);
-    int hand = skeleton_hand(a);
-    if (hand < -1) return VRInputError_InvalidHandle;
+    int hand = -1;
+    uint64_t origin = 0;
+    {
+      std::lock_guard<std::mutex> g(m_);
+      hand = skeleton_hand(a);
+      if (hand < -1) return VRInputError_InvalidHandle;
+      if (hand >= 0) origin = hand_handle_[hand];
+    }
     memset(d, 0, sizeof(*d));
     d->bActive = hand >= 0 && Runtime::get().device_connected(hand ? kRight : kLeft);
-    d->activeOrigin = hand >= 0 ? hand_handle_[hand] : 0;
+    d->activeOrigin = origin;
     return VRInputError_None;
   }
 
@@ -237,8 +379,9 @@ class Input : public StubIVRInput {
     if (hand < -1) return VRInputError_InvalidHandle;
     const char *n = hand_bone_name(hand > 0, bone);
     if (!n) return VRInputError_InvalidBoneIndex;
-    if (!name || len <= strlen(n)) return VRInputError_BufferTooSmall;
-    memcpy(name, n, strlen(n) + 1);
+    size_t nlen = strlen(n);
+    if (!name || len <= nlen) return VRInputError_BufferTooSmall;
+    memcpy(name, n, nlen + 1);
     return VRInputError_None;
   }
   EVRInputError GetSkeletalReferenceTransforms(VRActionHandle_t a, EVRSkeletalTransformSpace space,
@@ -262,22 +405,29 @@ class Input : public StubIVRInput {
   EVRInputError GetSkeletalBoneData(VRActionHandle_t a, EVRSkeletalTransformSpace space, EVRSkeletalMotionRange range,
                                     VRBoneTransform_t *out, uint32_t count) override {
     if (!out || count < (uint32_t)kHandBoneCount) return VRInputError_InvalidParam;
-    std::lock_guard<std::mutex> g(m_);
-    int hand = skeleton_hand(a);
-    if (hand < -1) return VRInputError_InvalidHandle;
-    if (hand < 0) return VRInputError_NoData;
+    int hand = -1;
+    {
+      std::lock_guard<std::mutex> g(m_);
+      hand = skeleton_hand(a);
+      if (hand < -1) return VRInputError_InvalidHandle;
+      if (hand < 0) return VRInputError_NoData;
+    }
     bones(hand, range, out);
     if (space == VRSkeletalTransformSpace_Model) hand_to_model_space(out, out);
     return VRInputError_None;
   }
   EVRInputError GetSkeletalSummaryData(VRActionHandle_t a, EVRSummaryType, VRSkeletalSummaryData_t *s) override {
     if (!s) return VRInputError_InvalidParam;
-    std::lock_guard<std::mutex> g(m_);
-    int hand = skeleton_hand(a);
-    if (hand < -1) return VRInputError_InvalidHandle;
-    if (hand < 0) return VRInputError_NoData;
-    Runtime &rt = Runtime::get();
-    finger_curls(hand, [&](int id) { return rt.input(hand, id); }, s->flFingerCurl);
+    int hand = -1;
+    {
+      std::lock_guard<std::mutex> g(m_);
+      hand = skeleton_hand(a);
+      if (hand < -1) return VRInputError_InvalidHandle;
+      if (hand < 0) return VRInputError_NoData;
+    }
+    float vals[SVR_IN_COUNT];
+    Runtime::get().hand_inputs(hand, vals);
+    finger_curls(hand, vals, s->flFingerCurl);
     for (float &f : s->flFingerSplay) f = 0.2f;
     return VRInputError_None;
   }
@@ -307,19 +457,20 @@ class Input : public StubIVRInput {
 
   EVRInputError TriggerHapticVibrationAction(VRActionHandle_t a, float start, float duration, float frequency,
                                              float amplitude, VRInputValueHandle_t restrict_to) override {
-    std::vector<int> hands;
+    uint8_t mask = 0;
     {
       std::lock_guard<std::mutex> g(m_);
       if (!valid(a)) return VRInputError_InvalidHandle;
-      const Action *act = action(a);
-      if (!act) return VRInputError_None;
-      if (act->type != "vibration") return VRInputError_WrongType;
+      const Slot &s = slots_[a - 1];
+      if (s.action < 0) return VRInputError_None;
+      if (s.kind != ActionKind::Vibration) return VRInputError_WrongType;
       int src = source(restrict_to);
-      for (auto &b : manifest_.haptics)
-        if (b.output == slots_[a - 1].path && (src == 0 || src == 1 + b.hand)) hands.push_back(b.hand);
+      uint8_t allow = src == 0 ? 3u : src > 0 ? (uint8_t)(1u << (src - 1)) : 0u;
+      mask = s.haptic_mask & allow;
     }
     (void)start;  // the host schedules at receipt; start offsets are below one frame in practice
-    for (int h : hands) Runtime::get().haptic(h, duration, frequency, amplitude);
+    for (int h = 0; h < 2; h++)
+      if (mask & (1u << h)) Runtime::get().haptic(h, duration, frequency, amplitude);
     return VRInputError_None;
   }
 
@@ -403,20 +554,38 @@ class Input : public StubIVRInput {
     std::lock_guard<std::mutex> g(m_);
     manifest_ = Manifest{};
     manifest_path_.clear();
-    action_slots_.clear();
-    for (Slot &s : slots_) s.action = -1, s.st[0] = s.st[1] = s.st[2] = ActionState{};
+    clear_slots_locked();
+    active_set_hands_.clear();
   }
 
  private:
   static std::string controller_type() { return controller_info(0).controller_type; }
 
+  void clear_slots_locked() {
+    action_slots_.clear();
+    compiled_bindings_.clear();
+    compiled_chords_.clear();
+    compiled_head_.clear();
+    for (Slot &s : slots_) {
+      s.action = -1;
+      s.kind = ActionKind::None;
+      s.skel_hand = -1;
+      s.pose_dev[0] = s.pose_dev[1] = s.pose_dev[2] = -1;
+      s.pose_hand[0] = s.pose_hand[1] = s.pose_hand[2] = -1;
+      s.haptic_mask = 0;
+      s.st[0] = s.st[1] = s.st[2] = ActionState{};
+    }
+  }
+
   // path handles are 1-based indices into slots_ (OpenVR paths are case-insensitive)
   uint64_t handle(const std::string &path) {
     std::string p = lower(path);
-    auto it = handles_.find(p);
-    if (it != handles_.end()) return it->second;
-    slots_.push_back(Slot{p, -1, {}});
-    return handles_[p] = slots_.size();
+    auto [it, inserted] = handles_.emplace(std::move(p), slots_.size() + 1);
+    if (inserted) {
+      slots_.emplace_back();
+      slots_.back().path = it->first;
+    }
+    return it->second;
   }
   bool valid(uint64_t h) const { return h && h <= slots_.size(); }
   const Action *action(VRActionHandle_t h) const {
@@ -450,64 +619,53 @@ class Input : public StubIVRInput {
     VRBoneTransform_t bones[kHandBoneCount];
   };
   void bones(int hand, EVRSkeletalMotionRange range, VRBoneTransform_t *out) {
-    Runtime &rt = Runtime::get();
-    float raw[5], curl[5];
+    float raw[5], curl[5], vals[SVR_IN_COUNT];
     const float splay[5] = {0, 0, 0, 0, 0};
-    finger_curls(hand, [&](int id) { return rt.input(hand, id); }, raw);
+    Runtime::get().hand_inputs(hand, vals);
+    finger_curls(hand, vals, raw);
     hand_limit_curls(range, raw, curl);
     hand_pose(hand, curl, splay, out);
   }
   // -2 invalid handle, -1 not bound (or not a manifest action), else hand
   int skeleton_hand(VRActionHandle_t a) const {
     if (!valid(a)) return -2;
-    const Action *act = action(a);
-    if (!act) return -1;
-    if (act->skeleton == "/skeleton/hand/left") return 0;
-    if (act->skeleton == "/skeleton/hand/right") return 1;
-    for (auto &s : manifest_.skeletons)
-      if (s.output == slots_[a - 1].path) return s.hand;
-    return -1;
+    return slots_[a - 1].action < 0 ? -1 : (int)slots_[a - 1].skel_hand;
   }
-  EVRInputError pose_data(VRActionHandle_t a, int64_t t, InputPoseActionData_t *d, uint32_t size,
+  EVRInputError pose_data(VRActionHandle_t a, bool next_frame, float seconds, InputPoseActionData_t *d, uint32_t size,
                           VRInputValueHandle_t restrict_to) {
     if (!d || size < sizeof(*d)) return VRInputError_InvalidParam;
-    Runtime::get().pose_stats().pose_action++;
-    EVRInputError r = pose_data_locked(a, t, d, restrict_to);
-    if (r == VRInputError_None && !d->bActive) Runtime::get().pose_stats().pose_action_inactive++;
-    return r;
-  }
-  EVRInputError pose_data_locked(VRActionHandle_t a, int64_t t, InputPoseActionData_t *d, VRInputValueHandle_t restrict_to) {
-    std::lock_guard<std::mutex> g(m_);
-    if (!valid(a)) return VRInputError_InvalidHandle;
-    memset(d, 0, sizeof(*d));
-    const Action *act = action(a);
-    if (!act) return VRInputError_None;
-    int want = source(restrict_to);
-    if (act->type == "skeleton") {
-      // SteamVR answers a pose read of a skeleton action with the pose of the hand it animates (the Unity
-      // plugin reads its skeleton actions this way every frame)
-      int hand = skeleton_hand(a);
-      if (hand < 0 || (want != 0 && want != 1 + hand)) return VRInputError_None;
-      Runtime &rt = Runtime::get();
-      bool conn = rt.device_connected(hand ? kRight : kLeft);
-      d->bActive = conn;
-      d->activeOrigin = hand_handle_[hand];
-      d->pose = to_openvr(rt.pose_at(hand ? SVR_DEV_RIGHT_GRIP : SVR_DEV_LEFT_GRIP, t), conn);
-      return VRInputError_None;
+    Runtime &rt = Runtime::get();
+    rt.pose_stats().pose_action++;
+    int dev = -1, hand = -1;
+    uint64_t origin = 0;
+    {
+      std::lock_guard<std::mutex> g(m_);
+      if (!valid(a)) return VRInputError_InvalidHandle;
+      memset(d, 0, sizeof(*d));
+      const Slot &s = slots_[a - 1];
+      if (s.action < 0) {
+        rt.pose_stats().pose_action_inactive++;
+        return VRInputError_None;
+      }
+      if (s.kind != ActionKind::Pose && s.kind != ActionKind::Skeleton) return VRInputError_WrongType;
+      int want = source(restrict_to);
+      if (want < 0 || s.pose_dev[want] < 0) {
+        rt.pose_stats().pose_action_inactive++;
+        return VRInputError_None;
+      }
+      dev = s.pose_dev[want];
+      hand = s.pose_hand[want];
+      origin = hand_handle_[hand];
     }
-    if (act->type != "pose") return VRInputError_WrongType;
-    for (auto &p : manifest_.poses) {
-      if (p.output != slots_[a - 1].path) continue;
-      if (want != 0 && want != 1 + p.hand) continue;
-      Runtime &rt = Runtime::get();
-      bool conn = rt.device_connected(p.hand ? kRight : kLeft);
-      int src = p.aim ? (p.hand ? SVR_DEV_RIGHT_AIM : SVR_DEV_LEFT_AIM) : (p.hand ? SVR_DEV_RIGHT_GRIP : SVR_DEV_LEFT_GRIP);
-      d->bActive = conn;
-      d->activeOrigin = hand_handle_[p.hand];
-      d->pose = to_openvr(rt.pose_at(src, t), conn);
-      return VRInputError_None;
+    bool conn = false;
+    rt.pose_action_query(dev, hand, next_frame, seconds, &conn, &d->pose);
+    if (conn) {
+      d->bActive = true;
+      d->activeOrigin = origin;
+    } else {
+      rt.pose_stats().pose_action_inactive++;
     }
-    return VRInputError_None;  // unbound: inactive, identity-free zero pose
+    return VRInputError_None;
   }
 
   std::mutex m_;
@@ -515,7 +673,11 @@ class Input : public StubIVRInput {
   std::string manifest_path_;
   std::vector<Slot> slots_;           // handle - 1 → path, action, state
   std::vector<size_t> action_slots_;  // the slots of the manifest's actions
-  std::map<std::string, uint64_t> handles_;
+  std::vector<CompiledBinding> compiled_bindings_;
+  std::vector<CompiledChord> compiled_chords_;
+  std::vector<CompiledHead> compiled_head_;
+  std::vector<uint8_t> active_set_hands_;
+  std::unordered_map<std::string, uint64_t> handles_;
   uint64_t hand_handle_[2] = {};
   int64_t update_time_ = 0;
 };

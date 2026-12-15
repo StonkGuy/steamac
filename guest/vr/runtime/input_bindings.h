@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SteamVR Input manifest + binding file model and evaluation, independent of the OpenVR interface (unit-tested).
 #pragma once
+#include <cstdint>
 #include <functional>
 #include <map>
 #include <string>
@@ -9,6 +10,41 @@
 #include "steamac_vr_guest.h"
 
 namespace svr {
+enum class InputComp : uint8_t { Unset = 0, Unknown, Trigger, Grip, Joystick, Trackpad, A, B, System, Menu, Thumbrest };
+enum class InputSlot : uint8_t {
+  Unset = 0,
+  Unknown,
+  Click,
+  Touch,
+  Pull,
+  Position,
+  Value,
+  Force,
+  Grab,
+  Held,
+  On,
+  North,
+  South,
+  East,
+  West,
+  Center,
+  X,
+  Y
+};
+enum class BindMode : uint8_t {
+  Unset = 0,
+  Unknown,
+  Trigger,
+  Joystick,
+  Trackpad,
+  ScalarConstant,
+  ForceSensor,
+  Grab,
+  ToggleButton,
+  Dpad,
+  Button
+};
+
 struct Action {
   std::string name;      // "/actions/main/in/Jump"
   std::string type;      // boolean, vector1, vector2, vector3, pose, skeleton, vibration
@@ -29,6 +65,9 @@ struct Binding {
   bool dpad_touch = false;                                // dpad sub_mode touch instead of click
   // evaluation state (toggle_button, grab and click hysteresis)
   mutable bool latched = false, toggled = false, prev_press = false;
+  InputComp comp_id = InputComp::Unset;
+  BindMode mode_id = BindMode::Unset;
+  InputSlot slot_id = InputSlot::Unset;
 };
 
 struct PoseBinding {
@@ -47,6 +86,8 @@ struct ChordBinding {
   struct Input {
     int hand = 0;
     std::string component, slot;
+    InputComp comp_id = InputComp::Unset;
+    InputSlot slot_id = InputSlot::Unset;
   };
   std::string set, output;
   std::vector<Input> inputs;
@@ -98,6 +139,14 @@ void evaluate(const Manifest &m, const std::vector<std::string> &active_sets, co
 void evaluate(const Manifest &m, const std::vector<ActiveSet> &active_sets, const InputSnapshot &in, int64_t now,
               const std::function<void(const std::string &, int, const ActionValue &)> &emit);
 
+// Fast enum-based input read and binding evaluation (used by IVRInput and evaluate).
+InputComp parse_input_comp(const std::string &comp);
+InputSlot parse_input_slot(const std::string &slot);
+BindMode parse_bind_mode(const std::string &mode);
+float read_raw_input(const InputSnapshot &in, int hand, InputComp comp, InputSlot sub);
+bool eval_binding(const Binding &b, const InputSnapshot &in, ActionValue *out);
+
 // finger curls (thumb, index, middle, ring, pinky) from controller inputs
 void finger_curls(int hand, const std::function<float(int)> &input, float out[5]);
+void finger_curls(int hand, const float v[SVR_IN_COUNT], float out[5]);
 }  // namespace svr

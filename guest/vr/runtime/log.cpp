@@ -8,16 +8,13 @@
 #include <string>
 
 namespace svr {
-static int log_level() {
-  static int level = [] {
-    const char *s = getenv("STEAMAC_VR_LOG");
-    return s && *s ? atoi(s) : 0;
-  }();
-  return level;
-}
+int g_log_level = [] {
+  const char *s = getenv("STEAMAC_VR_LOG");
+  return s && *s ? atoi(s) : 0;
+}();
 
 void logf(int level, const char *fmt, ...) {
-  if (level > log_level()) return;
+  if (level > g_log_level) return;
   char buf[1024];
   va_list ap;
   va_start(ap, fmt);

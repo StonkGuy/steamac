@@ -40,10 +40,11 @@ $(OUT)/vr-testapp: tests/vr_testapp.cpp include/steamac_vr_guest.h runtime/legac
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -o $@ $< -ldl -lm
 
 UNIT_SRC = tests/unit_tests.cpp runtime/input_bindings.cpp runtime/json.cpp runtime/skeleton.cpp \
-           runtime/overlay.cpp runtime/log.cpp runtime/trackers.cpp
+           runtime/overlay.cpp runtime/log.cpp runtime/trackers.cpp runtime/runtime.cpp \
+           runtime/compositor.cpp runtime/system.cpp runtime/input.cpp runtime/transport.cpp
 $(OUT)/unit_tests: $(UNIT_SRC) $(HDRS)
 	mkdir -p $(OUT)
-	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -o $@ $(UNIT_SRC) -lm
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -o $@ $(UNIT_SRC) -ldl -lpthread -lm
 
 # Transport::open_wmtr without DXMT loaded: loads winemetal.so beside Wine's ntdll.so (fakes in transport/)
 $(OUT)/transport_test: tests/transport_test.cpp tests/fake_winemetal.c runtime/transport.cpp runtime/log.cpp $(HDRS)

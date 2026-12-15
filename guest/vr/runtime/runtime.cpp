@@ -29,9 +29,27 @@ static constexpr int64_t kPacerPollNs = 250000;
 static constexpr int64_t kPacerWaitMaxNs = 200000000;
 
 static void sleep_until(int64_t t) {
+  if (t <= 0) return;
+#ifdef __linux__
   timespec ts{(time_t)(t / 1000000000), (long)(t % 1000000000)};
   while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, nullptr) == EINTR) {
   }
+#else
+  int64_t rem = t - now_ns();
+  if (rem <= 0) return;
+  timespec ts{(time_t)(rem / 1000000000), (long)(rem % 1000000000)};
+  while (nanosleep(&ts, &ts) == -1 && errno == EINTR) {
+  }
+#endif
+}
+
+static float clamp_tracker_dt(int64_t dt_ns) {
+  float dt = (float)dt_ns * 1e-9f;
+  return dt < -0.1f ? -0.1f : dt > 0.1f ? 0.1f : dt;
+}
+
+static int device_to_svr(vr::TrackedDeviceIndex_t i) {
+  return i == kHmd ? SVR_DEV_HEAD : i == kLeft ? SVR_DEV_LEFT_GRIP : i == kRight ? SVR_DEV_RIGHT_GRIP : -1;
 }
 
 Runtime &Runtime::get() {
@@ -39,22 +57,13 @@ Runtime &Runtime::get() {
   return *rt;
 }
 
-vr::EVRInitError Runtime::init(vr::EVRApplicationType type) {
+bool Runtime::ready() const {
   std::lock_guard<std::mutex> g(m_);
-  if (transport_ || secondary_) return vr::VRInitError_None;
-  // Only a scene app owns the host link. A companion (background, overlay, utility) that can reach it too, such as a
-  // D3D11 program on the DXMT path, whose device loads wmtr, would otherwise take it from the game: it uses the scene
-  // app's mirror instead. A background app does not start a VR session of its own, as on SteamVR.
-  if (type != vr::VRApplication_Scene && init_secondary_locked()) return vr::VRInitError_None;
-  if (type == vr::VRApplication_Background) {
-    SVR_ERR("background app and no scene app running: not taking the host link");
-    return vr::VRInitError_Init_NoServerForBackgroundApp;
-  }
-  transport_ = Transport::open_default();
-  if (!transport_) {
-    SVR_ERR("no host link (DXMT/wmtr not loaded in this process and STEAMAC_VR_SOCKET not set)");
-    return vr::VRInitError_Init_HmdNotFound;
-  }
+  return transport_ != nullptr;
+}
+
+vr::EVRInitError Runtime::finish_init_locked(std::shared_ptr<Transport> t, vr::EVRApplicationType type) {
+  transport_ = std::move(t);
   svr_hello_req req{};
   req.h = {SVR_HELLO, sizeof(req)};
   req.version = SVR_VERSION;
@@ -70,6 +79,7 @@ vr::EVRInitError Runtime::init(vr::EVRApplicationType type) {
   hello_ = rep;
   // hosts since vr-polish send a view also without a headset (the last one's, or a Quest 3's): use it at once
   hello_view_ = rep.eye_width && rep.fov[0][1] - rep.fov[0][0] > 0;
+  frames_presented_.store(0, std::memory_order_relaxed);
   SVR_INFO("init app type %d over %s: %s %ux%u per eye %.0f Hz connected=%u", (int)type, transport_->name(),
            rep.name, rep.eye_width, rep.eye_height, rep.refresh_hz, rep.connected);
   if (!connected_[0]) {  // the HMD is present from VR_Init on (standby while no headset is connected)
@@ -80,6 +90,32 @@ vr::EVRInitError Runtime::init(vr::EVRApplicationType type) {
     events_.push_back(ev);
   }
   return vr::VRInitError_None;
+}
+
+vr::EVRInitError Runtime::init(vr::EVRApplicationType type) {
+  std::lock_guard<std::mutex> g(m_);
+  if (transport_ || secondary_) return vr::VRInitError_None;
+  // Only a scene app owns the host link. A companion (background, overlay, utility) that can reach it too, such as a
+  // D3D11 program on the DXMT path, whose device loads wmtr, would otherwise take it from the game: it uses the scene
+  // app's mirror instead. A background app does not start a VR session of its own, as on SteamVR.
+  if (type != vr::VRApplication_Scene && init_secondary_locked()) return vr::VRInitError_None;
+  if (type == vr::VRApplication_Background) {
+    SVR_ERR("background app and no scene app running: not taking the host link");
+    return vr::VRInitError_Init_NoServerForBackgroundApp;
+  }
+  std::shared_ptr<Transport> t = Transport::open_default();
+  if (!t) {
+    SVR_ERR("no host link (DXMT/wmtr not loaded in this process and STEAMAC_VR_SOCKET not set)");
+    return vr::VRInitError_Init_HmdNotFound;
+  }
+  return finish_init_locked(std::move(t), type);
+}
+
+vr::EVRInitError Runtime::init_with_transport(std::unique_ptr<Transport> t, vr::EVRApplicationType type) {
+  std::lock_guard<std::mutex> g(m_);
+  if (transport_ || secondary_) return vr::VRInitError_None;
+  if (!t) return vr::VRInitError_Init_HmdNotFound;
+  return finish_init_locked(std::shared_ptr<Transport>(std::move(t)), type);
 }
 
 // A process without a host link (a companion app such as a full-body estimator, an overlay, a driver host) shares the
@@ -110,6 +146,7 @@ bool Runtime::init_secondary_locked() {
   hello_.profile = m.profile;
   snprintf(hello_.name, sizeof(hello_.name), "steamac HMD");
   hello_view_ = true;
+  frames_presented_.store(0, std::memory_order_relaxed);
   SVR_INFO("init without a host link: poses from the scene app's mirror in %s", TrackerTable::default_path().c_str());
   connected_[0] = true;
   vr::VREvent_t ev{};
@@ -119,14 +156,36 @@ bool Runtime::init_secondary_locked() {
 }
 
 void Runtime::shutdown() {
-  std::lock_guard<std::mutex> g(m_);
-  if (pending_valid_) flush_submit_locked();
-  transport_.reset();
-  trk_.close();
-  trk_view_ = TrackerView{};
-  secondary_ = false;
-  events_.clear();
-  memset(connected_, 0, sizeof(connected_));
+  svr_wmtvr_submit to_flush{};
+  std::shared_ptr<Transport> t;
+  bool send = false;
+  {
+    std::lock_guard<std::mutex> g(m_);
+    send = take_pending_locked(&to_flush, &t);
+    transport_.reset();
+    trk_.close();
+    trk_view_ = TrackerView{};
+    secondary_ = false;
+    hello_ = {};
+    hello_view_ = false;
+    latest_ = {};
+    frame_ = {};
+    clock_offset_ = 0;
+    last_vsync_ = 0;
+    last_fetch_ns_ = 0;
+    stats_logged_ = 0;
+    stats_head_invalid_ = 0;
+    for (int i = 0; i < 3; i++) stats_head_min_[i] = 1e9f, stats_head_max_[i] = -1e9f;
+    memset(logged_geometry_, 0, sizeof(logged_geometry_));
+    logged_head_flags_ = ~0u;
+    pending_eye_[0] = pending_eye_[1] = false;
+    pending_valid_ = false;
+    trk_retry_ = 0;
+    secondary_frame_ = 0;
+    events_.clear();
+    memset(connected_, 0, sizeof(connected_));
+  }
+  if (send) submit_now(to_flush, t);
 }
 
 svr_hello_rep Runtime::hello() const {
@@ -139,26 +198,36 @@ float Runtime::refresh_hz() const {
   return latest_.refresh_hz > 0 ? latest_.refresh_hz : hello_.refresh_hz > 0 ? hello_.refresh_hz : 90.0f;
 }
 
+float Runtime::ipd_m() const {
+  std::lock_guard<std::mutex> g(m_);
+  return hello_.ipd_m > 0 ? hello_.ipd_m : 0.063f;
+}
+
+void Runtime::hmd_info(char *name, size_t cap, uint32_t *profile) const {
+  std::lock_guard<std::mutex> g(m_);
+  if (profile) *profile = latest_.profile ? latest_.profile : hello_.profile;
+  if (name && cap) {
+    const char *src = hello_.name[0] ? hello_.name : "steamac HMD";
+    size_t n = strnlen(src, cap - 1);
+    memcpy(name, src, n);
+    name[n] = 0;
+  }
+}
+
 // caller holds no lock
-bool Runtime::fetch(svr_frame_rep *out) {
-  if (secondary_) return fetch_mirror(out);
+bool Runtime::fetch_rep(const std::shared_ptr<Transport> &t, uint64_t last_frame_id, bool *need_view,
+                        svr_frame_rep *rep, int64_t *now_out, int64_t *offset_out) {
   svr_frame_req req{};
   req.h = {SVR_FRAME, sizeof(req)};
-  bool need_view;
-  {
-    std::lock_guard<std::mutex> g(m_);
-    if (!transport_) return false;
-    req.last_frame_id = frame_.frame_id;
-    need_view = !hello_view_;
-  }
-  svr_frame_rep rep{};
-  int r = transport_->call(&req.h, &rep.h, sizeof(rep));
+  req.last_frame_id = last_frame_id;
+  *rep = {};
+  int r = t->call(&req.h, &rep->h, sizeof(*rep));
   int64_t now = now_ns();
-  if (r || rep.h.op != SVR_FRAME || rep.h.size != sizeof(rep)) {
+  if (r || rep->h.op != SVR_FRAME || rep->h.size != sizeof(*rep)) {
     SVR_ERR("frame request failed (%d)", r);
     return false;
   }
-  if (rep.connected && need_view) {
+  if (rep->connected && *need_view) {
     // VR_Init ran before a headset connected: its hello had no eye size, FOV or IPD (GetProjectionRaw would be all
     // zero). Ask again now that the host has the headset's view.
     svr_hello_req hq{};
@@ -167,15 +236,38 @@ bool Runtime::fetch(svr_frame_rep *out) {
     hq.pid = (uint32_t)getpid();
     strncpy(hq.app_key, app_key.c_str(), sizeof(hq.app_key) - 1);
     svr_hello_rep hr{};
-    if (transport_->call(&hq.h, &hr.h, sizeof(hr)) == 0 && hr.h.op == SVR_HELLO && hr.connected && hr.eye_width) {
+    if (t->call(&hq.h, &hr.h, sizeof(hr)) == 0 && hr.h.op == SVR_HELLO && hr.connected && hr.eye_width) {
       std::lock_guard<std::mutex> g(m_);
       hello_ = hr;
       hello_view_ = true;
+      *need_view = false;
       SVR_INFO("headset view: %s %ux%u per eye %.0f Hz", hr.name, hr.eye_width, hr.eye_height, hr.refresh_hz);
     }
   }
+  *now_out = now;
+  *offset_out = now - rep->host_now;
+  return true;
+}
+
+// caller holds no lock
+bool Runtime::fetch(svr_frame_rep *out) {
+  if (secondary_) return fetch_mirror(out);
+  std::shared_ptr<Transport> t;
+  uint64_t last_frame_id = 0;
+  bool need_view = false;
+  {
+    std::lock_guard<std::mutex> g(m_);
+    if (!transport_) return false;
+    t = transport_;
+    last_frame_id = frame_.frame_id;
+    need_view = !hello_view_;
+  }
+  svr_frame_rep rep{};
+  int64_t now = 0, offset = 0;
+  if (!fetch_rep(t, last_frame_id, &need_view, &rep, &now, &offset)) return false;
   std::lock_guard<std::mutex> g(m_);
-  clock_offset_ = now - rep.host_now;
+  clock_offset_ = offset;
+  last_fetch_ns_ = now;
   update_latest_locked(rep);
   refresh_trackers_locked(now, &rep);
   if (out) *out = rep;
@@ -201,6 +293,7 @@ bool Runtime::fetch_mirror(svr_frame_rep *out) {
   memcpy(rep.pose, m.pose, sizeof(rep.pose));
   memcpy(rep.input, m.input, sizeof(rep.input));
   clock_offset_ = 0;
+  last_fetch_ns_ = now;
   update_latest_locked(rep);
   refresh_trackers_locked(now, nullptr);
   if (out) *out = rep;
@@ -264,18 +357,52 @@ void Runtime::refresh_trackers_locked(int64_t now, const svr_frame_rep *rep) {
 
 bool Runtime::poll() { return fetch(nullptr); }
 
-bool Runtime::wait_frame() {
+bool Runtime::poll_recent(int64_t max_age_ns) {
+  int64_t now = now_ns();
   {
     std::lock_guard<std::mutex> g(m_);
-    if (pending_valid_) flush_submit_locked();
+    if (last_fetch_ns_ && (transport_ || secondary_) && now - last_fetch_ns_ < max_age_ns) return true;
   }
-  svr_frame_rep rep;
-  if (secondary_) sleep_until(now_ns() + (int64_t)(1e9f / refresh_hz()));  // no host frame clock: pace at refresh
-  if (!fetch(&rep)) return false;
-  int64_t wake = host_to_guest(rep.wake_up);
-  if (wake > now_ns()) {
+  return fetch(nullptr);
+}
+
+bool Runtime::wait_frame(vr::TrackedDevicePose_t *render, uint32_t nrender, vr::TrackedDevicePose_t *game,
+                         uint32_t ngame, int64_t *frame_start) {
+  svr_wmtvr_submit to_flush{};
+  std::shared_ptr<Transport> flush_t, t;
+  bool send_flush = false, sec = false, need_view = false;
+  uint64_t last_fid = 0;
+  float sec_hz = 90.0f;
+  {
+    std::lock_guard<std::mutex> g(m_);
+    send_flush = take_pending_locked(&to_flush, &flush_t);
+    sec = secondary_;
+    t = transport_;
+    last_fid = frame_.frame_id;
+    need_view = !hello_view_;
+    sec_hz = latest_.refresh_hz > 0 ? latest_.refresh_hz : hello_.refresh_hz > 0 ? hello_.refresh_hz : 90.0f;
+  }
+  if (send_flush) submit_now(to_flush, flush_t);
+  svr_frame_rep rep{};
+  if (sec) {
+    sleep_until(now_ns() + (int64_t)(1e9f / sec_hz));  // no host frame clock: pace at refresh
+    if (!fetch_mirror(&rep)) return false;
+    std::lock_guard<std::mutex> g(m_);
+    int64_t now = last_fetch_ns_;
+    if (frame_.frame_id) last_vsync_ = host_to_guest(frame_.predicted_display);
+    frame_ = rep;
+    fill_frame_poses_locked(render, nrender, game, ngame);
+    if (render && nrender && log_enabled(1)) note_render_head_locked(render[kHmd], now);
+    if (frame_start) *frame_start = now;
+    return true;
+  }
+  if (!t) return false;
+  int64_t now = 0, offset = 0;
+  if (!fetch_rep(t, last_fid, &need_view, &rep, &now, &offset)) return false;
+  int64_t wake = rep.wake_up + offset;
+  if (wake > now) {
     sleep_until(wake);
-    if (!fetch(&rep)) return false;  // fresher prediction for the same frame
+    if (!fetch_rep(t, last_fid, &need_view, &rep, &now, &offset)) return false;  // fresher prediction for the same frame
   }
   // The host's pacer runs but its next frame is not out yet (spacewarp releases one every other display period; the
   // host holds one while the GPU is behind): wait for it instead of rendering a frame the headset never asked for,
@@ -284,13 +411,19 @@ bool Runtime::wait_frame() {
   // GPU frame of a GPU-bound game (exporter: PACER_LIVE ends WMTR_VR_PACER_LIVE_NS = 150 ms after the last timing).
   if ((rep.flags & SVR_FRAME_PACER_LIVE) && !(rep.flags & SVR_FRAME_FROM_PACER)) {
     int64_t period = (int64_t)(1e9f / (rep.refresh_hz > 0 ? rep.refresh_hz : 90.0f));
-    int64_t give_up = now_ns() + std::max<int64_t>(4 * period, kPacerWaitMaxNs);
-    while ((rep.flags & SVR_FRAME_PACER_LIVE) && !(rep.flags & SVR_FRAME_FROM_PACER) && now_ns() < give_up) {
-      sleep_until(std::max(host_to_guest(rep.wake_up), now_ns() + kPacerPollNs));  // when it is due, then polls
-      if (!fetch(&rep)) return false;
+    int64_t cur = now;
+    int64_t give_up = cur + std::max<int64_t>(4 * period, kPacerWaitMaxNs);
+    while ((rep.flags & SVR_FRAME_PACER_LIVE) && !(rep.flags & SVR_FRAME_FROM_PACER) && cur < give_up) {
+      sleep_until(std::max(rep.wake_up + offset, cur + kPacerPollNs));  // when it is due, then polls
+      if (!fetch_rep(t, last_fid, &need_view, &rep, &now, &offset)) return false;
+      cur = now;
     }
   }
   std::lock_guard<std::mutex> g(m_);
+  clock_offset_ = offset;
+  last_fetch_ns_ = now;
+  update_latest_locked(rep);
+  refresh_trackers_locked(now, &rep);
   if (frame_.frame_id) last_vsync_ = host_to_guest(frame_.predicted_display);
   frame_ = rep;
   const svr_pose &head = rep.pose[SVR_DEV_HEAD];
@@ -304,12 +437,20 @@ bool Runtime::wait_frame() {
   }
   SVR_TRACE("frame %llu display in %.2f ms", (unsigned long long)rep.frame_id,
             (host_to_guest(rep.predicted_display) - now_ns()) / 1e6);
+  fill_frame_poses_locked(render, nrender, game, ngame);
+  if (render && nrender && log_enabled(1)) note_render_head_locked(render[kHmd], now);
+  if (frame_start) *frame_start = now;
   return true;
 }
 
 void Runtime::note_render_head(const vr::TrackedDevicePose_t &p) {
+  if (!log_enabled(1)) return;
   int64_t now = now_ns();
   std::lock_guard<std::mutex> g(m_);
+  note_render_head_locked(p, now);
+}
+
+void Runtime::note_render_head_locked(const vr::TrackedDevicePose_t &p, int64_t now) {
   if (!p.bPoseIsValid) stats_head_invalid_++;
   else
     for (int i = 0; i < 3; i++) {
@@ -351,14 +492,16 @@ uint64_t Runtime::frame_id() const {
   return frame_.frame_id;
 }
 
+void Runtime::vsync_info(int64_t *last_vsync, uint64_t *frame_id) const {
+  std::lock_guard<std::mutex> g(m_);
+  if (last_vsync) *last_vsync = last_vsync_;
+  if (frame_id) *frame_id = frame_.frame_id;
+}
+
 svr_pose Runtime::pose_at(int dev, int64_t guest_t) const {
   std::lock_guard<std::mutex> g(m_);
   float dt = (float)(guest_t - host_to_guest(latest_.pose_time)) * 1e-9f;
   return extrapolate(latest_.pose[dev], dt);
-}
-
-static int device_to_svr(vr::TrackedDeviceIndex_t i) {
-  return i == kHmd ? SVR_DEV_HEAD : i == kLeft ? SVR_DEV_LEFT_GRIP : i == kRight ? SVR_DEV_RIGHT_GRIP : -1;
 }
 
 bool Runtime::device_connected(vr::TrackedDeviceIndex_t i) const {
@@ -375,30 +518,145 @@ bool Runtime::tracker(vr::TrackedDeviceIndex_t i, svr_trk_device *out) const {
   return true;
 }
 
-vr::TrackedDevicePose_t Runtime::device_pose_at(vr::TrackedDeviceIndex_t i, int64_t guest_t) const {
+bool Runtime::tracker_present(vr::TrackedDeviceIndex_t i) const {
+  if (i < kTrackerBase || i >= kMaxDevices) return false;
+  std::lock_guard<std::mutex> g(m_);
+  return trk_view_.dev[i - kTrackerBase].present;
+}
+
+vr::ETrackedDeviceClass Runtime::tracker_class(vr::TrackedDeviceIndex_t i) const {
+  if (i < kTrackerBase || i >= kMaxDevices) return vr::TrackedDeviceClass_Invalid;
+  std::lock_guard<std::mutex> g(m_);
+  const TrackerView::Dev &v = trk_view_.dev[i - kTrackerBase];
+  return v.present ? (vr::ETrackedDeviceClass)v.d.device_class : vr::TrackedDeviceClass_Invalid;
+}
+
+vr::TrackedDevicePose_t Runtime::device_pose_at_locked(vr::TrackedDeviceIndex_t i, int64_t guest_t) const {
   if (i >= kTrackerBase && i < kMaxDevices) {
-    std::lock_guard<std::mutex> g(m_);
     const TrackerView::Dev &v = trk_view_.dev[i - kTrackerBase];
     if (!v.present) return to_openvr(svr_pose{}, false);
-    // the pose is taken as current when this process first saw it; extrapolate at most 100 ms from there
-    float dt = (float)(guest_t - v.seen) * 1e-9f;
-    dt = dt < -0.1f ? -0.1f : dt > 0.1f ? 0.1f : dt;
-    return to_openvr(extrapolate(v.d.pose, dt), connected_[i]);
+    return to_openvr(extrapolate(v.d.pose, clamp_tracker_dt(guest_t - v.seen)), connected_[i]);
   }
   int d = device_to_svr(i);
   if (d < 0) return to_openvr(svr_pose{}, false);
-  return to_openvr(pose_at(d, guest_t), device_connected(i));
+  float dt = (float)(guest_t - host_to_guest(latest_.pose_time)) * 1e-9f;
+  return to_openvr(extrapolate(latest_.pose[d], dt), connected_[i]);
+}
+
+vr::TrackedDevicePose_t Runtime::device_pose_at(vr::TrackedDeviceIndex_t i, int64_t guest_t) const {
+  if (i >= kMaxDevices) return to_openvr(svr_pose{}, false);
+  std::lock_guard<std::mutex> g(m_);
+  return device_pose_at_locked(i, guest_t);
 }
 
 vr::TrackedDevicePose_t Runtime::device_pose(vr::TrackedDeviceIndex_t i, float seconds_from_now) const {
+  if (i >= kMaxDevices) return to_openvr(svr_pose{}, false);
   return device_pose_at(i, now_ns() + (int64_t)(seconds_from_now * 1e9f));
 }
 
 vr::TrackedDevicePose_t Runtime::device_frame_pose(vr::TrackedDeviceIndex_t i) const {
-  if (i >= kTrackerBase) return device_pose_at(i, frame_display_guest());
+  if (i >= kMaxDevices) return to_openvr(svr_pose{}, false);
+  std::lock_guard<std::mutex> g(m_);
+  if (i >= kTrackerBase) {
+    const TrackerView::Dev &v = trk_view_.dev[i - kTrackerBase];
+    if (!v.present) return to_openvr(svr_pose{}, false);
+    int64_t disp = host_to_guest(frame_.predicted_display);
+    return to_openvr(extrapolate(v.d.pose, clamp_tracker_dt(disp - v.seen)), connected_[i]);
+  }
   int d = device_to_svr(i);
-  if (d < 0) return to_openvr(svr_pose{}, false);
-  return to_openvr(frame_pose(d), device_connected(i));
+  return d < 0 ? to_openvr(svr_pose{}, false) : to_openvr(frame_.pose[d], connected_[i]);
+}
+
+void Runtime::fill_poses_at_locked(int64_t guest_t, vr::TrackedDevicePose_t *out, uint32_t n,
+                                    const vr::TrackedDevicePose_t &idle) const {
+  uint32_t limit = n < kMaxDevices ? n : kMaxDevices;
+  float dt_latest = (float)(guest_t - host_to_guest(latest_.pose_time)) * 1e-9f;
+  for (uint32_t i = 0; i < limit; i++) {
+    if (i < kDeviceCount) {
+      out[i] = to_openvr(extrapolate(latest_.pose[device_to_svr(i)], dt_latest), connected_[i]);
+    } else {
+      const TrackerView::Dev &v = trk_view_.dev[i - kTrackerBase];
+      out[i] = v.present ? to_openvr(extrapolate(v.d.pose, clamp_tracker_dt(guest_t - v.seen)), connected_[i]) : idle;
+    }
+  }
+  for (uint32_t i = limit; i < n; i++) out[i] = idle;
+}
+
+void Runtime::fill_frame_poses_locked(vr::TrackedDevicePose_t *render, uint32_t nrender,
+                                      vr::TrackedDevicePose_t *game, uint32_t ngame) const {
+  const vr::TrackedDevicePose_t idle = to_openvr(svr_pose{}, false);
+  int64_t disp = host_to_guest(frame_.predicted_display);
+  if (render && nrender) {
+    uint32_t limit = nrender < kMaxDevices ? nrender : kMaxDevices;
+    for (uint32_t i = 0; i < limit; i++) {
+      if (i < kDeviceCount) {
+        render[i] = to_openvr(frame_.pose[device_to_svr(i)], connected_[i]);
+      } else {
+        const TrackerView::Dev &v = trk_view_.dev[i - kTrackerBase];
+        render[i] = v.present ? to_openvr(extrapolate(v.d.pose, clamp_tracker_dt(disp - v.seen)), connected_[i]) : idle;
+      }
+    }
+    for (uint32_t i = limit; i < nrender; i++) render[i] = idle;
+  }
+  if (game && ngame) {
+    float hz = latest_.refresh_hz > 0 ? latest_.refresh_hz : hello_.refresh_hz > 0 ? hello_.refresh_hz : 90.0f;
+    int64_t t = disp + (int64_t)(1e9f / hz);
+    fill_poses_at_locked(t, game, ngame, idle);
+  }
+}
+
+void Runtime::last_poses(vr::TrackedDevicePose_t *render, uint32_t nrender, vr::TrackedDevicePose_t *game,
+                         uint32_t ngame) const {
+  std::lock_guard<std::mutex> g(m_);
+  fill_frame_poses_locked(render, nrender, nullptr, 0);
+  fill_frame_poses_locked(game, ngame, nullptr, 0);
+}
+
+void Runtime::poses_at(float seconds_from_now, vr::TrackedDevicePose_t *out, uint32_t count) const {
+  if (!out || !count) return;
+  int64_t guest_t = now_ns() + (int64_t)(seconds_from_now * 1e9f);
+  const vr::TrackedDevicePose_t idle = to_openvr(svr_pose{}, false);
+  std::lock_guard<std::mutex> g(m_);
+  fill_poses_at_locked(guest_t, out, count, idle);
+}
+
+void Runtime::pose_action_query(int svr_dev, int hand, bool next_frame, float seconds_from_now, bool *connected,
+                                vr::TrackedDevicePose_t *pose) const {
+  int64_t guest_t = next_frame ? 0 : now_ns() + (int64_t)(seconds_from_now * 1e9f);
+  std::lock_guard<std::mutex> g(m_);
+  bool conn = connected_[hand ? kRight : kLeft];
+  *connected = conn;
+  if (!conn) {
+    *pose = to_openvr(svr_pose{}, false);
+    return;
+  }
+  if (next_frame) guest_t = host_to_guest(frame_.predicted_display);
+  float dt = (float)(guest_t - host_to_guest(latest_.pose_time)) * 1e-9f;
+  *pose = to_openvr(extrapolate(latest_.pose[svr_dev], dt), true);
+}
+
+uint32_t Runtime::sorted_devices_of_class(vr::ETrackedDeviceClass cls, vr::TrackedDeviceIndex_t *out, uint32_t size) {
+  std::lock_guard<std::mutex> g(m_);
+  uint32_t n = 0;
+  for (vr::TrackedDeviceIndex_t i = 0; i < kMaxDevices; i++) {
+    vr::ETrackedDeviceClass c;
+    if (i < kDeviceCount) {
+      c = i == kHmd ? vr::TrackedDeviceClass_HMD : vr::TrackedDeviceClass_Controller;
+    } else {
+      const TrackerView::Dev &v = trk_view_.dev[i - kTrackerBase];
+      if (!v.present) continue;
+      pose_stats_.tracker_class++;
+      c = (vr::ETrackedDeviceClass)v.d.device_class;
+    }
+    if (c != cls) continue;
+    pose_stats_.connected_query++;
+    bool conn = connected_[i];
+    if (i == kHmd && !conn) pose_stats_.connected_false_hmd++;
+    if (!conn) continue;
+    if (out && n < size) out[n] = i;
+    n++;
+  }
+  return n;
 }
 
 int64_t Runtime::last_vsync_guest() const {
@@ -409,6 +667,17 @@ int64_t Runtime::last_vsync_guest() const {
 float Runtime::input(int hand, int id) const {
   std::lock_guard<std::mutex> g(m_);
   return latest_.input[hand][id];
+}
+
+void Runtime::input_snapshot(float out[2][SVR_IN_COUNT], bool *hmd_connected) const {
+  std::lock_guard<std::mutex> g(m_);
+  memcpy(out, latest_.input, sizeof(latest_.input));
+  if (hmd_connected) *hmd_connected = connected_[kHmd];
+}
+
+void Runtime::hand_inputs(int hand, float out[SVR_IN_COUNT]) const {
+  std::lock_guard<std::mutex> g(m_);
+  memcpy(out, latest_.input[hand ? 1 : 0], sizeof(float) * SVR_IN_COUNT);
 }
 
 uint32_t Runtime::profile() const {
@@ -435,78 +704,101 @@ vr::EVRCompositorError Runtime::submit(vr::EVREye eye, const vr::Texture_t *tex,
     return vr::VRCompositorError_InvalidTexture;
   }
   if (mt->sample_count > 1) return vr::VRCompositorError_TextureUsesUnsupportedFormat;  // must be resolved
-  std::lock_guard<std::mutex> g(m_);
-  if (!transport_) return vr::VRCompositorError_DoNotHaveFocus;
-  if (pending_valid_ && (pending_.frame_id != frame_.frame_id || pending_eye_[eye])) flush_submit_locked();
-  if (!pending_valid_) {
-    memset(&pending_, 0, sizeof(pending_));
-    pending_eye_[0] = pending_eye_[1] = false;
-    pending_.frame_id = frame_.frame_id;
-    pending_.display_time = (uint64_t)frame_.predicted_display;
-    // per-eye render poses: the frame's head pose moved by half the IPD along the head's x axis. FOV and IPD are
-    // the ones the game rendered with (GetProjectionRaw, GetEyeToHeadTransform: the hello's view), not the frame's:
-    // a game that started on the standby view keeps that projection when the headset connects with its own, and
-    // the headset reprojects the image with the FOV sent here (a mismatch stretches the picture).
-    const svr_pose &head = frame_.pose[SVR_DEV_HEAD];
-    float ipd = hello_.ipd_m > 0 ? hello_.ipd_m : 0.063f;
-    Quat q{head.orientation[0], head.orientation[1], head.orientation[2], head.orientation[3]};
-    for (int e = 0; e < 2; e++) {
-      float off[3] = {(e ? 0.5f : -0.5f) * ipd, 0, 0}, w[3];
-      qrot(q, off, w);
-      memcpy(pending_.pose[e], head.orientation, 4 * sizeof(float));
-      for (int i = 0; i < 3; i++) pending_.pose[e][4 + i] = head.position[i] + w[i];
-      memcpy(pending_.fov[e], hello_.fov[e], sizeof(pending_.fov[e]));
+  svr_wmtvr_submit to_flush{}, to_send{};
+  std::shared_ptr<Transport> flush_t, send_t;
+  bool do_flush = false, do_send = false;
+  {
+    std::lock_guard<std::mutex> g(m_);
+    if (!transport_) return vr::VRCompositorError_DoNotHaveFocus;
+    if (pending_valid_ && (pending_.frame_id != frame_.frame_id || pending_eye_[eye]))
+      do_flush = take_pending_locked(&to_flush, &flush_t);
+    if (!pending_valid_) {
+      memset(&pending_, 0, sizeof(pending_));
+      pending_eye_[0] = pending_eye_[1] = false;
+      pending_.frame_id = frame_.frame_id;
+      pending_.display_time = (uint64_t)frame_.predicted_display;
+      // per-eye render poses: the frame's head pose moved by half the IPD along the head's x axis. FOV and IPD are
+      // the ones the game rendered with (GetProjectionRaw, GetEyeToHeadTransform: the hello's view), not the frame's:
+      // a game that started on the standby view keeps that projection when the headset connects with its own, and
+      // the headset reprojects the image with the FOV sent here (a mismatch stretches the picture).
+      const svr_pose &head = frame_.pose[SVR_DEV_HEAD];
+      float ipd = hello_.ipd_m > 0 ? hello_.ipd_m : 0.063f;
+      Quat q{head.orientation[0], head.orientation[1], head.orientation[2], head.orientation[3]};
+      float half_off[3] = {0.5f * ipd, 0, 0}, w[3];
+      qrot(q, half_off, w);
+      for (int e = 0; e < 2; e++) {
+        float sign = e ? 1.0f : -1.0f;
+        memcpy(pending_.pose[e], head.orientation, 4 * sizeof(float));
+        for (int i = 0; i < 3; i++) pending_.pose[e][4 + i] = head.position[i] + sign * w[i];
+        memcpy(pending_.fov[e], hello_.fov[e], sizeof(pending_.fov[e]));
+      }
+      pending_valid_ = true;
     }
-    pending_valid_ = true;
+    svr_wmtvr_eye &e = pending_.eye[eye];
+    float u0 = 0, v0 = 0, u1 = 1, v1 = 1;
+    if (bounds) u0 = bounds->uMin, v0 = bounds->vMin, u1 = bounds->uMax, v1 = bounds->vMax;
+    bool flip = v0 > v1;
+    if (flip) std::swap(v0, v1);
+    e.texture = mt->handle;
+    e.x = (uint32_t)lroundf(u0 * mt->width), e.y = (uint32_t)lroundf(v0 * mt->height);
+    e.w = (uint32_t)lroundf((u1 - u0) * mt->width), e.h = (uint32_t)lroundf((v1 - v0) * mt->height);
+    if (e.x == 0 && e.y == 0 && e.w == mt->width && e.h == mt->height) e.w = e.h = 0;  // whole texture
+    e.flags = (flip ? SVR_EYE_FLIP_Y : 0) |
+              (is_unorm8(mt->dxgi_format) && tex->eColorSpace != vr::ColorSpace_Linear ? SVR_EYE_SRGB : 0);
+    // Single-pass stereo uses an array texture with one eye per slice. Proton stores an explicit slice in the
+    // description for SubmitWithArrayIndex; otherwise array textures default to one slice per eye.
+    e.slice = array_index != ~0u ? array_index : mt->array_size > 1 ? mt->array_index : 0;
+    SubmitGeometry geo{mt->width, mt->height, mt->dxgi_format, mt->array_size, e.slice, e.x, e.y, e.w, e.h, e.flags};
+    if (memcmp(&geo, &logged_geometry_[eye], sizeof geo)) {
+      // what the game submits, once per change: whole texture, a bounds rect (double-wide) or an array slice
+      logged_geometry_[eye] = geo;
+      SVR_INFO("submit %s eye: texture %ux%u dxgi %u array %u slice %u, bounds u %.3f..%.3f v %.3f..%.3f -> rect %u,%u %ux%u%s, "
+               "flags %#x%s%s",
+               eye == vr::Eye_Left ? "left" : "right", mt->width, mt->height, mt->dxgi_format, mt->array_size, e.slice,
+               bounds ? bounds->uMin : 0.f, bounds ? bounds->uMax : 1.f, bounds ? bounds->vMin : 0.f,
+               bounds ? bounds->vMax : 1.f, e.x, e.y, e.w ? e.w : mt->width, e.w ? e.h : mt->height,
+               e.w ? "" : " (whole)", (unsigned)flags, flip ? ", bottom-up" : "", (e.flags & SVR_EYE_SRGB) ? ", sRGB" : "");
+    }
+    if (mt->event_handle && mt->event_value >= pending_.wait_value) {
+      pending_.wait_event = mt->event_handle;
+      pending_.wait_value = mt->event_value;
+    }
+    pending_eye_[eye] = true;
+    if (pending_eye_[0] && pending_eye_[1]) do_send = take_pending_locked(&to_send, &send_t);
   }
-  svr_wmtvr_eye &e = pending_.eye[eye];
-  float u0 = 0, v0 = 0, u1 = 1, v1 = 1;
-  if (bounds) u0 = bounds->uMin, v0 = bounds->vMin, u1 = bounds->uMax, v1 = bounds->vMax;
-  bool flip = v0 > v1;
-  if (flip) std::swap(v0, v1);
-  e.texture = mt->handle;
-  e.x = (uint32_t)lroundf(u0 * mt->width), e.y = (uint32_t)lroundf(v0 * mt->height);
-  e.w = (uint32_t)lroundf((u1 - u0) * mt->width), e.h = (uint32_t)lroundf((v1 - v0) * mt->height);
-  if (e.x == 0 && e.y == 0 && e.w == mt->width && e.h == mt->height) e.w = e.h = 0;  // whole texture
-  e.flags = (flip ? SVR_EYE_FLIP_Y : 0) |
-            (is_unorm8(mt->dxgi_format) && tex->eColorSpace != vr::ColorSpace_Linear ? SVR_EYE_SRGB : 0);
-  // Single-pass stereo uses an array texture with one eye per slice. Proton stores an explicit slice in the
-  // description for SubmitWithArrayIndex; otherwise array textures default to one slice per eye.
-  e.slice = array_index != ~0u ? array_index : mt->array_size > 1 ? mt->array_index : 0;
-  SubmitGeometry geo{mt->width, mt->height, mt->dxgi_format, mt->array_size, e.slice, e.x, e.y, e.w, e.h, e.flags};
-  if (memcmp(&geo, &logged_geometry_[eye], sizeof geo)) {
-    // what the game submits, once per change: whole texture, a bounds rect (double-wide) or an array slice
-    logged_geometry_[eye] = geo;
-    SVR_INFO("submit %s eye: texture %ux%u dxgi %u array %u slice %u, bounds u %.3f..%.3f v %.3f..%.3f -> rect %u,%u %ux%u%s, "
-             "flags %#x%s%s",
-             eye == vr::Eye_Left ? "left" : "right", mt->width, mt->height, mt->dxgi_format, mt->array_size, e.slice,
-             bounds ? bounds->uMin : 0.f, bounds ? bounds->uMax : 1.f, bounds ? bounds->vMin : 0.f,
-             bounds ? bounds->vMax : 1.f, e.x, e.y, e.w ? e.w : mt->width, e.w ? e.h : mt->height,
-             e.w ? "" : " (whole)", (unsigned)flags, flip ? ", bottom-up" : "", (e.flags & SVR_EYE_SRGB) ? ", sRGB" : "");
-  }
-  if (mt->event_handle && mt->event_value >= pending_.wait_value) {
-    pending_.wait_event = mt->event_handle;
-    pending_.wait_value = mt->event_value;
-  }
-  pending_eye_[eye] = true;
-  if (pending_eye_[0] && pending_eye_[1]) flush_submit_locked();
+  if (do_flush) submit_now(to_flush, flush_t);
+  if (do_send) submit_now(to_send, send_t);
   return vr::VRCompositorError_None;
 }
 
-void Runtime::flush_submit_locked() {
+bool Runtime::take_pending_locked(svr_wmtvr_submit *out, std::shared_ptr<Transport> *t) {
+  if (!pending_valid_) return false;
   pending_valid_ = false;
   if (!pending_eye_[0] || !pending_eye_[1]) {
     SVR_TRACE("frame %llu dropped: only one eye submitted", (unsigned long long)pending_.frame_id);
-    return;
+    return false;
   }
-  int r = transport_ ? transport_->submit(pending_) : -ENOTCONN;
-  if (r) SVR_ERR("submit of frame %llu failed (%d)", (unsigned long long)pending_.frame_id, r);
-  else frames_presented_++;
+  *out = pending_;
+  *t = transport_;
+  return true;
+}
+
+void Runtime::submit_now(const svr_wmtvr_submit &info, const std::shared_ptr<Transport> &t) {
+  std::lock_guard<std::mutex> sg(submit_m_);
+  int r = t ? t->submit(info) : -ENOTCONN;
+  if (r) SVR_ERR("submit of frame %llu failed (%d)", (unsigned long long)info.frame_id, r);
+  else frames_presented_.fetch_add(1, std::memory_order_relaxed);
 }
 
 void Runtime::post_present_handoff() {
-  std::lock_guard<std::mutex> g(m_);
-  if (pending_valid_) flush_submit_locked();
+  svr_wmtvr_submit info{};
+  std::shared_ptr<Transport> t;
+  bool send = false;
+  {
+    std::lock_guard<std::mutex> g(m_);
+    send = take_pending_locked(&info, &t);
+  }
+  if (send) submit_now(info, t);
 }
 
 void Runtime::clear_frame() {
@@ -520,8 +812,12 @@ void Runtime::haptic(int hand, float duration_s, float frequency, float amplitud
   req.hand = (uint32_t)hand;
   req.duration_s = duration_s, req.frequency = frequency, req.amplitude = amplitude;
   svr_ack ack{};
-  std::lock_guard<std::mutex> g(m_);
-  if (transport_) transport_->call(&req.h, &ack.h, sizeof(ack));
+  std::shared_ptr<Transport> t;
+  {
+    std::lock_guard<std::mutex> g(m_);
+    t = transport_;
+  }
+  if (t) t->call(&req.h, &ack.h, sizeof(ack));
 }
 
 void Runtime::push_event(vr::EVREventType type, vr::TrackedDeviceIndex_t dev) {
