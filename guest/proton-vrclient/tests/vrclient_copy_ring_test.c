@@ -51,6 +51,8 @@ typedef enum DXGI_FORMAT {
     DXGI_FORMAT_UNKNOWN = 0,
     DXGI_FORMAT_R16G16B16A16_TYPELESS = 9,
     DXGI_FORMAT_R16G16B16A16_FLOAT = 10,
+    DXGI_FORMAT_R10G10B10A2_TYPELESS = 23,
+    DXGI_FORMAT_R10G10B10A2_UNORM = 24,
     DXGI_FORMAT_R8G8B8A8_TYPELESS = 27,
     DXGI_FORMAT_R8G8B8A8_UNORM = 28,
     DXGI_FORMAT_R8G8B8A8_UNORM_SRGB = 29,
@@ -483,6 +485,83 @@ static struct mock_device *create_mock_device(UINT64 tex_base, UINT64 fence_base
     return d;
 }
 
+#ifdef TEST_VRCOMPOSITOR_DXMT_GLUE
+typedef void ID3D12DXVKInteropDevice;
+typedef void ID3D12DXVKInteropDevice2;
+typedef void ID3D12CommandQueue;
+typedef struct { void *handle; uint32_t eType, eColorSpace; } w_Texture_t;
+typedef struct { float m[3][4]; } w_HmdMatrix34_t;
+typedef struct { void *handle; uint32_t eType, eColorSpace; w_HmdMatrix34_t mDeviceToAbsoluteTracking; } w_VRTextureWithPose_t;
+typedef struct { float uMin, vMin, uMax, vMax; } VRTextureBounds_t;
+enum { TextureType_DirectX = 0, TextureType_DirectX12 = 4, TextureType_Metal = 6 };
+enum { Submit_TextureWithPose = 0x08, Submit_TextureWithDepth = 0x10, Submit_TextureWithMotion = 0x200 | 0x08 | 0x10 };
+#define TRACE(...) ((void)0)
+#define WARN(...) ((void)0)
+#include "vrcompositor_manual_dxmt.h"
+
+static void test_vrcompositor_manual_dxmt_glue(void) {
+    struct mock_device *dev = create_mock_device(0x3000, 0x7000);
+    D3D11_TEXTURE2D_DESC desc = {
+        .Width = 2000, .Height = 1000, .MipLevels = 1, .ArraySize = 1,
+        .Format = DXGI_FORMAT_R8G8B8A8_UNORM, .SampleDesc = {1, 0},
+        .Usage = D3D11_USAGE_DEFAULT, .BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE,
+    };
+    struct mock_texture *rt = create_mock_tex(dev, &desc);
+    struct mock_texture *direct_rt = create_mock_tex(NULL, &desc);
+
+    /* 1. Normal Submit via load_compositor_texture -> bounds cropped, TextureType_Metal, commit on 0 vs non-0 */
+    VRTextureBounds_t crop_in = {0.0f, 1.0f, 0.5f, 0.0f};
+    const VRTextureBounds_t *bptr = &crop_in;
+    w_VRTextureWithPose_t in_pose = {
+        .handle = &rt->tex, .eType = TextureType_DirectX, .eColorSpace = 1,
+        .mDeviceToAbsoluteTracking = {{{1,0,0,0.5f},{0,1,0,1.5f},{0,0,1,-0.25f}}},
+    };
+    struct submit_state st = {0};
+    uint32_t flags = Submit_TextureWithMotion; /* SubmitWithMotion strips Depth/Motion but keeps Pose */
+    const w_Texture_t *conv = load_compositor_texture(0, (const w_Texture_t *)&in_pose, &bptr, &flags, &st, ~0u);
+    CHECK(conv != NULL && conv->eType == TextureType_Metal && conv->handle == &st.mtdata, "glue copy-ring Metal wrap");
+    CHECK(flags == Submit_TextureWithPose, "glue cleared Depth/Motion bits while preserving Pose (%#x)", flags);
+    CHECK(st.texture.texture_with_pose.mDeviceToAbsoluteTracking.m[0][3] == 0.5f, "glue preserved pose matrix");
+    CHECK(bptr == &st.dxmt_bounds && bptr->uMin == 0.0f && bptr->vMin == 1.0f && bptr->uMax == 1.0f && bptr->vMax == 0.0f,
+          "glue rewrote bounds pointer after crop");
+    CHECK(st.mtdata.width == 1000 && st.mtdata.signal_event == 0x7001 && st.mtdata.signal_value == 1,
+          "glue populated mtdata signal fence %#llx val=%llu", (unsigned long long)st.mtdata.signal_event,
+          (unsigned long long)st.mtdata.signal_value);
+    /* Failed submit (108) must NOT commit pending_val */
+    free_compositor_texture(TextureType_DirectX, &st, 108);
+    CHECK(dxmt_ring.eyes[0].slots[0].pending_val == 0 && !dxmt_ring.eyes[0].slots[0].in_flight,
+          "glue failed submit kept pending_val=0 (%llu)", (unsigned long long)dxmt_ring.eyes[0].slots[0].pending_val);
+
+    /* Successful submit (0) commits pending_val */
+    memset(&st, 0, sizeof(st));
+    bptr = &crop_in;
+    flags = 0;
+    conv = load_compositor_texture(0, (const w_Texture_t *)&in_pose, &bptr, &flags, &st, ~0u);
+    CHECK(conv != NULL && st.mtdata.signal_value == 2, "glue retry signal_value=%llu", (unsigned long long)st.mtdata.signal_value);
+    free_compositor_texture(TextureType_DirectX, &st, 0);
+    CHECK(dxmt_ring.eyes[0].slots[0].pending_val == 2 && !dxmt_ring.eyes[0].slots[0].in_flight,
+          "glue ok submit committed pending_val=2 (%llu)", (unsigned long long)dxmt_ring.eyes[0].slots[0].pending_val);
+
+    /* 2. Fallback when GetDevice() == NULL -> direct GetMetalTexture (signal_event=0) */
+    memset(&st, 0, sizeof(st));
+    w_Texture_t direct_in = {.handle = &direct_rt->tex, .eType = TextureType_DirectX, .eColorSpace = 1};
+    bptr = &crop_in;
+    conv = load_compositor_texture(1, &direct_in, &bptr, &flags, &st, 1);
+    CHECK(conv != NULL && conv->eType == TextureType_Metal && st.mtdata.signal_event == 0 && st.mtdata.signal_value == 0 &&
+          st.mtdata.array_index == 1 && direct_rt->exports == 1, "glue direct GetMetalTexture fallback");
+    free_compositor_texture(TextureType_DirectX, &st, 0);
+
+    rt->tex.lpVtbl->Release(&rt->tex);
+    direct_rt->tex.lpVtbl->Release(&direct_rt->tex);
+    dev->dev.lpVtbl->Release(&dev->dev);
+    free_compositor_data_dxmt();
+    CHECK(live_textures == 0 && live_fences == 0 && live_devices == 0 && live_contexts == 0,
+          "glue cleanup leaks: tex=%d fence=%d dev=%d ctx=%d", live_textures, live_fences, live_devices, live_contexts);
+}
+#else
+static void test_vrcompositor_manual_dxmt_glue(void) {}
+#endif
+
 int main(void) {
     init_ctx_vtbls();
     init_dev_vtbls();
@@ -600,7 +679,26 @@ int main(void) {
           live_textures, textures_before_resize);
     dxmt_copy_ring_commit(&ring, &acq, 0);
 
-    /* 6. Device switch + destroy release every D3D11 object cleanly (0 leaks) */
+    /* 6. R10G10B10A2_TYPELESS -> UNORM, R16G16B16A16_FLOAT passthrough, and odd-width crop rounding */
+    CHECK(dxmt_resolve_copy_format(DXGI_FORMAT_R10G10B10A2_TYPELESS) == DXGI_FORMAT_R10G10B10A2_UNORM,
+          "R10G10B10A2_TYPELESS resolves to UNORM");
+    CHECK(dxmt_resolve_copy_format(DXGI_FORMAT_R16G16B16A16_FLOAT) == DXGI_FORMAT_R16G16B16A16_FLOAT,
+          "R16G16B16A16_FLOAT passthrough");
+    D3D11_TEXTURE2D_DESC odd_desc = eye_desc;
+    odd_desc.Width = 1001; odd_desc.Height = 1001;
+    odd_desc.Format = DXGI_FORMAT_R10G10B10A2_TYPELESS;
+    struct mock_texture *odd_tex = create_mock_tex(dev, &odd_desc);
+    float right_half[4] = {0.5f, 0.0f, 1.0f, 1.0f};
+    CHECK(dxmt_copy_ring_acquire(&ring, 0, (IUnknown *)&odd_tex->tex, right_half, ~0u, &acq), "odd-width crop acquire");
+    CHECK(acq.mtdata.width == 500 && acq.mtdata.height == 1001 && acq.mtdata.dxgi_format == DXGI_FORMAT_R10G10B10A2_UNORM,
+          "odd-width cropped=%ux%u fmt=%u", acq.mtdata.width, acq.mtdata.height, acq.mtdata.dxgi_format);
+    CHECK(dev->ctx->last_box.left == 501 && dev->ctx->last_box.right == 1001,
+          "odd-width CopySubresourceRegion box %u..%u", dev->ctx->last_box.left, dev->ctx->last_box.right);
+    dxmt_copy_ring_commit(&ring, &acq, 0);
+    fence_from_i(ring.eyes[0].slots[acq.slot_idx].fence)->completed = acq.next_val;
+    odd_tex->tex.lpVtbl->Release(&odd_tex->tex);
+
+    /* 7. Device switch + destroy release every D3D11 object cleanly (0 leaks) */
     struct mock_device *dev2 = create_mock_device(0x2000, 0x6000);
     struct mock_texture *src2 = create_mock_tex(dev2, &eye_desc);
     CHECK(dxmt_copy_ring_acquire(&ring, 0, (IUnknown *)&src2->tex, NULL, ~0u, &acq), "device switch acquire");
@@ -618,7 +716,7 @@ int main(void) {
 
     CHECK(live_textures == 0 && live_fences == 0 && live_devices == 0 && live_contexts == 0,
           "leaks: tex=%d fence=%d dev=%d ctx=%d", live_textures, live_fences, live_devices, live_contexts);
-
+    test_vrcompositor_manual_dxmt_glue();
     printf("%s: %d checks, %d failures\n", failures ? "FAIL" : "PASS", checks, failures);
     return failures ? 1 : 0;
 }

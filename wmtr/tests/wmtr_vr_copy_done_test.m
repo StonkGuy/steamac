@@ -379,36 +379,51 @@ static void test_drop_on_full_and_shared_ordering(id<MTLDevice> dev) {
   id<MTLSharedEvent> fresh_ev = [dev newSharedEvent];
   id<MTLSharedEvent> ordered_ev = [dev newSharedEvent];
 
-  /* Frame 1 claims swapchain image 0 and waits on gate_ev == 1 (active blit remains on ordered_ev). */
+  /* 1. Drop-on-full while GPU queue is idle (images 0..2 held un-released by host) -> GPU signal CB fires cleanly. */
   struct WMTVRSubmitInfo info;
+  struct vrl_submit sub;
+  for (int f = 1; f <= 3; f++) {
+    fill_submit_info(&info, tex_l, tex_r, (uint64_t)f);
+    CHECK(wmtr_vr_submit(L.vr, &info) == 0, "idle-queue fill frame %d", f);
+    CHECK(recv_vr_pkt(L.host_fd, VRL_SUBMIT, &sub, sizeof sub, 2000), "recv idle fill %d", f);
+  }
+  fill_submit_info(&info, tex_l, tex_r, 4);
+  info.signal_event[0] = (obj_handle_t)fresh_ev; info.signal_value[0] = 9;
+  CHECK(wmtr_vr_submit(L.vr, &info) == 0, "drop on full fresh_ev");
+  CHECK(wait_until_cond(1000, ^BOOL { return fresh_ev.signaledValue == 9; }),
+        "drop-on-full queued signal reaches 9 (%llu)", fresh_ev.signaledValue);
+  for (int e = 0; e < 2; e++)
+    for (uint32_t img = 0; img < 3; img++)
+      send_vrl_release(L.host_fd, sub.eye[e].swapchain, img);
+  CHECK(wait_until_cond(1000, ^BOOL {
+    /* wait until reader drains all 3 releases before claiming Frame 10 */
+    struct wmtr_vr_stats cur; wmtr_vr_get_stats(L.vr, &cur);
+    return cur.released >= 6;
+  }), "drained swapchain releases");
+
+  /* 2. Frame 10 claims swapchain image 0 and pauses vr->queue on gate_ev == 1 (ordered_ev = 1). */
   fill_submit_info(&info, tex_l, tex_r, 10);
   info.wait_event = (obj_handle_t)gate_ev; info.wait_value = 1;
   info.signal_event[0] = (obj_handle_t)ordered_ev; info.signal_value[0] = 1;
   CHECK(wmtr_vr_submit(L.vr, &info) == 0, "frame 1 paused on gate_ev");
 
-  /* Frames 2 and 3 claim swapchain images 1 and 2 (leaving all VR_IMAGES=3 busy!). */
+  /* Frames 11 and 12 claim swapchain images 1 and 2 (leaving all VR_IMAGES=3 busy!). */
   fill_submit_info(&info, tex_l, tex_r, 11);
   CHECK(wmtr_vr_submit(L.vr, &info) == 0, "frame 2 claims image 1");
   fill_submit_info(&info, tex_l, tex_r, 12);
   CHECK(wmtr_vr_submit(L.vr, &info) == 0, "frame 3 claims image 2");
 
-  /* Drop-on-full with fresh event (no active blit) -> immediately signals CPU! */
-  fill_submit_info(&info, tex_l, tex_r, 13);
-  info.signal_event[0] = (obj_handle_t)fresh_ev; info.signal_value[0] = 9;
-  CHECK(wmtr_vr_submit(L.vr, &info) == 0, "drop on full fresh_ev");
-  CHECK(fresh_ev.signaledValue == 9, "drop-on-full immediate CPU signal (%llu)", fresh_ev.signaledValue);
-
-  /* Shared-event drop-on-full, SIGNAL_ONLY, and validation error while Frame 1 blit on ordered_ev is active ->
-   * MUST defer onto Frame 1's active blit instead of advancing ordered_ev before Frame 1 completes! */
+  /* Shared-event drop-on-full, SIGNAL_ONLY, and validation error while Frame 10 blit on ordered_ev is active ->
+   * FIFO vr->queue orders them after Frame 10 instead of advancing ordered_ev before Frame 10 completes! */
   fill_submit_info(&info, tex_l, tex_r, 14);
   info.signal_event[0] = (obj_handle_t)ordered_ev; info.signal_value[0] = 2;
-  CHECK(wmtr_vr_submit(L.vr, &info) == 0, "drop-on-full deferred on ordered_ev");
+  CHECK(wmtr_vr_submit(L.vr, &info) == 0, "drop-on-full queued behind Frame 10");
   CHECK(ordered_ev.signaledValue == 0, "dropped frame did not advance ordered_ev early (%llu)", ordered_ev.signaledValue);
 
   fill_submit_info(&info, tex_l, tex_r, 15);
   info.flags = WMTVR_SUBMIT_SIGNAL_ONLY;
   info.signal_event[0] = (obj_handle_t)ordered_ev; info.signal_value[0] = 3;
-  CHECK(wmtr_vr_submit(L.vr, &info) == 0, "SIGNAL_ONLY deferred on ordered_ev");
+  CHECK(wmtr_vr_submit(L.vr, &info) == 0, "SIGNAL_ONLY queued behind Frame 10");
   CHECK(ordered_ev.signaledValue == 0, "SIGNAL_ONLY did not advance ordered_ev early (%llu)", ordered_ev.signaledValue);
 
   fill_submit_info(&info, nil, tex_r, 16);
@@ -420,22 +435,22 @@ static void test_drop_on_full_and_shared_ordering(id<MTLDevice> dev) {
   wmtr_vr_get_stats(L.vr, &st);
   CHECK(st.dropped == 2 && st.errors == 1, "stats dropped=%llu errors=%llu", st.dropped, st.errors);
 
-  /* Release Frame 1's wait_event -> Frame 1 completes and signals ordered_ev to max(1,2,3,4) = 4 AFTER GPU blit! */
+  /* Release Frame 10's wait_event -> GPU executes Blit 10 -> Signal 2,3,4 -> ordered_ev == 4! */
   gate_ev.signaledValue = 1;
-  CHECK(wait_until_cond(2000, ^BOOL { return ordered_ev.signaledValue >= 4; }),
-        "ordered_ev advances to deferred max=4 after active blit completes (%llu)", ordered_ev.signaledValue);
+  CHECK(wait_until_cond(2000, ^BOOL { return ordered_ev.signaledValue == 4; }),
+        "ordered_ev reaches 4 after active blit completes (%llu)", ordered_ev.signaledValue);
 
-  struct vrl_submit sub;
   for (int k = 0; k < 3; k++) CHECK(recv_vr_pkt(L.host_fd, VRL_SUBMIT, &sub, sizeof sub, 2000), "drain submit %d", k);
 
-  /* Standalone SIGNAL_ONLY with no active blit -> immediate CPU signal without incrementing sent. */
+  /* Standalone SIGNAL_ONLY -> queued on vr->queue (or CPU if no queue) without incrementing sent. */
   wmtr_vr_get_stats(L.vr, &st);
   uint64_t sent_before = st.sent;
   memset(&info, 0, sizeof info);
   info.flags = WMTVR_SUBMIT_SIGNAL_ONLY;
   info.signal_event[0] = (obj_handle_t)ordered_ev; info.signal_value[0] = 11;
   CHECK(wmtr_vr_submit(L.vr, &info) == 0, "standalone SIGNAL_ONLY");
-  CHECK(ordered_ev.signaledValue == 11, "standalone SIGNAL_ONLY CPU signal (%llu)", ordered_ev.signaledValue);
+  CHECK(wait_until_cond(1000, ^BOOL { return ordered_ev.signaledValue == 11; }),
+        "standalone SIGNAL_ONLY reached 11 (%llu)", ordered_ev.signaledValue);
   wmtr_vr_get_stats(L.vr, &st);
   CHECK(st.sent == sent_before, "SIGNAL_ONLY did not send VRL_SUBMIT");
 
@@ -731,12 +746,79 @@ static void test_4slot_rt_race_under_stall(id<MTLDevice> dev) {
   close_fake_link(&L, YES);
 }
 
+static void test_shared_event_monotonic_race(id<MTLDevice> dev) {
+  /* Regression for CPU-vs-GPU signaledValue TOCTOU:
+   * Blit 1 (ev, base+1, gated on delay) -> dropped/SIGNAL_ONLY (ev, base+2) -> Blit 2 (ev, base+3, no wait).
+   * Ev must strictly stay monotonic (never regress from base+3 back to base+2) and end at base+3. */
+  struct fake_host_link L = open_fake_link();
+  id<MTLTexture> tex_l = make_test_tex(dev, 64, 64, 0x11111111u);
+  id<MTLTexture> tex_r = make_test_tex(dev, 64, 64, 0x22222222u);
+  id<MTLSharedEvent> gate_ev = [dev newSharedEvent];
+  id<MTLSharedEvent> ev = [dev newSharedEvent];
+  id<MTLCommandQueue> q_delay = [dev newCommandQueue];
+
+  struct WMTVRSubmitInfo info;
+  struct vrl_submit sub;
+  uint64_t gate_val = 0;
+  int regressions = 0;
+  for (int round = 0; round < 25; round++) {
+    uint64_t base = (uint64_t)round * 3u;
+    uint64_t gval = ++gate_val;
+    /* Schedule Blit 1 waiting on gate_ev, then SIGNAL_ONLY(base+2), then Blit 2(base+3) without waiting */
+    fill_submit_info(&info, tex_l, tex_r, (uint64_t)(round * 3 + 1));
+    info.wait_event = (obj_handle_t)gate_ev; info.wait_value = gval;
+    info.signal_event[0] = (obj_handle_t)ev; info.signal_value[0] = base + 1;
+    CHECK(wmtr_vr_submit(L.vr, &info) == 0, "monotonic round %d blit 1", round);
+
+    memset(&info, 0, sizeof info);
+    info.flags = WMTVR_SUBMIT_SIGNAL_ONLY;
+    info.signal_event[0] = (obj_handle_t)ev; info.signal_value[0] = base + 2;
+    CHECK(wmtr_vr_submit(L.vr, &info) == 0, "monotonic round %d signal_only", round);
+
+    fill_submit_info(&info, tex_l, tex_r, (uint64_t)(round * 3 + 3));
+    info.signal_event[0] = (obj_handle_t)ev; info.signal_value[0] = base + 3;
+    CHECK(wmtr_vr_submit(L.vr, &info) == 0, "monotonic round %d blit 2", round);
+
+    /* Trigger gate_ev from a separate GPU queue so Blit 1, signal(2), and Blit 2(3) execute tightly back-to-back */
+    id<MTLCommandBuffer> gcb = [q_delay commandBuffer];
+    [gcb encodeSignalEvent:gate_ev value:gval];
+    [gcb commit];
+
+    uint64_t prev = ev.signaledValue;
+    for (int poll_i = 0; poll_i < 2000; poll_i++) {
+      uint64_t cur = ev.signaledValue;
+      if (cur < prev) regressions++;
+      prev = cur;
+      if (cur == base + 3) break;
+      usleep(50);
+    }
+    CHECK(prev == base + 3, "monotonic round %d ended at %llu (got %llu)", round, base + 3, prev);
+    for (int k = 0; k < 2; k++) {
+      CHECK(recv_vr_pkt(L.host_fd, VRL_SUBMIT, &sub, sizeof sub, 2000), "monotonic round %d submit %d", round, k);
+      for (int e = 0; e < 2; e++) send_vrl_release(L.host_fd, sub.eye[e].swapchain, sub.eye[e].image);
+    }
+  }
+  CHECK(regressions == 0, "zero signaledValue regressions observed (%d)", regressions);
+
+  /* Also verify Metal encodeSignalEvent never regresses when signaling a lower value than already signaled */
+  memset(&info, 0, sizeof info);
+  info.flags = WMTVR_SUBMIT_SIGNAL_ONLY;
+  info.signal_event[0] = (obj_handle_t)ev; info.signal_value[0] = 2;
+  CHECK(wmtr_vr_submit(L.vr, &info) == 0, "lower signal_only");
+  usleep(5000);
+  CHECK(ev.signaledValue >= 75, "lower encodeSignalEvent did not regress signaledValue (%llu)", ev.signaledValue);
+
+  [tex_l release]; [tex_r release]; [gate_ev release]; [ev release]; [q_delay release];
+  close_fake_link(&L, YES);
+}
+
 int main(void) { @autoreleasepool {
   id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
   if (!dev) { fprintf(stderr, "No Metal device available\n"); return 77; }
 
   test_normal_and_shared_events(dev);
   test_drop_on_full_and_shared_ordering(dev);
+  test_shared_event_monotonic_race(dev);
   test_null_vr_and_error_paths(dev);
   test_host_early_release_while_pending(dev);
   test_4slot_rt_race_under_stall(dev);

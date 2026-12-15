@@ -644,6 +644,7 @@ class MockTransport : public Transport {
   std::vector<svr_wmtvr_submit> submits;
   std::vector<svr_wmtvr_submit> signal_onlys;
   std::vector<svr_wmtvr_submit> *ext_signal_onlys = nullptr;
+  int next_submit_err = 0;
   std::mutex block_m;
   std::condition_variable block_cv;
   bool block_next_frame = false;
@@ -746,7 +747,9 @@ class MockTransport : public Transport {
     submits.push_back(info);
     // Verify Runtime::m_ is not held across Transport::submit (would deadlock if held).
     if (Runtime::get().device_connected(kHmd)) submit_checked_runtime = Runtime::get().frame_id() == info.frame_id;
-    return 0;
+    int err = next_submit_err;
+    next_submit_err = 0;
+    return err;
   }
 
   int signal_only(const svr_wmtvr_submit &info) override {
@@ -990,6 +993,38 @@ static void test_runtime_and_interfaces(const std::string &dir) {
     CHECK(mock->signal_only_calls == 4 && mock->signal_onlys.back().signal_event[0] == 0xA04 &&
           mock->signal_onlys.back().signal_value[0] == 104);
     CHECK(rt.frames_presented() == presented_before);
+
+    // Transport::submit failure must propagate non-zero EVRCompositorError rather than swallowing errors
+    mock->next_submit_err = -EIO;
+    CHECK(comp->Submit(vr::Eye_Left, &tex[0], nullptr, vr::Submit_Default) == vr::VRCompositorError_None);
+    CHECK(comp->Submit(vr::Eye_Right, &tex[1], nullptr, vr::Submit_Default) == vr::VRCompositorError_RequestFailed);
+    CHECK(rt.frames_presented() == presented_before);
+
+    mock->next_submit_err = -ENOTCONN;
+    CHECK(comp->Submit(vr::Eye_Left, &tex[0], nullptr, vr::Submit_Default) == vr::VRCompositorError_None);
+    CHECK(comp->Submit(vr::Eye_Right, &tex[1], nullptr, vr::Submit_Default) == vr::VRCompositorError_DoNotHaveFocus);
+    CHECK(rt.frames_presented() == presented_before);
+
+    // Bounds clamping and invalid bounds validation
+    vr::VRTextureBounds_t clamp_b{-0.05f, 1.05f, 1.05f, -0.05f};  // clamps to [0,1] + bottom-up flip
+    svr_metal_texture odd_mt = mt[0];
+    odd_mt.width = 1001;
+    odd_mt.height = 1001;
+    vr::Texture_t odd_tex{&odd_mt, vr::TextureType_Metal, vr::ColorSpace_Gamma};
+    vr::VRTextureBounds_t odd_b{0.5f, 0.0f, 1.0f, 1.0f};  // rounding edge: x0=501, x1=1001 -> w=500 (501+500 <= 1001)
+    vr::VRTextureBounds_t bad_inv{0.8f, 0.0f, 0.2f, 1.0f};
+    vr::VRTextureBounds_t bad_zero{0.5f, 0.0f, 0.5f, 1.0f};
+    vr::VRTextureBounds_t bad_nan{std::numeric_limits<float>::quiet_NaN(), 0.0f, 1.0f, 1.0f};
+    CHECK(comp->Submit(vr::Eye_Left, &odd_tex, &bad_inv, vr::Submit_Default) == vr::VRCompositorError_InvalidBounds);
+    CHECK(comp->Submit(vr::Eye_Left, &odd_tex, &bad_zero, vr::Submit_Default) == vr::VRCompositorError_InvalidBounds);
+    CHECK(comp->Submit(vr::Eye_Left, &odd_tex, &bad_nan, vr::Submit_Default) == vr::VRCompositorError_InvalidBounds);
+    CHECK(comp->Submit(vr::Eye_Left, &tex[0], &clamp_b, vr::Submit_Default) == vr::VRCompositorError_None);
+    CHECK(comp->Submit(vr::Eye_Right, &odd_tex, &odd_b, vr::Submit_Default) == vr::VRCompositorError_None);
+    CHECK(mock->submits.back().eye[0].x == 0 && mock->submits.back().eye[0].y == 0 &&
+          mock->submits.back().eye[0].w == 0 && mock->submits.back().eye[0].h == 0 &&
+          (mock->submits.back().eye[0].flags & SVR_EYE_FLIP_Y) != 0);
+    CHECK(mock->submits.back().eye[1].x + mock->submits.back().eye[1].w <= 1001 &&
+          mock->submits.back().eye[1].w == 500 && mock->submits.back().eye[1].h == 1001);
   }
   CHECK(in->TriggerHapticVibrationAction(act_haptic, 0, 0.1f, 150.0f, 0.5f, h_right) == vr::VRInputError_None);
   CHECK(mock->haptic_calls == 1 && mock->haptic_checked_runtime);

@@ -134,8 +134,9 @@ class Runtime {
   void update_latest_locked(const svr_frame_rep &rep);
   void refresh_trackers_locked(int64_t now, const svr_frame_rep *rep);
   PendingAction take_pending_locked(svr_wmtvr_submit *out, std::shared_ptr<Transport> *t);
-  void flush_pending_action(PendingAction act, const svr_wmtvr_submit &info, const std::shared_ptr<Transport> &t);
-  void submit_now(const svr_wmtvr_submit &info, const std::shared_ptr<Transport> &t);
+  vr::EVRCompositorError flush_pending_action(PendingAction act, const svr_wmtvr_submit &info,
+                                              const std::shared_ptr<Transport> &t);
+  vr::EVRCompositorError submit_now(const svr_wmtvr_submit &info, const std::shared_ptr<Transport> &t);
   void signal_now(const svr_wmtvr_submit &info, const std::shared_ptr<Transport> &t);
   void note_render_head_locked(const vr::TrackedDevicePose_t &p, int64_t now);
   vr::TrackedDevicePose_t device_pose_at_locked(vr::TrackedDeviceIndex_t i, int64_t guest_t) const;

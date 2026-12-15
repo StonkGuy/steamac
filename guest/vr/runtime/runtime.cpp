@@ -716,6 +716,19 @@ vr::EVRCompositorError Runtime::submit(vr::EVREye eye, const vr::Texture_t *tex,
     return vr::VRCompositorError_InvalidTexture;
   }
   if (mt->sample_count > 1) return vr::VRCompositorError_TextureUsesUnsupportedFormat;  // must be resolved
+  float u0 = 0, v0 = 0, u1 = 1, v1 = 1;
+  if (bounds) u0 = bounds->uMin, v0 = bounds->vMin, u1 = bounds->uMax, v1 = bounds->vMax;
+  bool flip = v0 > v1;
+  if (flip) std::swap(v0, v1);
+  if (!(u0 <= u1) || !(v0 <= v1)) return vr::VRCompositorError_InvalidBounds;
+  u0 = std::clamp(u0, 0.0f, 1.0f);
+  u1 = std::clamp(u1, 0.0f, 1.0f);
+  v0 = std::clamp(v0, 0.0f, 1.0f);
+  v1 = std::clamp(v1, 0.0f, 1.0f);
+  if (!(u0 < u1 && v0 < v1)) return vr::VRCompositorError_InvalidBounds;
+  uint32_t x0 = (uint32_t)lroundf(u0 * mt->width), x1 = (uint32_t)lroundf(u1 * mt->width);
+  uint32_t y0 = (uint32_t)lroundf(v0 * mt->height), y1 = (uint32_t)lroundf(v1 * mt->height);
+  if (x1 <= x0 || y1 <= y0 || x1 > mt->width || y1 > mt->height) return vr::VRCompositorError_InvalidBounds;
   svr_wmtvr_submit to_flush{}, to_send{};
   std::shared_ptr<Transport> flush_t, send_t;
   PendingAction do_flush = PendingAction::None, do_send = PendingAction::None;
@@ -747,13 +760,9 @@ vr::EVRCompositorError Runtime::submit(vr::EVREye eye, const vr::Texture_t *tex,
       pending_valid_ = true;
     }
     svr_wmtvr_eye &e = pending_.eye[eye];
-    float u0 = 0, v0 = 0, u1 = 1, v1 = 1;
-    if (bounds) u0 = bounds->uMin, v0 = bounds->vMin, u1 = bounds->uMax, v1 = bounds->vMax;
-    bool flip = v0 > v1;
-    if (flip) std::swap(v0, v1);
     e.texture = mt->handle;
-    e.x = (uint32_t)lroundf(u0 * mt->width), e.y = (uint32_t)lroundf(v0 * mt->height);
-    e.w = (uint32_t)lroundf((u1 - u0) * mt->width), e.h = (uint32_t)lroundf((v1 - v0) * mt->height);
+    e.x = x0, e.y = y0;
+    e.w = x1 - x0, e.h = y1 - y0;
     if (e.x == 0 && e.y == 0 && e.w == mt->width && e.h == mt->height) e.w = e.h = 0;  // whole texture
     e.flags = (flip ? SVR_EYE_FLIP_Y : 0) |
               (is_unorm8(mt->dxgi_format) && tex->eColorSpace != vr::ColorSpace_Linear ? SVR_EYE_SRGB : 0);
@@ -782,8 +791,7 @@ vr::EVRCompositorError Runtime::submit(vr::EVREye eye, const vr::Texture_t *tex,
     if (pending_eye_[0] && pending_eye_[1]) do_send = take_pending_locked(&to_send, &send_t);
   }
   flush_pending_action(do_flush, to_flush, flush_t);
-  flush_pending_action(do_send, to_send, send_t);
-  return vr::VRCompositorError_None;
+  return flush_pending_action(do_send, to_send, send_t);
 }
 
 Runtime::PendingAction Runtime::take_pending_locked(svr_wmtvr_submit *out, std::shared_ptr<Transport> *t) {
@@ -809,16 +817,22 @@ Runtime::PendingAction Runtime::take_pending_locked(svr_wmtvr_submit *out, std::
   return PendingAction::Submit;
 }
 
-void Runtime::flush_pending_action(PendingAction act, const svr_wmtvr_submit &info, const std::shared_ptr<Transport> &t) {
-  if (act == PendingAction::Submit) submit_now(info, t);
-  else if (act == PendingAction::SignalOnly) signal_now(info, t);
+vr::EVRCompositorError Runtime::flush_pending_action(PendingAction act, const svr_wmtvr_submit &info,
+                                                     const std::shared_ptr<Transport> &t) {
+  if (act == PendingAction::Submit) return submit_now(info, t);
+  if (act == PendingAction::SignalOnly) signal_now(info, t);
+  return vr::VRCompositorError_None;
 }
 
-void Runtime::submit_now(const svr_wmtvr_submit &info, const std::shared_ptr<Transport> &t) {
+vr::EVRCompositorError Runtime::submit_now(const svr_wmtvr_submit &info, const std::shared_ptr<Transport> &t) {
   std::lock_guard<std::mutex> sg(submit_m_);
   int r = t ? t->submit(info) : -ENOTCONN;
-  if (r) SVR_ERR("submit of frame %llu failed (%d)", (unsigned long long)info.frame_id, r);
-  else frames_presented_.fetch_add(1, std::memory_order_relaxed);
+  if (!r) {
+    frames_presented_.fetch_add(1, std::memory_order_relaxed);
+    return vr::VRCompositorError_None;
+  }
+  SVR_ERR("submit of frame %llu failed (%d)", (unsigned long long)info.frame_id, r);
+  return r == -ENOTCONN ? vr::VRCompositorError_DoNotHaveFocus : vr::VRCompositorError_RequestFailed;
 }
 
 void Runtime::signal_now(const svr_wmtvr_submit &info, const std::shared_ptr<Transport> &t) {

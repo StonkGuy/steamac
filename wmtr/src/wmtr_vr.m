@@ -47,7 +47,6 @@ struct vr_active_blit {
   uint64_t seq;
   id<MTLSharedEvent> ev[2];
   uint64_t val[2];
-  uint64_t defer_val[2];
   struct vr_active_blit *next;
 };
 
@@ -485,41 +484,77 @@ extract_signal_events(const struct WMTVRSubmitInfo *info, id<MTLSharedEvent> out
   if (e1) { out_ev[1] = e1; out_val[1] = v1; }
 }
 
-/* When a frame is dropped, fails validation, or arrives as SIGNAL_ONLY, any shared-event signal must not
- * jump ahead of an older in-flight GPU blit on the same MTLSharedEvent (which is still reading the earlier
- * slot's texture). Attach it to the newest matching active blit so its completion handler signals the max,
- * or signal immediately on the CPU if no active blit references that event. */
+/* Schedule non-error deferred / drop / SIGNAL_ONLY signals on FIFO vr->queue so GPU writes to
+ * MTLSharedEvent stay strictly ordered with adjacent blits without CPU-vs-GPU signaledValue TOCTOU races.
+ * CPU writes only run when no queue exists, command-buffer allocation fails, or a CB fails / times out. */
 static void
-signal_or_defer(struct wmtr_vr *vr, id<MTLSharedEvent> sig_ev[2], uint64_t sig_val[2]) {
-  id<MTLSharedEvent> imm_ev[2] = {nil, nil};
-  uint64_t imm_val[2] = {0, 0};
-  struct vr_gate *gate = vr->gate;
-  os_unfair_lock_lock(&gate->lock);
-  for (int e = 0; e < 2; e++) {
-    if (!sig_ev[e] || !sig_val[e]) continue;
-    struct vr_active_blit *match = NULL;
-    int match_idx = -1;
-    for (struct vr_active_blit *b = vr->blits_head; b; b = b->next) {
-      for (int i = 0; i < 2; i++) {
-        if (b->ev[i] == sig_ev[e]) {
-          match = b;
-          match_idx = i;
-          break;
+enqueue_signal_or_cpu(struct wmtr_vr *vr, id<MTLSharedEvent> sig_ev[2], uint64_t sig_val[2]) {
+  if (!sig_ev[0] && !sig_ev[1]) return;
+  if (vr && vr->queue) {
+    id<MTLCommandBuffer> cb = [vr->queue commandBuffer];
+    struct vr_active_blit *blit = cb ? calloc(1, sizeof *blit) : NULL;
+    if (cb && blit) {
+      for (int e = 0; e < 2; e++) {
+        if (sig_ev[e] && sig_val[e]) {
+          blit->ev[e] = [sig_ev[e] retain];
+          blit->val[e] = sig_val[e];
+          [cb encodeSignalEvent:sig_ev[e] value:sig_val[e]];
         }
       }
+      struct vr_gate *gate = gate_ref(vr->gate);
+      os_unfair_lock_lock(&gate->lock);
+      uint64_t blit_seq = blit->seq = ++vr->blit_seq;
+      if (vr->blits_tail) vr->blits_tail->next = blit;
+      else vr->blits_head = blit;
+      vr->blits_tail = blit;
+      atomic_fetch_add(&vr->inflight, 1);
+      os_unfair_lock_unlock(&gate->lock);
+      [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+        id<MTLSharedEvent> ev[2] = {nil, nil};
+        uint64_t val[2] = {0, 0};
+        BOOL failed = (done.status != MTLCommandBufferStatusCompleted);
+        os_unfair_lock_lock(&gate->lock);
+        struct wmtr_vr *v = gate->vr;
+        if (!v) {
+          os_unfair_lock_unlock(&gate->lock);
+          gate_unref(gate);
+          return;
+        }
+        struct vr_active_blit *prev = NULL, *cur = v->blits_head;
+        while (cur && cur->seq != blit_seq) { prev = cur; cur = cur->next; }
+        if (cur) {
+          if (prev) prev->next = cur->next;
+          else v->blits_head = cur->next;
+          if (v->blits_tail == cur) v->blits_tail = prev;
+          for (int e = 0; e < 2; e++) {
+            ev[e] = cur->ev[e];
+            val[e] = cur->val[e];
+          }
+          free(cur);
+        }
+        os_unfair_lock_unlock(&gate->lock);
+        for (int e = 0; e < 2; e++) {
+          if (ev[e]) {
+            if (failed) signal_cpu_event(gate, ev[e], val[e]);
+            [ev[e] release];
+          }
+        }
+        os_unfair_lock_lock(&gate->lock);
+        if (gate->vr) atomic_fetch_sub(&gate->vr->inflight, 1);
+        os_unfair_lock_unlock(&gate->lock);
+        gate_unref(gate);
+      }];
+      [cb commit];
+      return;
     }
-    if (match) {
-      if (sig_val[e] > match->defer_val[match_idx]) match->defer_val[match_idx] = sig_val[e];
-    } else {
-      imm_ev[e] = [sig_ev[e] retain];
-      imm_val[e] = sig_val[e];
-    }
+    free(blit);
   }
-  os_unfair_lock_unlock(&gate->lock);
+  struct vr_gate *gate = vr ? vr->gate : NULL;
   for (int e = 0; e < 2; e++) {
-    if (imm_ev[e]) {
-      signal_cpu_event(gate, imm_ev[e], imm_val[e]);
-      [imm_ev[e] release];
+    if (sig_ev[e] && sig_val[e]) {
+      [sig_ev[e] retain];
+      signal_cpu_event(gate, sig_ev[e], sig_val[e]);
+      [sig_ev[e] release];
     }
   }
 }
@@ -530,13 +565,7 @@ wmtr_vr_submit(struct wmtr_vr *vr, const struct WMTVRSubmitInfo *info) {
   uint64_t sig_val[2];
   extract_signal_events(info, sig_ev, sig_val);
   if (!vr) {
-    for (int e = 0; e < 2; e++) {
-      if (sig_ev[e]) {
-        [sig_ev[e] retain];
-        signal_cpu_event(NULL, sig_ev[e], sig_val[e]);
-        [sig_ev[e] release];
-      }
-    }
+    enqueue_signal_or_cpu(NULL, sig_ev, sig_val);
     return STATUS_NOT_SUPPORTED;
   }
   if (!info) {
@@ -547,7 +576,7 @@ wmtr_vr_submit(struct wmtr_vr *vr, const struct WMTVRSubmitInfo *info) {
   atomic_fetch_add(&vr->submits, 1);
   drain_releases(vr);
   if (info->flags & WMTVR_SUBMIT_SIGNAL_ONLY) {
-    signal_or_defer(vr, sig_ev, sig_val);
+    enqueue_signal_or_cpu(vr, sig_ev, sig_val);
     return STATUS_SUCCESS;
   }
   id<MTLTexture> src[2];
@@ -557,7 +586,7 @@ wmtr_vr_submit(struct wmtr_vr *vr, const struct WMTVRSubmitInfo *info) {
     src[e] = (id<MTLTexture>)in->texture;
     if (!src[e] || src[e].sampleCount != 1 || in->slice >= src[e].arrayLength) {
       atomic_fetch_add(&vr->errors, 1); vr_log(vr, "bad eye texture");
-      signal_or_defer(vr, sig_ev, sig_val);
+      enqueue_signal_or_cpu(vr, sig_ev, sig_val);
       return STATUS_INVALID_PARAMETER;
     }
     rx[e] = in->x; ry[e] = in->y;
@@ -565,7 +594,7 @@ wmtr_vr_submit(struct wmtr_vr *vr, const struct WMTVRSubmitInfo *info) {
     rh[e] = in->w ? in->h : (uint32_t)src[e].height;
     if (!rw[e] || !rh[e] || (uint64_t)rx[e] + rw[e] > src[e].width || (uint64_t)ry[e] + rh[e] > src[e].height) {
       atomic_fetch_add(&vr->errors, 1); vr_log(vr, "eye rect out of bounds");
-      signal_or_defer(vr, sig_ev, sig_val);
+      enqueue_signal_or_cpu(vr, sig_ev, sig_val);
       return STATUS_INVALID_PARAMETER;
     }
     if (!vr->device) { vr->device = [src[e].device retain]; vr->queue = [vr->device newCommandQueue]; }
@@ -576,7 +605,7 @@ wmtr_vr_submit(struct wmtr_vr *vr, const struct WMTVRSubmitInfo *info) {
     if (!s->id || s->width != rw[e] || s->height != rh[e] || s->format != fmt || s->flags != flags)
       if (!swapchain_make(vr, e, rw[e], rh[e], fmt, flags)) {
         atomic_fetch_add(&vr->errors, 1);
-        signal_or_defer(vr, sig_ev, sig_val);
+        enqueue_signal_or_cpu(vr, sig_ev, sig_val);
         return STATUS_UNSUCCESSFUL;
       }
   }
@@ -591,7 +620,7 @@ wmtr_vr_submit(struct wmtr_vr *vr, const struct WMTVRSubmitInfo *info) {
   if (img[0] < 0 || img[1] < 0) {
     for (int e = 0; e < 2; e++) if (img[e] >= 0) atomic_store(&vr->sc[e].busy[img[e]], 0);
     atomic_fetch_add(&vr->dropped, 1);
-    signal_or_defer(vr, sig_ev, sig_val);
+    enqueue_signal_or_cpu(vr, sig_ev, sig_val);
     return STATUS_SUCCESS;
   }
   struct vrl_submit p;
@@ -611,7 +640,7 @@ wmtr_vr_submit(struct wmtr_vr *vr, const struct WMTVRSubmitInfo *info) {
   if (!cb) {
     for (int e = 0; e < 2; e++) atomic_store(&vr->sc[e].busy[img[e]], 0);
     atomic_fetch_add(&vr->errors, 1);
-    signal_or_defer(vr, sig_ev, sig_val);
+    enqueue_signal_or_cpu(vr, sig_ev, sig_val);
     return STATUS_UNSUCCESSFUL;
   }
   struct vr_active_blit *blit = NULL;
@@ -620,7 +649,7 @@ wmtr_vr_submit(struct wmtr_vr *vr, const struct WMTVRSubmitInfo *info) {
     if (!blit) {
       for (int e = 0; e < 2; e++) atomic_store(&vr->sc[e].busy[img[e]], 0);
       atomic_fetch_add(&vr->errors, 1);
-      signal_or_defer(vr, sig_ev, sig_val);
+      enqueue_signal_or_cpu(vr, sig_ev, sig_val);
       return STATUS_UNSUCCESSFUL;
     }
     for (int e = 0; e < 2; e++) {
@@ -658,7 +687,7 @@ wmtr_vr_submit(struct wmtr_vr *vr, const struct WMTVRSubmitInfo *info) {
   [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
     struct vrl_submit q = p;
     id<MTLSharedEvent> ev[2] = {nil, nil};
-    uint64_t val[2] = {0, 0}, defer_val[2] = {0, 0};
+    uint64_t val[2] = {0, 0};
     BOOL failed = (done.status != MTLCommandBufferStatusCompleted);
     os_unfair_lock_lock(&gate->lock);
     struct wmtr_vr *v = gate->vr;
@@ -677,7 +706,6 @@ wmtr_vr_submit(struct wmtr_vr *vr, const struct WMTVRSubmitInfo *info) {
         for (int e = 0; e < 2; e++) {
           ev[e] = cur->ev[e];
           val[e] = cur->val[e];
-          defer_val[e] = cur->defer_val[e];
         }
         free(cur);
       }
@@ -704,9 +732,7 @@ wmtr_vr_submit(struct wmtr_vr *vr, const struct WMTVRSubmitInfo *info) {
     os_unfair_lock_unlock(&gate->lock);
     for (int e = 0; e < 2; e++) {
       if (ev[e]) {
-        uint64_t sv = failed ? (defer_val[e] > val[e] ? defer_val[e] : val[e])
-                             : (defer_val[e] > val[e] ? defer_val[e] : 0);
-        if (sv) signal_cpu_event(gate, ev[e], sv);
+        if (failed) signal_cpu_event(gate, ev[e], val[e]);
         [ev[e] release];
       }
     }
@@ -802,8 +828,7 @@ wmtr_vr_destroy(struct wmtr_vr *vr) {
     struct vr_active_blit *next = orphans->next;
     for (int e = 0; e < 2; e++) {
       if (orphans->ev[e]) {
-        uint64_t sv = orphans->defer_val[e] > orphans->val[e] ? orphans->defer_val[e] : orphans->val[e];
-        signal_cpu_event(gate, orphans->ev[e], sv);
+        signal_cpu_event(gate, orphans->ev[e], orphans->val[e]);
         [orphans->ev[e] release];
       }
     }
