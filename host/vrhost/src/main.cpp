@@ -595,11 +595,12 @@ static int serve_link(Adapter & adapter, int link_fd, const std::string & mach_n
 			g_compose_gpu_p50_ms = q(l.compose_gpu, .5);
 			g_submit_copied_p50_ms = q(l.submit_to_copied, .5);
 			g_game_fps = l.total.size() / ((now_ns() - last_report) / 1e9);
-			printf("link frames %" PRIu64 " submitted %" PRIu64 " (no headset %" PRIu64 ", superseded %" PRIu64 ") sent %" PRIu64
+			printf("link frames %" PRIu64 " submitted %" PRIu64 " (no headset %" PRIu64 ", superseded %" PRIu64 ", encode stalls %" PRIu64 ") sent %" PRIu64
 			       " idr %" PRIu64
 			       " | ms p50/p99: submit->copied %.2f/%.2f copied->host %.3f/%.3f host->sent %.2f/%.2f total %.2f/%.2f"
 			       " compositor GPU %.2f | last encode %.2f, headset decode %.2f\n",
-			       ps.received.load(), ps.submitted.load(), ps.no_headset.load(), ps.superseded.load(), s.frames_sent, s.idr_sent,
+			       ps.received.load(), ps.submitted.load(), ps.no_headset.load(), ps.superseded.load(), ps.encode_stalls.load(), s.frames_sent,
+			       s.idr_sent,
 			       q(l.submit_to_copied, .5), q(l.submit_to_copied, .99), q(l.copied_to_received, .5),
 			       q(l.copied_to_received, .99), q(l.received_to_sent, .5), q(l.received_to_sent, .99), q(l.total, .5),
 			       q(l.total, .99), q(l.compose_gpu, .5), s.last_encode_ns / 1e6, s.last_decode_ns / 1e6);

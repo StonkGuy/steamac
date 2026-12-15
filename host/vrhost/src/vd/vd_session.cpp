@@ -25,6 +25,7 @@ static_assert(XXH_VERSION_NUMBER >= 800, "XXH3 needs xxHash >= 0.8 (lz4's bundle
 #include <condition_variable>
 #include <cstdlib>
 #include <deque>
+#include <exception>
 #include <fstream>
 #include <ifaddrs.h>
 #include <map>
@@ -1256,11 +1257,35 @@ void VdSession::submit(const Frame & f)
 	// run: 80% skipped, ~1.6 MB frames, latency 1 s+; skipping fed itself).
 	ns period = ns(1e9 / p->refresh.load());
 	int64_t pts = int64_t(p->encoded_frames++) * int64_t(d * period);
-	std::thread right([&] { out[1] = p->encoders[1]->encode(buf[1], pts, idr); });
-	out[0] = p->encoders[0]->encode(buf[0], pts, idr);
+	// An encode error (or the watchdog's EncodeStalled) of either eye is passed on after both are done; both eyes then
+	// restart on an IDR together (a stalled encoder starts a new stream).
+	std::exception_ptr err[2];
+	std::thread right([&] {
+		try
+		{
+			out[1] = p->encoders[1]->encode(buf[1], pts, idr);
+		}
+		catch (...)
+		{
+			err[1] = std::current_exception();
+		}
+	});
+	try
+	{
+		out[0] = p->encoders[0]->encode(buf[0], pts, idr);
+	}
+	catch (...)
+	{
+		err[0] = std::current_exception();
+	}
 	right.join();
 	for (auto b: buf)
 		CVPixelBufferRelease(b);
+	if (err[0] or err[1])
+	{
+		p->idr_pending = true;
+		std::rethrow_exception(err[0] ? err[0] : err[1]);
+	}
 
 	ns now = now_ns();
 	FrameMetadata md;

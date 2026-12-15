@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // SessionEncoderSink hands the composed frame to its own encode thread: encode() returns while the session still
 // encodes and sends the frame before (the link thread releases the game's images and composes the next frame meanwhile),
-// one frame waits at most and a newer one replaces it, and every submitted frame keeps its id, poses and buffers.
+// one frame waits at most and a newer one replaces it, and every submitted frame keeps its id, poses and buffers. A frame
+// the encoder's watchdog gave up is counted and dropped without failing the sink.
 #include "pipeline/vr_pipeline.h"
+#include "encoder/vt_encoder.h"
 #include "session/clock.h"
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -31,6 +34,7 @@ struct GateSession final : VrSession
 	int open = 0, entered = 0;
 	std::vector<uint64_t> ids;
 	std::vector<bool> surfaces_ok;
+	uint64_t stall_id = ~0ull; // submit() of this frame throws EncodeStalled, as WivrnSession/VdSession pass it on
 	void start(SessionListener *) override {}
 	void stop() override {}
 	bool connected() const override { return true; }
@@ -48,6 +52,8 @@ struct GateSession final : VrSession
 		ids.push_back(f.frame_id);
 		surfaces_ok.push_back(f.eye[0].surface and f.eye[1].surface and f.eye[0].surface != f.eye[1].surface and
 		                      f.pose[1].position[0] == float(f.frame_id));
+		if (f.frame_id == stall_id)
+			throw EncodeStalled("test stall");
 	}
 	void haptics(Device, float, float, float) override {}
 	void request_idr() override {}
@@ -124,6 +130,26 @@ int main()
 		sink.reset();
 		opener.join();
 		CHECK((s2.ids == std::vector<uint64_t>{10}));
+	}
+	// a frame the encoder's watchdog gave up (EncodeStalled): counted, dropped, not a failure; the next frame goes on
+	{
+		GateSession s3;
+		s3.stall_id = 21;
+		std::atomic<uint64_t> live{0};
+		std::vector<uint64_t> sent3;
+		SessionEncoderSink sink(
+		        s3, 64, 32, [&](const LinkFrame & lf, int64_t) { sent3.push_back(lf.frame_id); }, nullptr, &live);
+		s3.release(3);
+		for (uint64_t id: {20, 21, 22})
+		{
+			push(sink, id);
+			sink.drain();
+		}
+		CHECK(sink.stalls() == 1);
+		CHECK(live == 1);
+		CHECK(not sink.failed());
+		CHECK((s3.ids == std::vector<uint64_t>{20, 21, 22}));
+		CHECK((sent3 == std::vector<uint64_t>{20, 22}));
 	}
 	printf("encoder_sink: %s\n", failures ? "FAILED" : "ok");
 	return failures ? 1 : 0;

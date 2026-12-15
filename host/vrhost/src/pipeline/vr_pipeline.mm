@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #import <Foundation/Foundation.h>
 #include "vr_pipeline.h"
+#include "encoder/vt_encoder.h"
 #include "session/clock.h"
 #include "vrlink.h"
 #include "wivrn/input_map.h"
@@ -14,8 +15,8 @@
 namespace vrhost
 {
 SessionEncoderSink::SessionEncoderSink(VrSession & session, uint32_t w, uint32_t h, Sent sent,
-                                       std::atomic<uint64_t> * superseded_to) :
-        session(session), sent(std::move(sent)), superseded_to(superseded_to)
+                                       std::atomic<uint64_t> * superseded_to, std::atomic<uint64_t> * stalls_to) :
+        session(session), sent(std::move(sent)), superseded_to(superseded_to), stalls_to(stalls_to)
 {
 	NSDictionary * attrs = @{
 		(id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange),
@@ -126,6 +127,13 @@ void SessionEncoderSink::run()
 				session.submit(f); // encoded and sent
 				if (sent)
 					sent(lf, now_ns());
+			}
+			catch (const EncodeStalled &)
+			{
+				// the encoder replaced its session (logged there): only this frame is lost
+				n_stalls++;
+				if (stalls_to)
+					(*stalls_to)++;
 			}
 			catch (const std::exception & e)
 			{
@@ -401,7 +409,7 @@ void VrPipeline::on_frame(const LinkFrame & f)
 		sink.reset();
 		sink = std::make_unique<SessionEncoderSink>(session, info->eye_width, info->eye_height,
 		                                            [this](const LinkFrame & lf, int64_t sent) { on_sent(lf, sent); },
-		                                            &st.superseded);
+		                                            &st.superseded, &st.encode_stalls);
 		bridge = std::make_unique<CompositorBridge>(info->eye_width, info->eye_height, *sink, o);
 		up_w = o.upscale_w;
 		vd_fov = o.vd_foveation;
