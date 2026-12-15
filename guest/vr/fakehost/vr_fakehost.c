@@ -282,6 +282,16 @@ static int handle(int fd, const void *buf, size_t n) {
     }
     case SVR_SUBMIT: {
       const struct svr_wmtvr_submit *q = &((const struct svr_submit_req *)buf)->info;
+      if (q->flags & SVR_SUBMIT_SIGNAL_ONLY) {
+        if (logf_)
+          fprintf(logf_,
+                  "{\"ev\":\"signal_only\",\"frame\":%llu,\"signal\":[[%llu,%llu],[%llu,%llu]]}\n",
+                  (unsigned long long)q->frame_id, (unsigned long long)q->signal_event[0],
+                  (unsigned long long)q->signal_value[0], (unsigned long long)q->signal_event[1],
+                  (unsigned long long)q->signal_value[1]);
+        struct svr_ack a = {{SVR_SUBMIT, sizeof(a)}, 0, 0};
+        return send(fd, &a, sizeof(a), MSG_NOSIGNAL) == sizeof(a) ? 0 : -1;
+      }
       const char *why = NULL;
       uint64_t f = q->frame_id;
       if (hist[f % HIST].frame != f) why = "unknown frame";

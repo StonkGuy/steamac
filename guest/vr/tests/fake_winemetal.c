@@ -16,5 +16,17 @@ __attribute__((visibility("default"))) int wmtr_vr_call(const void *req, unsigne
   return 0;
 }
 
+__attribute__((visibility("default"))) struct svr_wmtvr_submit fake_last_submit;
+__attribute__((visibility("default"))) unsigned fake_submit_calls;
+
 static unsigned fake_call(void *args) { (void)args; return 0; }
-__attribute__((visibility("default"))) const void *__wine_unix_call_funcs[256] = {[0 ... 255] = (const void *)fake_call};
+static unsigned fake_wmtvr_submit(void *args) {
+  memcpy(&fake_last_submit, args, sizeof(fake_last_submit));
+  fake_submit_calls++;
+  return 0;
+}
+__attribute__((visibility("default"))) const void *__wine_unix_call_funcs[256] = {
+    [0 ... SVR_WMTVR_SUBMIT_CALL - 1] = (const void *)fake_call,
+    [SVR_WMTVR_SUBMIT_CALL] = (const void *)fake_wmtvr_submit,
+    [SVR_WMTVR_SUBMIT_CALL + 1 ... 255] = (const void *)fake_call,
+};

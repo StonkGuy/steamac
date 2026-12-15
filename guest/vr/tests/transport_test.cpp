@@ -64,7 +64,10 @@ int main(int argc, char **argv) {
             send(c, &rep, sizeof(rep), MSG_NOSIGNAL);
           } else if (h->op == SVR_SUBMIT) {
             auto *sr = (const svr_submit_req *)buf;
-            svr_ack ack{{SVR_SUBMIT, sizeof(ack)}, sr->info.frame_id == 42 ? 0 : -22, 0};
+            int st = (sr->info.flags & SVR_SUBMIT_SIGNAL_ONLY)
+                         ? ((sr->info.signal_event[0] == 0x500 && sr->info.signal_value[0] == 9) ? 0 : -22)
+                         : (sr->info.frame_id == 42 ? 0 : -22);
+            svr_ack ack{{SVR_SUBMIT, sizeof(ack)}, st, 0};
             send(c, &ack, sizeof(ack), MSG_NOSIGNAL);
           }
         }
@@ -79,6 +82,9 @@ int main(int argc, char **argv) {
         svr_wmtvr_submit sub{};
         sub.frame_id = 42;
         CHECK(st->submit(sub) == 0);
+        sub.signal_event[0] = 0x500;
+        sub.signal_value[0] = 9;
+        CHECK(st->signal_only(sub) == 0);
       }
       st.reset();
       srv.join();
@@ -99,7 +105,25 @@ int main(int argc, char **argv) {
     CHECK(t->call(&req.h, &rep.h, sizeof(rep)) == 0 && rep.h.op == SVR_HELLO && rep.version == SVR_VERSION);
     svr_wmtvr_submit sub{};
     sub.frame_id = 7;
+    sub.eye[0].texture = 0x111;
+    sub.wait_event = 0x222;
+    sub.wait_value = 3;
+    sub.signal_event[0] = 0x333;
+    sub.signal_value[0] = 4;
     CHECK(t->submit(sub) == 0);
+    CHECK(t->signal_only(sub) == 0);
+    void *wm = dlopen((dir + "/winemetal.so").c_str(), RTLD_NOW | RTLD_NOLOAD);
+    CHECK(wm);
+    if (wm) {
+      auto *last = (const svr_wmtvr_submit *)dlsym(wm, "fake_last_submit");
+      auto *cnt = (const unsigned *)dlsym(wm, "fake_submit_calls");
+      CHECK(last && cnt && *cnt == 2);
+      if (last) {
+        CHECK((last->flags & SVR_SUBMIT_SIGNAL_ONLY) != 0);
+        CHECK(last->signal_event[0] == 0x333 && last->signal_value[0] == 4);
+        CHECK(last->eye[0].texture == 0 && last->eye[1].texture == 0 && last->wait_event == 0 && last->wait_value == 0);
+      }
+    }
   }
   printf("%s: %d checks, %d failures\n", failures ? "FAIL" : "PASS", checks, failures);
   return failures ? 1 : 0;

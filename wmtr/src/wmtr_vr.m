@@ -27,7 +27,12 @@ _Static_assert((int)VRL_DEV_COUNT == (int)SVR_DEV_COUNT && sizeof(struct vrl_pos
 /* the guest runtime builds WMTVRSubmitInfo from its own mirror of the struct */
 _Static_assert(sizeof(struct svr_wmtvr_submit) == sizeof(struct WMTVRSubmitInfo) &&
                    offsetof(struct svr_wmtvr_submit, wait_value) == offsetof(struct WMTVRSubmitInfo, wait_value) &&
-                   offsetof(struct svr_wmtvr_submit, fov) == offsetof(struct WMTVRSubmitInfo, fov),
+                   offsetof(struct svr_wmtvr_submit, fov) == offsetof(struct WMTVRSubmitInfo, fov) &&
+                   offsetof(struct svr_wmtvr_submit, signal_event) == offsetof(struct WMTVRSubmitInfo, signal_event) &&
+                   offsetof(struct svr_wmtvr_submit, signal_value) == offsetof(struct WMTVRSubmitInfo, signal_value) &&
+                   offsetof(struct svr_wmtvr_submit, flags) == offsetof(struct WMTVRSubmitInfo, flags) &&
+                   offsetof(struct svr_wmtvr_submit, reserved) == offsetof(struct WMTVRSubmitInfo, reserved) &&
+                   SVR_SUBMIT_SIGNAL_ONLY == WMTVR_SUBMIT_SIGNAL_ONLY,
                "svr_wmtvr_submit must match DXMT's WMTVRSubmitInfo");
 
 #define STATUS_SUCCESS 0
@@ -37,6 +42,21 @@ _Static_assert(sizeof(struct svr_wmtvr_submit) == sizeof(struct WMTVRSubmitInfo)
 
 #define VR_IMAGES 3 /* per eye: one being written, one in the compositor, one spare */
 #define VR_SIGNALS 64 /* DXMT signals its queue event once per command chunk: several frames' worth */
+
+struct vr_active_blit {
+  uint64_t seq;
+  id<MTLSharedEvent> ev[2];
+  uint64_t val[2];
+  uint64_t defer_val[2];
+  struct vr_active_blit *next;
+};
+
+struct vr_gate {
+  os_unfair_lock lock;
+  os_unfair_lock cpu_sig_lock;
+  struct wmtr_vr *vr;
+  _Atomic int refs;
+};
 
 struct vr_swapchain {
   uint32_t id, width, height, format, flags;
@@ -56,6 +76,9 @@ struct wmtr_vr {
   _Atomic uint64_t submits, sent, dropped, released, errors, swapchains;
   int warned;
   _Atomic int inflight; /* command buffers whose completion handler has not run */
+  struct vr_gate *gate;
+  struct vr_active_blit *blits_head, *blits_tail;
+  uint64_t blit_seq;
   /* newest host state for the guest's polls; under `lock` (the reader thread and the executor both drain) */
   pthread_mutex_t lock;
   pthread_t reader;
@@ -420,25 +443,130 @@ stage_account(struct wmtr_vr *vr, int64_t t_submit, int64_t t_signal, id<MTLComm
   atomic_fetch_add_explicit(&vr->stage_frames, 1, memory_order_relaxed);
 }
 
+static struct vr_gate *
+gate_ref(struct vr_gate *g) {
+  if (g) atomic_fetch_add(&g->refs, 1);
+  return g;
+}
+
+static void
+gate_unref(struct vr_gate *g) {
+  if (g && atomic_fetch_sub(&g->refs, 1) == 1) free(g);
+}
+
+static os_unfair_lock null_cpu_sig_lock = OS_UNFAIR_LOCK_INIT;
+
+static void
+signal_cpu_event(struct vr_gate *gate, id<MTLSharedEvent> ev, uint64_t val) {
+  if (!ev || !val) return;
+  os_unfair_lock *lk = gate ? &gate->cpu_sig_lock : &null_cpu_sig_lock;
+  os_unfair_lock_lock(lk);
+  if (ev.signaledValue < val) ev.signaledValue = val;
+  os_unfair_lock_unlock(lk);
+}
+
+static void
+extract_signal_events(const struct WMTVRSubmitInfo *info, id<MTLSharedEvent> out_ev[2], uint64_t out_val[2]) {
+  out_ev[0] = out_ev[1] = nil;
+  out_val[0] = out_val[1] = 0;
+  if (!info) return;
+  id<MTLSharedEvent> e0 = (id<MTLSharedEvent>)(uintptr_t)info->signal_event[0];
+  uint64_t v0 = info->signal_value[0];
+  id<MTLSharedEvent> e1 = (id<MTLSharedEvent>)(uintptr_t)info->signal_event[1];
+  uint64_t v1 = info->signal_value[1];
+  if (!e0 || !v0) { e0 = nil; v0 = 0; }
+  if (!e1 || !v1) { e1 = nil; v1 = 0; }
+  if (e0 && e0 == e1) {
+    out_ev[0] = e0;
+    out_val[0] = v0 > v1 ? v0 : v1;
+    return;
+  }
+  if (e0) { out_ev[0] = e0; out_val[0] = v0; }
+  if (e1) { out_ev[1] = e1; out_val[1] = v1; }
+}
+
+/* When a frame is dropped, fails validation, or arrives as SIGNAL_ONLY, any shared-event signal must not
+ * jump ahead of an older in-flight GPU blit on the same MTLSharedEvent (which is still reading the earlier
+ * slot's texture). Attach it to the newest matching active blit so its completion handler signals the max,
+ * or signal immediately on the CPU if no active blit references that event. */
+static void
+signal_or_defer(struct wmtr_vr *vr, id<MTLSharedEvent> sig_ev[2], uint64_t sig_val[2]) {
+  id<MTLSharedEvent> imm_ev[2] = {nil, nil};
+  uint64_t imm_val[2] = {0, 0};
+  struct vr_gate *gate = vr->gate;
+  os_unfair_lock_lock(&gate->lock);
+  for (int e = 0; e < 2; e++) {
+    if (!sig_ev[e] || !sig_val[e]) continue;
+    struct vr_active_blit *match = NULL;
+    int match_idx = -1;
+    for (struct vr_active_blit *b = vr->blits_head; b; b = b->next) {
+      for (int i = 0; i < 2; i++) {
+        if (b->ev[i] == sig_ev[e]) {
+          match = b;
+          match_idx = i;
+          break;
+        }
+      }
+    }
+    if (match) {
+      if (sig_val[e] > match->defer_val[match_idx]) match->defer_val[match_idx] = sig_val[e];
+    } else {
+      imm_ev[e] = [sig_ev[e] retain];
+      imm_val[e] = sig_val[e];
+    }
+  }
+  os_unfair_lock_unlock(&gate->lock);
+  for (int e = 0; e < 2; e++) {
+    if (imm_ev[e]) {
+      signal_cpu_event(gate, imm_ev[e], imm_val[e]);
+      [imm_ev[e] release];
+    }
+  }
+}
+
 int
 wmtr_vr_submit(struct wmtr_vr *vr, const struct WMTVRSubmitInfo *info) {
-  if (!vr) return STATUS_NOT_SUPPORTED;
+  id<MTLSharedEvent> sig_ev[2];
+  uint64_t sig_val[2];
+  extract_signal_events(info, sig_ev, sig_val);
+  if (!vr) {
+    for (int e = 0; e < 2; e++) {
+      if (sig_ev[e]) {
+        [sig_ev[e] retain];
+        signal_cpu_event(NULL, sig_ev[e], sig_val[e]);
+        [sig_ev[e] release];
+      }
+    }
+    return STATUS_NOT_SUPPORTED;
+  }
+  if (!info) {
+    atomic_fetch_add(&vr->errors, 1);
+    return STATUS_INVALID_PARAMETER;
+  }
   int64_t t_submit = now_ns();
   atomic_fetch_add(&vr->submits, 1);
   drain_releases(vr);
+  if (info->flags & WMTVR_SUBMIT_SIGNAL_ONLY) {
+    signal_or_defer(vr, sig_ev, sig_val);
+    return STATUS_SUCCESS;
+  }
   id<MTLTexture> src[2];
   uint32_t rx[2], ry[2], rw[2], rh[2];
   for (int e = 0; e < 2; e++) {
     const struct WMTVREye *in = &info->eye[e];
     src[e] = (id<MTLTexture>)in->texture;
     if (!src[e] || src[e].sampleCount != 1 || in->slice >= src[e].arrayLength) {
-      atomic_fetch_add(&vr->errors, 1); vr_log(vr, "bad eye texture"); return STATUS_INVALID_PARAMETER;
+      atomic_fetch_add(&vr->errors, 1); vr_log(vr, "bad eye texture");
+      signal_or_defer(vr, sig_ev, sig_val);
+      return STATUS_INVALID_PARAMETER;
     }
     rx[e] = in->x; ry[e] = in->y;
     rw[e] = in->w ? in->w : (uint32_t)src[e].width;
     rh[e] = in->w ? in->h : (uint32_t)src[e].height;
     if (!rw[e] || !rh[e] || (uint64_t)rx[e] + rw[e] > src[e].width || (uint64_t)ry[e] + rh[e] > src[e].height) {
-      atomic_fetch_add(&vr->errors, 1); vr_log(vr, "eye rect out of bounds"); return STATUS_INVALID_PARAMETER;
+      atomic_fetch_add(&vr->errors, 1); vr_log(vr, "eye rect out of bounds");
+      signal_or_defer(vr, sig_ev, sig_val);
+      return STATUS_INVALID_PARAMETER;
     }
     if (!vr->device) { vr->device = [src[e].device retain]; vr->queue = [vr->device newCommandQueue]; }
     uint32_t fmt = (uint32_t)src[e].pixelFormat;
@@ -446,7 +574,11 @@ wmtr_vr_submit(struct wmtr_vr *vr, const struct WMTVRSubmitInfo *info) {
                          ? VRL_SWAPCHAIN_SRGB : 0;
     struct vr_swapchain *s = &vr->sc[e];
     if (!s->id || s->width != rw[e] || s->height != rh[e] || s->format != fmt || s->flags != flags)
-      if (!swapchain_make(vr, e, rw[e], rh[e], fmt, flags)) { atomic_fetch_add(&vr->errors, 1); return STATUS_UNSUCCESSFUL; }
+      if (!swapchain_make(vr, e, rw[e], rh[e], fmt, flags)) {
+        atomic_fetch_add(&vr->errors, 1);
+        signal_or_defer(vr, sig_ev, sig_val);
+        return STATUS_UNSUCCESSFUL;
+      }
   }
   int img[2];
   for (int e = 0; e < 2; e++) {
@@ -459,6 +591,7 @@ wmtr_vr_submit(struct wmtr_vr *vr, const struct WMTVRSubmitInfo *info) {
   if (img[0] < 0 || img[1] < 0) {
     for (int e = 0; e < 2; e++) if (img[e] >= 0) atomic_store(&vr->sc[e].busy[img[e]], 0);
     atomic_fetch_add(&vr->dropped, 1);
+    signal_or_defer(vr, sig_ev, sig_val);
     return STATUS_SUCCESS;
   }
   struct vrl_submit p;
@@ -475,6 +608,28 @@ wmtr_vr_submit(struct wmtr_vr *vr, const struct WMTVRSubmitInfo *info) {
   memcpy(p.pose, info->pose, sizeof p.pose);
   memcpy(p.fov, info->fov, sizeof p.fov);
   id<MTLCommandBuffer> cb = [vr->queue commandBuffer];
+  if (!cb) {
+    for (int e = 0; e < 2; e++) atomic_store(&vr->sc[e].busy[img[e]], 0);
+    atomic_fetch_add(&vr->errors, 1);
+    signal_or_defer(vr, sig_ev, sig_val);
+    return STATUS_UNSUCCESSFUL;
+  }
+  struct vr_active_blit *blit = NULL;
+  if (sig_ev[0] || sig_ev[1]) {
+    blit = calloc(1, sizeof *blit);
+    if (!blit) {
+      for (int e = 0; e < 2; e++) atomic_store(&vr->sc[e].busy[img[e]], 0);
+      atomic_fetch_add(&vr->errors, 1);
+      signal_or_defer(vr, sig_ev, sig_val);
+      return STATUS_UNSUCCESSFUL;
+    }
+    for (int e = 0; e < 2; e++) {
+      if (sig_ev[e]) {
+        blit->ev[e] = [sig_ev[e] retain];
+        blit->val[e] = sig_val[e];
+      }
+    }
+  }
   uint64_t wait_event = info->wait_event, wait_value = info->wait_value;
   if (wait_event && wait_value) [cb encodeWaitForEvent:(id<MTLSharedEvent>)wait_event value:wait_value];
   id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
@@ -486,30 +641,79 @@ wmtr_vr_submit(struct wmtr_vr *vr, const struct WMTVRSubmitInfo *info) {
                                 (info->eye[e].flags & WMTVR_EYE_FLIP_Y) ? VRL_EYE_FLIP_Y : 0, 0};
   }
   [be endEncoding];
+  for (int e = 0; e < 2; e++) {
+    if (sig_ev[e] && sig_val[e]) [cb encodeSignalEvent:sig_ev[e] value:sig_val[e]];
+  }
+  struct vr_gate *gate = gate_ref(vr->gate);
+  uint64_t blit_seq = 0;
+  os_unfair_lock_lock(&gate->lock);
+  if (blit) {
+    blit->seq = blit_seq = ++vr->blit_seq;
+    if (vr->blits_tail) vr->blits_tail->next = blit;
+    else vr->blits_head = blit;
+    vr->blits_tail = blit;
+  }
   atomic_fetch_add(&vr->inflight, 1);
+  os_unfair_lock_unlock(&gate->lock);
   [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
     struct vrl_submit q = p;
-    if (done.status != MTLCommandBufferStatusCompleted) {
-      atomic_fetch_add(&vr->errors, 1);
-      for (int e = 0; e < 2; e++)
-        if (vr->sc[e].id == q.eye[e].swapchain) atomic_store(&vr->sc[e].busy[q.eye[e].image], 0);
-      atomic_fetch_sub(&vr->inflight, 1);
+    id<MTLSharedEvent> ev[2] = {nil, nil};
+    uint64_t val[2] = {0, 0}, defer_val[2] = {0, 0};
+    BOOL failed = (done.status != MTLCommandBufferStatusCompleted);
+    os_unfair_lock_lock(&gate->lock);
+    struct wmtr_vr *v = gate->vr;
+    if (!v) {
+      os_unfair_lock_unlock(&gate->lock);
+      gate_unref(gate);
       return;
     }
-    q.ready_time = now_ns();
-    stage_account(vr, q.app_submit_time, wait_event && wait_value ? signal_time(vr, wait_event, wait_value) : 0, done, q.ready_time);
-    /* Never block Metal's completion thread on the link (a stalled host would stall every completion handler of
-     * the process, the game's too): when the host's buffer is full the frame is dropped and its images freed. */
-    ssize_t r;
-    do r = send(vr->fd, &q, sizeof q, MSG_DONTWAIT); while (r < 0 && errno == EINTR);
-    if (r == (ssize_t)sizeof q) atomic_fetch_add(&vr->sent, 1);
-    else {
-      if (r < 0 && (errno == EAGAIN || errno == ENOBUFS)) atomic_fetch_add(&vr->dropped, 1);
-      else atomic_fetch_add(&vr->errors, 1);
-      for (int e = 0; e < 2; e++)
-        if (vr->sc[e].id == q.eye[e].swapchain) atomic_store(&vr->sc[e].busy[q.eye[e].image], 0);
+    if (blit_seq) {
+      struct vr_active_blit *prev = NULL, *cur = v->blits_head;
+      while (cur && cur->seq != blit_seq) { prev = cur; cur = cur->next; }
+      if (cur) {
+        if (prev) prev->next = cur->next;
+        else v->blits_head = cur->next;
+        if (v->blits_tail == cur) v->blits_tail = prev;
+        for (int e = 0; e < 2; e++) {
+          ev[e] = cur->ev[e];
+          val[e] = cur->val[e];
+          defer_val[e] = cur->defer_val[e];
+        }
+        free(cur);
+      }
     }
-    atomic_fetch_sub(&vr->inflight, 1);
+    if (failed) {
+      atomic_fetch_add(&v->errors, 1);
+      for (int e = 0; e < 2; e++)
+        if (v->sc[e].id == q.eye[e].swapchain) atomic_store(&v->sc[e].busy[q.eye[e].image], 0);
+    } else {
+      q.ready_time = now_ns();
+      stage_account(v, q.app_submit_time, wait_event && wait_value ? signal_time(v, wait_event, wait_value) : 0, done, q.ready_time);
+      /* Never block Metal's completion thread on the link (a stalled host would stall every completion handler of
+       * the process, the game's too): when the host's buffer is full the frame is dropped and its images freed. */
+      ssize_t r;
+      do r = send(v->fd, &q, sizeof q, MSG_DONTWAIT); while (r < 0 && errno == EINTR);
+      if (r == (ssize_t)sizeof q) atomic_fetch_add(&v->sent, 1);
+      else {
+        if (r < 0 && (errno == EAGAIN || errno == ENOBUFS)) atomic_fetch_add(&v->dropped, 1);
+        else atomic_fetch_add(&v->errors, 1);
+        for (int e = 0; e < 2; e++)
+          if (v->sc[e].id == q.eye[e].swapchain) atomic_store(&v->sc[e].busy[q.eye[e].image], 0);
+      }
+    }
+    os_unfair_lock_unlock(&gate->lock);
+    for (int e = 0; e < 2; e++) {
+      if (ev[e]) {
+        uint64_t sv = failed ? (defer_val[e] > val[e] ? defer_val[e] : val[e])
+                             : (defer_val[e] > val[e] ? defer_val[e] : 0);
+        if (sv) signal_cpu_event(gate, ev[e], sv);
+        [ev[e] release];
+      }
+    }
+    os_unfair_lock_lock(&gate->lock);
+    if (gate->vr) atomic_fetch_sub(&gate->vr->inflight, 1);
+    os_unfair_lock_unlock(&gate->lock);
+    gate_unref(gate);
   }];
   [cb commit];
   return STATUS_SUCCESS;
@@ -519,6 +723,13 @@ struct wmtr_vr *
 wmtr_vr_create(int link_fd, const char *mach_name) {
   if (link_fd < 0 || !mach_name) return NULL;
   struct wmtr_vr *vr = calloc(1, sizeof *vr);
+  struct vr_gate *gate = calloc(1, sizeof *gate);
+  if (!vr || !gate) { free(vr); free(gate); return NULL; }
+  gate->lock = OS_UNFAIR_LOCK_INIT;
+  gate->cpu_sig_lock = OS_UNFAIR_LOCK_INIT;
+  gate->vr = vr;
+  atomic_init(&gate->refs, 1);
+  vr->gate = gate;
   vr->fd = link_fd;
   vr->sig_lock = OS_UNFAIR_LOCK_INIT;
   snprintf(vr->mach_name, sizeof vr->mach_name, "%s", mach_name);
@@ -576,8 +787,30 @@ wmtr_vr_destroy(struct wmtr_vr *vr) {
   if (!vr) return;
   atomic_store(&vr->quit, 1);
   pthread_join(vr->reader, NULL);
-  /* completion handlers reference vr; a bound keeps destroy from hanging on a wedged GPU */
+  /* completion handlers reference vr through gate; a bound keeps destroy from hanging on a wedged GPU */
   for (int i = 0; i < 2000 && atomic_load(&vr->inflight); i++) usleep(1000);
+  struct vr_gate *gate = vr->gate;
+  struct vr_active_blit *orphans = NULL;
+  if (gate) {
+    os_unfair_lock_lock(&gate->lock);
+    orphans = vr->blits_head;
+    vr->blits_head = vr->blits_tail = NULL;
+    gate->vr = NULL;
+    os_unfair_lock_unlock(&gate->lock);
+  }
+  while (orphans) {
+    struct vr_active_blit *next = orphans->next;
+    for (int e = 0; e < 2; e++) {
+      if (orphans->ev[e]) {
+        uint64_t sv = orphans->defer_val[e] > orphans->val[e] ? orphans->defer_val[e] : orphans->val[e];
+        signal_cpu_event(gate, orphans->ev[e], sv);
+        [orphans->ev[e] release];
+      }
+    }
+    free(orphans);
+    orphans = next;
+  }
+  gate_unref(gate);
   [vr->queue release];
   close(vr->fd);
   for (int e = 0; e < 2; e++) swapchain_free(&vr->sc[e]);

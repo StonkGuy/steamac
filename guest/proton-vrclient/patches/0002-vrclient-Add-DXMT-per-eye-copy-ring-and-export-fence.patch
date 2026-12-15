@@ -1,0 +1,1049 @@
+From bd3c6a3a2b0aa8d3b5cb7747b9d30a523024bae7 Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 19:43:35 +0100
+Subject: [PATCH] vrclient: Add DXMT per-eye copy ring and export fence
+
+Co-Authored-By: Gemini <noreply@google.com>
+---
+ vrclient_x64/dxmt-copy-ring.h      | 493 +++++++++++++++++++++++++++++
+ vrclient_x64/dxmt-interop.h        |  24 +-
+ vrclient_x64/vrclient_main.c       |   1 +
+ vrclient_x64/vrclient_private.h    |   1 +
+ vrclient_x64/vrcompositor_manual.c | 196 +++++++-----
+ 5 files changed, 640 insertions(+), 75 deletions(-)
+ create mode 100644 vrclient_x64/dxmt-copy-ring.h
+
+diff --git a/vrclient_x64/dxmt-copy-ring.h b/vrclient_x64/dxmt-copy-ring.h
+new file mode 100644
+index 0000000..a63e127
+--- /dev/null
++++ b/vrclient_x64/dxmt-copy-ring.h
+@@ -0,0 +1,493 @@
++/*
++ * Per-eye K=4 copy ring for DXMT VR texture export (steamac).
++ * Copies/resolves the game's render target into a ring of staging D3D11 textures each paired
++ * with an exportable ID3D11Fence (MTLSharedEvent) signaled by wmtr_vr when its GPU blit finishes.
++ *
++ * This library is free software; you can redistribute it and/or modify it under the terms of the GNU Lesser
++ * General Public License as published by the Free Software Foundation; either version 2.1 of the License, or
++ * (at your option) any later version.
++ */
++#ifndef __DXMT_COPY_RING_H
++#define __DXMT_COPY_RING_H
++
++#include <math.h>
++#include <stdint.h>
++#include <stdlib.h>
++#include <string.h>
++
++#ifndef _WIN32
++#include <pthread.h>
++#endif
++
++#define DXMT_COPY_RING_SIZE 4u
++
++struct dxmt_copy_slot
++{
++    ID3D11Texture2D *tex;
++    IMTLD3D11ExportableTexture *exportable;
++    ID3D11Fence *fence;
++    IMTLD3D11ExportableFence *exp_fence;
++    UINT64 fence_handle;
++    UINT64 pending_val;
++    BOOL in_flight;
++};
++
++struct dxmt_retired_slot
++{
++    struct dxmt_retired_slot *next;
++    struct dxmt_copy_slot slot;
++};
++
++struct dxmt_eye_ring
++{
++    struct dxmt_copy_slot slots[DXMT_COPY_RING_SIZE];
++    uint32_t cursor;
++    uint32_t gen;
++    UINT64 next_val;
++    uint32_t width;
++    uint32_t height;
++    DXGI_FORMAT format;
++};
++
++struct dxmt_copy_ring
++{
++#ifdef _WIN32
++    INIT_ONCE init_once;
++    CRITICAL_SECTION cs;
++#else
++    pthread_mutex_t cs;
++    int cs_init;
++#endif
++    ID3D11Device *device;
++    ID3D11Device5 *device5;
++    ID3D11DeviceContext *ctx;
++    ID3D11DeviceContext4 *ctx4;
++    struct dxmt_eye_ring eyes[2];
++    struct dxmt_retired_slot *retired;
++};
++
++struct dxmt_acquire_result
++{
++    BOOL used_ring;
++    uint32_t eye;
++    uint32_t slot_idx;
++    uint32_t gen;
++    UINT64 next_val;
++    struct svr_metal_texture mtdata;
++    float cropped_bounds[4];
++    BOOL bounds_cropped;
++};
++
++#ifdef _WIN32
++static inline BOOL CALLBACK dxmt_ring_init_cs_cb( PINIT_ONCE once, PVOID param, PVOID *ctx )
++{
++    (void)once;
++    (void)ctx;
++    InitializeCriticalSection( (CRITICAL_SECTION *)param );
++    return TRUE;
++}
++
++static inline void dxmt_ring_lock( struct dxmt_copy_ring *ring )
++{
++    InitOnceExecuteOnce( &ring->init_once, dxmt_ring_init_cs_cb, &ring->cs, NULL );
++    EnterCriticalSection( &ring->cs );
++}
++
++static inline void dxmt_ring_unlock( struct dxmt_copy_ring *ring )
++{
++    LeaveCriticalSection( &ring->cs );
++}
++#else
++static inline void dxmt_ring_lock( struct dxmt_copy_ring *ring )
++{
++    if (!ring->cs_init)
++    {
++        pthread_mutex_init( &ring->cs, NULL );
++        ring->cs_init = 1;
++    }
++    pthread_mutex_lock( &ring->cs );
++}
++
++static inline void dxmt_ring_unlock( struct dxmt_copy_ring *ring )
++{
++    pthread_mutex_unlock( &ring->cs );
++}
++#endif
++
++static inline DXGI_FORMAT dxmt_resolve_copy_format( DXGI_FORMAT fmt )
++{
++    switch (fmt)
++    {
++    case DXGI_FORMAT_R8G8B8A8_TYPELESS: return DXGI_FORMAT_R8G8B8A8_UNORM;
++    case DXGI_FORMAT_B8G8R8A8_TYPELESS: return DXGI_FORMAT_B8G8R8A8_UNORM;
++    case DXGI_FORMAT_B8G8R8X8_TYPELESS: return DXGI_FORMAT_B8G8R8X8_UNORM;
++    case DXGI_FORMAT_R16G16B16A16_TYPELESS: return DXGI_FORMAT_R16G16B16A16_FLOAT;
++    default: return fmt;
++    }
++}
++
++static inline void dxmt_release_slot( struct dxmt_copy_slot *s )
++{
++    if (s->exp_fence) s->exp_fence->lpVtbl->Release( s->exp_fence );
++    if (s->fence) s->fence->lpVtbl->Release( s->fence );
++    if (s->exportable) s->exportable->lpVtbl->Release( s->exportable );
++    if (s->tex) s->tex->lpVtbl->Release( s->tex );
++    memset( s, 0, sizeof(*s) );
++}
++
++static inline void dxmt_drain_retired_locked( struct dxmt_copy_ring *ring, BOOL force )
++{
++    struct dxmt_retired_slot **pp = &ring->retired;
++    while (*pp)
++    {
++        struct dxmt_retired_slot *r = *pp;
++        BOOL can_free = force || (!r->slot.in_flight &&
++                                  (!r->slot.fence || !r->slot.pending_val ||
++                                   r->slot.fence->lpVtbl->GetCompletedValue( r->slot.fence ) >= r->slot.pending_val));
++        if (can_free)
++        {
++            *pp = r->next;
++            dxmt_release_slot( &r->slot );
++            free( r );
++        }
++        else
++        {
++            pp = &r->next;
++        }
++    }
++}
++
++static inline void dxmt_retire_eye_locked( struct dxmt_copy_ring *ring, uint32_t eye )
++{
++    struct dxmt_eye_ring *er = &ring->eyes[eye];
++    for (uint32_t i = 0; i < DXMT_COPY_RING_SIZE; i++)
++    {
++        if (!er->slots[i].tex && !er->slots[i].fence) continue;
++        if (!er->slots[i].in_flight &&
++            (!er->slots[i].fence || !er->slots[i].pending_val ||
++             er->slots[i].fence->lpVtbl->GetCompletedValue( er->slots[i].fence ) >= er->slots[i].pending_val))
++        {
++            dxmt_release_slot( &er->slots[i] );
++            continue;
++        }
++        struct dxmt_retired_slot *r = (struct dxmt_retired_slot *)calloc( 1, sizeof(*r) );
++        if (r)
++        {
++            r->slot = er->slots[i];
++            r->next = ring->retired;
++            ring->retired = r;
++            memset( &er->slots[i], 0, sizeof(er->slots[i]) );
++        }
++        else
++        {
++            dxmt_release_slot( &er->slots[i] );
++        }
++    }
++    er->cursor = 0;
++    er->gen++;
++    er->width = 0;
++    er->height = 0;
++    er->format = DXGI_FORMAT_UNKNOWN;
++}
++
++static inline void dxmt_copy_ring_reset_locked( struct dxmt_copy_ring *ring )
++{
++    for (uint32_t e = 0; e < 2; e++)
++    {
++        for (uint32_t i = 0; i < DXMT_COPY_RING_SIZE; i++)
++            dxmt_release_slot( &ring->eyes[e].slots[i] );
++        ring->eyes[e].cursor = 0;
++        ring->eyes[e].gen++;
++        ring->eyes[e].width = 0;
++        ring->eyes[e].height = 0;
++        ring->eyes[e].format = DXGI_FORMAT_UNKNOWN;
++    }
++    dxmt_drain_retired_locked( ring, TRUE );
++    if (ring->ctx4) { ring->ctx4->lpVtbl->Release( ring->ctx4 ); ring->ctx4 = NULL; }
++    if (ring->ctx) { ring->ctx->lpVtbl->Release( ring->ctx ); ring->ctx = NULL; }
++    if (ring->device5) { ring->device5->lpVtbl->Release( ring->device5 ); ring->device5 = NULL; }
++    if (ring->device) { ring->device->lpVtbl->Release( ring->device ); ring->device = NULL; }
++}
++
++static inline void dxmt_copy_ring_destroy( struct dxmt_copy_ring *ring )
++{
++    if (!ring) return;
++    dxmt_ring_lock( ring );
++    dxmt_copy_ring_reset_locked( ring );
++    dxmt_ring_unlock( ring );
++}
++
++static inline BOOL dxmt_copy_ring_acquire( struct dxmt_copy_ring *ring, uint32_t eye, IUnknown *texture_iface,
++                                    const float *bounds, uint32_t array_index, struct dxmt_acquire_result *out )
++{
++    ID3D11Texture2D *src_tex2d = NULL;
++    ID3D11Device *dev = NULL;
++    D3D11_TEXTURE2D_DESC src_desc = {0};
++    uint32_t sx = 0, sy = 0, sw, sh, src_slice;
++    UINT src_sub;
++    BOOL is_msaa, do_crop = FALSE, flip_y = FALSE;
++    DXGI_FORMAT slot_fmt;
++    HRESULT hr;
++
++    if (!ring || eye >= 2 || !texture_iface || !out) return FALSE;
++    memset( out, 0, sizeof(*out) );
++
++    if (FAILED(texture_iface->lpVtbl->QueryInterface( texture_iface, &IID_ID3D11Texture2D, (void **)&src_tex2d )) ||
++        !src_tex2d)
++        return FALSE;
++
++    src_tex2d->lpVtbl->GetDesc( src_tex2d, &src_desc );
++    src_tex2d->lpVtbl->GetDevice( src_tex2d, &dev );
++    if (!dev || !src_desc.Width || !src_desc.Height)
++    {
++        if (dev) dev->lpVtbl->Release( dev );
++        src_tex2d->lpVtbl->Release( src_tex2d );
++        return FALSE;
++    }
++
++    src_slice = array_index != ~0u ? array_index : (src_desc.ArraySize > 1 ? eye : 0);
++    if (src_slice >= src_desc.ArraySize) src_slice = 0;
++    src_sub = (UINT)(src_slice * (src_desc.MipLevels ? src_desc.MipLevels : 1));
++    is_msaa = src_desc.SampleDesc.Count > 1;
++    slot_fmt = dxmt_resolve_copy_format( src_desc.Format );
++    sw = src_desc.Width;
++    sh = src_desc.Height;
++
++    if (!is_msaa && bounds)
++    {
++        float u0 = bounds[0], v0 = bounds[1], u1 = bounds[2], v1 = bounds[3];
++        if (v0 > v1)
++        {
++            float tmp = v0;
++            v0 = v1;
++            v1 = tmp;
++            flip_y = TRUE;
++        }
++        if (u0 >= 0.0f && u1 <= 1.0f && u0 < u1 && v0 >= 0.0f && v1 <= 1.0f && v0 < v1)
++        {
++            uint32_t cx = (uint32_t)lroundf( u0 * src_desc.Width );
++            uint32_t cy = (uint32_t)lroundf( v0 * src_desc.Height );
++            uint32_t cw = (uint32_t)lroundf( (u1 - u0) * src_desc.Width );
++            uint32_t ch = (uint32_t)lroundf( (v1 - v0) * src_desc.Height );
++            if (cw > 0 && ch > 0 && cx + cw <= src_desc.Width && cy + ch <= src_desc.Height)
++            {
++                sx = cx;
++                sy = cy;
++                sw = cw;
++                sh = ch;
++                do_crop = (sx != 0 || sy != 0 || sw != src_desc.Width || sh != src_desc.Height);
++            }
++        }
++    }
++
++    dxmt_ring_lock( ring );
++
++    if (ring->device != dev)
++    {
++        ID3D11Device5 *dev5 = NULL;
++        ID3D11DeviceContext *ctx = NULL;
++        ID3D11DeviceContext4 *ctx4 = NULL;
++
++        if (SUCCEEDED(dev->lpVtbl->QueryInterface( dev, &IID_ID3D11Device5, (void **)&dev5 )) && dev5)
++        {
++            dev->lpVtbl->GetImmediateContext( dev, &ctx );
++            if (ctx) ctx->lpVtbl->QueryInterface( ctx, &IID_ID3D11DeviceContext4, (void **)&ctx4 );
++        }
++        if (!dev5 || !ctx || !ctx4)
++        {
++            if (ctx4) ctx4->lpVtbl->Release( ctx4 );
++            if (ctx) ctx->lpVtbl->Release( ctx );
++            if (dev5) dev5->lpVtbl->Release( dev5 );
++            dev->lpVtbl->Release( dev );
++            dxmt_ring_unlock( ring );
++            src_tex2d->lpVtbl->Release( src_tex2d );
++            return FALSE;
++        }
++        dxmt_copy_ring_reset_locked( ring );
++        ring->device = dev;
++        ring->device5 = dev5;
++        ring->ctx = ctx;
++        ring->ctx4 = ctx4;
++    }
++    else
++    {
++        dev->lpVtbl->Release( dev );
++    }
++
++    dxmt_drain_retired_locked( ring, FALSE );
++
++    struct dxmt_eye_ring *er = &ring->eyes[eye];
++    if (er->width != sw || er->height != sh || er->format != slot_fmt)
++    {
++        dxmt_retire_eye_locked( ring, eye );
++        er->width = sw;
++        er->height = sh;
++        er->format = slot_fmt;
++    }
++
++    uint32_t chosen = DXMT_COPY_RING_SIZE;
++    for (uint32_t j = 0; j < DXMT_COPY_RING_SIZE; j++)
++    {
++        uint32_t idx = (er->cursor + j) % DXMT_COPY_RING_SIZE;
++        struct dxmt_copy_slot *s = &er->slots[idx];
++        if (s->in_flight) continue;
++        if (!s->tex)
++        {
++            chosen = idx;
++            break;
++        }
++        if (!s->pending_val || s->fence->lpVtbl->GetCompletedValue( s->fence ) >= s->pending_val)
++        {
++            chosen = idx;
++            break;
++        }
++    }
++
++    BOOL waited_gpu = FALSE;
++    if (chosen == DXMT_COPY_RING_SIZE)
++    {
++        for (uint32_t j = 0; j < DXMT_COPY_RING_SIZE; j++)
++        {
++            uint32_t idx = (er->cursor + j) % DXMT_COPY_RING_SIZE;
++            if (!er->slots[idx].in_flight)
++            {
++                chosen = idx;
++                break;
++            }
++        }
++        if (chosen == DXMT_COPY_RING_SIZE)
++        {
++            dxmt_ring_unlock( ring );
++            src_tex2d->lpVtbl->Release( src_tex2d );
++            return FALSE;
++        }
++        waited_gpu = TRUE;
++    }
++
++    struct dxmt_copy_slot *slot = &er->slots[chosen];
++    if (!slot->tex)
++    {
++        D3D11_TEXTURE2D_DESC cdesc = {0};
++        cdesc.Width = sw;
++        cdesc.Height = sh;
++        cdesc.MipLevels = 1;
++        cdesc.ArraySize = 1;
++        cdesc.Format = slot_fmt;
++        cdesc.SampleDesc.Count = 1;
++        cdesc.Usage = D3D11_USAGE_DEFAULT;
++        cdesc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
++
++        hr = ring->device->lpVtbl->CreateTexture2D( ring->device, &cdesc, NULL, &slot->tex );
++        if (FAILED(hr))
++        {
++            cdesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
++            hr = ring->device->lpVtbl->CreateTexture2D( ring->device, &cdesc, NULL, &slot->tex );
++        }
++        if (SUCCEEDED(hr) && slot->tex)
++            hr = slot->tex->lpVtbl->QueryInterface( slot->tex, &IID_IMTLD3D11ExportableTexture, (void **)&slot->exportable );
++        if (SUCCEEDED(hr))
++            hr = ring->device5->lpVtbl->CreateFence( ring->device5, 0, D3D11_FENCE_FLAG_NONE, &IID_ID3D11Fence,
++                                                     (void **)&slot->fence );
++        if (SUCCEEDED(hr) && slot->fence)
++            hr = slot->fence->lpVtbl->QueryInterface( slot->fence, &IID_IMTLD3D11ExportableFence, (void **)&slot->exp_fence );
++        if (SUCCEEDED(hr) && slot->exp_fence)
++            hr = slot->exp_fence->lpVtbl->GetMetalSharedEvent( slot->exp_fence, &slot->fence_handle );
++        if (FAILED(hr) || !slot->tex || !slot->exportable || !slot->fence || !slot->exp_fence || !slot->fence_handle)
++        {
++            dxmt_release_slot( slot );
++            dxmt_ring_unlock( ring );
++            src_tex2d->lpVtbl->Release( src_tex2d );
++            return FALSE;
++        }
++    }
++
++    if (waited_gpu)
++        ring->ctx4->lpVtbl->Wait( ring->ctx4, slot->fence, slot->pending_val );
++
++    if (is_msaa)
++    {
++        ring->ctx->lpVtbl->ResolveSubresource( ring->ctx, (ID3D11Resource *)slot->tex, 0,
++                                               (ID3D11Resource *)src_tex2d, src_sub, slot_fmt );
++    }
++    else
++    {
++        D3D11_BOX src_box = { sx, sy, 0, sx + sw, sy + sh, 1 };
++        ring->ctx->lpVtbl->CopySubresourceRegion( ring->ctx, (ID3D11Resource *)slot->tex, 0, 0, 0, 0,
++                                                   (ID3D11Resource *)src_tex2d, src_sub, do_crop ? &src_box : NULL );
++    }
++
++    UINT64 handle = 0, event = 0, value = 0;
++    hr = slot->exportable->lpVtbl->GetMetalTexture( slot->exportable, &handle, &event, &value );
++    if (FAILED(hr))
++    {
++        dxmt_ring_unlock( ring );
++        src_tex2d->lpVtbl->Release( src_tex2d );
++        return FALSE;
++    }
++
++    slot->in_flight = TRUE;
++    UINT64 next_val = ++er->next_val;
++
++    out->used_ring = TRUE;
++    out->eye = eye;
++    out->slot_idx = chosen;
++    out->gen = er->gen;
++    out->next_val = next_val;
++    out->mtdata.magic = SVR_METAL_TEXTURE_MAGIC;
++    out->mtdata.size = sizeof(out->mtdata);
++    out->mtdata.handle = handle;
++    out->mtdata.event_handle = event;
++    out->mtdata.event_value = value;
++    out->mtdata.width = sw;
++    out->mtdata.height = sh;
++    out->mtdata.dxgi_format = (uint32_t)slot_fmt;
++    out->mtdata.array_size = 1;
++    out->mtdata.sample_count = 1;
++    out->mtdata.array_index = 0;
++    out->mtdata.signal_event = slot->fence_handle;
++    out->mtdata.signal_value = next_val;
++    out->bounds_cropped = do_crop;
++    if (do_crop)
++    {
++        out->cropped_bounds[0] = 0.0f;
++        out->cropped_bounds[1] = flip_y ? 1.0f : 0.0f;
++        out->cropped_bounds[2] = 1.0f;
++        out->cropped_bounds[3] = flip_y ? 0.0f : 1.0f;
++    }
++
++    dxmt_ring_unlock( ring );
++    src_tex2d->lpVtbl->Release( src_tex2d );
++    return TRUE;
++}
++
++static inline void dxmt_copy_ring_commit( struct dxmt_copy_ring *ring, const struct dxmt_acquire_result *acq, uint32_t submit_ret )
++{
++    if (!ring || !acq || !acq->used_ring || acq->eye >= 2 || acq->slot_idx >= DXMT_COPY_RING_SIZE) return;
++    dxmt_ring_lock( ring );
++    struct dxmt_eye_ring *er = &ring->eyes[acq->eye];
++    if (er->gen == acq->gen)
++    {
++        struct dxmt_copy_slot *s = &er->slots[acq->slot_idx];
++        s->in_flight = FALSE;
++        if (submit_ret == 0)
++        {
++            s->pending_val = acq->next_val;
++            er->cursor = (acq->slot_idx + 1) % DXMT_COPY_RING_SIZE;
++        }
++    }
++    else
++    {
++        for (struct dxmt_retired_slot *r = ring->retired; r; r = r->next)
++        {
++            if (r->slot.in_flight && r->slot.fence_handle == acq->mtdata.signal_event)
++            {
++                r->slot.in_flight = FALSE;
++                if (submit_ret == 0) r->slot.pending_val = acq->next_val;
++                break;
++            }
++        }
++    }
++    dxmt_ring_unlock( ring );
++}
++
++#endif /* __DXMT_COPY_RING_H */
+diff --git a/vrclient_x64/dxmt-interop.h b/vrclient_x64/dxmt-interop.h
+index ff5f8a0..06c25fd 100644
+--- a/vrclient_x64/dxmt-interop.h
++++ b/vrclient_x64/dxmt-interop.h
+@@ -1,7 +1,7 @@
+ /*
+  * DXMT (Direct3D 11 on Metal) texture export for VR compositors, as implemented by steamac's DXMT build
+- * (IMTLD3D11ExportableTexture, DXMT src/d3d11/d3d11_interfaces.hpp), and the texture description handed to
+- * the OpenVR runtime as TextureType_Metal (steamac guest/vr/include/steamac_vr_guest.h).
++ * (IMTLD3D11ExportableTexture, IMTLD3D11ExportableFence, DXMT src/d3d11/d3d11_interfaces.hpp), and the
++ * texture description handed to the OpenVR runtime as TextureType_Metal (steamac guest/vr/include/steamac_vr_guest.h).
+  *
+  * This library is free software; you can redistribute it and/or modify it under the terms of the GNU Lesser
+  * General Public License as published by the Free Software Foundation; either version 2.1 of the License, or
+@@ -10,6 +10,7 @@
+ #ifndef __DXMT_INTEROP_H
+ #define __DXMT_INTEROP_H
+ 
++#include <stdint.h>
+ #include "unknwn.h"
+ 
+ /* ad6245d1-3a11-4dd6-87b7-7a58048b55d3 */
+@@ -31,7 +32,24 @@ struct IMTLD3D11ExportableTexture
+     const IMTLD3D11ExportableTextureVtbl *lpVtbl;
+ };
+ 
++/* fd549674-9002-4316-aa4e-4dcdab3ccc7b */
++DEFINE_GUID(IID_IMTLD3D11ExportableFence, 0xfd549674, 0x9002, 0x4316, 0xaa,0x4e, 0x4d,0xcd,0xab,0x3c,0xcc,0x7b);
++
++typedef struct IMTLD3D11ExportableFence IMTLD3D11ExportableFence;
++typedef struct IMTLD3D11ExportableFenceVtbl
++{
++    HRESULT (STDMETHODCALLTYPE *QueryInterface)(IMTLD3D11ExportableFence *This, REFIID riid, void **object);
++    ULONG (STDMETHODCALLTYPE *AddRef)(IMTLD3D11ExportableFence *This);
++    ULONG (STDMETHODCALLTYPE *Release)(IMTLD3D11ExportableFence *This);
++    HRESULT (STDMETHODCALLTYPE *GetMetalSharedEvent)(IMTLD3D11ExportableFence *This, UINT64 *shared_event);
++} IMTLD3D11ExportableFenceVtbl;
++struct IMTLD3D11ExportableFence
++{
++    const IMTLD3D11ExportableFenceVtbl *lpVtbl;
++};
++
+ #define SVR_METAL_TEXTURE_MAGIC 0x54525653u /* "SVRT" */
++#define SVR_METAL_TEXTURE_V1_SIZE 56u
+ struct svr_metal_texture
+ {
+     uint32_t magic; /* SVR_METAL_TEXTURE_MAGIC */
+@@ -43,6 +61,8 @@ struct svr_metal_texture
+     uint32_t dxgi_format;
+     uint32_t array_size, sample_count;
+     uint32_t array_index; /* layer to show for this eye */
++    uint64_t signal_event;
++    uint64_t signal_value;
+ };
+ 
+ #endif /* __DXMT_INTEROP_H */
+diff --git a/vrclient_x64/vrclient_main.c b/vrclient_x64/vrclient_main.c
+index a58e682..f48763a 100644
+--- a/vrclient_x64/vrclient_main.c
++++ b/vrclient_x64/vrclient_main.c
+@@ -532,6 +532,7 @@ static void destroy_compositor_data(void)
+ {
+     TRACE("Destroying compositor data.\n");
+     free_compositor_data_d3d12_device();
++    free_compositor_data_dxmt();
+     memset(&compositor_data, 0, sizeof(compositor_data));
+ }
+ 
+diff --git a/vrclient_x64/vrclient_private.h b/vrclient_x64/vrclient_private.h
+index e56b03f..07ee22a 100644
+--- a/vrclient_x64/vrclient_private.h
++++ b/vrclient_x64/vrclient_private.h
+@@ -107,6 +107,7 @@ extern void init_rtti( char *base );
+ 
+ struct w_iface *create_win_interface( const char *name, struct u_iface u_iface );
+ void free_compositor_data_d3d12_device(void);
++void free_compositor_data_dxmt(void);
+ 
+ extern void *get_unix_buffer( struct u_buffer buf );
+ 
+diff --git a/vrclient_x64/vrcompositor_manual.c b/vrclient_x64/vrcompositor_manual.c
+index 4df50ad..6f3780f 100644
+--- a/vrclient_x64/vrcompositor_manual.c
++++ b/vrclient_x64/vrcompositor_manual.c
+@@ -8,6 +8,7 @@
+ #include "d3d11_4.h"
+ #include "dxvk-interop.h"
+ #include "dxmt-interop.h"
++#include "dxmt-copy-ring.h"
+ #include "vkd3d-proton-interop.h"
+ #include "vrclient_private.h"
+ 
+@@ -32,8 +33,17 @@ struct submit_state
+     ID3D12DXVKInteropDevice2 *d3d12_device2;
+     ID3D12CommandQueue *d3d12_queue;
+     struct svr_metal_texture mtdata;
++    struct dxmt_acquire_result dxmt;
++    VRTextureBounds_t dxmt_bounds;
+ };
+ 
++static struct dxmt_copy_ring dxmt_ring = {0};
++
++void free_compositor_data_dxmt(void)
++{
++    dxmt_copy_ring_destroy( &dxmt_ring );
++}
++
+ static void dxvk_transition_image_layout( IDXGIVkInteropDevice *dxvk_device, IDXGIVkInteropSurface *dxvk_surface,
+                                           VkImageLayout image_layout, VkImageSubresourceRange *subresources,
+                                           VkImageCreateInfo *image_info )
+@@ -147,10 +157,12 @@ static const w_Texture_t *load_compositor_texture_dxvk( uint32_t eye, const w_Te
+     return &state->texture.texture;
+ }
+ 
+-/* D3D11 on DXMT (steamac): hand the runtime the texture's Metal handle and completion event as
+- * TextureType_Metal. The runtime submits it through DXMT's own remoting channel, so no Vulkan interop exists or
+- * is needed. Depth and motion textures are not forwarded (the host compositor does not use them). */
+-static const w_Texture_t *load_compositor_texture_dxmt( uint32_t eye, const w_Texture_t *texture, uint32_t *flags,
++/* D3D11 on DXMT (steamac): copy/resolve the submitted eye texture into a per-eye K=4 copy ring paired
++ * with an exportable ID3D11Fence (MTLSharedEvent) so the game can reuse its render target as soon as the
++ * copy finishes, without racing wmtr_vr's GPU blit. Falls back to direct GetMetalTexture when no D3D11
++ * device5/context4/exportable fence is available. Depth and motion textures are not forwarded. */
++static const w_Texture_t *load_compositor_texture_dxmt( uint32_t eye, const w_Texture_t *texture,
++                                                        const VRTextureBounds_t **bounds, uint32_t *flags,
+                                                         struct submit_state *state, uint32_t array_index )
+ {
+     IMTLD3D11ExportableTexture *exportable;
+@@ -158,38 +170,74 @@ static const w_Texture_t *load_compositor_texture_dxmt( uint32_t eye, const w_Te
+     ID3D11Texture2D *texture2d;
+     IUnknown *texture_iface;
+     UINT64 handle, event, value;
++    float bounds_arr[4];
++    const float *bounds_ptr = NULL;
+     HRESULT hr;
+ 
+     if (!(texture_iface = texture->handle)) return NULL;
+     if (FAILED(texture_iface->lpVtbl->QueryInterface( texture_iface, &IID_IMTLD3D11ExportableTexture, (void **)&exportable )))
+         return NULL;
+-    hr = exportable->lpVtbl->GetMetalTexture( exportable, &handle, &event, &value );
+-    exportable->lpVtbl->Release( exportable );
+-    if (FAILED(hr))
++
++    if (bounds && *bounds)
+     {
+-        WARN( "GetMetalTexture failed, hr %#lx.\n", hr );
+-        return NULL;
++        bounds_arr[0] = (*bounds)->uMin;
++        bounds_arr[1] = (*bounds)->vMin;
++        bounds_arr[2] = (*bounds)->uMax;
++        bounds_arr[3] = (*bounds)->vMax;
++        bounds_ptr = bounds_arr;
+     }
+-    if (SUCCEEDED(texture_iface->lpVtbl->QueryInterface( texture_iface, &IID_ID3D11Texture2D, (void **)&texture2d )))
++
++    if (dxmt_copy_ring_acquire( &dxmt_ring, eye, texture_iface, bounds_ptr, array_index, &state->dxmt ))
+     {
+-        texture2d->lpVtbl->GetDesc( texture2d, &desc );
+-        texture2d->lpVtbl->Release( texture2d );
++        exportable->lpVtbl->Release( exportable );
++        state->mtdata = state->dxmt.mtdata;
++        if (state->dxmt.bounds_cropped && bounds)
++        {
++            state->dxmt_bounds.uMin = state->dxmt.cropped_bounds[0];
++            state->dxmt_bounds.vMin = state->dxmt.cropped_bounds[1];
++            state->dxmt_bounds.uMax = state->dxmt.cropped_bounds[2];
++            state->dxmt_bounds.vMax = state->dxmt.cropped_bounds[3];
++            *bounds = &state->dxmt_bounds;
++        }
++        TRACE( "eye %u, metal texture %#I64x, %ux%u format %u array %u (index %u) samples %u, event %#I64x value %I64u, "
++               "signal %#I64x value %I64u.\n",
++               eye, (uint64_t)state->mtdata.handle, state->mtdata.width, state->mtdata.height, state->mtdata.dxgi_format,
++               state->mtdata.array_size, state->mtdata.array_index, state->mtdata.sample_count,
++               (uint64_t)state->mtdata.event_handle, (uint64_t)state->mtdata.event_value,
++               (uint64_t)state->mtdata.signal_event, (uint64_t)state->mtdata.signal_value );
+     }
++    else
++    {
++        hr = exportable->lpVtbl->GetMetalTexture( exportable, &handle, &event, &value );
++        exportable->lpVtbl->Release( exportable );
++        if (FAILED(hr))
++        {
++            WARN( "GetMetalTexture failed, hr %#lx.\n", hr );
++            return NULL;
++        }
++        if (SUCCEEDED(texture_iface->lpVtbl->QueryInterface( texture_iface, &IID_ID3D11Texture2D, (void **)&texture2d )))
++        {
++            texture2d->lpVtbl->GetDesc( texture2d, &desc );
++            texture2d->lpVtbl->Release( texture2d );
++        }
+ 
+-    TRACE( "eye %u, metal texture %#I64x, %ux%u format %u array %u (index %u) samples %u, event %#I64x value %I64u.\n", eye,
+-           handle, desc.Width, desc.Height, desc.Format, desc.ArraySize, array_index, desc.SampleDesc.Count, event, value );
+-    state->mtdata.magic = SVR_METAL_TEXTURE_MAGIC;
+-    state->mtdata.size = sizeof(state->mtdata);
+-    state->mtdata.handle = handle;
+-    state->mtdata.event_handle = event;
+-    state->mtdata.event_value = value;
+-    state->mtdata.width = desc.Width;
+-    state->mtdata.height = desc.Height;
+-    state->mtdata.dxgi_format = desc.Format;
+-    state->mtdata.array_size = desc.ArraySize;
+-    state->mtdata.sample_count = desc.SampleDesc.Count;
+-    /* as for DXVK: an array texture without an explicit index holds one eye per layer */
+-    state->mtdata.array_index = array_index != ~0u ? array_index : desc.ArraySize > 1 ? eye : 0;
++        TRACE( "eye %u, metal texture %#I64x, %ux%u format %u array %u (index %u) samples %u, event %#I64x value %I64u.\n",
++               eye, handle, desc.Width, desc.Height, desc.Format, desc.ArraySize, array_index, desc.SampleDesc.Count, event, value );
++        state->mtdata.magic = SVR_METAL_TEXTURE_MAGIC;
++        state->mtdata.size = sizeof(state->mtdata);
++        state->mtdata.handle = handle;
++        state->mtdata.event_handle = event;
++        state->mtdata.event_value = value;
++        state->mtdata.width = desc.Width;
++        state->mtdata.height = desc.Height;
++        state->mtdata.dxgi_format = desc.Format;
++        state->mtdata.array_size = desc.ArraySize;
++        state->mtdata.sample_count = desc.SampleDesc.Count;
++        /* as for DXVK: an array texture without an explicit index holds one eye per layer */
++        state->mtdata.array_index = array_index != ~0u ? array_index : desc.ArraySize > 1 ? eye : 0;
++        state->mtdata.signal_event = 0;
++        state->mtdata.signal_value = 0;
++    }
+ 
+     if (*flags & Submit_TextureWithPose)
+         state->texture.texture_with_pose = *(const w_VRTextureWithPose_t *)texture;
+@@ -492,7 +540,8 @@ static void free_compositor_texture_d3d12( struct submit_state *state )
+     state->d3d12_device->lpVtbl->UnlockCommandQueue( state->d3d12_device, state->d3d12_queue );
+ }
+ 
+-static const w_Texture_t *load_compositor_texture( uint32_t eye, const w_Texture_t *texture, uint32_t *flags,
++static const w_Texture_t *load_compositor_texture( uint32_t eye, const w_Texture_t *texture,
++                                                   const VRTextureBounds_t **bounds, uint32_t *flags,
+                                                    struct submit_state *state, uint32_t array_index )
+ {
+     switch (texture->eType)
+@@ -500,7 +549,7 @@ static const w_Texture_t *load_compositor_texture( uint32_t eye, const w_Texture
+     case TextureType_DirectX:
+     {
+         const w_Texture_t *dxmt_texture;
+-        if ((dxmt_texture = load_compositor_texture_dxmt( eye, texture, flags, state, array_index ))) return dxmt_texture;
++        if ((dxmt_texture = load_compositor_texture_dxmt( eye, texture, bounds, flags, state, array_index ))) return dxmt_texture;
+         return load_compositor_texture_dxvk( eye, texture, flags, state, array_index );
+     }
+     case TextureType_DirectX12:
+@@ -509,8 +558,9 @@ static const w_Texture_t *load_compositor_texture( uint32_t eye, const w_Texture
+     }
+ }
+ 
+-static void free_compositor_texture( uint32_t type, struct submit_state *state )
++static void free_compositor_texture( uint32_t type, struct submit_state *state, uint32_t submit_ret )
+ {
++    if (state->dxmt.used_ring) dxmt_copy_ring_commit( &dxmt_ring, &state->dxmt, submit_ret );
+     if (type == TextureType_DirectX) free_compositor_texture_dxvk( state );
+     else if (type == TextureType_DirectX12) free_compositor_texture_d3d12( state );
+ }
+@@ -866,11 +916,11 @@ uint32_t __thiscall winIVRCompositor_IVRCompositor_008_Submit( struct w_iface *_
+     TRACE( "_this %p, eEye %u, eTextureType %d, pTexture %p, pBounds %p, nSubmitFlags %#x\n", _this, eEye, eTextureType, pTexture, pBounds, nSubmitFlags );
+ 
+     compositor_data.handoff_called = FALSE;
+-    conv_texture = load_compositor_texture( eEye, &texture, &params.nSubmitFlags, &state, ~0u );
++    conv_texture = load_compositor_texture( eEye, &texture, &params.pBounds, &params.nSubmitFlags, &state, ~0u );
+     params.eTextureType = conv_texture->eType;
+     params.pTexture = conv_texture->handle;
+     VRCLIENT_CALL( IVRCompositor_IVRCompositor_008_Submit, &params );
+-    free_compositor_texture( texture.eType, &state );
++    free_compositor_texture( texture.eType, &state, params._ret );
+     return params._ret;
+ }
+ 
+@@ -949,9 +999,9 @@ uint32_t __thiscall winIVRCompositor_IVRCompositor_009_Submit( struct w_iface *_
+     TRACE( "_this %p, eEye %u, pTexture %p (eType %u), pBounds %p, nSubmitFlags %#x\n", _this, eEye, pTexture, pTexture->eType, pBounds, nSubmitFlags );
+ 
+     compositor_data.handoff_called = FALSE;
+-    params.pTexture = load_compositor_texture( eEye, pTexture, &params.nSubmitFlags, &state, ~0u );
++    params.pTexture = load_compositor_texture( eEye, pTexture, &params.pBounds, &params.nSubmitFlags, &state, ~0u );
+     VRCLIENT_CALL( IVRCompositor_IVRCompositor_009_Submit, &params );
+-    free_compositor_texture( pTexture->eType, &state );
++    free_compositor_texture( pTexture->eType, &state, params._ret );
+     return params._ret;
+ }
+ 
+@@ -1015,9 +1065,9 @@ uint32_t __thiscall winIVRCompositor_IVRCompositor_010_Submit( struct w_iface *_
+     TRACE( "_this %p, eEye %u, pTexture %p (eType %u), pBounds %p, nSubmitFlags %#x\n", _this, eEye, pTexture, pTexture->eType, pBounds, nSubmitFlags );
+ 
+     compositor_data.handoff_called = FALSE;
+-    params.pTexture = load_compositor_texture( eEye, pTexture, &params.nSubmitFlags, &state, ~0u );
++    params.pTexture = load_compositor_texture( eEye, pTexture, &params.pBounds, &params.nSubmitFlags, &state, ~0u );
+     VRCLIENT_CALL( IVRCompositor_IVRCompositor_010_Submit, &params );
+-    free_compositor_texture( pTexture->eType, &state );
++    free_compositor_texture( pTexture->eType, &state, params._ret );
+     return params._ret;
+ }
+ 
+@@ -1081,9 +1131,9 @@ uint32_t __thiscall winIVRCompositor_IVRCompositor_011_Submit( struct w_iface *_
+     TRACE( "_this %p, eEye %u, pTexture %p (eType %u), pBounds %p, nSubmitFlags %#x\n", _this, eEye, pTexture, pTexture->eType, pBounds, nSubmitFlags );
+ 
+     compositor_data.handoff_called = FALSE;
+-    params.pTexture = load_compositor_texture( eEye, pTexture, &params.nSubmitFlags, &state, ~0u );
++    params.pTexture = load_compositor_texture( eEye, pTexture, &params.pBounds, &params.nSubmitFlags, &state, ~0u );
+     VRCLIENT_CALL( IVRCompositor_IVRCompositor_011_Submit, &params );
+-    free_compositor_texture( pTexture->eType, &state );
++    free_compositor_texture( pTexture->eType, &state, params._ret );
+     return params._ret;
+ }
+ 
+@@ -1147,9 +1197,9 @@ uint32_t __thiscall winIVRCompositor_IVRCompositor_012_Submit( struct w_iface *_
+     TRACE( "_this %p, eEye %u, pTexture %p (eType %u), pBounds %p, nSubmitFlags %#x\n", _this, eEye, pTexture, pTexture->eType, pBounds, nSubmitFlags );
+ 
+     compositor_data.handoff_called = FALSE;
+-    params.pTexture = load_compositor_texture( eEye, pTexture, &params.nSubmitFlags, &state, ~0u );
++    params.pTexture = load_compositor_texture( eEye, pTexture, &params.pBounds, &params.nSubmitFlags, &state, ~0u );
+     VRCLIENT_CALL( IVRCompositor_IVRCompositor_012_Submit, &params );
+-    free_compositor_texture( pTexture->eType, &state );
++    free_compositor_texture( pTexture->eType, &state, params._ret );
+     return params._ret;
+ }
+ 
+@@ -1213,9 +1263,9 @@ uint32_t __thiscall winIVRCompositor_IVRCompositor_013_Submit( struct w_iface *_
+     TRACE( "_this %p, eEye %u, pTexture %p (eType %u), pBounds %p, nSubmitFlags %#x\n", _this, eEye, pTexture, pTexture->eType, pBounds, nSubmitFlags );
+ 
+     compositor_data.handoff_called = FALSE;
+-    params.pTexture = load_compositor_texture( eEye, pTexture, &params.nSubmitFlags, &state, ~0u );
++    params.pTexture = load_compositor_texture( eEye, pTexture, &params.pBounds, &params.nSubmitFlags, &state, ~0u );
+     VRCLIENT_CALL( IVRCompositor_IVRCompositor_013_Submit, &params );
+-    free_compositor_texture( pTexture->eType, &state );
++    free_compositor_texture( pTexture->eType, &state, params._ret );
+     return params._ret;
+ }
+ 
+@@ -1279,9 +1329,9 @@ uint32_t __thiscall winIVRCompositor_IVRCompositor_014_Submit( struct w_iface *_
+     TRACE( "_this %p, eEye %u, pTexture %p (eType %u), pBounds %p, nSubmitFlags %#x\n", _this, eEye, pTexture, pTexture->eType, pBounds, nSubmitFlags );
+ 
+     compositor_data.handoff_called = FALSE;
+-    params.pTexture = load_compositor_texture( eEye, pTexture, &params.nSubmitFlags, &state, ~0u );
++    params.pTexture = load_compositor_texture( eEye, pTexture, &params.pBounds, &params.nSubmitFlags, &state, ~0u );
+     VRCLIENT_CALL( IVRCompositor_IVRCompositor_014_Submit, &params );
+-    free_compositor_texture( pTexture->eType, &state );
++    free_compositor_texture( pTexture->eType, &state, params._ret );
+     return params._ret;
+ }
+ 
+@@ -1345,9 +1395,9 @@ uint32_t __thiscall winIVRCompositor_IVRCompositor_015_Submit( struct w_iface *_
+     TRACE( "_this %p, eEye %u, pTexture %p (eType %u), pBounds %p, nSubmitFlags %#x\n", _this, eEye, pTexture, pTexture->eType, pBounds, nSubmitFlags );
+ 
+     compositor_data.handoff_called = FALSE;
+-    params.pTexture = load_compositor_texture( eEye, pTexture, &params.nSubmitFlags, &state, ~0u );
++    params.pTexture = load_compositor_texture( eEye, pTexture, &params.pBounds, &params.nSubmitFlags, &state, ~0u );
+     VRCLIENT_CALL( IVRCompositor_IVRCompositor_015_Submit, &params );
+-    free_compositor_texture( pTexture->eType, &state );
++    free_compositor_texture( pTexture->eType, &state, params._ret );
+     return params._ret;
+ }
+ 
+@@ -1411,9 +1461,9 @@ uint32_t __thiscall winIVRCompositor_IVRCompositor_016_Submit( struct w_iface *_
+     TRACE( "_this %p, eEye %u, pTexture %p (eType %u), pBounds %p, nSubmitFlags %#x\n", _this, eEye, pTexture, pTexture->eType, pBounds, nSubmitFlags );
+ 
+     compositor_data.handoff_called = FALSE;
+-    params.pTexture = load_compositor_texture( eEye, pTexture, &params.nSubmitFlags, &state, ~0u );
++    params.pTexture = load_compositor_texture( eEye, pTexture, &params.pBounds, &params.nSubmitFlags, &state, ~0u );
+     VRCLIENT_CALL( IVRCompositor_IVRCompositor_016_Submit, &params );
+-    free_compositor_texture( pTexture->eType, &state );
++    free_compositor_texture( pTexture->eType, &state, params._ret );
+     return params._ret;
+ }
+ 
+@@ -1477,9 +1527,9 @@ uint32_t __thiscall winIVRCompositor_IVRCompositor_017_Submit( struct w_iface *_
+     TRACE( "_this %p, eEye %u, pTexture %p (eType %u), pBounds %p, nSubmitFlags %#x\n", _this, eEye, pTexture, pTexture->eType, pBounds, nSubmitFlags );
+ 
+     compositor_data.handoff_called = FALSE;
+-    params.pTexture = load_compositor_texture( eEye, pTexture, &params.nSubmitFlags, &state, ~0u );
++    params.pTexture = load_compositor_texture( eEye, pTexture, &params.pBounds, &params.nSubmitFlags, &state, ~0u );
+     VRCLIENT_CALL( IVRCompositor_IVRCompositor_017_Submit, &params );
+-    free_compositor_texture( pTexture->eType, &state );
++    free_compositor_texture( pTexture->eType, &state, params._ret );
+     return params._ret;
+ }
+ 
+@@ -1543,9 +1593,9 @@ uint32_t __thiscall winIVRCompositor_IVRCompositor_018_Submit( struct w_iface *_
+     TRACE( "_this %p, eEye %u, pTexture %p (eType %u), pBounds %p, nSubmitFlags %#x\n", _this, eEye, pTexture, pTexture->eType, pBounds, nSubmitFlags );
+ 
+     compositor_data.handoff_called = FALSE;
+-    params.pTexture = load_compositor_texture( eEye, pTexture, &params.nSubmitFlags, &state, ~0u );
++    params.pTexture = load_compositor_texture( eEye, pTexture, &params.pBounds, &params.nSubmitFlags, &state, ~0u );
+     VRCLIENT_CALL( IVRCompositor_IVRCompositor_018_Submit, &params );
+-    free_compositor_texture( pTexture->eType, &state );
++    free_compositor_texture( pTexture->eType, &state, params._ret );
+     return params._ret;
+ }
+ 
+@@ -1609,9 +1659,9 @@ uint32_t __thiscall winIVRCompositor_IVRCompositor_019_Submit( struct w_iface *_
+     TRACE( "_this %p, eEye %u, pTexture %p (eType %u), pBounds %p, nSubmitFlags %#x\n", _this, eEye, pTexture, pTexture->eType, pBounds, nSubmitFlags );
+ 
+     compositor_data.handoff_called = FALSE;
+-    params.pTexture = load_compositor_texture( eEye, pTexture, &params.nSubmitFlags, &state, ~0u );
++    params.pTexture = load_compositor_texture( eEye, pTexture, &params.pBounds, &params.nSubmitFlags, &state, ~0u );
+     VRCLIENT_CALL( IVRCompositor_IVRCompositor_019_Submit, &params );
+-    free_compositor_texture( pTexture->eType, &state );
++    free_compositor_texture( pTexture->eType, &state, params._ret );
+     return params._ret;
+ }
+ 
+@@ -1675,9 +1725,9 @@ uint32_t __thiscall winIVRCompositor_IVRCompositor_020_Submit( struct w_iface *_
+     TRACE( "_this %p, eEye %u, pTexture %p (eType %u), pBounds %p, nSubmitFlags %#x\n", _this, eEye, pTexture, pTexture->eType, pBounds, nSubmitFlags );
+ 
+     compositor_data.handoff_called = FALSE;
+-    params.pTexture = load_compositor_texture( eEye, pTexture, &params.nSubmitFlags, &state, ~0u );
++    params.pTexture = load_compositor_texture( eEye, pTexture, &params.pBounds, &params.nSubmitFlags, &state, ~0u );
+     VRCLIENT_CALL( IVRCompositor_IVRCompositor_020_Submit, &params );
+-    free_compositor_texture( pTexture->eType, &state );
++    free_compositor_texture( pTexture->eType, &state, params._ret );
+     return params._ret;
+ }
+ 
+@@ -1757,9 +1807,9 @@ uint32_t __thiscall winIVRCompositor_IVRCompositor_021_Submit( struct w_iface *_
+     TRACE( "_this %p, eEye %u, pTexture %p (eType %u), pBounds %p, nSubmitFlags %#x\n", _this, eEye, pTexture, pTexture->eType, pBounds, nSubmitFlags );
+ 
+     compositor_data.handoff_called = FALSE;
+-    params.pTexture = load_compositor_texture( eEye, pTexture, &params.nSubmitFlags, &state, ~0u );
++    params.pTexture = load_compositor_texture( eEye, pTexture, &params.pBounds, &params.nSubmitFlags, &state, ~0u );
+     VRCLIENT_CALL( IVRCompositor_IVRCompositor_021_Submit, &params );
+-    free_compositor_texture( pTexture->eType, &state );
++    free_compositor_texture( pTexture->eType, &state, params._ret );
+     return params._ret;
+ }
+ 
+@@ -1881,9 +1931,9 @@ uint32_t __thiscall winIVRCompositor_IVRCompositor_022_Submit( struct w_iface *_
+     TRACE( "_this %p, eEye %u, pTexture %p (eType %u), pBounds %p, nSubmitFlags %#x\n", _this, eEye, pTexture, pTexture->eType, pBounds, nSubmitFlags );
+ 
+     compositor_data.handoff_called = FALSE;
+-    params.pTexture = load_compositor_texture( eEye, pTexture, &params.nSubmitFlags, &state, ~0u );
++    params.pTexture = load_compositor_texture( eEye, pTexture, &params.pBounds, &params.nSubmitFlags, &state, ~0u );
+     VRCLIENT_CALL( IVRCompositor_IVRCompositor_022_Submit, &params );
+-    free_compositor_texture( pTexture->eType, &state );
++    free_compositor_texture( pTexture->eType, &state, params._ret );
+     return params._ret;
+ }
+ 
+@@ -2005,9 +2055,9 @@ uint32_t __thiscall winIVRCompositor_IVRCompositor_024_Submit( struct w_iface *_
+     TRACE( "_this %p, eEye %u, pTexture %p (eType %u), pBounds %p, nSubmitFlags %#x\n", _this, eEye, pTexture, pTexture->eType, pBounds, nSubmitFlags );
+ 
+     compositor_data.handoff_called = FALSE;
+-    params.pTexture = load_compositor_texture( eEye, pTexture, &params.nSubmitFlags, &state, ~0u );
++    params.pTexture = load_compositor_texture( eEye, pTexture, &params.pBounds, &params.nSubmitFlags, &state, ~0u );
+     VRCLIENT_CALL( IVRCompositor_IVRCompositor_024_Submit, &params );
+-    free_compositor_texture( pTexture->eType, &state );
++    free_compositor_texture( pTexture->eType, &state, params._ret );
+     return params._ret;
+ }
+ 
+@@ -2129,9 +2179,9 @@ uint32_t __thiscall winIVRCompositor_IVRCompositor_026_Submit( struct w_iface *_
+     TRACE( "_this %p, eEye %u, pTexture %p (eType %u), pBounds %p, nSubmitFlags %#x\n", _this, eEye, pTexture, pTexture->eType, pBounds, nSubmitFlags );
+ 
+     compositor_data.handoff_called = FALSE;
+-    params.pTexture = load_compositor_texture( eEye, pTexture, &params.nSubmitFlags, &state, ~0u );
++    params.pTexture = load_compositor_texture( eEye, pTexture, &params.pBounds, &params.nSubmitFlags, &state, ~0u );
+     VRCLIENT_CALL( IVRCompositor_IVRCompositor_026_Submit, &params );
+-    free_compositor_texture( pTexture->eType, &state );
++    free_compositor_texture( pTexture->eType, &state, params._ret );
+     return params._ret;
+ }
+ 
+@@ -2253,9 +2303,9 @@ uint32_t __thiscall winIVRCompositor_IVRCompositor_027_Submit( struct w_iface *_
+     TRACE( "_this %p, eEye %u, pTexture %p (eType %u), pBounds %p, nSubmitFlags %#x\n", _this, eEye, pTexture, pTexture->eType, pBounds, nSubmitFlags );
+ 
+     compositor_data.handoff_called = FALSE;
+-    params.pTexture = load_compositor_texture( eEye, pTexture, &params.nSubmitFlags, &state, ~0u );
++    params.pTexture = load_compositor_texture( eEye, pTexture, &params.pBounds, &params.nSubmitFlags, &state, ~0u );
+     VRCLIENT_CALL( IVRCompositor_IVRCompositor_027_Submit, &params );
+-    free_compositor_texture( pTexture->eType, &state );
++    free_compositor_texture( pTexture->eType, &state, params._ret );
+     return params._ret;
+ }
+ 
+@@ -2377,9 +2427,9 @@ uint32_t __thiscall winIVRCompositor_IVRCompositor_028_Submit( struct w_iface *_
+     TRACE( "_this %p, eEye %u, pTexture %p (eType %u), pBounds %p, nSubmitFlags %#x\n", _this, eEye, pTexture, pTexture->eType, pBounds, nSubmitFlags );
+ 
+     compositor_data.handoff_called = FALSE;
+-    params.pTexture = load_compositor_texture( eEye, pTexture, &params.nSubmitFlags, &state, ~0u );
++    params.pTexture = load_compositor_texture( eEye, pTexture, &params.pBounds, &params.nSubmitFlags, &state, ~0u );
+     VRCLIENT_CALL( IVRCompositor_IVRCompositor_028_Submit, &params );
+-    free_compositor_texture( pTexture->eType, &state );
++    free_compositor_texture( pTexture->eType, &state, params._ret );
+     return params._ret;
+ }
+ 
+@@ -2405,7 +2455,7 @@ uint32_t __thiscall winIVRCompositor_IVRCompositor_028_SubmitWithArrayIndex( str
+             .nSubmitFlags = nSubmitFlags,
+         };
+ 
+-        params.pTexture = load_compositor_texture( eEye, pTexture, &params.nSubmitFlags, &state, unTextureArrayIndex );
++        params.pTexture = load_compositor_texture( eEye, pTexture, &params.pBounds, &params.nSubmitFlags, &state, unTextureArrayIndex );
+         VRCLIENT_CALL( IVRCompositor_IVRCompositor_028_Submit, &params );
+         ret = params._ret;
+     }
+@@ -2439,7 +2489,7 @@ uint32_t __thiscall winIVRCompositor_IVRCompositor_028_SubmitWithArrayIndex( str
+         VRCLIENT_CALL( IVRCompositor_IVRCompositor_028_SubmitWithArrayIndex, &params );
+         ret = params._ret;
+     }
+-    free_compositor_texture( pTexture->eType, &state );
++    free_compositor_texture( pTexture->eType, &state, ret );
+     return ret;
+ }
+ 
+@@ -2562,9 +2612,9 @@ uint32_t __thiscall winIVRCompositor_IVRCompositor_029_Submit( struct w_iface *_
+     TRACE( "_this %p, eEye %u, pTexture %p (eType %u), pBounds %p, nSubmitFlags %#x\n", _this, eEye, pTexture, pTexture->eType, pBounds, nSubmitFlags );
+ 
+     compositor_data.handoff_called = FALSE;
+-    params.pTexture = load_compositor_texture( eEye, pTexture, &params.nSubmitFlags, &state, ~0u );
++    params.pTexture = load_compositor_texture( eEye, pTexture, &params.pBounds, &params.nSubmitFlags, &state, ~0u );
+     VRCLIENT_CALL( IVRCompositor_IVRCompositor_029_Submit, &params );
+-    free_compositor_texture( pTexture->eType, &state );
++    free_compositor_texture( pTexture->eType, &state, params._ret );
+     return params._ret;
+ }
+ 
+@@ -2590,7 +2640,7 @@ uint32_t __thiscall winIVRCompositor_IVRCompositor_029_SubmitWithArrayIndex( str
+             .nSubmitFlags = nSubmitFlags,
+         };
+ 
+-        params.pTexture = load_compositor_texture( eEye, pTexture, &params.nSubmitFlags, &state, unTextureArrayIndex );
++        params.pTexture = load_compositor_texture( eEye, pTexture, &params.pBounds, &params.nSubmitFlags, &state, unTextureArrayIndex );
+         VRCLIENT_CALL( IVRCompositor_IVRCompositor_029_Submit, &params );
+         ret = params._ret;
+     }
+@@ -2624,7 +2674,7 @@ uint32_t __thiscall winIVRCompositor_IVRCompositor_029_SubmitWithArrayIndex( str
+         VRCLIENT_CALL( IVRCompositor_IVRCompositor_029_SubmitWithArrayIndex, &params );
+         ret = params._ret;
+     }
+-    free_compositor_texture( pTexture->eType, &state );
++    free_compositor_texture( pTexture->eType, &state, ret );
+     return ret;
+ }
+ 
+-- 
+2.54.0 (Apple Git-157)
+

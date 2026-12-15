@@ -68,24 +68,33 @@ enum class Layout
 	array,
 };
 
+struct SlotEvents
+{
+	static constexpr int max_ring = 4;
+	id<MTLSharedEvent> ev[max_ring][2];
+	uint64_t val[max_ring][2]{};
+};
+
 struct Producer
 {
 	id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
 	id<MTLCommandQueue> q = [dev newCommandQueue];
 	id<MTLComputePipelineState> pso;
-	// A ring of eye textures, like an OpenVR runtime's copy: the exporter's blit (its own queue, after the event)
-	// must not race the next frame's rendering into the same texture (docs/vr-interfaces.md section 3.1). Deeper
-	// than the runtime's 3: beside the other GPU tests (ctest -j) the exporter's queue lags 3 frames at times, and a
-	// lapped slot shows up as a frame carrying a newer picture than its pose.
-	static constexpr int ring = 8;
+	// A ring of eye textures, like dxmt-copy-ring's per-eye staging ring: the exporter's blit signals slot_ev on
+	// completion so the next render into the same slot never races an in-flight copy, even at ring <= 4 under load.
+	static constexpr int max_ring = SlotEvents::max_ring;
+	int ring;
 	Layout layout;
 	uint32_t w, h;
-	id<MTLTexture> tex[ring][2];    // what each eye submits (the same texture twice for wide and array)
-	id<MTLTexture> target[ring][2]; // what each eye renders into (a slice view for array)
+	id<MTLTexture> tex[max_ring][2];    // what each eye submits (the same texture twice for wide and array)
+	id<MTLTexture> target[max_ring][2]; // what each eye renders into (a slice view for array)
+	SlotEvents & slots;
 	id<MTLSharedEvent> ev = [dev newSharedEvent];
 	uint64_t ev_value = 0;
 	uint32_t next_slot = 0;
-	Producer(uint32_t w, uint32_t h, Layout layout) : layout(layout), w(w), h(h)
+	uint64_t gpu_waits = 0;
+	Producer(uint32_t w, uint32_t h, Layout layout, int ring, SlotEvents & slots)
+	    : ring(std::clamp(ring, 1, max_ring)), layout(layout), w(w), h(h), slots(slots)
 	{
 		NSError * err = nil;
 		id<MTLLibrary> lib = [dev newLibraryWithSource:@(kProducer) options:nil error:&err];
@@ -99,8 +108,10 @@ struct Producer
 		d.storageMode = MTLStorageModePrivate;
 		if (layout == Layout::array)
 			d.textureType = MTLTextureType2DArray, d.arrayLength = 2;
-		for (int i = 0; i < ring; i++)
+		for (int i = 0; i < this->ring; i++)
 		{
+			for (int e = 0; e < 2; e++)
+				slots.ev[i][e] = [dev newSharedEvent];
 			if (layout == Layout::separate)
 			{
 				for (int e = 0; e < 2; e++)
@@ -119,13 +130,37 @@ struct Producer
 			}
 		}
 	}
-	// renders into the next ring slot and returns its eye textures. The slot follows the submits, not the frame id:
-	// the pacer's ids skip, and frame % ring could hand two consecutive submits the same texture.
-	id<MTLTexture> const * render(uint32_t frame)
+	// picks a free ring slot via GetCompletedValue-equivalent (signaledValue >= val), or encodes a GPU wait on the
+	// oldest slot when all slots are busy, then renders into it and returns its eye textures.
+	id<MTLTexture> const * render(uint32_t frame, uint32_t & out_slot)
 	{
-		uint32_t slot = next_slot++ % ring;
-		auto & t = target[slot];
+		uint32_t slot = uint32_t(ring);
+		for (int j = 0; j < ring; j++)
+		{
+			uint32_t idx = (next_slot + uint32_t(j)) % uint32_t(ring);
+			if (slots.ev[idx][0].signaledValue >= slots.val[idx][0] &&
+			    slots.ev[idx][1].signaledValue >= slots.val[idx][1])
+			{
+				slot = idx;
+				break;
+			}
+		}
 		id<MTLCommandBuffer> cb = [q commandBuffer];
+		if (slot == uint32_t(ring))
+		{
+			slot = next_slot % uint32_t(ring);
+			for (int e = 0; e < 2; e++)
+			{
+				if (slots.ev[slot][e].signaledValue < slots.val[slot][e])
+				{
+					[cb encodeWaitForEvent:slots.ev[slot][e] value:slots.val[slot][e]];
+					gpu_waits++;
+				}
+			}
+		}
+		next_slot = (slot + 1) % uint32_t(ring);
+		out_slot = slot;
+		auto & t = target[slot];
 		id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
 		[ce setComputePipelineState:pso];
 		for (uint32_t e = 0; e < 2; e++)
@@ -240,6 +275,11 @@ int main()
 		uint32_t frames_in_flight = 0;
 		if (const char * e = getenv("VR_E2E_FRAMES_IN_FLIGHT"))
 			frames_in_flight = !strcmp(e, "auto") ? FramesInFlight::adaptive : uint32_t(atoi(e));
+		// VR_E2E_RING=N: producer ring slots [1..4], default 4
+		int ring_slots = Producer::max_ring;
+		if (const char * e = getenv("VR_E2E_RING"))
+			ring_slots = std::clamp(atoi(e), 1, Producer::max_ring);
+		printf("producer ring: %d slots\n", ring_slots);
 		// the real configuration: encryption with PIN pairing (keys in a scratch file, not the user's)
 		char dir[] = "/tmp/vr_e2e.XXXXXX";
 		REQUIRE(mkdtemp(dir));
@@ -281,8 +321,10 @@ int main()
 			       hello.eye_height, hello.fov[0][0], hello.fov[0][1]);
 			CHECK(not hello.connected and hello.eye_width == 1836 and hello.eye_height == 1924 and hello.fov[0][1] - hello.fov[0][0] > 1);
 		}
+		SlotEvents slot_events;
+		std::atomic<uint64_t> prod_gpu_waits{0};
 		std::thread producer([&] {
-			Producer prod(src_w, src_h, layout);
+			Producer prod(src_w, src_h, layout, ring_slots, slot_events);
 			WMTVRSubmitInfo info{};
 			uint64_t last_frame = 0;
 			while (not stop)
@@ -325,9 +367,15 @@ int main()
 					pose[e] = multiply(hp, Pose{.position = {(e ? 0.5f : -0.5f) * r.ipd_m, 0, 0}});
 					fov[e] = {r.fov[e][0], r.fov[e][1], r.fov[e][2], r.fov[e][3]};
 				}
-				auto eye_tex = prod.render(uint32_t(frame));
+				uint32_t slot = 0;
+				auto eye_tex = prod.render(uint32_t(frame), slot);
+				uint64_t next_sig[2] = {slot_events.val[slot][0] + 1, slot_events.val[slot][1] + 1};
 				for (int e = 0; e < 2; e++)
+				{
 					info.eye[e] = prod.eye(eye_tex[e], uint32_t(e));
+					info.signal_event[e] = (obj_handle_t)(__bridge void *)slot_events.ev[slot][e];
+					info.signal_value[e] = next_sig[e];
+				}
 				info.frame_id = frame;
 				info.display_time = uint64_t(r.predicted_display);
 				for (int e = 0; e < 2; e++)
@@ -347,8 +395,11 @@ int main()
 						render_orientation[frame & 0xffff] = {head.orientation[0], head.orientation[1], head.orientation[2],
 						                                      head.orientation[3]};
 				}
-				wmtr_vr_submit(vr, &info);
+				if (wmtr_vr_submit(vr, &info) == 0)
+					for (int e = 0; e < 2; e++)
+						slot_events.val[slot][e] = next_sig[e];
 			}
+			prod_gpu_waits = prod.gpu_waits;
 		});
 
 		int bad_colour = 0, checked = 0, wrong_index = 0, unreadable = 0;
@@ -547,6 +598,10 @@ int main()
 		CHECK(ps.out_cache_misses <= 2 * 16);
 		// 3. teardown as steamac-vm does it: closing the exporter closes the link, the host sees it
 		wmtr_vr_destroy(vr);
+		printf("copy-done slot gpu waits: %llu\n", (unsigned long long)prod_gpu_waits.load());
+		for (int s = 0; s < ring_slots; s++)
+			for (int e = 0; e < 2; e++)
+				CHECK(slot_events.ev[s][e].signaledValue >= slot_events.val[s][e]);
 		int64_t t_close = now_ns();
 		wait_until([&] { return pipeline->peer_closed(); });
 		printf("link close seen by the host after %.1f ms\n", (now_ns() - t_close) / 1e6);

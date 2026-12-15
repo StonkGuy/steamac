@@ -16,6 +16,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "input_bindings.h"
 #include "interfaces.h"
@@ -631,14 +632,18 @@ static void test_trackers() {
 namespace {
 class MockTransport : public Transport {
  public:
-  std::atomic<int> hello_calls{0}, frame_calls{0}, submit_calls{0}, haptic_calls{0};
+  std::atomic<int> hello_calls{0}, frame_calls{0}, submit_calls{0}, signal_only_calls{0}, haptic_calls{0};
   int64_t next_wake_offset_ns = 0;
   int pacer_pending_replies = 0;
   uint64_t next_frame_id = 1;
   float trigger_l = 0, trigger_r = 0, a_click_r = 0, b_click_l = 0, b_click_r = 0, stick_x_l = 0, stick_y_l = 0;
   bool submit_checked_runtime = false;
+  bool signal_only_checked_runtime = false;
   bool haptic_checked_runtime = false;
   uint64_t last_submit_frame = 0;
+  std::vector<svr_wmtvr_submit> submits;
+  std::vector<svr_wmtvr_submit> signal_onlys;
+  std::vector<svr_wmtvr_submit> *ext_signal_onlys = nullptr;
   std::mutex block_m;
   std::condition_variable block_cv;
   bool block_next_frame = false;
@@ -738,8 +743,17 @@ class MockTransport : public Transport {
   int submit(const svr_wmtvr_submit &info) override {
     submit_calls++;
     last_submit_frame = info.frame_id;
+    submits.push_back(info);
     // Verify Runtime::m_ is not held across Transport::submit (would deadlock if held).
     if (Runtime::get().device_connected(kHmd)) submit_checked_runtime = Runtime::get().frame_id() == info.frame_id;
+    return 0;
+  }
+
+  int signal_only(const svr_wmtvr_submit &info) override {
+    signal_only_calls++;
+    signal_onlys.push_back(info);
+    if (ext_signal_onlys) ext_signal_onlys->push_back(info);
+    if (Runtime::get().device_connected(kHmd)) signal_only_checked_runtime = true;
     return 0;
   }
 
@@ -899,7 +913,7 @@ static void test_runtime_and_interfaces(const std::string &dir) {
   CHECK(rt.poll());
   CHECK(mock->frame_calls == calls_after_wait + 2);
 
-  // 4. Submit & Haptic release Runtime::m_ before invoking transport IPC
+  // 4. Submit & Haptic release Runtime::m_ before invoking transport IPC; copy-done propagation & signal_only
   svr_metal_texture mt[2]{};
   vr::Texture_t tex[2]{};
   for (int e = 0; e < 2; e++) {
@@ -911,11 +925,72 @@ static void test_runtime_and_interfaces(const std::string &dir) {
     mt[e].dxgi_format = 28;
     mt[e].array_size = 1;
     mt[e].sample_count = 1;
+    mt[e].signal_event = 0x900 + (uint64_t)e;
+    mt[e].signal_value = 40 + (uint64_t)e;
     tex[e] = {&mt[e], vr::TextureType_Metal, vr::ColorSpace_Gamma};
   }
   CHECK(comp->Submit(vr::Eye_Left, &tex[0], nullptr, vr::Submit_Default) == vr::VRCompositorError_None);
   CHECK(comp->Submit(vr::Eye_Right, &tex[1], nullptr, vr::Submit_Default) == vr::VRCompositorError_None);
   CHECK(mock->submit_calls == 1 && mock->submit_checked_runtime);
+  CHECK(mock->submits.back().flags == 0 && mock->submits.back().signal_event[0] == 0x900 &&
+        mock->submits.back().signal_value[0] == 40 && mock->submits.back().signal_event[1] == 0x901 &&
+        mock->submits.back().signal_value[1] == 41);
+
+  // V1 svr_metal_texture (56 bytes, no signal_event/signal_value) remains accepted and zeroes signal fields
+  {
+    svr_metal_texture v1_left = mt[0], v1_right = mt[1];
+    v1_left.size = SVR_METAL_TEXTURE_V1_SIZE;
+    v1_right.size = SVR_METAL_TEXTURE_V1_SIZE;
+    vr::Texture_t t1[2] = {{&v1_left, vr::TextureType_Metal, vr::ColorSpace_Gamma},
+                           {&v1_right, vr::TextureType_Metal, vr::ColorSpace_Gamma}};
+    CHECK(comp->Submit(vr::Eye_Left, &t1[0], nullptr, vr::Submit_Default) == vr::VRCompositorError_None);
+    CHECK(comp->Submit(vr::Eye_Right, &t1[1], nullptr, vr::Submit_Default) == vr::VRCompositorError_None);
+    CHECK(mock->submit_calls == 2 && mock->submits.back().signal_event[0] == 0 &&
+          mock->submits.back().signal_value[0] == 0 && mock->submits.back().signal_event[1] == 0 &&
+          mock->submits.back().signal_value[1] == 0);
+    // Single-eye V1 submit discarded by clear_frame must NOT emit signal_only (no signal_event)
+    int sig_before = mock->signal_only_calls;
+    CHECK(comp->Submit(vr::Eye_Left, &t1[0], nullptr, vr::Submit_Default) == vr::VRCompositorError_None);
+    comp->ClearLastSubmittedFrame();
+    CHECK(mock->signal_only_calls == sig_before);
+  }
+
+  // Single-eye V2 submit overwritten by same eye -> SVR_SUBMIT_SIGNAL_ONLY for overwritten eye
+  {
+    uint32_t presented_before = rt.frames_presented();
+    mt[0].signal_event = 0xA01;
+    mt[0].signal_value = 101;
+    CHECK(comp->Submit(vr::Eye_Left, &tex[0], nullptr, vr::Submit_Default) == vr::VRCompositorError_None);
+    mt[0].signal_event = 0xA02;
+    mt[0].signal_value = 102;
+    CHECK(comp->Submit(vr::Eye_Left, &tex[0], nullptr, vr::Submit_Default) == vr::VRCompositorError_None);
+    CHECK(mock->signal_only_calls == 1 && mock->signal_only_checked_runtime);
+    CHECK((mock->signal_onlys.back().flags & SVR_SUBMIT_SIGNAL_ONLY) != 0);
+    CHECK(mock->signal_onlys.back().signal_event[0] == 0xA01 && mock->signal_onlys.back().signal_value[0] == 101 &&
+          mock->signal_onlys.back().signal_event[1] == 0);
+    CHECK(rt.frames_presented() == presented_before);
+    // ClearLastSubmittedFrame discards the second pending single-eye submit -> SIGNAL_ONLY
+    comp->ClearLastSubmittedFrame();
+    CHECK(mock->signal_only_calls == 2 && mock->signal_onlys.back().signal_event[0] == 0xA02 &&
+          mock->signal_onlys.back().signal_value[0] == 102);
+    CHECK(rt.frames_presented() == presented_before);
+    // PostPresentHandoff discards a pending single-eye submit -> SIGNAL_ONLY
+    mt[1].signal_event = 0xA03;
+    mt[1].signal_value = 103;
+    CHECK(comp->Submit(vr::Eye_Right, &tex[1], nullptr, vr::Submit_Default) == vr::VRCompositorError_None);
+    comp->PostPresentHandoff();
+    CHECK(mock->signal_only_calls == 3 && mock->signal_onlys.back().signal_event[1] == 0xA03 &&
+          mock->signal_onlys.back().signal_value[1] == 103 && mock->signal_onlys.back().signal_event[0] == 0);
+    CHECK(rt.frames_presented() == presented_before);
+    // WaitGetPoses discards a pending single-eye submit from the previous frame -> SIGNAL_ONLY
+    mt[0].signal_event = 0xA04;
+    mt[0].signal_value = 104;
+    CHECK(comp->Submit(vr::Eye_Left, &tex[0], nullptr, vr::Submit_Default) == vr::VRCompositorError_None);
+    CHECK(comp->WaitGetPoses(render, vr::k_unMaxTrackedDeviceCount, nullptr, 0) == vr::VRCompositorError_None);
+    CHECK(mock->signal_only_calls == 4 && mock->signal_onlys.back().signal_event[0] == 0xA04 &&
+          mock->signal_onlys.back().signal_value[0] == 104);
+    CHECK(rt.frames_presented() == presented_before);
+  }
   CHECK(in->TriggerHapticVibrationAction(act_haptic, 0, 0.1f, 150.0f, 0.5f, h_right) == vr::VRInputError_None);
   CHECK(mock->haptic_calls == 1 && mock->haptic_checked_runtime);
 
@@ -1011,6 +1086,30 @@ static void test_runtime_and_interfaces(const std::string &dir) {
   CHECK(!rt.device_connected(kHmd));
   CHECK(!rt.pop_event(&ev, sizeof(ev)));
   CHECK(!rt.tracker_present(kTrackerBase));
+
+  // Pending single-eye submit on shutdown() emits SVR_SUBMIT_SIGNAL_ONLY before dropping transport
+  {
+    std::vector<svr_wmtvr_submit> sd_signals;
+    auto sd_owned = std::make_unique<MockTransport>();
+    sd_owned->ext_signal_onlys = &sd_signals;
+    CHECK(rt.init_with_transport(std::move(sd_owned), vr::VRApplication_Scene) == vr::VRInitError_None);
+    svr_metal_texture smt{};
+    smt.magic = SVR_METAL_TEXTURE_MAGIC;
+    smt.size = sizeof(smt);
+    smt.handle = 0x222;
+    smt.width = 640;
+    smt.height = 480;
+    smt.dxgi_format = 28;
+    smt.array_size = 1;
+    smt.sample_count = 1;
+    smt.signal_event = 0xB01;
+    smt.signal_value = 77;
+    vr::Texture_t stex{&smt, vr::TextureType_Metal, vr::ColorSpace_Gamma};
+    CHECK(comp->Submit(vr::Eye_Left, &stex, nullptr, vr::Submit_Default) == vr::VRCompositorError_None);
+    rt.shutdown();
+    CHECK(sd_signals.size() == 1 && (sd_signals[0].flags & SVR_SUBMIT_SIGNAL_ONLY) != 0 &&
+          sd_signals[0].signal_event[0] == 0xB01 && sd_signals[0].signal_value[0] == 77);
+  }
 
   trk_reader.close();
   input_reset();
