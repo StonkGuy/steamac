@@ -260,7 +260,7 @@ static void discovery()
 	      R"(<OS>Windows</OS><PrivateAdapters><NetworkAdapter><IPAddresString>192.168.1.10</IPAddresString><IsGigabit>false</IsGigabit>)"
 	      R"(<IsUsb>false</IsUsb><IsWireless>true</IsWireless><MACAddresString>AA-BB-CC-DD-EE-FF</MACAddresString></NetworkAdapter>)"
 	      R"(</PrivateAdapters><Region>Europe</Region><StreamerVersion xmlns:a="http://schemas.datacontract.org/2004/07/System">)"
-	      R"(<a:_Build>22</a:_Build><a:_Major>1</a:_Major><a:_Minor>34</a:_Minor><a:_Revision>0</a:_Revision></StreamerVersion></Computer>)");
+	      R"(<a:_Build>25</a:_Build><a:_Major>1</a:_Major><a:_Minor>34</a:_Minor><a:_Revision>0</a:_Revision></StreamerVersion></Computer>)");
 	rec.name = "Mac <&>";
 	rec.channel_key = AesKey::random();
 	random_bytes(rec.connection_id);

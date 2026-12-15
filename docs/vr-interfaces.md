@@ -120,12 +120,16 @@ swapchain keeps the eye texture's MTLPixelFormat (RGBA8/BGRA8 (+_sRGB), RGBA16Fl
   libwmtr_host into the steamac-vm process, so the fd number is valid there): the first wmtr context claims a `dup` of
   it, later contexts get STATUS_NOT_SUPPORTED for call 146 until the owner ends; the launcher's end stays open, so the
   host's headset session survives a game restart. Test: `wmtr_loopback` "vr fd attach".
-* **Texture lifetime [decided, vr-int].** The exporter copies on its own Metal queue after `wait_event`; Metal does
-  not order that against the producer's *later* work on DXMT's queue. A texture passed to `WMTVRSubmit` must not be
-  written again before the copy ran: the producer renders (or `CopyResource`s) each eye into a ring of **3** textures
-  and submits the frame's slot (`d3d11bench --vr` renders into the ring; **M2's `vrclient_x64` must copy the game's
-  eye texture into such a ring** before `GetMetalTexture`, since the game reuses its texture next frame, which is what
-  an OpenVR runtime's Submit copy guarantees on Windows). Without it `vr_e2e` decoded frame N carrying frame N+1.
+* **Texture lifetime [vr-int; known defect, open].** The exporter copies on its own Metal queue after `wait_event`;
+  Metal does not order that against the producer's *later* work on DXMT's queue. A texture passed to `WMTVRSubmit` must
+  not be written again before the copy ran. `d3d11bench --vr` and `vr_e2e` render (or `CopyResource`) each eye into a
+  ring of textures and submit the frame's slot; without one `vr_e2e` decoded frame N carrying frame N+1. On Windows an
+  OpenVR runtime's Submit copy gives the game this guarantee.
+  **Known defect (owner: VR track, spans guest vrclient + wmtr_vr + DXMT):** no ring of a fixed depth is safe without a copy-done signal back to the producer: the exporter keeps up
+  to 3 copies pending, and a frame whose copy lags that far reads a slot the producer already rendered again
+  (`vr_e2e` under `ctest -j2` with a ring of 3: 2 of 12 runs; the test uses 8 slots). The vrclient patch
+  (`guest/proton-vrclient/patches/0001`) still exports the game's texture itself, without a ring, so a lagging copy
+  can read the game's next frame. The fix is a copy-done signal from `wmtr_vr` to the guest runtime.
 * **steamac-vrhost** (`host/vrhost/src/compositor/`, `compositor.cmake`): `VrLinkServer(fd, mach_name, sink)` receives
   swapchains/submits and releases images after the sink returns; `CompositorBridge(out_w, out_h, EyeEncoderSink&)` runs
   `EyeCompositor` per frame: Metal compute port of WiVRn's `foveation.comp` (same per-pixel source ranges from a port of

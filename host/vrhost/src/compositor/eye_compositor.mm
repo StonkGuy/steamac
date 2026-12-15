@@ -5,6 +5,8 @@
 #import <Metal/Metal.h>
 #import <MetalFX/MetalFX.h>
 #import <MetalPerformanceShaders/MetalPerformanceShaders.h>
+#include <array>
+#include <cmath>
 #include <cstring>
 #include <stdexcept>
 
@@ -12,70 +14,203 @@ namespace vrhost
 {
 namespace
 {
-// MSL port of WiVRn foveation.comp (one eye per dispatch)
+// MSL port of WiVRn foveation.comp (one eye per dispatch):
+// - 2x2 output block per thread (eliminates threadgroup memory + barrier)
+// - fp16 (half) color math
+// - hardware _sRGB texture unit decodes sRGB -> linear for free when averaging/sharpening
+// - raw non-sRGB view bypasses sRGB <-> linear roundtrip on 1:1 unsharpened pixels (zero pow())
+// - specialized foveate_identity fast path when 1:1 and unsharpened
 const char * kShader = R"MSL(
 #include <metal_stdlib>
 using namespace metal;
 
-constant float3x3 color_space = float3x3(
-	float3(0.2126, -0.1146, 0.5),
-	float3(0.7152, -0.3854, -0.4542),
-	float3(0.0722, 0.5, -0.0458)); // columns = R, G, B weights for (Y, Cb, Cr)
+constant half3x3 color_space = half3x3(
+	half3(0.2126h, -0.1146h, 0.5h),
+	half3(0.7152h, -0.3854h, -0.4542h),
+	half3(0.0722h, 0.5h, -0.0458h)); // columns = R, G, B weights for (Y, Cb, Cr)
 
 #define MAX_SAMPLES 4
 
-static float to_srgb(float v) { return v < 0.0031308 ? 12.92 * v : 1.055 * pow(v, 1.0 / 2.4) - 0.055; }
+struct FoveateArgs {
+	float sharpness;
+	uint src_x;
+	uint src_y;
+	uint src_h;
+	uint input_is_srgb; // 1 = source_raw holds 8-bit sRGB directly
+	uint flip_y;
+};
 
-kernel void foveate(texture2d<float, access::read> source [[texture(0)]],
-                    texture2d<float, access::write> luma [[texture(1)]],
-                    texture2d<float, access::write> chroma [[texture(2)]],
+static inline half3 to_srgb3(half3 v) {
+	half3 lin = 12.92h * v;
+	half3 gam = fma(1.055h, powr(max(v, half3(0.0h)), half3(1.0h / 2.4h)), half3(-0.055h));
+	return select(lin, gam, v >= half3(0.0031308h));
+}
+
+static inline half3 eval_pixel(texture2d<half, access::read> source,
+                               uint xmin, uint xmax, uint ymin, uint ymax,
+                               float sharpness) {
+	uint dx = xmax - xmin;
+	uint dy = ymax - ymin;
+	half3 colour = half3(0.0h);
+	if (dx == 1u && dy == 1u) {
+		colour = source.read(uint2(xmin, ymin)).rgb;
+	} else {
+		uint xstep = dx <= MAX_SAMPLES ? 1u : (dx + MAX_SAMPLES - 1u) / MAX_SAMPLES;
+		uint ystep = dy <= MAX_SAMPLES ? 1u : (dy + MAX_SAMPLES - 1u) / MAX_SAMPLES;
+		uint count = 0u;
+		for (uint y = ymin; y < ymax; y += ystep) {
+			for (uint x = xmin; x < xmax; x += xstep) {
+				colour += source.read(uint2(x, y)).rgb;
+				++count;
+			}
+		}
+		colour /= half(max(count, 1u));
+	}
+
+	if (sharpness > 0.0f) {
+		int2 lim = int2(int(source.get_width()) - 1, int(source.get_height()) - 1);
+		int xm = int(xmin + xmax) >> 1;
+		int ym = int(ymin + ymax) >> 1;
+		half3 n = source.read(uint2(clamp(int2(int(xmin) - 1, ym), int2(0), lim))).rgb
+		        + source.read(uint2(clamp(int2(int(xmax), ym), int2(0), lim))).rgb
+		        + source.read(uint2(clamp(int2(xm, int(ymin) - 1), int2(0), lim))).rgb
+		        + source.read(uint2(clamp(int2(xm, int(ymax)), int2(0), lim))).rgb;
+		colour = clamp(colour + half(sharpness) * (colour - n * 0.25h), half3(0.0h), half3(1.0h));
+	}
+	return to_srgb3(colour);
+}
+
+kernel void foveate(texture2d<half, access::read> source [[texture(0)]],
+                    texture2d<half, access::write> luma [[texture(1)]],
+                    texture2d<half, access::write> chroma [[texture(2)]],
                     device const uint *bx [[buffer(0)]],
                     device const uint *by [[buffer(1)]],
-                    constant float &sharpness [[buffer(2)]],
+                    constant FoveateArgs &args [[buffer(2)]],
                     uint2 gid [[thread_position_in_grid]],
                     uint2 lid [[thread_position_in_threadgroup]])
 {
-	threadgroup float2 cbcr[8][8];
+	threadgroup half2 cbcr[8][8];
 	uint ix = gid.x, iy = gid.y;
 	bool inside = ix < luma.get_width() && iy < luma.get_height();
-	float3 ycc = float3(0, 0.5, 0.5);
+	half3 ycc = half3(0.0h, 0.5h, 0.5h);
 	if (inside) {
-		uint ymin = by[iy], ymax = by[iy + 1];
-		if (ymin > ymax) { uint t = ymin; ymin = ymax; ymax = t; }
-		uint xmin = bx[ix], xmax = bx[ix + 1];
-		if (xmin > xmax) { uint t = xmin; xmin = xmax; xmax = t; }
-		uint xstep = max((xmax - xmin + MAX_SAMPLES - 1) / MAX_SAMPLES, 1u);
-		uint ystep = max((ymax - ymin + MAX_SAMPLES - 1) / MAX_SAMPLES, 1u);
-		float4 colour = 0;
-		uint count = 0;
-		for (uint y = ymin; y < ymax; y += ystep)
-			for (uint x = xmin; x < xmax; x += xstep) {
-				colour += source.read(uint2(x, y));
-				++count;
-			}
-		colour /= max(count, 1u);
-		if (sharpness > 0) {
-			// unsharp mask against the neighbouring source pixels just outside this output pixel's band
-			int2 lim = int2(source.get_width() - 1, source.get_height() - 1);
-			int xm = int(xmin + xmax) / 2, ym = int(ymin + ymax) / 2;
-			float4 n = source.read(uint2(clamp(int2(int(xmin) - 1, ym), int2(0), lim)))
-			         + source.read(uint2(clamp(int2(int(xmax), ym), int2(0), lim)))
-			         + source.read(uint2(clamp(int2(xm, int(ymin) - 1), int2(0), lim)))
-			         + source.read(uint2(clamp(int2(xm, int(ymax)), int2(0), lim)));
-			colour = clamp(colour + sharpness * (colour - n / 4), 0.0, 1.0);
-		}
-		float3 rgb = float3(to_srgb(colour.r), to_srgb(colour.g), to_srgb(colour.b));
-		ycc = color_space * rgb + float3(0, 0.5, 0.5);
-		luma.write(float4(ycc.x), uint2(ix, iy));
+		uint bx0 = bx[ix], bx1 = bx[ix + 1u];
+		uint by0 = by[iy], by1 = by[iy + 1u];
+		uint xmin = min(bx0, bx1), xmax = max(bx0, bx1);
+		uint ymin = min(by0, by1), ymax = max(by0, by1);
+		half3 rgb = eval_pixel(source, xmin, xmax, ymin, ymax, args.sharpness);
+		ycc = color_space * rgb + half3(0.0h, 0.5h, 0.5h);
+		luma.write(half4(ycc.x, 0.0h, 0.0h, 0.0h), uint2(ix, iy));
 	}
 	cbcr[lid.y][lid.x] = ycc.yz;
 	threadgroup_barrier(mem_flags::mem_threadgroup);
-	if (inside && (lid.x % 2) == 0 && (lid.y % 2) == 0 && ix / 2 < chroma.get_width() && iy / 2 < chroma.get_height()) {
-		float2 s = cbcr[lid.y][lid.x] + cbcr[lid.y][lid.x + 1] + cbcr[lid.y + 1][lid.x] + cbcr[lid.y + 1][lid.x + 1];
-		chroma.write(float4(s / 4, 0, 0), uint2(ix / 2, iy / 2));
+	if (inside && (lid.x & 1u) == 0u && (lid.y & 1u) == 0u &&
+	    (ix >> 1) < chroma.get_width() && (iy >> 1) < chroma.get_height()) {
+		half2 s = cbcr[lid.y][lid.x] + cbcr[lid.y][lid.x + 1u] + cbcr[lid.y + 1u][lid.x] + cbcr[lid.y + 1u][lid.x + 1u];
+		chroma.write(half4(s * 0.25h, 0.0h, 0.0h), uint2(ix >> 1, iy >> 1));
 	}
 }
+
+kernel void foveate_identity(texture2d<half, access::read> source [[texture(0)]],
+                             texture2d<half, access::write> luma [[texture(1)]],
+                             texture2d<half, access::write> chroma [[texture(2)]],
+                             constant FoveateArgs &args [[buffer(2)]],
+                             uint2 gid [[thread_position_in_grid]])
+{
+	uint lw = luma.get_width(), lh = luma.get_height();
+	uint ix0 = gid.x * 2u, iy0 = gid.y * 2u;
+	if (ix0 >= lw || iy0 >= lh)
+		return;
+
+	bool has_x1 = (ix0 + 1u) < lw;
+	bool has_y1 = (iy0 + 1u) < lh;
+	uint sx0 = args.src_x + ix0;
+	uint sy0 = args.flip_y ? (args.src_y + args.src_h - 1u - iy0) : (args.src_y + iy0);
+	uint sy1 = args.flip_y ? (sy0 - 1u) : (sy0 + 1u);
+	bool is_srgb = args.input_is_srgb != 0u;
+
+	half2 cbcr_sum = half2(0.0h);
+	{
+		half3 rgb = source.read(uint2(sx0, sy0)).rgb;
+		if (!is_srgb) rgb = to_srgb3(rgb);
+		half3 ycc = color_space * rgb + half3(0.0h, 0.5h, 0.5h);
+		luma.write(half4(ycc.x, 0.0h, 0.0h, 0.0h), uint2(ix0, iy0));
+		cbcr_sum += ycc.yz;
+	}
+	if (has_x1) {
+		half3 rgb = source.read(uint2(sx0 + 1u, sy0)).rgb;
+		if (!is_srgb) rgb = to_srgb3(rgb);
+		half3 ycc = color_space * rgb + half3(0.0h, 0.5h, 0.5h);
+		luma.write(half4(ycc.x, 0.0h, 0.0h, 0.0h), uint2(ix0 + 1u, iy0));
+		cbcr_sum += ycc.yz;
+	} else {
+		cbcr_sum += half2(0.5h, 0.5h);
+	}
+	if (has_y1) {
+		half3 rgb = source.read(uint2(sx0, sy1)).rgb;
+		if (!is_srgb) rgb = to_srgb3(rgb);
+		half3 ycc = color_space * rgb + half3(0.0h, 0.5h, 0.5h);
+		luma.write(half4(ycc.x, 0.0h, 0.0h, 0.0h), uint2(ix0, iy0 + 1u));
+		cbcr_sum += ycc.yz;
+	} else {
+		cbcr_sum += half2(0.5h, 0.5h);
+	}
+	if (has_x1 && has_y1) {
+		half3 rgb = source.read(uint2(sx0 + 1u, sy1)).rgb;
+		if (!is_srgb) rgb = to_srgb3(rgb);
+		half3 ycc = color_space * rgb + half3(0.0h, 0.5h, 0.5h);
+		luma.write(half4(ycc.x, 0.0h, 0.0h, 0.0h), uint2(ix0 + 1u, iy0 + 1u));
+		cbcr_sum += ycc.yz;
+	} else {
+		cbcr_sum += half2(0.5h, 0.5h);
+	}
+
+	if (gid.x < chroma.get_width() && gid.y < chroma.get_height())
+		chroma.write(half4(cbcr_sum * 0.25h, 0.0h, 0.0h), gid);
+}
 )MSL";
+
+struct FoveateArgs
+{
+	float sharpness;
+	uint32_t src_x;
+	uint32_t src_y;
+	uint32_t src_h;
+	uint32_t input_is_srgb;
+	uint32_t flip_y;
+};
+
+bool is_8bit_srgb(MTLPixelFormat f)
+{
+	return f == MTLPixelFormatRGBA8Unorm_sRGB || f == MTLPixelFormatBGRA8Unorm_sRGB;
+}
+
+bool is_8bit_rgba_bgra(MTLPixelFormat f)
+{
+	switch (f)
+	{
+		case MTLPixelFormatRGBA8Unorm:
+		case MTLPixelFormatRGBA8Unorm_sRGB:
+		case MTLPixelFormatBGRA8Unorm:
+		case MTLPixelFormatBGRA8Unorm_sRGB:
+			return true;
+		default:
+			return false;
+	}
+}
+
+MTLPixelFormat raw_unorm_view(MTLPixelFormat f)
+{
+	switch (f)
+	{
+		case MTLPixelFormatRGBA8Unorm_sRGB:
+			return MTLPixelFormatRGBA8Unorm;
+		case MTLPixelFormatBGRA8Unorm_sRGB:
+			return MTLPixelFormatBGRA8Unorm;
+		default:
+			return f;
+	}
+}
 
 MTLPixelFormat srgb_view(MTLPixelFormat f)
 {
@@ -96,7 +231,7 @@ struct EyeCompositor::impl
 	uint32_t out_w, out_h;
 	id<MTLDevice> dev;
 	id<MTLCommandQueue> queue;
-	id<MTLComputePipelineState> pso;
+	id<MTLComputePipelineState> pso, pso_identity;
 	CVMetalTextureCacheRef cache = nullptr;
 	id<MTLBuffer> bounds[2][2]; // [eye][x|y], out_dim + 1 uint32 each
 	// parameter cache, like WiVRn update_ubo: recompute only when the inputs change
@@ -112,16 +247,129 @@ struct EyeCompositor::impl
 	FoveationParams params[2];
 	int64_t gpu_ns = 0;
 	CompositorOptions opt;
-	// upscaling (render scale < 1): eye rect copied to crop[e], scaled into up[e]
-	id<MTLTexture> crop[2], up[2];
+	// upscaling (render scale < 1): eye rect copied to crop[e] if sub-rect, scaled into up[e]
+	id<MTLTexture> crop[2], up[2], up_raw[2];
 	id<MTLFXSpatialScaler> fx;
 	MPSImageBilinearScale * bilinear = nil;
 	MTLPixelFormat crop_fmt = MTLPixelFormatInvalid;
+	MTLPixelFormat up_fmt = MTLPixelFormatInvalid;
 	uint32_t crop_w = 0, crop_h = 0;
 	const char * used = "";
 
+	// Cached IOSurface -> MTLTexture mappings (avoids per-frame descriptor/texture/CVMetalTextureCache churn)
+	struct InEntry
+	{
+		IOSurfaceID sid = 0;
+		MTLPixelFormat fmt = MTLPixelFormatInvalid;
+		uint32_t w = 0, h = 0;
+		uint64_t stamp = 0;
+		id<MTLTexture> tex;
+	};
+	std::array<InEntry, 24> in_cache{};
+
+	struct OutEntry
+	{
+		IOSurfaceID sid = 0;
+		uint32_t w = 0, h = 0;
+		uint64_t stamp = 0;
+		id<MTLTexture> luma;
+		id<MTLTexture> chroma;
+	};
+	std::array<OutEntry, 16> out_cache{};
+	uint64_t cache_stamp = 0;
+
+	id<MTLTexture> acquire_input_texture(IOSurfaceRef surface, MTLPixelFormat fmt);
+	bool acquire_output_textures(CVPixelBufferRef out, id<MTLTexture> __strong & luma, id<MTLTexture> __strong & chroma,
+	                             CVMetalTextureRef planes[2]);
 	bool prepare_upscale(MTLPixelFormat fmt, uint32_t w, uint32_t h);
 };
+
+id<MTLTexture> EyeCompositor::impl::acquire_input_texture(IOSurfaceRef surface, MTLPixelFormat fmt)
+{
+	uint32_t sw = uint32_t(IOSurfaceGetWidth(surface));
+	uint32_t sh = uint32_t(IOSurfaceGetHeight(surface));
+	IOSurfaceID sid = IOSurfaceGetID(surface);
+	uint64_t stamp = ++cache_stamp;
+	if (sid != 0)
+	{
+		size_t lru = 0;
+		for (size_t i = 0; i < in_cache.size(); i++)
+		{
+			auto & e = in_cache[i];
+			if (e.sid == sid && e.fmt == fmt && e.w == sw && e.h == sh && e.tex)
+			{
+				e.stamp = stamp;
+				return e.tex;
+			}
+			if (!e.tex || e.stamp < in_cache[lru].stamp)
+				lru = i;
+		}
+		MTLTextureDescriptor * d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt width:sw height:sh mipmapped:NO];
+		d.usage = MTLTextureUsageShaderRead;
+		id<MTLTexture> tex = [dev newTextureWithDescriptor:d iosurface:surface plane:0];
+		if (tex)
+			in_cache[lru] = InEntry{sid, fmt, sw, sh, stamp, tex};
+		return tex;
+	}
+	MTLTextureDescriptor * d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt width:sw height:sh mipmapped:NO];
+	d.usage = MTLTextureUsageShaderRead;
+	return [dev newTextureWithDescriptor:d iosurface:surface plane:0];
+}
+
+bool EyeCompositor::impl::acquire_output_textures(CVPixelBufferRef out, id<MTLTexture> __strong & luma,
+                                                  id<MTLTexture> __strong & chroma, CVMetalTextureRef planes[2])
+{
+	IOSurfaceRef os = CVPixelBufferGetIOSurface(out);
+	IOSurfaceID sid = os ? IOSurfaceGetID(os) : 0;
+	uint32_t lw = uint32_t(CVPixelBufferGetWidthOfPlane(out, 0));
+	uint32_t lh = uint32_t(CVPixelBufferGetHeightOfPlane(out, 0));
+	if (sid != 0)
+	{
+		uint64_t stamp = ++cache_stamp;
+		size_t lru = 0;
+		for (size_t i = 0; i < out_cache.size(); i++)
+		{
+			auto & e = out_cache[i];
+			if (e.sid == sid && e.w == lw && e.h == lh && e.luma && e.chroma)
+			{
+				e.stamp = stamp;
+				luma = e.luma;
+				chroma = e.chroma;
+				return true;
+			}
+			if (!e.luma || e.stamp < out_cache[lru].stamp)
+				lru = i;
+		}
+		uint32_t cw = uint32_t(CVPixelBufferGetWidthOfPlane(out, 1));
+		uint32_t ch = uint32_t(CVPixelBufferGetHeightOfPlane(out, 1));
+		MTLTextureDescriptor * ld = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm
+		                                                                               width:lw height:lh mipmapped:NO];
+		ld.usage = MTLTextureUsageShaderWrite;
+		MTLTextureDescriptor * cd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRG8Unorm
+		                                                                               width:cw height:ch mipmapped:NO];
+		cd.usage = MTLTextureUsageShaderWrite;
+		id<MTLTexture> lt = [dev newTextureWithDescriptor:ld iosurface:os plane:0];
+		id<MTLTexture> ct = [dev newTextureWithDescriptor:cd iosurface:os plane:1];
+		if (lt && ct)
+		{
+			out_cache[lru] = OutEntry{sid, lw, lh, stamp, lt, ct};
+			luma = lt;
+			chroma = ct;
+			return true;
+		}
+	}
+	for (int pl = 0; pl < 2; pl++)
+	{
+		if (CVMetalTextureCacheCreateTextureFromImage(nullptr, cache, out, nullptr,
+		                                              pl ? MTLPixelFormatRG8Unorm : MTLPixelFormatR8Unorm,
+		                                              CVPixelBufferGetWidthOfPlane(out, pl),
+		                                              CVPixelBufferGetHeightOfPlane(out, pl), pl, &planes[pl]) != kCVReturnSuccess)
+			return false;
+	}
+	luma = CVMetalTextureGetTexture(planes[0]);
+	chroma = CVMetalTextureGetTexture(planes[1]);
+	return luma != nil && chroma != nil;
+}
 
 bool EyeCompositor::impl::prepare_upscale(MTLPixelFormat fmt, uint32_t w, uint32_t h)
 {
@@ -131,7 +379,9 @@ bool EyeCompositor::impl::prepare_upscale(MTLPixelFormat fmt, uint32_t w, uint32
 	MTLTextureDescriptor * d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt width:w height:h mipmapped:NO];
 	d.usage = MTLTextureUsageShaderRead;
 	d.storageMode = MTLStorageModePrivate;
-	MTLPixelFormat up_fmt = MTLPixelFormatRGBA16Float; // linear, read by the foveation pass
+	bool srgb_in = is_8bit_srgb(fmt);
+	// Match sRGB input with Perceptual sRGB output so MetalFX avoids mixed sRGB/linear fallback; linear input uses RGBA16Float
+	MTLPixelFormat out_fmt = (opt.upscaler == CompositorOptions::Upscaler::metalfx && srgb_in) ? fmt : MTLPixelFormatRGBA16Float;
 	MTLTextureUsage up_usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget;
 	if (opt.upscaler == CompositorOptions::Upscaler::metalfx)
 	{
@@ -141,10 +391,18 @@ bool EyeCompositor::impl::prepare_upscale(MTLPixelFormat fmt, uint32_t w, uint32
 		sd.outputWidth = opt.upscale_w;
 		sd.outputHeight = opt.upscale_h;
 		sd.colorTextureFormat = fmt;
-		sd.outputTextureFormat = up_fmt;
-		sd.colorProcessingMode = MTLFXSpatialScalerColorProcessingModeLinear; // sRGB data is read through the sRGB view
+		sd.outputTextureFormat = out_fmt;
+		sd.colorProcessingMode = srgb_in ? MTLFXSpatialScalerColorProcessingModePerceptual
+		                                 : MTLFXSpatialScalerColorProcessingModeLinear;
 		if ([MTLFXSpatialScalerDescriptor supportsDevice:dev])
 			fx = [sd newSpatialScalerWithDevice:dev];
+		if (!fx && out_fmt != MTLPixelFormatRGBA16Float)
+		{
+			out_fmt = MTLPixelFormatRGBA16Float;
+			sd.outputTextureFormat = out_fmt;
+			sd.colorProcessingMode = MTLFXSpatialScalerColorProcessingModeLinear;
+			fx = [sd newSpatialScalerWithDevice:dev];
+		}
 		if (fx)
 		{
 			d.usage |= fx.colorTextureUsage;
@@ -153,7 +411,7 @@ bool EyeCompositor::impl::prepare_upscale(MTLPixelFormat fmt, uint32_t w, uint32
 	}
 	if (!fx && !bilinear)
 		bilinear = [[MPSImageBilinearScale alloc] initWithDevice:dev];
-	MTLTextureDescriptor * u = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:up_fmt width:opt.upscale_w
+	MTLTextureDescriptor * u = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:out_fmt width:opt.upscale_w
 	                                                                             height:opt.upscale_h mipmapped:NO];
 	u.usage = up_usage;
 	u.storageMode = MTLStorageModePrivate;
@@ -163,8 +421,10 @@ bool EyeCompositor::impl::prepare_upscale(MTLPixelFormat fmt, uint32_t w, uint32
 		up[e] = [dev newTextureWithDescriptor:u];
 		if (!crop[e] || !up[e])
 			return false;
+		up_raw[e] = is_8bit_srgb(out_fmt) ? [up[e] newTextureViewWithPixelFormat:raw_unorm_view(out_fmt)] : up[e];
 	}
 	crop_fmt = fmt;
+	up_fmt = out_fmt;
 	crop_w = w;
 	crop_h = h;
 	return true;
@@ -184,7 +444,8 @@ EyeCompositor::EyeCompositor(uint32_t out_w, uint32_t out_h, CompositorOptions o
 	if (!lib)
 		throw std::runtime_error(std::string("foveation shader: ") + err.localizedDescription.UTF8String);
 	p->pso = [p->dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"foveate"] error:&err];
-	if (!p->pso)
+	p->pso_identity = [p->dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"foveate_identity"] error:&err];
+	if (!p->pso || !p->pso_identity)
 		throw std::runtime_error("foveation pipeline");
 	if (CVMetalTextureCacheCreate(nullptr, nullptr, p->dev, nullptr, &p->cache) != kCVReturnSuccess)
 		throw std::runtime_error("CVMetalTextureCache");
@@ -216,36 +477,54 @@ bool EyeCompositor::compose(const EyeSource src_in[2], const EyeFov fov[2], cons
 {
 	@autoreleasepool
 	{
-		id<MTLCommandBuffer> cb = [p->queue commandBuffer];
+		// Unretained references only without the upscale path: prepare_upscale() may replace crop/up/fx between the
+		// eyes (different rects or formats), and MetalFX/MPS keep their own resources.
+		bool upscaling = false;
+		for (int e = 0; e < 2; e++)
+			upscaling |= p->opt.upscale_w > src_in[e].w && p->opt.upscale_h > src_in[e].h;
+		id<MTLCommandBuffer> cb = upscaling ? [p->queue commandBuffer] : [p->queue commandBufferWithUnretainedReferences];
 		CVMetalTextureRef planes[2][2] = {};
-		id<MTLTexture> in[2];
+		bool need_cache_flush = false;
+		id<MTLTexture> in[2], in_raw[2];
+		bool input_is_srgb[2]{};
 		EyeSource src[2] = {src_in[0], src_in[1]};
 		bool ok = true;
 		p->used = "";
 		for (int e = 0; e < 2 && ok; e++)
 		{
-			MTLPixelFormat fmt = src[e].srgb || p->opt.force_srgb ? srgb_view((MTLPixelFormat)src[e].pixel_format) : (MTLPixelFormat)src[e].pixel_format;
-			MTLTextureDescriptor * d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt
-			                                                                              width:IOSurfaceGetWidth(src[e].surface)
-			                                                                             height:IOSurfaceGetHeight(src[e].surface)
-			                                                                          mipmapped:NO];
-			d.usage = MTLTextureUsageShaderRead;
-			in[e] = [p->dev newTextureWithDescriptor:d iosurface:src[e].surface plane:0];
+			MTLPixelFormat raw_fmt = (MTLPixelFormat)src[e].pixel_format;
+			bool srgb = is_8bit_srgb(raw_fmt) || ((src[e].srgb || p->opt.force_srgb) && is_8bit_rgba_bgra(raw_fmt));
+			MTLPixelFormat fmt = srgb ? srgb_view(raw_fmt) : raw_fmt;
+			in[e] = p->acquire_input_texture(src[e].surface, fmt);
 			ok = in[e] != nil;
-			// render scale below the headset's size: crop the eye rect, upscale it, foveate the upscaled image
-			if (ok && p->opt.upscale_w > src[e].w && p->opt.upscale_h > src[e].h)
+			if (!ok)
+				break;
+			if (p->opt.upscale_w > src[e].w && p->opt.upscale_h > src[e].h)
 			{
 				ok = p->prepare_upscale(fmt, src[e].w, src[e].h);
 				if (!ok)
 					break;
-				id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
-				[be copyFromTexture:in[e] sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(src[e].x, src[e].y, 0)
-				         sourceSize:MTLSizeMake(src[e].w, src[e].h, 1) toTexture:p->crop[e] destinationSlice:0
-				   destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
-				[be endEncoding];
+				id<MTLTexture> up_src = nil;
+				bool full_surface = src[e].x == 0 && src[e].y == 0 &&
+				                    src[e].w == IOSurfaceGetWidth(src[e].surface) &&
+				                    src[e].h == IOSurfaceGetHeight(src[e].surface);
+				MTLTextureUsage req_usage = p->fx ? p->fx.colorTextureUsage : MTLTextureUsageShaderRead;
+				if (full_surface && (in[e].usage & req_usage) == req_usage)
+				{
+					up_src = in[e];
+				}
+				else
+				{
+					id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
+					[be copyFromTexture:in[e] sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(src[e].x, src[e].y, 0)
+					         sourceSize:MTLSizeMake(src[e].w, src[e].h, 1) toTexture:p->crop[e] destinationSlice:0
+					   destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+					[be endEncoding];
+					up_src = p->crop[e];
+				}
 				if (p->fx)
 				{
-					p->fx.colorTexture = p->crop[e];
+					p->fx.colorTexture = up_src;
 					p->fx.outputTexture = p->up[e];
 					p->fx.inputContentWidth = src[e].w;
 					p->fx.inputContentHeight = src[e].h;
@@ -254,18 +533,31 @@ bool EyeCompositor::compose(const EyeSource src_in[2], const EyeFov fov[2], cons
 				}
 				else
 				{
-					[p->bilinear encodeToCommandBuffer:cb sourceTexture:p->crop[e] destinationTexture:p->up[e]];
+					[p->bilinear encodeToCommandBuffer:cb sourceTexture:up_src destinationTexture:p->up[e]];
 					p->used = "bilinear";
 				}
 				in[e] = p->up[e];
 				src[e].x = src[e].y = 0;
 				src[e].w = p->opt.upscale_w;
 				src[e].h = p->opt.upscale_h;
+				bool up_srgb = is_8bit_srgb(p->up_fmt);
+				input_is_srgb[e] = up_srgb;
+				in_raw[e] = p->up_raw[e];
+			}
+			else
+			{
+				bool srgb8 = srgb && is_8bit_rgba_bgra(raw_fmt);
+				input_is_srgb[e] = srgb8;
+				in_raw[e] = srgb8 ? p->acquire_input_texture(src[e].surface, raw_unorm_view(raw_fmt)) : in[e];
+				ok = in_raw[e] != nil;
 			}
 		}
 		id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
-		[ce setComputePipelineState:p->pso];
 		float sharp = p->opt.sharpness;
+		MTLSize tg = MTLSizeMake(8, 8, 1);
+		MTLSize grid_id = MTLSizeMake(((p->out_w + 1u) / 2u + 7u) / 8u, ((p->out_h + 1u) / 2u + 7u) / 8u, 1);
+		MTLSize grid_fov = MTLSizeMake((p->out_w + 7u) / 8u, (p->out_h + 7u) / 8u, 1);
+		id<MTLComputePipelineState> bound_pso = nil;
 		for (int e = 0; e < 2 && ok; e++)
 		{
 			impl::Key k{fov[e], eye_x[e], src[e].x, src[e].y, src[e].w, src[e].h, src[e].flip_y};
@@ -290,22 +582,34 @@ bool EyeCompositor::compose(const EyeSource src_in[2], const EyeFov fov[2], cons
 				p->key_valid[e] = true;
 			}
 			params[e] = p->params[e];
-			for (int pl = 0; pl < 2 && ok; pl++)
-				ok = CVMetalTextureCacheCreateTextureFromImage(nullptr, p->cache, out[e], nullptr,
-				                                               pl ? MTLPixelFormatRG8Unorm : MTLPixelFormatR8Unorm,
-				                                               CVPixelBufferGetWidthOfPlane(out[e], pl),
-				                                               CVPixelBufferGetHeightOfPlane(out[e], pl), pl,
-				                                               &planes[e][pl]) == kCVReturnSuccess;
-			if (!ok)
+			id<MTLTexture> luma = nil, chroma = nil;
+			if (!p->acquire_output_textures(out[e], luma, chroma, planes[e]))
+			{
+				ok = false;
 				break;
-			[ce setTexture:in[e] atIndex:0];
-			[ce setTexture:CVMetalTextureGetTexture(planes[e][0]) atIndex:1];
-			[ce setTexture:CVMetalTextureGetTexture(planes[e][1]) atIndex:2];
-			[ce setBuffer:p->bounds[e][0] offset:0 atIndex:0];
-			[ce setBuffer:p->bounds[e][1] offset:0 atIndex:1];
-			[ce setBytes:&sharp length:sizeof sharp atIndex:2];
-			[ce dispatchThreadgroups:MTLSizeMake((p->out_w + 7) / 8, (p->out_h + 7) / 8, 1)
-			   threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+			}
+			if (planes[e][0] || planes[e][1])
+				need_cache_flush = true;
+
+			bool identity = sharp <= 0.0f && !p->opt.vd_foveation && src[e].w == p->out_w && src[e].h == p->out_h &&
+			                params[e].x.size() == 1 && params[e].y.size() == 1;
+			id<MTLComputePipelineState> want_pso = identity ? p->pso_identity : p->pso;
+			if (bound_pso != want_pso)
+			{
+				[ce setComputePipelineState:want_pso];
+				bound_pso = want_pso;
+			}
+			FoveateArgs args{sharp, src[e].x, src[e].y, src[e].h, uint32_t(input_is_srgb[e]), uint32_t(src[e].flip_y)};
+			[ce setTexture:identity ? in_raw[e] : in[e] atIndex:0];
+			[ce setTexture:luma atIndex:1];
+			[ce setTexture:chroma atIndex:2];
+			if (!identity)
+			{
+				[ce setBuffer:p->bounds[e][0] offset:0 atIndex:0];
+				[ce setBuffer:p->bounds[e][1] offset:0 atIndex:1];
+			}
+			[ce setBytes:&args length:sizeof args atIndex:2];
+			[ce dispatchThreadgroups:(identity ? grid_id : grid_fov) threadsPerThreadgroup:tg];
 		}
 		[ce endEncoding];
 		if (ok)
@@ -315,11 +619,16 @@ bool EyeCompositor::compose(const EyeSource src_in[2], const EyeFov fov[2], cons
 			ok = cb.status == MTLCommandBufferStatusCompleted;
 			p->gpu_ns = int64_t((cb.GPUEndTime - cb.GPUStartTime) * 1e9);
 		}
+		// also a plane left from a failed acquire_output_textures
 		for (auto & e: planes)
 			for (auto t: e)
 				if (t)
+				{
 					CFRelease(t);
-		CVMetalTextureCacheFlush(p->cache, 0);
+					need_cache_flush = true;
+				}
+		if (need_cache_flush)
+			CVMetalTextureCacheFlush(p->cache, 0);
 		return ok;
 	}
 }

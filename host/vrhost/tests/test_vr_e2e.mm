@@ -73,14 +73,17 @@ struct Producer
 	id<MTLCommandQueue> q = [dev newCommandQueue];
 	id<MTLComputePipelineState> pso;
 	// A ring of eye textures, like an OpenVR runtime's copy: the exporter's blit (its own queue, after the event)
-	// must not race the next frame's rendering into the same texture (docs/vr-interfaces.md section 3.1).
-	static constexpr int ring = 3;
+	// must not race the next frame's rendering into the same texture (docs/vr-interfaces.md section 3.1). Deeper
+	// than the runtime's 3: beside the other GPU tests (ctest -j) the exporter's queue lags 3 frames at times, and a
+	// lapped slot shows up as a frame carrying a newer picture than its pose.
+	static constexpr int ring = 8;
 	Layout layout;
 	uint32_t w, h;
 	id<MTLTexture> tex[ring][2];    // what each eye submits (the same texture twice for wide and array)
 	id<MTLTexture> target[ring][2]; // what each eye renders into (a slice view for array)
 	id<MTLSharedEvent> ev = [dev newSharedEvent];
 	uint64_t ev_value = 0;
+	uint32_t next_slot = 0;
 	Producer(uint32_t w, uint32_t h, Layout layout) : layout(layout), w(w), h(h)
 	{
 		NSError * err = nil;
@@ -115,10 +118,12 @@ struct Producer
 			}
 		}
 	}
-	// renders into ring slot frame % ring and returns its eye textures
+	// renders into the next ring slot and returns its eye textures. The slot follows the submits, not the frame id:
+	// the pacer's ids skip, and frame % ring could hand two consecutive submits the same texture.
 	id<MTLTexture> const * render(uint32_t frame)
 	{
-		auto & t = target[frame % ring];
+		uint32_t slot = next_slot++ % ring;
+		auto & t = target[slot];
 		id<MTLCommandBuffer> cb = [q commandBuffer];
 		id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
 		[ce setComputePipelineState:pso];
@@ -132,7 +137,7 @@ struct Producer
 		[ce endEncoding];
 		[cb encodeSignalEvent:ev value:++ev_value];
 		[cb commit];
-		return tex[frame % ring];
+		return tex[slot];
 	}
 	// the exporter's view of eye e (what the guest runtime derives from the bounds / array index)
 	WMTVREye eye(id<MTLTexture> t, uint32_t e) const
@@ -527,9 +532,9 @@ int main()
 		wmtr_vr_stats st;
 		wmtr_vr_get_stats(vr, &st);
 		auto & ps = pipeline->stats();
-		printf("exporter: submits %llu sent %llu dropped %llu errors %llu; pipeline: received %llu submitted %llu no-headset %llu\n",
+		printf("exporter: submits %llu sent %llu dropped %llu errors %llu; pipeline: received %llu submitted %llu no-headset %llu superseded %llu\n",
 		       st.submits, st.sent, st.dropped, st.errors, (unsigned long long)ps.received, (unsigned long long)ps.submitted,
-		       (unsigned long long)ps.no_headset);
+		       (unsigned long long)ps.no_headset, (unsigned long long)ps.superseded);
 		CHECK(st.errors == 0);
 		// 3. teardown as steamac-vm does it: closing the exporter closes the link, the host sees it
 		wmtr_vr_destroy(vr);

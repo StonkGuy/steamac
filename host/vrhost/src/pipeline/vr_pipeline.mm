@@ -9,10 +9,13 @@
 #include <cstdio>
 #include <cstring>
 #include <utility>
+#include <pthread.h>
 
 namespace vrhost
 {
-SessionEncoderSink::SessionEncoderSink(VrSession & session, uint32_t w, uint32_t h) : session(session)
+SessionEncoderSink::SessionEncoderSink(VrSession & session, uint32_t w, uint32_t h, Sent sent,
+                                       std::atomic<uint64_t> * superseded_to) :
+        session(session), sent(std::move(sent)), superseded_to(superseded_to)
 {
 	NSDictionary * attrs = @{
 		(id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange),
@@ -23,14 +26,31 @@ SessionEncoderSink::SessionEncoderSink(VrSession & session, uint32_t w, uint32_t
 	};
 	if (CVPixelBufferPoolCreate(nullptr, nullptr, (__bridge CFDictionaryRef)attrs, &pool) != kCVReturnSuccess)
 		throw std::runtime_error("CVPixelBufferPoolCreate failed");
+	worker = std::thread([this] { run(); });
 }
 
 SessionEncoderSink::~SessionEncoderSink()
 {
-	for (auto b: pending)
+	{
+		std::lock_guard l(jm);
+		stop = true;
+	}
+	jcv.notify_all();
+	if (worker.joinable())
+		worker.join();
+	clear(building);
+	clear(queued);
+	CVPixelBufferPoolRelease(pool);
+}
+
+void SessionEncoderSink::clear(Job & j)
+{
+	for (auto & b: j.buf)
+	{
 		if (b)
 			CVPixelBufferRelease(b);
-	CVPixelBufferPoolRelease(pool);
+		b = nullptr;
+	}
 }
 
 CVPixelBufferRef SessionEncoderSink::acquire(int)
@@ -42,28 +62,88 @@ CVPixelBufferRef SessionEncoderSink::acquire(int)
 
 void SessionEncoderSink::encode(int eye, CVPixelBufferRef buffer, const LinkFrame & lf, const FoveationParams & p)
 {
-	if (pending[eye])
-		CVPixelBufferRelease(pending[eye]);
-	pending[eye] = CVPixelBufferRetain(buffer);
-	params[eye] = p;
-	if (eye != 1 or not pending[0])
+	if (building.buf[eye])
+		CVPixelBufferRelease(building.buf[eye]);
+	building.buf[eye] = CVPixelBufferRetain(buffer);
+	building.params[eye] = p;
+	if (eye != 1 or not building.buf[0])
 		return;
-	Frame f;
-	f.frame_id = lf.frame_id;
-	f.display_time = lf.display_time;
-	for (int e = 0; e < 2; ++e)
+	building.frame = lf;
+	for (auto & e: building.frame.eye)
+		e.surface = nullptr; // the game's images: released when the compositor is done
 	{
-		f.pose[e].orientation = {lf.pose[e][0], lf.pose[e][1], lf.pose[e][2], lf.pose[e][3]};
-		f.pose[e].position = {lf.pose[e][4], lf.pose[e][5], lf.pose[e][6]};
-		f.fov[e] = {lf.fov[e].left, lf.fov[e].right, lf.fov[e].up, lf.fov[e].down};
-		f.eye[e].surface = CVPixelBufferGetIOSurface(pending[e]);
-		f.foveation[e] = {params[e].x, params[e].y};
+		std::lock_guard l(jm);
+		if (has_job)
+		{
+			clear(queued);
+			n_superseded++;
+			if (superseded_to)
+				(*superseded_to)++;
+		}
+		queued = std::exchange(building, Job{});
+		has_job = true;
 	}
-	session.submit(f); // synchronous: encoded and sent
-	for (auto & b: pending)
+	jcv.notify_all(); // drain() waits on the same condition variable
+}
+
+void SessionEncoderSink::drain()
+{
+	std::unique_lock l(jm);
+	jcv.wait(l, [&] { return stop or (not has_job and not busy); });
+}
+
+void SessionEncoderSink::run()
+{
+	pthread_setname_np("vrhost-encode");
+	for (;;)
 	{
-		CVPixelBufferRelease(b);
-		b = nullptr;
+		Job j;
+		{
+			std::unique_lock l(jm);
+			jcv.wait(l, [&] { return stop or has_job; });
+			if (stop)
+				return;
+			j = std::exchange(queued, Job{});
+			has_job = false;
+			busy = true;
+		}
+		@autoreleasepool // VideoToolbox / Metal objects autoreleased by the submit
+		{
+			const LinkFrame & lf = j.frame;
+			Frame f;
+			f.frame_id = lf.frame_id;
+			f.display_time = lf.display_time;
+			for (int e = 0; e < 2; ++e)
+			{
+				f.pose[e].orientation = {lf.pose[e][0], lf.pose[e][1], lf.pose[e][2], lf.pose[e][3]};
+				f.pose[e].position = {lf.pose[e][4], lf.pose[e][5], lf.pose[e][6]};
+				f.fov[e] = {lf.fov[e].left, lf.fov[e].right, lf.fov[e].up, lf.fov[e].down};
+				f.eye[e].surface = CVPixelBufferGetIOSurface(j.buf[e]);
+				f.foveation[e] = {j.params[e].x, j.params[e].y};
+			}
+			try
+			{
+				session.submit(f); // encoded and sent
+				if (sent)
+					sent(lf, now_ns());
+			}
+			catch (const std::exception & e)
+			{
+				fprintf(stderr, "vrhost: frame %llu dropped: %s\n", (unsigned long long)lf.frame_id, e.what());
+				has_failed = true;
+			}
+			catch (...)
+			{
+				fprintf(stderr, "vrhost: frame %llu dropped: unknown error\n", (unsigned long long)lf.frame_id);
+				has_failed = true;
+			}
+		}
+		clear(j);
+		{
+			std::lock_guard l(jm);
+			busy = false;
+		}
+		jcv.notify_all();
 	}
 }
 
@@ -89,6 +169,8 @@ VrPipeline::~VrPipeline()
 	if (clock.joinable())
 		clock.join();
 	server.reset(); // joins the link thread before the bridge goes away
+	bridge.reset();
+	sink.reset(); // joins the encode thread before the state on_sent uses goes away
 }
 
 static vrl_pose to_vrl(const std::optional<TrackedPose> & t)
@@ -312,10 +394,14 @@ void VrPipeline::on_frame(const LinkFrame & f)
 		o.upscale_w = info->nominal_render_width;
 		o.upscale_h = info->nominal_render_height;
 	}
-	if (info->eye_width != w or info->eye_height != h or not bridge or o.upscale_w != up_w or o.vd_foveation != vd_fov)
+	if (info->eye_width != w or info->eye_height != h or not bridge or o.upscale_w != up_w or o.vd_foveation != vd_fov or
+	    sink->failed())
 	{
 		bridge.reset();
-		sink = std::make_unique<SessionEncoderSink>(session, info->eye_width, info->eye_height);
+		sink.reset();
+		sink = std::make_unique<SessionEncoderSink>(session, info->eye_width, info->eye_height,
+		                                            [this](const LinkFrame & lf, int64_t sent) { on_sent(lf, sent); },
+		                                            &st.superseded);
 		bridge = std::make_unique<CompositorBridge>(info->eye_width, info->eye_height, *sink, o);
 		up_w = o.upscale_w;
 		vd_fov = o.vd_foveation;
@@ -347,9 +433,15 @@ void VrPipeline::on_frame(const LinkFrame & f)
 	}
 	(*bridge)(*frame);
 	last_upscaler = bridge->last_upscaler();
-	int64_t sent = now_ns();
+	last_compose_gpu_ns = bridge->last_timing().compose_gpu_ns;
+	// the encode + send of this frame runs on the sink's thread (on_sent); the images are released on return
+}
+
+void VrPipeline::on_sent(const LinkFrame & f, int64_t sent)
+{
 	st.submitted++;
-	st.last_compose_gpu_ns = bridge->last_timing().compose_gpu_ns;
+	int64_t gpu = last_compose_gpu_ns.load();
+	st.last_compose_gpu_ns = gpu;
 	st.last_latency_ns = sent - f.app_submit_time;
 	std::lock_guard l(lat_mutex);
 	if (lat.total.size() < 100'000)
@@ -358,7 +450,7 @@ void VrPipeline::on_frame(const LinkFrame & f)
 		lat.copied_to_received.push_back((f.received_time - f.ready_time) / 1e6);
 		lat.received_to_sent.push_back((sent - f.received_time) / 1e6);
 		lat.total.push_back((sent - f.app_submit_time) / 1e6);
-		lat.compose_gpu.push_back(bridge->last_timing().compose_gpu_ns / 1e6);
+		lat.compose_gpu.push_back(gpu / 1e6);
 	}
 }
 

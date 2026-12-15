@@ -257,6 +257,51 @@ void check_sharpness_and_srgb()
 	CFRelease(edge);
 }
 
+// Upscale with eyes of different sizes: prepare_upscale() rebuilds the crop/upscale textures between the eyes, so the
+// first eye's commands must keep theirs alive (a retained command buffer on this path). Each eye's flat colour must
+// come out on its own output, frame after frame.
+void check_upscale_mixed_eyes()
+{
+	const uint32_t n = 64;
+	IOSurfaceRef bright = flat_surface(200, 40), dark = flat_surface(60, 48);
+	for (auto up: {CompositorOptions::Upscaler::metalfx, CompositorOptions::Upscaler::bilinear})
+	{
+		CompositorOptions opt;
+		opt.upscaler = up;
+		opt.upscale_w = opt.upscale_h = 96;
+		EyeCompositor comp(n, n, opt);
+		CVPixelBufferPoolRef pool = nv12_pool(n, n);
+		EyeSource src[2] = {{bright, uint32_t(MTLPixelFormatBGRA8Unorm), true, 0, 0, 40, 40, false},
+		                    {dark, uint32_t(MTLPixelFormatBGRA8Unorm), true, 0, 0, 48, 48, false}};
+		EyeFov fov[2] = {{-0.8f, 0.8f, 0.8f, -0.8f}, {-0.8f, 0.8f, 0.8f, -0.8f}};
+		float ex[2] = {-0.032f, 0.032f};
+		FoveationParams params[2];
+		int bad = 0;
+		for (int i = 0; i < 20; i++)
+		{
+			CVPixelBufferRef out[2] = {};
+			for (auto & b: out)
+				CVPixelBufferPoolCreatePixelBuffer(nullptr, pool, &b);
+			if (not comp.compose(src, fov, ex, out, params))
+				bad++;
+			for (int e = 0; e < 2; e++)
+			{
+				CVPixelBufferLockBaseAddress(out[e], kCVPixelBufferLock_ReadOnly);
+				uint8_t y = ((uint8_t *)CVPixelBufferGetBaseAddressOfPlane(out[e], 0))[n / 2 * CVPixelBufferGetBytesPerRowOfPlane(out[e], 0) + n / 2];
+				CVPixelBufferUnlockBaseAddress(out[e], kCVPixelBufferLock_ReadOnly);
+				if (std::abs(int(y) - (e ? 60 : 200)) > 3)
+					bad++;
+				CVPixelBufferRelease(out[e]);
+			}
+		}
+		printf("upscale with eyes %ux%u and %ux%u (%s): %d bad of 40\n", 40, 40, 48, 48, comp.last_upscaler(), bad);
+		CHECK(bad == 0);
+		CVPixelBufferPoolRelease(pool);
+	}
+	CFRelease(bright);
+	CFRelease(dark);
+}
+
 // The parameters (and the per-pixel source ranges) depend on the eye's x offset in head space. CompositorBridge
 // derived it from stage-space x, which shrinks to 0 when the head turns 90 degrees: the foveation centre then moved
 // with head yaw and the parameters were recomputed every frame.
@@ -285,6 +330,172 @@ void check_eye_x_stable()
 	}
 	printf("eye x offsets independent of head yaw: %s\n", g_failures ? "no" : "yes");
 }
+
+// CPU reference matching WiVRn foveation.comp + BT.709 full-range NV12, verifying GPU kernel & texture cache accuracy.
+void check_pixel_accuracy()
+{
+	auto srgb_to_lin = [](float c) -> float {
+		return c <= 0.04045f ? c / 12.92f : std::pow((c + 0.055f) / 1.055f, 2.4f);
+	};
+	auto lin_to_srgb = [](float v) -> float {
+		v = std::clamp(v, 0.0f, 1.0f);
+		return v < 0.0031308f ? 12.92f * v : 1.055f * std::pow(v, 1.0f / 2.4f) - 0.055f;
+	};
+	auto verify_case = [&](const char * name, uint32_t sw, uint32_t sh, uint32_t ow, uint32_t oh, bool srgb, bool flip,
+	                       float sharpness, bool wide, bool f16) {
+		uint32_t tex_w = wide ? 2 * sw : sw;
+		NSDictionary * props = @{
+			(id)kIOSurfaceWidth: @(tex_w),
+			(id)kIOSurfaceHeight: @(sh),
+			(id)kIOSurfaceBytesPerElement: @(f16 ? 8 : 4),
+			(id)kIOSurfacePixelFormat: @(uint32_t(f16 ? 'RGhA' : 'BGRA')),
+		};
+		IOSurfaceRef surf = IOSurfaceCreate((__bridge CFDictionaryRef)props);
+		IOSurfaceLock(surf, 0, nullptr);
+		auto * base = (uint8_t *)IOSurfaceGetBaseAddress(surf);
+		size_t bpr = IOSurfaceGetBytesPerRow(surf);
+		std::vector<float> img_rgb(tex_w * sh * 3);
+		for (uint32_t y = 0; y < sh; y++)
+		{
+			for (uint32_t x = 0; x < tex_w; x++)
+			{
+				uint8_t r = uint8_t((x * 13 + y * 7) % 256);
+				uint8_t g = uint8_t((x * 5 + y * 19 + 40) % 256);
+				uint8_t b = uint8_t((x * 23 + y * 3 + 90) % 256);
+				if (f16)
+				{
+					auto * fp = reinterpret_cast<__fp16 *>(base + y * bpr + x * 8);
+					float rf = r / 255.0f, gf = g / 255.0f, bf = b / 255.0f;
+					fp[0] = __fp16(rf);
+					fp[1] = __fp16(gf);
+					fp[2] = __fp16(bf);
+					fp[3] = __fp16(1.0f);
+					img_rgb[(y * tex_w + x) * 3 + 0] = float(fp[0]);
+					img_rgb[(y * tex_w + x) * 3 + 1] = float(fp[1]);
+					img_rgb[(y * tex_w + x) * 3 + 2] = float(fp[2]);
+				}
+				else
+				{
+					uint8_t * p = base + y * bpr + x * 4;
+					p[0] = b;
+					p[1] = g;
+					p[2] = r;
+					p[3] = 255;
+					float rf = r / 255.0f, gf = g / 255.0f, bf = b / 255.0f;
+					img_rgb[(y * tex_w + x) * 3 + 0] = srgb ? srgb_to_lin(rf) : rf;
+					img_rgb[(y * tex_w + x) * 3 + 1] = srgb ? srgb_to_lin(gf) : gf;
+					img_rgb[(y * tex_w + x) * 3 + 2] = srgb ? srgb_to_lin(bf) : bf;
+				}
+			}
+		}
+		IOSurfaceUnlock(surf, 0, nullptr);
+
+		CompositorOptions opt;
+		opt.sharpness = sharpness;
+		EyeCompositor comp(ow, oh, opt);
+		CVPixelBufferPoolRef pool = nv12_pool(ow, oh);
+		CVPixelBufferRef out[2] = {};
+		for (auto & b: out)
+			CVPixelBufferPoolCreatePixelBuffer(nullptr, pool, &b);
+		uint32_t fmt = uint32_t(f16 ? MTLPixelFormatRGBA16Float : MTLPixelFormatBGRA8Unorm);
+		EyeSource src[2] = {
+			{surf, fmt, srgb, 0, 0, sw, sh, flip},
+			{surf, fmt, srgb, wide ? sw : 0, 0, sw, sh, flip},
+		};
+		EyeFov fov[2] = {{-0.94f, 0.70f, 0.77f, -0.96f}, {-0.70f, 0.94f, 0.77f, -0.96f}};
+		float ex[2] = {-0.032f, 0.032f};
+		FoveationParams params[2];
+		// Run twice to exercise cached IOSurface/NV12 textures
+		REQUIRE(comp.compose(src, fov, ex, out, params));
+		REQUIRE(comp.compose(src, fov, ex, out, params));
+
+		int max_y_err = 0, max_c_err = 0;
+		for (int e = 0; e < 2; e++)
+		{
+			auto bx = foveation_boundaries(params[e].x, false, src[e].x, sw, ow);
+			auto by = foveation_boundaries(params[e].y, flip, src[e].y, sh, oh);
+			CVPixelBufferLockBaseAddress(out[e], kCVPixelBufferLock_ReadOnly);
+			auto * y_ptr = (const uint8_t *)CVPixelBufferGetBaseAddressOfPlane(out[e], 0);
+			auto * c_ptr = (const uint8_t *)CVPixelBufferGetBaseAddressOfPlane(out[e], 1);
+			size_t y_bpr = CVPixelBufferGetBytesPerRowOfPlane(out[e], 0);
+			size_t c_bpr = CVPixelBufferGetBytesPerRowOfPlane(out[e], 1);
+			std::vector<float> cb_grid(ow * oh, 0.5f), cr_grid(ow * oh, 0.5f);
+			for (uint32_t iy = 0; iy < oh; iy++)
+			{
+				uint32_t ymin = std::min(by[iy], by[iy + 1]), ymax = std::max(by[iy], by[iy + 1]);
+				uint32_t ystep = std::max((ymax - ymin + 3u) / 4u, 1u);
+				for (uint32_t ix = 0; ix < ow; ix++)
+				{
+					uint32_t xmin = std::min(bx[ix], bx[ix + 1]), xmax = std::max(bx[ix], bx[ix + 1]);
+					uint32_t xstep = std::max((xmax - xmin + 3u) / 4u, 1u);
+					float col[3]{};
+					uint32_t cnt = 0;
+					for (uint32_t y = ymin; y < ymax; y += ystep)
+						for (uint32_t x = xmin; x < xmax; x += xstep)
+						{
+							for (int k = 0; k < 3; k++)
+								col[k] += img_rgb[(y * tex_w + x) * 3 + k];
+							cnt++;
+						}
+					for (int k = 0; k < 3; k++)
+						col[k] /= std::max(cnt, 1u);
+					if (sharpness > 0)
+					{
+						int xm = int(xmin + xmax) / 2, ym = int(ymin + ymax) / 2;
+						auto samp = [&](int sx, int sy, int k) {
+							sx = std::clamp(sx, 0, int(tex_w) - 1);
+							sy = std::clamp(sy, 0, int(sh) - 1);
+							return img_rgb[(sy * tex_w + sx) * 3 + k];
+						};
+						for (int k = 0; k < 3; k++)
+						{
+							float n = samp(int(xmin) - 1, ym, k) + samp(int(xmax), ym, k) +
+							          samp(xm, int(ymin) - 1, k) + samp(xm, int(ymax), k);
+							col[k] = std::clamp(col[k] + sharpness * (col[k] - n / 4.0f), 0.0f, 1.0f);
+						}
+					}
+					float rr = lin_to_srgb(col[0]), gg = lin_to_srgb(col[1]), bb = lin_to_srgb(col[2]);
+					float yy = 0.2126f * rr + 0.7152f * gg + 0.0722f * bb;
+					float cb = -0.1146f * rr - 0.3854f * gg + 0.5f * bb + 0.5f;
+					float cr = 0.5f * rr - 0.4542f * gg - 0.0458f * bb + 0.5f;
+					cb_grid[iy * ow + ix] = cb;
+					cr_grid[iy * ow + ix] = cr;
+					int ref_y = int(std::lround(std::clamp(yy, 0.0f, 1.0f) * 255.0f));
+					max_y_err = std::max(max_y_err, std::abs(int(y_ptr[iy * y_bpr + ix]) - ref_y));
+				}
+			}
+			for (uint32_t cy = 0; cy < oh / 2; cy++)
+			{
+				for (uint32_t cx = 0; cx < ow / 2; cx++)
+				{
+					float cb = 0.25f * (cb_grid[(2 * cy) * ow + 2 * cx] + cb_grid[(2 * cy) * ow + 2 * cx + 1] +
+					                    cb_grid[(2 * cy + 1) * ow + 2 * cx] + cb_grid[(2 * cy + 1) * ow + 2 * cx + 1]);
+					float cr = 0.25f * (cr_grid[(2 * cy) * ow + 2 * cx] + cr_grid[(2 * cy) * ow + 2 * cx + 1] +
+					                    cr_grid[(2 * cy + 1) * ow + 2 * cx] + cr_grid[(2 * cy + 1) * ow + 2 * cx + 1]);
+					int ref_cb = int(std::lround(std::clamp(cb, 0.0f, 1.0f) * 255.0f));
+					int ref_cr = int(std::lround(std::clamp(cr, 0.0f, 1.0f) * 255.0f));
+					max_c_err = std::max(max_c_err, std::abs(int(c_ptr[cy * c_bpr + 2 * cx]) - ref_cb));
+					max_c_err = std::max(max_c_err, std::abs(int(c_ptr[cy * c_bpr + 2 * cx + 1]) - ref_cr));
+				}
+			}
+			CVPixelBufferUnlockBaseAddress(out[e], kCVPixelBufferLock_ReadOnly);
+		}
+		printf("pixel accuracy [%s]: max_y_err=%d max_c_err=%d\n", name, max_y_err, max_c_err);
+		CHECK(max_y_err <= 1 and max_c_err <= 1);
+		for (auto b: out)
+			CVPixelBufferRelease(b);
+		CVPixelBufferPoolRelease(pool);
+		CFRelease(surf);
+	};
+
+	verify_case("id_srgb", 128, 128, 128, 128, true, false, 0.0f, false, false);
+	verify_case("id_srgb_flip_wide", 128, 128, 128, 128, true, true, 0.0f, true, false);
+	verify_case("id_srgb_sharp", 128, 128, 128, 128, true, false, 0.5f, false, false);
+	verify_case("id_lin8", 128, 128, 128, 128, false, false, 0.0f, false, false);
+	verify_case("fov_srgb", 256, 256, 128, 128, true, false, 0.0f, false, false);
+	verify_case("fov_srgb_sharp_flip_wide", 256, 256, 128, 128, true, true, 0.5f, true, false);
+	verify_case("fov_f16", 256, 256, 128, 128, false, false, 0.0f, false, true);
+}
 } // namespace
 
 int main()
@@ -292,6 +503,7 @@ int main()
 	@autoreleasepool
 	{
 		check_eye_x_stable();
+		check_pixel_accuracy();
 		int64_t base = run("separate", false, false);
 		CompositorOptions fx, bl;
 		bl.upscaler = CompositorOptions::Upscaler::bilinear;
@@ -300,6 +512,7 @@ int main()
 		printf("upscale cost over the plain compose: metalfx +%.3f ms, bilinear +%.3f ms (both eyes)\n",
 		       (t_fx - base) / 1e6, (t_bl - base) / 1e6);
 		check_sharpness_and_srgb();
+		check_upscale_mixed_eyes();
 		run("double-wide", true, false);
 		run("bottom-up", false, true);
 	}
