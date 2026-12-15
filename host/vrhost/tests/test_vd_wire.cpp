@@ -13,6 +13,7 @@
 
 #include <cmath>
 #include <cstddef>
+#include <set>
 #include <sys/socket.h>
 #include <thread>
 
@@ -212,6 +213,114 @@ static void stream_wrapper()
 	}
 }
 
+// The video channel's frame on the wire (send_video_frame): plain = the frame message then slice 1 exactly as
+// frame_message/slice_message build them; encrypted = one chunk per message (varint length + message + padding to
+// the block), the padding drawn fresh for every chunk; a peer Channel reads the same bytes back.
+static void video_frame_wire()
+{
+	std::vector<uint8_t> eye0(100 * 1024 + 3), eye1(77 * 1024 + 9);
+	for (size_t i = 0; i < eye0.size(); ++i)
+		eye0[i] = uint8_t(i * 13 + 1);
+	for (size_t i = 0; i < eye1.size(); ++i)
+		eye1[i] = uint8_t(i * 29 + 7);
+	FrameMetadata md{};
+	md.timestamp_us = 0x1122334455667788;
+	md.frame_index = 4242;
+	md.data_size = int32_t(eye0.size());
+	auto frame = frame_message(md, eye0);
+	auto slice = slice_message({.timestamp_us = md.timestamp_us, .stream_index = 1, .data_size = int32_t(eye1.size())}, eye1);
+	std::vector<uint8_t> expect = frame;
+	expect.insert(expect.end(), slice.begin(), slice.end());
+	auto aligned = [](size_t msg) {
+		std::vector<uint8_t> v;
+		put_varint(v, uint32_t(msg));
+		return (v.size() + msg + 15) / 16 * 16;
+	};
+	AesKey k = AesKey::random();
+	for (bool enc: {false, true})
+	{
+		int sv[2];
+		REQUIRE(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+		Channel a(sv[0]);
+		if (enc)
+			a.encrypt(k);
+		size_t wire_size = enc ? aligned(frame.size()) + aligned(slice.size()) : expect.size();
+		size_t n = 0;
+		std::thread t([&] { n = send_video_frame(a, md, eye0, eye1); });
+		std::vector<uint8_t> wire(wire_size);
+		CHECK(recv(sv[1], wire.data(), wire.size(), MSG_WAITALL) == ssize_t(wire.size()));
+		t.join();
+		CHECK(n == expect.size() and a.bytes_sent() == wire_size);
+		CHECK(recv(sv[1], wire.data(), 1, MSG_DONTWAIT) < 0); // nothing more
+		if (not enc)
+			CHECK(wire == expect);
+		else
+		{
+			CbcStream d(k, false);
+			auto plain = d.update(wire);
+			size_t pos = 0;
+			for (auto * m: {&frame, &slice})
+			{
+				size_t used = 0;
+				CHECK(get_varint(std::span(plain).subspan(pos), used) == uint32_t(m->size()));
+				CHECK(std::equal(m->begin(), m->end(), plain.begin() + pos + used));
+				pos += aligned(m->size());
+			}
+			CHECK(pos == plain.size());
+		}
+		close(sv[1]);
+	}
+
+	// round trip through a peer Channel, several frames (the chain continues across frames and sends)
+	int sp[2];
+	REQUIRE(socketpair(AF_UNIX, SOCK_STREAM, 0, sp) == 0);
+	{
+		Channel w(sp[0]), r(sp[1]);
+		w.encrypt(k);
+		r.encrypt(k);
+		std::thread t([&] {
+			for (int f = 0; f < 3; ++f)
+				send_video_frame(w, md, eye0, eye1);
+		});
+		for (int f = 0; f < 3; ++f)
+		{
+			std::vector<uint8_t> got(expect.size());
+			CHECK(r.read_exact(got.data(), got.size(), 5000));
+			CHECK(got == expect);
+		}
+		t.join();
+	}
+
+	// random padding: a 2-byte message leaves 13 pad bytes per chunk, never repeated across many sends
+	int pp[2];
+	REQUIRE(socketpair(AF_UNIX, SOCK_STREAM, 0, pp) == 0);
+	Channel pw(pp[0]);
+	pw.encrypt(k);
+	std::vector<uint8_t> tiny(2, 0xdd);
+	constexpr int sends = 1000;
+	std::thread ts([&] {
+		for (int i = 0; i < sends; ++i)
+			pw.send(tiny);
+	});
+	std::vector<uint8_t> all(sends * 16);
+	CHECK(recv(pp[1], all.data(), all.size(), MSG_WAITALL) == ssize_t(all.size()));
+	ts.join();
+	CbcStream pd(k, false);
+	auto plain = pd.update(all);
+	std::set<std::vector<uint8_t>> pads;
+	size_t zero = 0;
+	for (int i = 0; i < sends; ++i)
+	{
+		CHECK(plain[i * 16] == 2 and plain[i * 16 + 1] == 0xdd and plain[i * 16 + 2] == 0xdd);
+		std::vector<uint8_t> pad(plain.begin() + i * 16 + 3, plain.begin() + (i + 1) * 16);
+		zero += std::count(pad.begin(), pad.end(), 0);
+		pads.insert(pad);
+	}
+	CHECK(pads.size() == size_t(sends)); // 13 random bytes each: a repeat means reused randomness
+	CHECK(zero < size_t(sends) * 13 / 64); // ~1/256 of the bytes expected
+	close(pp[1]);
+}
+
 static void discovery()
 {
 	AesKey disc = AesKey::random();
@@ -327,6 +436,7 @@ int main()
 	pinned_layouts();
 	big_endian_framing();
 	stream_wrapper();
+	video_frame_wire();
 	discovery();
 	settings();
 	pacing();

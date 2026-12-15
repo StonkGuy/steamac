@@ -51,6 +51,12 @@ private:
 	bool next_chunk(int timeout_ms);
 };
 
+struct FrameMetadata;
+// One video frame on the video channel (VD-FACT(eye-delivery)): the frame message (tag + metadata + eye 0; the
+// caller sets md.data_size) then slice 1 (tag + slice header with the frame's timestamp + eye 1). Returns the
+// message bytes sent (before the AES wrapper), 0 once the peer is gone.
+size_t send_video_frame(Channel &, const FrameMetadata & md, std::span<const uint8_t> eye0, std::span<const uint8_t> eye1);
+
 // Dual-stack (IPv6 any, IPv4 mapped) TCP listener; port 0 = ephemeral. Returns the fd, throws on error.
 int listen_tcp(uint16_t port, uint16_t & bound_port);
 // Dual-stack UDP socket bound to port (0 = ephemeral), broadcast allowed.

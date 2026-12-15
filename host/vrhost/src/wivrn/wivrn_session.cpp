@@ -10,6 +10,7 @@
 #include "session/clock.h"
 #include "wivrn/dnssd_publisher.h"
 #include "wivrn/known_keys.h"
+#include "wivrn/video_shards.h"
 
 #include "compositor/pacer.h"
 #include "crypto.h"
@@ -38,8 +39,6 @@ using namespace std::chrono_literals;
 
 namespace vrhost
 {
-using control_socket = wivrn::typed_socket<wivrn::TCP, wivrn::from_headset::packets, wivrn::to_headset::packets>;
-using stream_socket = wivrn::typed_socket<wivrn::UDP, wivrn::from_headset::packets, wivrn::to_headset::packets>;
 namespace fh = wivrn::from_headset;
 namespace th = wivrn::to_headset;
 
@@ -1089,34 +1088,8 @@ void WivrnSession::impl::send_frame_eye(int eye, const Frame & f, uint64_t wire,
 	// d3d11bench --vr frame stream: "Drop shard for old frame 1 (current 4)", then avcodec_send_packet failed
 	// and the client closed the session). A lost IDR is re-requested by the feedback path (idr[]).
 	bool on_control = not stream or cfg.tcp_only;
-	ssize_t max_payload = on_control ? std::numeric_limits<uint32_t>::max() : th::video_stream_data_shard::max_payload_size;
-	auto begin = out.annexb.begin(), end = out.annexb.end();
-	while (begin != end)
-	{
-		size_t payload_size = std::max<ssize_t>(0, max_payload - ssize_t(wivrn::serialized_size(shard.view_info)));
-		auto next = end - begin > ssize_t(payload_size) ? begin + payload_size : end;
-		if (next == end)
-		{
-			timing.send_end = clock.to_headset(now_ns());
-			shard.timing_info = timing;
-		}
-		shard.payload = {&*begin, size_t(next - begin)};
-		try
-		{
-			if (on_control)
-				control->send(th::video_stream_data_shard{shard});
-			else
-				stream->send(th::video_stream_data_shard{shard});
-		}
-		catch (...)
-		{
-			// network errors are handled by the receive loop
-		}
-		stats.bytes_sent += next - begin;
-		++shard.shard_idx;
-		shard.view_info.reset();
-		begin = next;
-	}
+	stats.bytes_sent += send_video_shards(control.get(), on_control ? nullptr : stream.get(), shard, out.annexb, timing,
+	                                      [this] { return clock.to_headset(now_ns()); });
 	stats.frames_sent++;
 	if (out.idr)
 		stats.idr_sent++;

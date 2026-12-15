@@ -140,6 +140,15 @@ bool Channel::read_exact(void * out, size_t n, int timeout_ms)
 	return true;
 }
 
+size_t send_video_frame(Channel & c, const FrameMetadata & md, std::span<const uint8_t> eye0, std::span<const uint8_t> eye1)
+{
+	auto frame = frame_message(md, eye0);
+	auto slice = slice_message({.timestamp_us = md.timestamp_us, .stream_index = 1, .data_size = int32_t(eye1.size())}, eye1);
+	if (not c.send(frame) or not c.send(slice))
+		return 0;
+	return frame.size() + slice.size();
+}
+
 void tune_socket(int fd, bool keepalive)
 {
 	int one = 1;
