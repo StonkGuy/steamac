@@ -425,10 +425,11 @@ int main()
 
 	// --- 5. extreme / non-finite TrackingSample::latency_s is finite and clamped in stats ------------------------
 	for (auto [lat_s, expect_us]: std::array<std::pair<float, int32_t>, 6>{
-	             {{NAN, 0}, {INFINITY, 0}, {-INFINITY, 0}, {1e10f, INT32_MAX}, {-1e10f, INT32_MIN}, {0.005f, 5000}}})
+	             {{NAN, 0}, {INFINITY, 0}, {-INFINITY, 0}, {1e10f, INT32_MAX}, {-1e10f, INT32_MIN}, {0.25f, 250000}}})
 	{
+		uint64_t t_before = session.stats().tracking.load();
 		FakeVdOptions o = base;
-		o.frames = 1;
+		o.frames = 3;
 		o.tracking_fn = [lat_s](int32_t n) {
 			TrackingSample s = sample(n);
 			s.latency_s = lat_s;
@@ -436,6 +437,9 @@ int main()
 		};
 		auto r = run_fake_vd_client(o);
 		CHECK(r.error.empty());
+		for (int w = 0; w < 50 and session.stats().tracking.load() == t_before; w++)
+			std::this_thread::sleep_for(std::chrono::milliseconds(10));
+		CHECK(session.stats().tracking.load() > t_before);
 		CHECK(session.stats().last_latency_us == expect_us);
 	}
 
