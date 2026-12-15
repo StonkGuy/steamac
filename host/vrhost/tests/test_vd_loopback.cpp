@@ -14,11 +14,14 @@
 #include "vd/vd_session.h"
 #include "wivrn/input_map.h"
 
+#include <algorithm>
+#include <array>
+#include <chrono>
 #include <cmath>
 #include <csignal>
 #include <filesystem>
-#include <algorithm>
 #include <mutex>
+#include <thread>
 
 using namespace vrhost;
 using namespace vrhost::vd;
@@ -80,6 +83,142 @@ struct Listener : SessionListener
 static int16_t tone(size_t i)
 {
 	return int16_t(8000 * std::sin(2 * M_PI * 440.0 * double(i) / 48000));
+}
+
+static void test_batched_audio(bool encrypt)
+{
+	char dir_template[] = "/tmp/vrhost-vd-audio.XXXXXX";
+	REQUIRE(mkdtemp(dir_template) != nullptr);
+	std::string dir = dir_template;
+	AesKey disc = AesKey::random();
+
+	Listener listener;
+	VdSession session({
+	        .control_port = 0,
+	        .data_port = 0,
+	        .video_port = 0,
+	        .audio_port = 0,
+	        .discovery_port = 0,
+	        .discovery_key = disc,
+	        .encrypt_local = encrypt,
+	        .accounts_file = dir + "/vd_accounts",
+	        .addresses = {"127.0.0.1"},
+	});
+	session.set_microphone(true);
+	session.start(&listener);
+	auto ports = session.ports();
+
+	std::atomic<bool> stop{false};
+	std::thread producer([&] {
+		TestPattern pattern;
+		std::array<CVPixelBufferRef, 2> bufs{};
+		uint32_t bw = 0;
+		while (not stop)
+		{
+			auto info = session.headset();
+			if (not session.connected() or not info)
+			{
+				std::this_thread::sleep_for(std::chrono::milliseconds(5));
+				continue;
+			}
+			if (bw != info->eye_width)
+			{
+				for (auto & b: bufs)
+				{
+					if (b)
+						CVPixelBufferRelease(b);
+					b = make_nv12(info->eye_width, info->eye_height);
+				}
+				bw = info->eye_width;
+			}
+			FrameTiming t = session.next_frame_timing();
+			Frame f;
+			f.frame_id = t.frame_id;
+			f.display_time = t.predicted_display;
+			session.views_at(t.predicted_display, f.pose, f.fov);
+			for (int i = 0; i < 2; ++i)
+			{
+				pattern.render(bufs[i], f.pose[i], f.fov[i], f.frame_id);
+				f.eye[i].surface = CVPixelBufferGetIOSurface(bufs[i]);
+			}
+			session.submit(f);
+		}
+		for (auto b: bufs)
+			if (b)
+				CVPixelBufferRelease(b);
+	});
+
+	FakeVdOptions o{.discovery_port = ports.discovery,
+	                .control_port = ports.control,
+	                .data_port = ports.data,
+	                .video_port = ports.video,
+	                .audio_port = ports.audio,
+	                .discovery_key = disc,
+	                .account = "audio-owner",
+	                .frames = 4,
+	                .audio = true};
+	for (size_t i = 0; i < 2000; ++i)
+		o.microphone.push_back(tone(i));
+
+	const std::array<size_t, 5> batch_samples = {400, 1500, 1152, 11520, 777};
+	size_t expected_samples = 0;
+	size_t expected_packets = 0;
+	for (size_t n: batch_samples)
+	{
+		expected_samples += n;
+		expected_packets += (n * 2 + speaker_packet_bytes - 1) / speaker_packet_bytes;
+	}
+	uint64_t packets_sent = 0;
+	auto r = run_fake_vd_client(o, [&] {
+		// Wait for the server's audio channel to be accepted and process the client's mic packet first.
+		for (int i = 0; i < 1000; ++i)
+		{
+			{
+				std::lock_guard l(listener.m);
+				if (listener.mic.size() >= 2000)
+					break;
+			}
+			std::this_thread::sleep_for(std::chrono::milliseconds(1));
+		}
+		uint64_t before = session.stats().audio_packets.load();
+		session.send_audio({});
+		CHECK(session.stats().audio_packets.load() == before);
+		size_t pos = 0;
+		for (size_t n: batch_samples)
+		{
+			std::vector<int16_t> pcm(n);
+			for (size_t i = 0; i < n; ++i, ++pos)
+				pcm[i] = tone(pos);
+			session.send_audio(pcm);
+		}
+		packets_sent = session.stats().audio_packets.load() - before;
+	});
+	CHECK(r.error.empty());
+	CHECK(packets_sent == expected_packets);
+	CHECK(r.speaker_packets == int(expected_packets));
+	CHECK(r.speaker_max_packet == int(speaker_packet_bytes));
+	REQUIRE(r.speaker.size() == expected_samples);
+	bool all_match = true;
+	for (size_t i = 0; i < expected_samples and all_match; ++i)
+		all_match = r.speaker[i] == tone(i);
+	CHECK(all_match);
+	{
+		std::lock_guard l(listener.m);
+		REQUIRE(listener.mic.size() == 2000);
+		bool mic_ok = true;
+		for (size_t i = 0; i < 2000 and mic_ok; ++i)
+			mic_ok = listener.mic[i] == tone(i);
+		CHECK(mic_ok);
+	}
+
+	stop = true;
+	producer.join();
+	session.stop();
+	std::array<int16_t, 8> after_stop{};
+	uint64_t pkts_after_stop = session.stats().audio_packets.load();
+	session.send_audio(after_stop);
+	CHECK(session.stats().audio_packets.load() == pkts_after_stop);
+	std::filesystem::remove_all(dir);
 }
 
 int main()
@@ -342,6 +481,30 @@ int main()
 		CHECK(listener.connected == 2 and listener.disconnected == 2 and listener.info.preferred_refresh_rate == 80);
 	}
 
+	// HEVC with UseAnnexB off (length_prefixed_4b directly from VtEncoder, IDR + P frames)
+	{
+		FakeVdOptions o3 = o;
+		o3.tracking.reset();
+		o3.microphone.clear();
+		o3.mobile_changes.clear();
+		o3.user_changes.clear();
+		o3.extra_requests = false;
+		o3.force_key_frame_after = 5;
+		o3.user_settings = R"({"VRFramerate":90,"VRGraphicsQuality":0})";
+		o3.mobile_settings = R"({"HmdType":1000,"UseAnnexB":false,"Features":262144})";
+		o3.frames = 12;
+		o3.annexb = false;
+		o3.audio = false;
+		auto r3 = run_fake_vd_client(o3);
+		CHECK(r3.error.empty() and r3.framing_errors == 0 and r3.decoded[0] >= 10 and r3.decoded[1] >= 10);
+		CHECK(not r3.formats.empty() and r3.formats[0].codec == VideoCodec::hevc);
+		CHECK(r3.idr[0] >= 2 and r3.idr[0] == r3.idr[1]);
+		for (int i = 0; i < 100 and session.connected(); ++i)
+			std::this_thread::sleep_for(std::chrono::milliseconds(20));
+		std::lock_guard l(listener.m);
+		CHECK(listener.connected == 3 and listener.disconnected == 3);
+	}
+
 	// speaker audio: a contiguous run of the tone (packets before the audio channel was up are dropped)
 	CHECK(r.speaker_packets > 0 and r.speaker.size() >= 960 and r.speaker_max_packet == int(speaker_packet_bytes));
 	bool speaker_ok = false;
@@ -366,5 +529,7 @@ int main()
 	producer.join();
 	session.stop();
 	std::filesystem::remove_all(dir);
+	test_batched_audio(true);
+	test_batched_audio(false);
 	return test_result("vd_loopback");
 }

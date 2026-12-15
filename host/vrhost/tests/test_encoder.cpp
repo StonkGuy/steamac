@@ -9,9 +9,13 @@
 #include "vt_decode.h"
 #include "wivrn/annexb.h"
 
+#include <CoreMedia/CoreMedia.h>
 #include <chrono>
 #include <cmath>
+#include <cstring>
+#include <span>
 #include <thread>
+#include <vector>
 
 using namespace vrhost;
 
@@ -28,9 +32,49 @@ static CVPixelBufferRef make_nv12(uint32_t w, uint32_t h)
 	return buf;
 }
 
-static void run(EncoderConfig::Codec codec)
+static std::vector<uint8_t> ref_length_prefixed(std::span<const uint8_t> annexb_stream)
+{
+	std::vector<uint8_t> out;
+	for (auto nal: annexb::split(annexb_stream))
+	{
+		uint32_t n = uint32_t(nal.size());
+		uint8_t len[4] = {uint8_t(n >> 24), uint8_t(n >> 16), uint8_t(n >> 8), uint8_t(n)};
+		out.insert(out.end(), len, len + 4);
+		out.insert(out.end(), nal.begin(), nal.end());
+	}
+	return out;
+}
+
+static std::vector<std::span<const uint8_t>> split_length_prefixed_4b(std::span<const uint8_t> data, bool & valid)
+{
+	std::vector<std::span<const uint8_t>> nals;
+	valid = true;
+	size_t pos = 0;
+	while (pos < data.size())
+	{
+		if (data.size() - pos < 4)
+		{
+			valid = false;
+			return {};
+		}
+		uint32_t len = (uint32_t(data[pos]) << 24) | (uint32_t(data[pos + 1]) << 16) |
+		               (uint32_t(data[pos + 2]) << 8) | uint32_t(data[pos + 3]);
+		pos += 4;
+		if (len == 0 or len > data.size() - pos)
+		{
+			valid = false;
+			return {};
+		}
+		nals.push_back(data.subspan(pos, len));
+		pos += len;
+	}
+	return nals;
+}
+
+static void run(EncoderConfig::Codec codec, VtEncoder::BitstreamFormat fmt = VtEncoder::BitstreamFormat::annexb)
 {
 	const bool hevc = codec == EncoderConfig::Codec::hevc;
+	const bool lp4 = fmt == VtEncoder::BitstreamFormat::length_prefixed_4b;
 	VtEncoder enc({.codec = codec, .width = 640, .height = 704, .fps = 72, .bitrate_bps = 10'000'000});
 	CHECK(enc.hardware());
 	CHECK(enc.low_latency());
@@ -48,13 +92,26 @@ static void run(EncoderConfig::Codec codec)
 		Pose eye{.orientation = {0, std::sin(i * 0.01f), 0, std::cos(i * 0.01f)}};
 		pattern.render(buf, eye, Fov{}, i);
 		bool force = i == 10;
-		EncodedFrame f = enc.encode(buf, i * 13'888'888, force);
+		EncodedFrame f = lp4 ? enc.encode(buf, i * 13'888'888, force, fmt) : enc.encode(buf, i * 13'888'888, force);
 		REQUIRE(not f.annexb.empty());
 		CHECK(f.encode_end >= f.encode_begin);
 		bool want_idr = i == 0 or i == 10; // infinite GOP: only the first frame and the requested one
 		CHECK(f.idr == want_idr);
 
-		auto nals = annexb::split(f.annexb);
+		std::vector<uint8_t> decode_annexb;
+		std::vector<std::span<const uint8_t>> nals;
+		if (lp4)
+		{
+			bool lp_valid = false;
+			nals = split_length_prefixed_4b(f.annexb, lp_valid);
+			REQUIRE(lp_valid);
+			REQUIRE(annexb::append_length_prefixed(decode_annexb, f.annexb, 4));
+			CHECK(ref_length_prefixed(decode_annexb) == f.annexb);
+		}
+		else
+		{
+			nals = annexb::split(f.annexb);
+		}
 		REQUIRE(not nals.empty());
 		if (hevc)
 		{
@@ -79,7 +136,7 @@ static void run(EncoderConfig::Codec codec)
 				}
 			}
 		}
-		CVPixelBufferRef out = dec.decode(f.annexb);
+		CVPixelBufferRef out = dec.decode(lp4 ? std::span<const uint8_t>(decode_annexb) : std::span<const uint8_t>(f.annexb));
 		REQUIRE(out);
 		CHECK(CVPixelBufferGetWidth(out) == 640 and CVPixelBufferGetHeight(out) == 704);
 		int64_t idx = TestPattern::read_frame_index(out);
@@ -89,6 +146,157 @@ static void run(EncoderConfig::Codec codec)
 		CVPixelBufferRelease(out);
 	}
 	CVPixelBufferRelease(buf);
+}
+
+static std::vector<uint8_t> pack_nals(std::span<const std::vector<uint8_t>> nals, int length_size)
+{
+	std::vector<uint8_t> out;
+	for (auto & n: nals)
+	{
+		for (int i = length_size - 1; i >= 0; --i)
+			out.push_back(uint8_t((n.size() >> (8 * i)) & 0xff));
+		out.insert(out.end(), n.begin(), n.end());
+	}
+	return out;
+}
+
+static std::vector<std::vector<uint8_t>> extract_param_sets(EncoderConfig::Codec codec)
+{
+	VtEncoder enc({.codec = codec, .width = 640, .height = 704, .fps = 72, .bitrate_bps = 10'000'000});
+	TestPattern pattern;
+	CVPixelBufferRef buf = make_nv12(640, 704);
+	REQUIRE(buf);
+	pattern.render(buf, Pose{}, Fov{}, 1);
+	EncodedFrame f = enc.encode(buf, 0, true);
+	CVPixelBufferRelease(buf);
+	std::vector<std::vector<uint8_t>> ps;
+	for (auto nal: annexb::split(f.annexb))
+	{
+		if (codec == EncoderConfig::Codec::hevc)
+		{
+			int t = annexb::hevc_nal_type(nal);
+			if (t == annexb::hevc_vps or t == annexb::hevc_sps or t == annexb::hevc_pps)
+				ps.emplace_back(nal.begin(), nal.end());
+		}
+		else
+		{
+			int t = nal.empty() ? -1 : (nal[0] & 0x1f);
+			if (t == 7 or t == 8) // H.264 SPS / PPS
+				ps.emplace_back(nal.begin(), nal.end());
+		}
+	}
+	REQUIRE(ps.size() >= (codec == EncoderConfig::Codec::hevc ? 3u : 2u));
+	return ps;
+}
+
+static CMSampleBufferRef make_sample_buffer(EncoderConfig::Codec codec, std::span<const std::vector<uint8_t>> param_sets,
+                                            int length_size, bool idr, CMBlockBufferRef block, size_t sample_size)
+{
+	std::vector<const uint8_t *> ptrs;
+	std::vector<size_t> sizes;
+	for (auto & p: param_sets)
+	{
+		ptrs.push_back(p.data());
+		sizes.push_back(p.size());
+	}
+	CMFormatDescriptionRef fmt = nullptr;
+	OSStatus st = codec == EncoderConfig::Codec::hevc
+	                      ? CMVideoFormatDescriptionCreateFromHEVCParameterSets(
+	                                nullptr, ptrs.size(), ptrs.data(), sizes.data(), length_size, nullptr, &fmt)
+	                      : CMVideoFormatDescriptionCreateFromH264ParameterSets(
+	                                nullptr, ptrs.size(), ptrs.data(), sizes.data(), length_size, &fmt);
+	REQUIRE(st == noErr and fmt);
+	CMSampleBufferRef sample = nullptr;
+	st = CMSampleBufferCreateReady(nullptr, block, fmt, 1, 0, nullptr, 1, &sample_size, &sample);
+	CFRelease(fmt);
+	REQUIRE(st == noErr and sample);
+	CFArrayRef att = CMSampleBufferGetSampleAttachmentsArray(sample, true);
+	REQUIRE(att and CFArrayGetCount(att) > 0);
+	auto dict = (CFMutableDictionaryRef)CFArrayGetValueAtIndex(att, 0);
+	CFDictionarySetValue(dict, kCMSampleAttachmentKey_NotSync, idr ? kCFBooleanFalse : kCFBooleanTrue);
+	return sample;
+}
+
+static void run_length_prefixed_parity()
+{
+	const auto hevc_ps = extract_param_sets(EncoderConfig::Codec::hevc);
+	const auto h264_ps = extract_param_sets(EncoderConfig::Codec::h264);
+
+	std::vector<uint8_t> large_nal(300, 0xab);
+	large_nal[0] = 0x26;
+	large_nal[1] = 0x01;
+	std::vector<std::vector<uint8_t>> nals_small = {{0x26, 0x01, 0xaf, 0x11}, {0x4e, 0x01, 0x05, 0x22, 0x33}, {0x02, 0x01, 0x99}};
+	std::vector<std::vector<uint8_t>> nals_large = {{0x02, 0x01, 0x55}, large_nal, {0x4e, 0x01, 0x05, 0x77}};
+
+	for (auto codec: {EncoderConfig::Codec::hevc, EncoderConfig::Codec::h264})
+	{
+		const auto & ps = codec == EncoderConfig::Codec::hevc ? hevc_ps : h264_ps;
+		for (int length_size: {1, 2, 4})
+		{
+			const auto & nals = length_size == 1 ? nals_small : nals_large;
+			std::vector<uint8_t> payload = pack_nals(nals, length_size);
+			for (bool idr: {true, false})
+			{
+				for (bool contiguous: {true, false})
+				{
+					CMBlockBufferRef block = nullptr;
+					std::vector<uint8_t> seg0, seg1;
+					if (contiguous)
+					{
+						OSStatus st = CMBlockBufferCreateWithMemoryBlock(
+						        nullptr, payload.data(), payload.size(), kCFAllocatorNull, nullptr, 0, payload.size(), 0, &block);
+						REQUIRE(st == noErr and block);
+						CHECK(CMBlockBufferIsRangeContiguous(block, 0, payload.size()));
+					}
+					else
+					{
+						size_t split = std::min<size_t>(payload.size() / 2, payload.size() - 1);
+						seg0.assign(payload.begin(), payload.begin() + split);
+						seg1.assign(payload.begin() + split, payload.end());
+						OSStatus st = CMBlockBufferCreateEmpty(nullptr, 2, 0, &block);
+						REQUIRE(st == noErr and block);
+						REQUIRE(CMBlockBufferAppendMemoryBlock(block, seg0.data(), seg0.size(), kCFAllocatorNull, nullptr, 0, seg0.size(), 0) == noErr);
+						REQUIRE(CMBlockBufferAppendMemoryBlock(block, seg1.data(), seg1.size(), kCFAllocatorNull, nullptr, 0, seg1.size(), 0) == noErr);
+						CHECK(not CMBlockBufferIsRangeContiguous(block, 0, payload.size()));
+					}
+					CMSampleBufferRef sample = make_sample_buffer(codec, ps, length_size, idr, block, payload.size());
+					EncodedFrame ab = VtEncoder::test_convert_sample(codec, VtEncoder::BitstreamFormat::annexb, sample);
+					EncodedFrame lp = VtEncoder::test_convert_sample(codec, VtEncoder::BitstreamFormat::length_prefixed_4b, sample);
+					CHECK(ab.idr == idr);
+					CHECK(lp.idr == idr);
+					CHECK(lp.annexb == ref_length_prefixed(ab.annexb));
+					std::vector<uint8_t> roundtrip;
+					CHECK(annexb::append_length_prefixed(roundtrip, lp.annexb, 4));
+					CHECK(roundtrip == ab.annexb);
+					CFRelease(sample);
+					CFRelease(block);
+				}
+			}
+		}
+	}
+
+	// Malformed AVCC/HVCC payloads must fail cleanly in both modes
+	for (std::vector<uint8_t> bad: {std::vector<uint8_t>{0, 0, 0}, std::vector<uint8_t>{0, 0, 0, 0}, std::vector<uint8_t>{0, 0, 0, 8, 1, 2}})
+	{
+		CMBlockBufferRef block = nullptr;
+		REQUIRE(CMBlockBufferCreateWithMemoryBlock(nullptr, bad.data(), bad.size(), kCFAllocatorNull, nullptr, 0, bad.size(), 0, &block) == noErr);
+		CMSampleBufferRef sample = make_sample_buffer(EncoderConfig::Codec::hevc, hevc_ps, 4, false, block, bad.size());
+		for (auto fmt: {VtEncoder::BitstreamFormat::annexb, VtEncoder::BitstreamFormat::length_prefixed_4b})
+		{
+			bool threw = false;
+			try
+			{
+				(void)VtEncoder::test_convert_sample(EncoderConfig::Codec::hevc, fmt, sample);
+			}
+			catch (const std::runtime_error &)
+			{
+				threw = true;
+			}
+			CHECK(threw);
+		}
+		CFRelease(sample);
+		CFRelease(block);
+	}
 }
 
 // Watchdog: an encode whose output comes too late (held back through the test seam, as by a hung VideoToolbox
@@ -151,6 +359,9 @@ int main()
 {
 	run(EncoderConfig::Codec::hevc);
 	run(EncoderConfig::Codec::h264);
+	run(EncoderConfig::Codec::hevc, VtEncoder::BitstreamFormat::length_prefixed_4b);
+	run(EncoderConfig::Codec::h264, VtEncoder::BitstreamFormat::length_prefixed_4b);
+	run_length_prefixed_parity();
 	run_watchdog();
 	return test_result("encoder");
 }

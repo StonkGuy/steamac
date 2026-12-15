@@ -39,20 +39,66 @@ struct VtEncoder::impl
 		OSStatus status = noErr;
 		EncodedFrame out;
 
-		void complete(EncoderConfig::Codec codec, OSStatus st, CMSampleBufferRef sample)
+		void complete(EncoderConfig::Codec codec, BitstreamFormat bitstream_fmt, OSStatus st, CMSampleBufferRef sample)
 		{
 			std::lock_guard lock(mutex);
 			status = st;
 			if (st == noErr and sample)
-				convert(codec, sample);
+				convert(codec, bitstream_fmt, sample);
 			done = true;
 			cv.notify_all();
 		}
-		void convert(EncoderConfig::Codec codec, CMSampleBufferRef sample);
+		void convert(EncoderConfig::Codec codec, BitstreamFormat bitstream_fmt, CMSampleBufferRef sample);
 	};
 };
 
-void VtEncoder::impl::Pending::convert(EncoderConfig::Codec codec, CMSampleBufferRef sample)
+static void append_be32_nal(std::vector<uint8_t> & out, std::span<const uint8_t> nal)
+{
+	const uint32_t n = uint32_t(nal.size());
+	const uint8_t len[4] = {uint8_t(n >> 24), uint8_t(n >> 16), uint8_t(n >> 8), uint8_t(n)};
+	out.insert(out.end(), len, len + 4);
+	out.insert(out.end(), nal.begin(), nal.end());
+}
+
+static bool append_length_prefixed_4b(std::vector<uint8_t> & out, std::span<const uint8_t> data, int length_size)
+{
+	if (length_size != 1 and length_size != 2 and length_size != 4)
+		return false;
+	if (length_size == 4)
+	{
+		size_t pos = 0;
+		while (pos < data.size())
+		{
+			if (data.size() - pos < 4)
+				return false;
+			const uint32_t len = (uint32_t(data[pos]) << 24) | (uint32_t(data[pos + 1]) << 16) |
+			                     (uint32_t(data[pos + 2]) << 8) | uint32_t(data[pos + 3]);
+			pos += 4;
+			if (len == 0 or len > data.size() - pos)
+				return false;
+			pos += len;
+		}
+		out.insert(out.end(), data.begin(), data.end());
+		return true;
+	}
+	size_t pos = 0;
+	while (pos < data.size())
+	{
+		if (data.size() - pos < size_t(length_size))
+			return false;
+		size_t len = 0;
+		for (int i = 0; i < length_size; ++i)
+			len = (len << 8) | data[pos + i];
+		pos += size_t(length_size);
+		if (len == 0 or len > data.size() - pos)
+			return false;
+		append_be32_nal(out, data.subspan(pos, len));
+		pos += len;
+	}
+	return true;
+}
+
+void VtEncoder::impl::Pending::convert(EncoderConfig::Codec codec, BitstreamFormat bitstream_fmt, CMSampleBufferRef sample)
 {
 	out.annexb.clear();
 	out.idr = true;
@@ -66,31 +112,77 @@ void VtEncoder::impl::Pending::convert(EncoderConfig::Codec codec, CMSampleBuffe
 	}
 
 	CMFormatDescriptionRef fmt = CMSampleBufferGetFormatDescription(sample);
+	if (not fmt)
+	{
+		status = kVTVideoEncoderMalfunctionErr;
+		return;
+	}
 	int length_size = 4;
 	size_t count = 0;
-	const uint8_t * ps;
-	size_t ps_size;
-	if (codec == EncoderConfig::Codec::hevc)
-		CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(fmt, 0, &ps, &ps_size, &count, &length_size);
-	else
-		CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fmt, 0, &ps, &ps_size, &count, &length_size);
+	const uint8_t * ps = nullptr;
+	size_t ps_size = 0;
+	auto get_ps = [&](size_t i, size_t * n_out, int * len_out) -> OSStatus {
+		return codec == EncoderConfig::Codec::hevc
+		               ? CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(fmt, i, &ps, &ps_size, n_out, len_out)
+		               : CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fmt, i, &ps, &ps_size, n_out, len_out);
+	};
+	get_ps(0, &count, &length_size);
+
+	CMBlockBufferRef block = CMSampleBufferGetDataBuffer(sample);
+	const size_t total = block ? CMBlockBufferGetDataLength(block) : 0;
+
+	size_t ps_bytes = 0;
+	if (out.idr)
+	{
+		for (size_t i = 0; i < count; ++i)
+			if (get_ps(i, nullptr, nullptr) == noErr)
+				ps_bytes += 4 + ps_size;
+	}
+	const size_t body_cap = length_size == 4 ? total : (length_size == 2 ? total * 2 : total * 3);
+	out.annexb.reserve(ps_bytes + body_cap + 64);
+
 	if (out.idr)
 	{
 		for (size_t i = 0; i < count; ++i)
 		{
-			OSStatus s = codec == EncoderConfig::Codec::hevc
-			                     ? CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(fmt, i, &ps, &ps_size, nullptr, nullptr)
-			                     : CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fmt, i, &ps, &ps_size, nullptr, nullptr);
-			if (s == noErr)
-				annexb::append_nal(out.annexb, {ps, ps_size});
+			if (get_ps(i, nullptr, nullptr) == noErr)
+			{
+				if (bitstream_fmt == BitstreamFormat::annexb)
+					annexb::append_nal(out.annexb, {ps, ps_size});
+				else
+					append_be32_nal(out.annexb, {ps, ps_size});
+			}
 		}
 	}
 
-	CMBlockBufferRef block = CMSampleBufferGetDataBuffer(sample);
-	size_t total = CMBlockBufferGetDataLength(block);
-	std::vector<uint8_t> tmp(total);
-	CMBlockBufferCopyDataBytes(block, 0, total, tmp.data());
-	if (not annexb::append_length_prefixed(out.annexb, tmp, length_size))
+	if (total == 0)
+		return;
+
+	std::span<const uint8_t> src;
+	std::vector<uint8_t> tmp;
+	char * ptr = nullptr;
+	size_t len_at = 0;
+	if (CMBlockBufferIsRangeContiguous(block, 0, total) and
+	    CMBlockBufferGetDataPointer(block, 0, &len_at, nullptr, &ptr) == kCMBlockBufferNoErr and
+	    ptr and len_at >= total)
+	{
+		src = {reinterpret_cast<const uint8_t *>(ptr), total};
+	}
+	else
+	{
+		tmp.resize(total);
+		if (CMBlockBufferCopyDataBytes(block, 0, total, tmp.data()) != kCMBlockBufferNoErr)
+		{
+			status = kVTVideoEncoderMalfunctionErr;
+			return;
+		}
+		src = tmp;
+	}
+
+	const bool ok = bitstream_fmt == BitstreamFormat::annexb
+	                        ? annexb::append_length_prefixed(out.annexb, src, length_size)
+	                        : append_length_prefixed_4b(out.annexb, src, length_size);
+	if (not ok)
 		status = kVTVideoEncoderMalfunctionErr;
 }
 
@@ -230,7 +322,7 @@ void VtEncoder::impl::stalled()
 	}
 }
 
-EncodedFrame VtEncoder::encode(CVPixelBufferRef buf, int64_t pts_ns, bool force_idr)
+EncodedFrame VtEncoder::encode(CVPixelBufferRef buf, int64_t pts_ns, bool force_idr, BitstreamFormat bitstream_fmt)
 {
 	if (not p->session)
 		throw std::runtime_error("no VideoToolbox session (not recreated after a stall)");
@@ -254,11 +346,11 @@ EncodedFrame VtEncoder::encode(CVPixelBufferRef buf, int64_t pts_ns, bool force_
 	        p->session, buf, CMTimeMake(pts_ns, 1'000'000'000), kCMTimeInvalid, props, nullptr,
 	        ^(OSStatus status, VTEncodeInfoFlags, CMSampleBufferRef sample) {
 		        if (not delay)
-			        return pending->complete(codec, status, sample);
+			        return pending->complete(codec, bitstream_fmt, status, sample);
 		        if (sample)
 			        CFRetain(sample);
 		        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delay), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-			        pending->complete(codec, status, sample);
+			        pending->complete(codec, bitstream_fmt, status, sample);
 			        if (sample)
 				        CFRelease(sample);
 		        });
@@ -303,5 +395,15 @@ void VtEncoder::test_delay_outputs(int frames, uint32_t ms)
 {
 	p->delay_ms = ms;
 	p->delay_frames = frames;
+}
+
+EncodedFrame VtEncoder::test_convert_sample(EncoderConfig::Codec codec, BitstreamFormat fmt, CMSampleBufferRef sample)
+{
+	impl::Pending pending;
+	if (sample)
+		pending.convert(codec, fmt, sample);
+	if (pending.status != noErr)
+		throw std::runtime_error("convert failed: " + std::to_string(pending.status));
+	return std::move(pending.out);
 }
 } // namespace vrhost
