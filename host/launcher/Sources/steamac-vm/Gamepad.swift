@@ -3,6 +3,7 @@ import Darwin
 import Foundation
 import GameController
 import os
+import Synchronization
 
 /// The gamepad SteamOS sees, created by the guest's fx-pad service as a uinput device (PadPort):
 /// the identity and capabilities the real controller's kernel driver exposes, so SDL's GUID-based
@@ -42,13 +43,17 @@ enum GuestPad: Equatable {
         }
     }
 
+    private static let xboxButtonCodes: [UInt16] = [
+        BTN.SOUTH, BTN.EAST, BTN.NORTH, BTN.WEST, BTN.TL, BTN.TR,
+        BTN.SELECT, BTN.START, BTN.MODE, BTN.THUMBL, BTN.THUMBR
+    ]
+    private static let sonyButtonCodes: [UInt16] = xboxButtonCodes + [BTN.TL2, BTN.TR2]
+
     /// Evdev key codes the device advertises. xpad: X/Y as BTN_X/BTN_Y. hid-playstation /
     /// hid-sony: the same codes by position (square BTN_WEST, triangle BTN_NORTH) plus digital
     /// L2/R2 next to the analog triggers.
     var buttonCodes: [UInt16] {
-        let common = [BTN.SOUTH, BTN.EAST, BTN.NORTH, BTN.WEST, BTN.TL, BTN.TR,
-                      BTN.SELECT, BTN.START, BTN.MODE, BTN.THUMBL, BTN.THUMBR]
-        return sony ? common + [BTN.TL2, BTN.TR2] : common
+        sony ? GuestPad.sonyButtonCodes : GuestPad.xboxButtonCodes
     }
 
     /// Axes (the same for all three): sticks, analog triggers, the dpad as a hat.
@@ -104,15 +109,20 @@ final class PadPort {
     let guestInputFd: Int32
     private let readFd: Int32
     private let writeFd: Int32
-    /// Bytes the pipe has not taken yet, whole lines in order. Beyond `maxPending` (the guest
-    /// stopped reading) everything waiting is dropped and lines start clean again.
+    /// Bytes the pipe has not taken yet, whole lines in order from `pendingHead..<pending.count`.
+    /// Beyond `maxPending` (the guest stopped reading) everything waiting is dropped and lines start clean again.
     private var pending: [UInt8] = []
+    private var pendingHead = 0
+    private var pendingCount: Int { pending.count - pendingHead }
     /// One newest input per report ID: a state report must not replace a lizard key-up or
     /// wireless Disconnect. Ordered commands promote these reports before appending a barrier.
     private var latest: [UInt8: [UInt8]] = [:]
     private var latestOrder: [UInt8] = []
     private var latestBytes = 0
+    private var latestPool: [[UInt8]] = []
+    private static let hidInputPrefix: [UInt8] = Array("hid-input ".utf8)
     private static let maxPending = 256 * 1024
+    private static let compactionThreshold = 4096
     private var writable: DispatchSourceWrite?
     private var writableArmed = false
     /// Guards `pending`, `latest*`, `writable`/`writableArmed` and their suspend/resume balance: HID
@@ -153,44 +163,100 @@ final class PadPort {
     /// Any thread (main, `hidQueue`).
     @discardableResult
     func send(_ line: String) -> Bool {
+        var line = line
+        return line.withUTF8 { sendLineBytes($0) }
+    }
+
+    /// Zero-alloc variant for preformatted ASCII lines without a trailing newline.
+    @discardableResult
+    func sendLineBytes(_ line: UnsafeBufferPointer<UInt8>) -> Bool {
+        let total = line.count + 1
         os_unfair_lock_lock(&lock)
         defer { os_unfair_lock_unlock(&lock) }
-        let bytes = Array((line + "\n").utf8)
         // A remove/create or feature reply is a barrier: older input belongs before it,
         // never after the next device has been created on the same port.
         promoteLatest()
-        if pending.count + bytes.count > PadPort.maxPending {
-            pending.removeAll()
-            if bytes.count > PadPort.maxPending { return false }
+        if pendingCount + total > PadPort.maxPending {
+            pending.removeAll(keepingCapacity: true)
+            pendingHead = 0
+            if total > PadPort.maxPending { return false }
             // A dropped partial line would merge with the next one: a newline ends it.
             pending.append(UInt8(ascii: "\n"))
+        } else if pendingHead > 0 && pending.count + total > pending.capacity {
+            compactPending()
         }
-        pending += bytes
+        pending.reserveCapacity(pending.count + total)
+        pending.append(contentsOf: line)
+        pending.append(UInt8(ascii: "\n"))
         flushLocked()
         return true
     }
 
     /// Full-state input: replace only an unsent report with the same ID. Commands use send().
-    @discardableResult
     /// Any thread (main, `hidQueue`).
+    @discardableResult
     func sendLatest(_ line: String, reportID: UInt8) -> Bool {
-        let bytes = Array((line + "\n").utf8)
-        if bytes.count > PadPort.maxPending { return false }
+        var line = line
+        return line.withUTF8 { utf8 in
+            enqueueLatest(reportID: reportID, lineLength: utf8.count + 1) { buf in
+                buf.reserveCapacity(buf.count + utf8.count + 1)
+                buf.append(contentsOf: utf8)
+                buf.append(UInt8(ascii: "\n"))
+            }
+        }
+    }
+
+    /// Zero-alloc HID report input coalescing: formats `hid-input <hex>\n` directly into
+    /// `pending` or a pooled/swapped `latest[reportID]` buffer.
+    @discardableResult
+    func sendLatestHIDReport(_ report: UnsafeBufferPointer<UInt8>, reportID: UInt8) -> Bool {
+        let lineLength = PadPort.hidInputPrefix.count + report.count * 2 + 1
+        return enqueueLatest(reportID: reportID, lineLength: lineLength) { buf in
+            PadPort.appendHIDInputLine(report, to: &buf)
+        }
+    }
+
+    private func enqueueLatest(reportID: UInt8, lineLength: Int, writeInto: (inout [UInt8]) -> Void) -> Bool {
+        if lineLength > PadPort.maxPending { return false }
         os_unfair_lock_lock(&lock)
         defer { os_unfair_lock_unlock(&lock) }
-        if !pending.isEmpty {
+        if pendingCount > 0 {
             let previousSize = latest[reportID]?.count ?? 0
-            guard pending.count + latestBytes - previousSize + bytes.count <= PadPort.maxPending else { return false }
-            if latest.updateValue(bytes, forKey: reportID) != nil {
+            guard pendingCount + latestBytes - previousSize + lineLength <= PadPort.maxPending else { return false }
+            var staged = latestPool.popLast() ?? []
+            staged.removeAll(keepingCapacity: true)
+            writeInto(&staged)
+            if latest[reportID] != nil {
+                swap(&staged, &latest[reportID]!)
+                staged.removeAll(keepingCapacity: true)
+                if latestPool.count < 16 { latestPool.append(staged) }
                 latestOrder.removeAll { $0 == reportID }
+            } else {
+                latest[reportID] = staged
             }
             latestOrder.append(reportID)
-            latestBytes += bytes.count - previousSize
+            latestBytes += lineLength - previousSize
             return true
         }
-        pending = bytes
+        pending.removeAll(keepingCapacity: true)
+        pendingHead = 0
+        writeInto(&pending)
         flushLocked()
         return true
+    }
+
+    private static func appendHIDInputLine(_ report: UnsafeBufferPointer<UInt8>, to buf: inout [UInt8]) {
+        let lineLength = hidInputPrefix.count + report.count * 2 + 1
+        buf.reserveCapacity(buf.count + lineLength)
+        buf.append(contentsOf: hidInputPrefix)
+        let hexOffset = buf.count
+        buf.append(contentsOf: repeatElement(0, count: report.count * 2 + 1))
+        buf.withUnsafeMutableBufferPointer { dst in
+            if let base = dst.baseAddress {
+                HIDPassthrough.writeHex(report, into: base + hexOffset)
+                dst[hexOffset + report.count * 2] = UInt8(ascii: "\n")
+            }
+        }
     }
 
     private func flush() {
@@ -199,16 +265,46 @@ final class PadPort {
         os_unfair_lock_unlock(&lock)
     }
 
+    private func compactPending() {
+        guard pendingHead > 0 else { return }
+        let remaining = pending.count - pendingHead
+        if remaining > 0 {
+            pending.withUnsafeMutableBufferPointer { buf in
+                if let base = buf.baseAddress {
+                    _ = Darwin.memmove(base, base + pendingHead, remaining)
+                }
+            }
+            pending.removeLast(pendingHead)
+        } else {
+            pending.removeAll(keepingCapacity: true)
+        }
+        pendingHead = 0
+    }
+
+    private func compactPendingIfNeeded() {
+        if pendingHead >= pending.count {
+            pending.removeAll(keepingCapacity: true)
+            pendingHead = 0
+        } else if pendingHead >= PadPort.compactionThreshold && pendingHead * 2 >= pending.count {
+            compactPending()
+        }
+    }
+
     /// Caller holds `lock`.
     private func flushLocked() {
         while true {
-            while !pending.isEmpty {
-                let n = pending.withUnsafeBytes { Darwin.write(writeFd, $0.baseAddress, $0.count) }
+            while pendingHead < pending.count {
+                let remaining = pending.count - pendingHead
+                let n = pending.withUnsafeBytes {
+                    Darwin.write(writeFd, $0.baseAddress! + pendingHead, remaining)
+                }
                 if n > 0 {
-                    pending.removeFirst(n)
+                    pendingHead += n
+                    compactPendingIfNeeded()
                 } else if n < 0 && errno == EINTR {
                     continue
                 } else {
+                    compactPendingIfNeeded()
                     armWritable(true)
                     return
                 }
@@ -223,9 +319,18 @@ final class PadPort {
 
     private func promoteLatest() {
         guard !latest.isEmpty else { return }
+        compactPendingIfNeeded()
+        if pendingHead > 0 && pending.count + latestBytes > pending.capacity {
+            compactPending()
+        }
         pending.reserveCapacity(pending.count + latestBytes)
-        for id in latestOrder { pending.append(contentsOf: latest[id]!) }
-        latest.removeAll(keepingCapacity: true)
+        for id in latestOrder {
+            if var buf = latest.removeValue(forKey: id) {
+                pending.append(contentsOf: buf)
+                buf.removeAll(keepingCapacity: true)
+                if latestPool.count < 16 { latestPool.append(buf) }
+            }
+        }
         latestOrder.removeAll(keepingCapacity: true)
         latestBytes = 0
     }
@@ -300,13 +405,104 @@ final class PadPort {
                 break
             }
             let lines = String(decoding: got, as: UTF8.self).split(separator: "\n").map(String.init)
-            check(port.pending.isEmpty && port.latest.isEmpty, "flush drained pending and latest")
+            check(port.pending.isEmpty && port.pendingHead == 0 && port.latest.isEmpty, "flush drained pending and latest")
             check(lines == ["parked-control", "hid-input 0100", "hid-input 4600", "hid-input 4202",
                             "remove", "hid-create NEW"], "per-ID latest precedes remove/create in order")
         } catch {
             failures.append("PadPort coalesce: setup \(error)")
         }
         log("selftest-settings: PadPort coalesce: \(checks) checks, \(failures.isEmpty ? "PASS" : failures.joined(separator: "; "))")
+        return failures
+    }
+
+    /// Stream selftest: $O(1)$ `pendingHead` cursor, threshold compaction, pooled `latest` swapping,
+    /// and zero-alloc `sendLatestHIDReport` over a backed-up pipe.
+    static func compactionSelfCheck() -> [String] {
+        var failures: [String] = []
+        var checks = 0
+        func check(_ ok: Bool, _ name: String) {
+            checks += 1
+            if !ok { failures.append("PadPort compaction: \(name)") }
+        }
+        do {
+            let port = try PadPort(player: 3)
+            _ = fcntl(port.guestInputFd, F_SETFL, fcntl(port.guestInputFd, F_GETFL) | O_NONBLOCK)
+            var expected = Data()
+            // Exceed OS pipe capacity (16-64 KiB) so pendingHead < pending.count remains buffered.
+            for i in 0..<3000 {
+                let line = String(format: "ev 3:0:%06d 3:1:%06d 3:2:%03d 1:304:%d", i, -i, i & 255, i & 1)
+                check(port.send(line), "send line \(i)")
+                expected.append(contentsOf: line.utf8)
+                expected.append(UInt8(ascii: "\n"))
+            }
+            check(port.pendingCount > 0, "backed-up pipe leaves bytes in pending")
+
+            // Exercise pooled staging + swapped `latest[reportID]` while pipe is backed up.
+            let r1: [UInt8] = [0x01, 0x10, 0x20, 0x30]
+            let r42a: [UInt8] = [0x42, 0xaa, 0xbb, 0xcc, 0xdd]
+            let r42b: [UInt8] = [0x42, 0x01, 0x02, 0x03, 0x04]
+            let r46: [UInt8] = [0x46, 0x00]
+            check(r42a.withUnsafeBufferPointer { port.sendLatestHIDReport($0, reportID: 0x42) }, "sendLatestHIDReport 0x42a")
+            check(r1.withUnsafeBufferPointer { port.sendLatestHIDReport($0, reportID: 0x01) }, "sendLatestHIDReport 0x01")
+            check(r46.withUnsafeBufferPointer { port.sendLatestHIDReport($0, reportID: 0x46) }, "sendLatestHIDReport 0x46")
+            check(r42b.withUnsafeBufferPointer { port.sendLatestHIDReport($0, reportID: 0x42) }, "swap latest[0x42]")
+            check(port.latest.count == 3 && !port.latestPool.isEmpty, "swap returned replaced buffer to latestPool")
+            for r in [r1, r46, r42b] {
+                expected.append(contentsOf: ("hid-input " + HIDPassthrough.hex(r) + "\n").utf8)
+            }
+
+            // Read 2048-byte chunks so pendingHead advances in O(1) before compaction threshold (4096)
+            // and then triggers threshold compaction back to pendingHead == 0.
+            var got = Data()
+            var chunk = [UInt8](repeating: 0, count: 2048)
+            var sawNonZeroHead = false
+            var sawCompaction = false
+            var lastHead = 0
+            var steps = 0
+            while (port.pendingCount > 0 || !port.latest.isEmpty) && steps < 10000 {
+                steps += 1
+                while true {
+                    let n = Darwin.read(port.guestInputFd, &chunk, chunk.count)
+                    if n > 0 { got.append(contentsOf: chunk[..<n]); break }
+                    if n < 0 && errno == EINTR { continue }
+                    break
+                }
+                port.flush()
+                if port.pendingHead > 0 && port.pendingCount > 0 {
+                    sawNonZeroHead = true
+                }
+                if lastHead >= PadPort.compactionThreshold && port.pendingHead == 0 && port.pendingCount > 0 {
+                    sawCompaction = true
+                }
+                lastHead = port.pendingHead
+            }
+            // Drain any remaining bytes sitting in the kernel pipe.
+            var tail = [UInt8](repeating: 0, count: 4096)
+            while true {
+                let n = Darwin.read(port.guestInputFd, &tail, tail.count)
+                if n > 0 { got.append(contentsOf: tail[..<n]); continue }
+                if n < 0 && errno == EINTR { continue }
+                break
+            }
+            check(sawNonZeroHead, "partial write advances pendingHead without immediate shift")
+            check(sawCompaction, "threshold compaction resets pendingHead while preserving unread bytes")
+            check(port.pending.isEmpty && port.pendingHead == 0 && port.latest.isEmpty, "full drain clears pending and latest")
+            check(got == expected, "byte-for-byte parity across compaction and HID latest swap")
+
+            // Verify maxPending capacity check uses unread `pendingCount` (not `pending.count` with dead prefix).
+            let capPort = try PadPort(player: 3)
+            _ = fcntl(capPort.guestInputFd, F_SETFL, fcntl(capPort.guestInputFd, F_GETFL) | O_NONBLOCK)
+            capPort.pending = [UInt8](repeating: UInt8(ascii: "x"), count: PadPort.maxPending)
+            capPort.pendingHead = 4096
+            // Unread bytes = maxPending - 4096, so a 100-byte line must fit without dropping `pending`.
+            check(capPort.send(String(repeating: "a", count: 99)), "pendingHead dead prefix does not count toward maxPending")
+            // A fresh pipe buffers up to 64 KiB on flush, leaving ~192 KiB > 150 KiB in pendingCount.
+            check(capPort.pendingCount > 150_000 && capPort.pendingCount <= PadPort.maxPending,
+                  "existing unread pending retained within maxPending")
+        } catch {
+            failures.append("PadPort compaction: setup \(error)")
+        }
+        log("input selftest: PadPort compaction: \(checks) checks, \(failures.isEmpty ? "PASS" : failures.joined(separator: "; "))")
         return failures
     }
 
@@ -344,7 +540,16 @@ private final class PadSlot {
     private var paused = false
     private let rumble = Rumble()
     /// Input reports sent to the guest since the passed-through device was created.
-    private var hidInputs = 0
+    private let hidInputs = Atomic<Int>(0)
+    /// Preallocated scratch buffer for `ev ...` ASCII serialization (main thread only).
+    private var evScratch: [UInt8] = []
+    /// Pooled report staging buffers reused between main-thread HID callbacks and `hidQueue`.
+    private final class HIDReportBuffer {
+        var bytes: [UInt8] = []
+        init() { bytes.reserveCapacity(128) }
+    }
+    private var hidReportPool: [HIDReportBuffer] = []
+    private var hidReportPoolLock = os_unfair_lock()
     /// HID input reports (hex + pipe write) of every pad, off the main thread (which the report callback
     /// runs on): one serial queue keeps each pad's report order.
     private static let hidQueue = DispatchQueue(label: "steamac.pad.hid")
@@ -403,6 +608,20 @@ private final class PadSlot {
         if paused && remote != nil { remoteRumble?(0, 0) }
     }
 
+    private func takeHIDReportBuffer() -> HIDReportBuffer {
+        os_unfair_lock_lock(&hidReportPoolLock)
+        let buf = hidReportPool.popLast()
+        os_unfair_lock_unlock(&hidReportPoolLock)
+        return buf ?? HIDReportBuffer()
+    }
+
+    private func recycleHIDReportBuffer(_ buf: HIDReportBuffer) {
+        buf.bytes.removeAll(keepingCapacity: true)
+        os_unfair_lock_lock(&hidReportPoolLock)
+        if hidReportPool.count < 16 { hidReportPool.append(buf) }
+        os_unfair_lock_unlock(&hidReportPoolLock)
+    }
+
     func hidInput(_ report: UnsafeBufferPointer<UInt8>) {
         guard let device = guestHID, !paused, let first = report.first else { return }
         let reportID = GenericHIDRouting.reportID(numbered: device.numbered, firstByte: first)
@@ -410,14 +629,19 @@ private final class PadSlot {
         // this 250–1000 Hz path never runs the hex encoding or pipe write on the frame thread.
         // `guestHID`/`paused` are read here on the main thread (never on `hidQueue`): a snapshot
         // is all the queued write needs — the guest ignores a report for a pad it no longer has.
-        let bytes = Array(report)
+        let staging = takeHIDReportBuffer()
+        staging.bytes.removeAll(keepingCapacity: true)
+        staging.bytes.append(contentsOf: report)
         Self.hidQueue.async { [weak self] in
             guard let self else { return }
-            if self.port.sendLatest("hid-input " + HIDPassthrough.hex(bytes), reportID: reportID) {
-                self.hidInputs += 1
-                if self.hidInputs == 1 {
-                    log("\(self.tag): first input report to SteamOS: id 0x\(String(bytes[0], radix: 16)), \(bytes.count) bytes")
-                }
+            let firstByte = staging.bytes[0]
+            let count = staging.bytes.count
+            let sent = staging.bytes.withUnsafeBufferPointer {
+                self.port.sendLatestHIDReport($0, reportID: reportID)
+            }
+            self.recycleHIDReportBuffer(staging)
+            if sent && self.hidInputs.wrappingAdd(1, ordering: .relaxed).newValue == 1 {
+                log("\(self.tag): first input report to SteamOS: id 0x\(String(firstByte, radix: 16)), \(count) bytes")
             }
         }
     }
@@ -429,7 +653,10 @@ private final class PadSlot {
             log("\(tag): the guest's pad service is ready")
             serviceReady = true
             hidCapable = false
-            if let d = guestHID { hid?.deactivate(d, owner: self) }
+            if let d = guestHID {
+                hid?.deactivate(d, owner: self)
+                Self.hidQueue.sync {}
+            }
             guestPad = nil
             guestHID = nil
             rumble.set(strong: 0, weak: 0)
@@ -606,7 +833,7 @@ private final class PadSlot {
                 return
             }
             guestHID = d
-            hidInputs = 0
+            hidInputs.store(0, ordering: .relaxed)
             hid?.activate(d, owner: self) { [weak self] report in self?.hidInput(report) }
             log("\(tag): SteamOS sees the \(d.identity.name) itself, passed through (\(want.why))")
         }
@@ -628,7 +855,7 @@ private final class PadSlot {
     }
 
     private func apply(_ next: GamepadBridge.PadState) {
-        let pressed = next.buttons.contains { $0.value && state.buttons[$0.key] != true }
+        let pressed = (next.buttons.mask & ~state.buttons.mask) != 0
         if let intercept, intercept(pressed) {
             // Nothing is queued for the paused guest; `state` stays what the guest last got, so
             // the first change after the wake sends the difference (a tapped wake button: none).
@@ -638,19 +865,36 @@ private final class PadSlot {
             state = next
             return
         }
-        var events: [String] = []
-        for c in pad.buttonCodes where next.buttons[c] != state.buttons[c] {
-            events.append("\(EV.KEY):\(c):\(next.buttons[c] == true ? 1 : 0)")
+        let buttonDiff = next.buttons.mask ^ state.buttons.mask
+        let axesChanged = next.axes != state.axes
+        guard buttonDiff != 0 || axesChanged else { return }
+
+        evScratch.removeAll(keepingCapacity: true)
+        if evScratch.capacity < 256 { evScratch.reserveCapacity(256) }
+        evScratch.append(UInt8(ascii: "e"))
+        evScratch.append(UInt8(ascii: "v"))
+        if buttonDiff != 0 {
+            for c in pad.buttonCodes {
+                let bit = GamepadBridge.PadState.buttonBit(c)
+                if (buttonDiff & bit) != 0 {
+                    evScratch.append(UInt8(ascii: " "))
+                    GamepadBridge.appendASCII(EV.KEY, to: &evScratch)
+                    evScratch.append(UInt8(ascii: ":"))
+                    GamepadBridge.appendASCII(c, to: &evScratch)
+                    evScratch.append(UInt8(ascii: ":"))
+                    evScratch.append((next.buttons.mask & bit) != 0 ? UInt8(ascii: "1") : UInt8(ascii: "0"))
+                }
+            }
         }
-        for a in GamepadBridge.axisCodes where next.axes[a] != state.axes[a] {
-            events.append("\(EV.ABS):\(a):\(next.axes[a] ?? 0)")
+        if axesChanged {
+            GamepadBridge.appendChangedAxes(from: state.axes, to: next.axes, into: &evScratch)
         }
-        let homeChanged = next.buttons[BTN.MODE] != state.buttons[BTN.MODE]
+        let homeChanged = (buttonDiff & GamepadBridge.PadState.buttonBit(BTN.MODE)) != 0
         state = next
-        if !events.isEmpty {
-            let accepted = port.send("ev " + events.joined(separator: " "))
+        if evScratch.count > 2 {
+            let accepted = evScratch.withUnsafeBufferPointer { port.sendLineBytes($0) }
             if homeChanged {
-                log("\(tag): Home/PS \(next.buttons[BTN.MODE] == true ? "pressed" : "released") "
+                log("\(tag): Home/PS \((next.buttons.mask & GamepadBridge.PadState.buttonBit(BTN.MODE)) != 0 ? "pressed" : "released") "
                     + (accepted ? "queued for SteamOS" : "dropped before pad port"))
             }
         }
@@ -684,7 +928,156 @@ private final class PadSlot {
         "pad \(index == 0 ? "" : "\(index + 1) ")\(current?.title ?? "none"), service \(serviceReady ? "ready" : "not ready")\(hidCapable ? " (hid)" : ""), "
             + "controller \(controller.map(GamepadBridge.logDisplayName(of:)) ?? "none"), rumble \(rumble.level.strong) \(rumble.level.weak)"
             + ", Home/PS \(GamepadBridge.homeDiagnostic(controller?.extendedGamepad?.buttonHome))"
-            + ", hid inputs \(hidInputs)"
+            + ", hid inputs \(hidInputs.load(ordering: .relaxed))"
+    }
+
+    /// Stream selftest: verify byte-for-byte parity between flat `PadState` scratch ASCII
+    /// serialization in `PadSlot.apply` and the dictionary/string wire reference across all pad
+    /// kinds, button orders, axis edge values, and atomic `hidInputs`.
+    static func applyFormatSelfCheck() -> [String] {
+        var failures: [String] = []
+        var checks = 0
+        func check(_ ok: Bool, _ name: String) {
+            checks += 1
+            if !ok { failures.append("PadSlot applyFormat: \(name)") }
+        }
+        func referenceLine(pad: GuestPad, prev: GamepadBridge.PadState, next: GamepadBridge.PadState) -> String? {
+            var prevButtons: [UInt16: Bool] = [:]
+            var nextButtons: [UInt16: Bool] = [:]
+            for c in pad.buttonCodes {
+                prevButtons[c] = prev.buttons[c]
+                nextButtons[c] = next.buttons[c]
+            }
+            var prevAxes: [UInt16: Int32] = [:]
+            var nextAxes: [UInt16: Int32] = [:]
+            for a in GamepadBridge.axisCodes {
+                prevAxes[a] = prev.axes[a]
+                nextAxes[a] = next.axes[a]
+            }
+            var events: [String] = []
+            for c in pad.buttonCodes where nextButtons[c] != prevButtons[c] {
+                events.append("\(EV.KEY):\(c):\(nextButtons[c] == true ? 1 : 0)")
+            }
+            for a in GamepadBridge.axisCodes where nextAxes[a] != prevAxes[a] {
+                events.append("\(EV.ABS):\(a):\(nextAxes[a] ?? 0)")
+            }
+            return events.isEmpty ? nil : "ev " + events.joined(separator: " ") + "\n"
+        }
+
+        func drainPipe(_ fd: Int32) -> String {
+            var data = Data()
+            var buf = [UInt8](repeating: 0, count: 4096)
+            while true {
+                let n = Darwin.read(fd, &buf, buf.count)
+                if n > 0 { data.append(contentsOf: buf[..<n]); continue }
+                if n < 0 && errno == EINTR { continue }
+                break
+            }
+            return String(decoding: data, as: UTF8.self)
+        }
+
+        do {
+            for pad in [GuestPad.xbox360, .dualSense, .dualShock4] {
+                let port = try PadPort(player: 3)
+                _ = fcntl(port.guestInputFd, F_SETFL, fcntl(port.guestInputFd, F_GETFL) | O_NONBLOCK)
+                let slot = PadSlot(index: 0, port: port, settings: LauncherSettings.shared, typeOverride: nil, hid: nil)
+                slot.guestPad = pad
+                slot.state = GamepadBridge.rest(pad)
+
+                // Step 1: press all pad buttons (checks Sony TL2/TR2 ordering after THUMBR) + extreme axes.
+                var s1 = GamepadBridge.rest(pad)
+                for c in pad.buttonCodes { s1.buttons[c] = true }
+                s1.axes[ABS.X] = Int32.min
+                s1.axes[ABS.Y] = Int32.max
+                s1.axes[ABS.Z] = 255
+                s1.axes[ABS.RX] = -32768
+                s1.axes[ABS.RY] = 32767
+                s1.axes[ABS.RZ] = 128
+                s1.axes[ABS.HAT0X] = -1
+                s1.axes[ABS.HAT0Y] = 1
+                let expected1 = referenceLine(pad: pad, prev: slot.state, next: s1) ?? ""
+                slot.apply(s1)
+                let actual1 = drainPipe(port.guestInputFd)
+                check(actual1 == expected1, "\(pad.logTitle) full press + extreme axes parity")
+
+                // Step 2: identical state must emit 0 bytes.
+                slot.apply(s1)
+                check(drainPipe(port.guestInputFd).isEmpty, "\(pad.logTitle) identical state emits nothing")
+
+                // Step 3: partial button releases (including BTN.MODE and TL2/TR2 for Sony) + zero/mixed axes.
+                var s2 = s1
+                s2.buttons[BTN.SOUTH] = false
+                s2.buttons[BTN.MODE] = false
+                if pad.sony { s2.buttons[BTN.TL2] = false }
+                s2.axes[ABS.X] = 0
+                s2.axes[ABS.Y] = -1
+                s2.axes[ABS.HAT0X] = 1
+                s2.axes[ABS.HAT0Y] = 0
+                let expected2 = referenceLine(pad: pad, prev: slot.state, next: s2) ?? ""
+                slot.apply(s2)
+                let actual2 = drainPipe(port.guestInputFd)
+                check(actual2 == expected2, "\(pad.logTitle) partial release + zero axes parity")
+
+                // Step 4: RemotePad decode parity + rest return.
+                var remote = GamepadBridge.RemotePad(number: 0, kind: pad)
+                remote.buttons = 0xffff
+                remote.leftTrigger = 200
+                remote.rightTrigger = 1
+                remote.leftX = -12345
+                remote.leftY = 23456
+                remote.rightX = 32767
+                remote.rightY = -32768
+                let s3 = GamepadBridge.read(remote, as: pad, swapABXY: true, deadzone: 0.1)
+                let expected3 = referenceLine(pad: pad, prev: slot.state, next: s3) ?? ""
+                slot.apply(s3)
+                check(drainPipe(port.guestInputFd) == expected3, "\(pad.logTitle) RemotePad read parity")
+
+                let restState = GamepadBridge.rest(pad)
+                let expected4 = referenceLine(pad: pad, prev: slot.state, next: restState) ?? ""
+                slot.apply(restState)
+                check(drainPipe(port.guestInputFd) == expected4, "\(pad.logTitle) return to rest parity")
+            }
+
+            // Verify Atomic<Int> hidInputs visibility in stateLine and staging pool round-trip.
+            let port = try PadPort(player: 3)
+            let slot = PadSlot(index: 0, port: port, settings: LauncherSettings.shared, typeOverride: nil, hid: nil)
+            slot.hidInputs.store(0, ordering: .relaxed)
+            check(slot.stateLine.contains("hid inputs 0"), "atomic hidInputs starts at 0")
+            _ = slot.hidInputs.wrappingAdd(42, ordering: .relaxed)
+            check(slot.stateLine.contains("hid inputs 42"), "atomic hidInputs reflects increment")
+            let buf = slot.takeHIDReportBuffer()
+            buf.bytes.append(contentsOf: [0x01, 0x02, 0x03])
+            slot.recycleHIDReportBuffer(buf)
+            let reused = slot.takeHIDReportBuffer()
+            check(reused === buf && reused.bytes.isEmpty, "HIDReportBuffer pool reuses cleared instance")
+
+            // Exercise concurrent hidQueue -> PadPort.sendLatestHIDReport -> Atomic<Int> hidInputs + pool recycle.
+            let hidPort = try PadPort(player: 3)
+            _ = fcntl(hidPort.guestInputFd, F_SETFL, fcntl(hidPort.guestInputFd, F_GETFL) | O_NONBLOCK)
+            let hidSlot = PadSlot(index: 0, port: hidPort, settings: LauncherSettings.shared, typeOverride: nil, hid: nil)
+            let rawReport: [UInt8] = [0x01, 0x80, 0x80, 0x7f, 0x7f, 0x00, 0x00, 0x08]
+            for _ in 0..<4 {
+                let staging = hidSlot.takeHIDReportBuffer()
+                staging.bytes.removeAll(keepingCapacity: true)
+                staging.bytes.append(contentsOf: rawReport)
+                PadSlot.hidQueue.async {
+                    let sent = staging.bytes.withUnsafeBufferPointer {
+                        hidPort.sendLatestHIDReport($0, reportID: 0x01)
+                    }
+                    hidSlot.recycleHIDReportBuffer(staging)
+                    if sent { _ = hidSlot.hidInputs.wrappingAdd(1, ordering: .relaxed) }
+                }
+            }
+            PadSlot.hidQueue.sync {}
+            check(hidSlot.hidInputs.load(ordering: .relaxed) == 4, "hidQueue atomic hidInputs count == 4")
+            let hidOutput = drainPipe(hidPort.guestInputFd)
+            let expectedLine = "hid-input " + HIDPassthrough.hex(rawReport) + "\n"
+            check(hidOutput == String(repeating: expectedLine, count: 4), "hidQueue sendLatestHIDReport wire parity")
+        } catch {
+            failures.append("PadSlot applyFormat: setup \(error)")
+        }
+        log("input selftest: PadSlot applyFormat: \(checks) checks, \(failures.isEmpty ? "PASS" : failures.joined(separator: "; "))")
+        return failures
     }
 }
 
@@ -1053,8 +1446,69 @@ final class GamepadBridge {
     }
 
     struct PadState: Equatable {
-        var buttons: [UInt16: Bool] = [:]
-        var axes: [UInt16: Int32] = [:]
+        struct Buttons: Equatable {
+            var mask: UInt16 = 0
+
+            subscript(code: UInt16) -> Bool {
+                get {
+                    let bit = PadState.buttonBit(code)
+                    return bit != 0 && (mask & bit) != 0
+                }
+                set {
+                    let bit = PadState.buttonBit(code)
+                    guard bit != 0 else { return }
+                    if newValue { mask |= bit } else { mask &= ~bit }
+                }
+            }
+        }
+
+        struct Axes: Equatable {
+            var x: Int32 = 0
+            var y: Int32 = 0
+            var z: Int32 = 0
+            var rx: Int32 = 0
+            var ry: Int32 = 0
+            var rz: Int32 = 0
+            var hat0x: Int32 = 0
+            var hat0y: Int32 = 0
+
+            subscript(code: UInt16) -> Int32 {
+                get {
+                    switch code {
+                    case ABS.X: return x
+                    case ABS.Y: return y
+                    case ABS.Z: return z
+                    case ABS.RX: return rx
+                    case ABS.RY: return ry
+                    case ABS.RZ: return rz
+                    case ABS.HAT0X: return hat0x
+                    case ABS.HAT0Y: return hat0y
+                    default: return 0
+                    }
+                }
+                set {
+                    switch code {
+                    case ABS.X: x = newValue
+                    case ABS.Y: y = newValue
+                    case ABS.Z: z = newValue
+                    case ABS.RX: rx = newValue
+                    case ABS.RY: ry = newValue
+                    case ABS.RZ: rz = newValue
+                    case ABS.HAT0X: hat0x = newValue
+                    case ABS.HAT0Y: hat0y = newValue
+                    default: break
+                    }
+                }
+            }
+        }
+
+        var buttons = Buttons()
+        var axes = Axes()
+
+        static func buttonBit(_ code: UInt16) -> UInt16 {
+            guard code >= BTN.SOUTH && code <= BTN.THUMBR else { return 0 }
+            return UInt16(1) &<< (code &- BTN.SOUTH)
+        }
     }
 
     struct RemotePad: Equatable {
@@ -1152,10 +1606,74 @@ final class GamepadBridge {
         } catch {
             failures.append("input: remote restoration test ports: \(error)")
         }
+        failures += InputDevice.selfCheck()
+        failures += HIDPassthrough.selfCheck()
+        failures += PadPort.coalesceSelfCheck()
+        failures += PadPort.compactionSelfCheck()
+        failures += PadSlot.applyFormatSelfCheck()
         return failures
     }
 
     static let axisCodes: [UInt16] = GuestPad.axes.map(\.code)
+
+    static func appendASCII(_ value: UInt16, to buf: inout [UInt8]) {
+        appendUnsignedASCII(UInt32(value), to: &buf)
+    }
+
+    static func appendASCII(_ value: Int32, to buf: inout [UInt8]) {
+        if value < 0 {
+            buf.append(UInt8(ascii: "-"))
+            appendUnsignedASCII(0 &- UInt32(bitPattern: value), to: &buf)
+        } else {
+            appendUnsignedASCII(UInt32(bitPattern: value), to: &buf)
+        }
+    }
+
+    private static func appendUnsignedASCII(_ value: UInt32, to buf: inout [UInt8]) {
+        if value == 0 {
+            buf.append(UInt8(ascii: "0"))
+            return
+        }
+        var digits: (UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8) =
+            (0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+        var v = value
+        var count = 0
+        withUnsafeMutableBytes(of: &digits) { raw in
+            let p = raw.baseAddress!.assumingMemoryBound(to: UInt8.self)
+            while v > 0 {
+                let q = v / 10
+                p[count] = UInt8(truncatingIfNeeded: v - q * 10) &+ UInt8(ascii: "0")
+                v = q
+                count += 1
+            }
+            var i = count - 1
+            while i >= 0 {
+                buf.append(p[i])
+                i -= 1
+            }
+        }
+    }
+
+    static func appendChangedAxes(from prev: PadState.Axes, to next: PadState.Axes, into buf: inout [UInt8]) {
+        @inline(__always)
+        func emit(_ code: UInt16, _ a: Int32, _ b: Int32) {
+            guard a != b else { return }
+            buf.append(UInt8(ascii: " "))
+            appendASCII(EV.ABS, to: &buf)
+            buf.append(UInt8(ascii: ":"))
+            appendASCII(code, to: &buf)
+            buf.append(UInt8(ascii: ":"))
+            appendASCII(b, to: &buf)
+        }
+        emit(ABS.X, prev.x, next.x)
+        emit(ABS.Y, prev.y, next.y)
+        emit(ABS.Z, prev.z, next.z)
+        emit(ABS.RX, prev.rx, next.rx)
+        emit(ABS.RY, prev.ry, next.ry)
+        emit(ABS.RZ, prev.rz, next.rz)
+        emit(ABS.HAT0X, prev.hat0x, next.hat0x)
+        emit(ABS.HAT0Y, prev.hat0y, next.hat0y)
+    }
 
     /// `ports`: player 1's first (at least one).
     init(ports: [PadPort], settings: LauncherSettings, typeOverride: LauncherSettings.PadType?) {
@@ -1170,8 +1688,7 @@ final class GamepadBridge {
 
     /// Everything released, sticks centred.
     static func rest(_ pad: GuestPad) -> PadState {
-        PadState(buttons: Dictionary(uniqueKeysWithValues: pad.buttonCodes.map { ($0, false) }),
-                 axes: Dictionary(uniqueKeysWithValues: axisCodes.map { ($0, 0) }))
+        PadState()
     }
 
     /// Settings identifier of a controller: "<vendorName>|<productCategory>".
