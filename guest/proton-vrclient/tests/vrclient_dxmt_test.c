@@ -389,7 +389,8 @@ static void init_device(struct fake_device *d, struct fake_context *c)
 
 static void complete_all_fences(struct fake_device *d, UINT64 val)
 {
-    for (unsigned int i = 0; i < d->num_fences; i++)
+    unsigned int i;
+    for (i = 0; i < d->num_fences; i++)
         if (d->fences[i] && d->fences[i]->completed < val) d->fences[i]->completed = val;
 }
 

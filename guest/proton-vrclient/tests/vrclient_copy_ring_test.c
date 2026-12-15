@@ -354,8 +354,8 @@ static ULONG STDMETHODCALLTYPE mc_release(ID3D11DeviceContext *iface) {
 static void STDMETHODCALLTYPE mc_copy_subresource_region(ID3D11DeviceContext *iface, ID3D11Resource *dst, UINT dst_sub,
                                                          UINT dx, UINT dy, UINT dz, ID3D11Resource *src, UINT src_sub,
                                                          const D3D11_BOX *box) {
-    (void)dst_sub; (void)dx; (void)dy; (void)dz;
     struct mock_context *c = ctx_from_i(iface);
+    (void)dst_sub; (void)dx; (void)dy; (void)dz;
     c->copy_calls++;
     c->last_copy_dst = dst;
     c->last_copy_src = src;
@@ -365,8 +365,8 @@ static void STDMETHODCALLTYPE mc_copy_subresource_region(ID3D11DeviceContext *if
 }
 static void STDMETHODCALLTYPE mc_resolve_subresource(ID3D11DeviceContext *iface, ID3D11Resource *dst, UINT dst_sub,
                                                       ID3D11Resource *src, UINT src_sub, DXGI_FORMAT fmt) {
-    (void)dst_sub;
     struct mock_context *c = ctx_from_i(iface);
+    (void)dst_sub;
     c->resolve_calls++;
     c->last_resolve_dst = dst;
     c->last_resolve_src = src;
@@ -423,8 +423,8 @@ static ULONG STDMETHODCALLTYPE md_release(ID3D11Device *iface) {
     return (ULONG)d->refs;
 }
 static HRESULT STDMETHODCALLTYPE md_create_tex2d(ID3D11Device *iface, const D3D11_TEXTURE2D_DESC *desc, const void *init, ID3D11Texture2D **out) {
-    (void)init;
     struct mock_device *d = dev_from_i(iface);
+    (void)init;
     d->create_tex_calls++;
     *out = &create_mock_tex(d, desc)->tex;
     return S_OK;
@@ -438,18 +438,20 @@ static HRESULT STDMETHODCALLTYPE md5_qi(ID3D11Device5 *iface, REFIID riid, void 
 static ULONG STDMETHODCALLTYPE md5_addref(ID3D11Device5 *iface) { return md_addref(&dev_from_5(iface)->dev); }
 static ULONG STDMETHODCALLTYPE md5_release(ID3D11Device5 *iface) { return md_release(&dev_from_5(iface)->dev); }
 static HRESULT STDMETHODCALLTYPE md5_create_fence(ID3D11Device5 *iface, UINT64 init, D3D11_FENCE_FLAG flags, REFIID riid, void **out) {
-    (void)flags;
     struct mock_device *d = dev_from_5(iface);
+    struct mock_fence *f;
+    HRESULT hr;
+    (void)flags;
     d->create_fence_calls++;
     if (d->fail_exportable_fence) return E_FAIL;
-    struct mock_fence *f = (struct mock_fence *)calloc(1, sizeof(*f));
+    f = (struct mock_fence *)calloc(1, sizeof(*f));
     f->fence.lpVtbl = &g_fence_vtbl;
     f->exp_fence.lpVtbl = &g_exp_fence_vtbl;
     f->refs = 1;
     f->completed = init;
     f->handle = ++d->next_fence_handle;
     live_fences++;
-    HRESULT hr = mf_qi(&f->fence, riid, out);
+    hr = mf_qi(&f->fence, riid, out);
     mf_release(&f->fence);
     return hr;
 }
@@ -518,6 +520,7 @@ static void test_vrcompositor_manual_dxmt_glue(void) {
     };
     struct submit_state st = {0};
     uint32_t flags = Submit_TextureWithMotion; /* SubmitWithMotion strips Depth/Motion but keeps Pose */
+    w_Texture_t direct_in;
     const w_Texture_t *conv = load_compositor_texture(0, (const w_Texture_t *)&in_pose, &bptr, &flags, &st, ~0u);
     CHECK(conv != NULL && conv->eType == TextureType_Metal && conv->handle == &st.mtdata, "glue copy-ring Metal wrap");
     CHECK(flags == Submit_TextureWithPose, "glue cleared Depth/Motion bits while preserving Pose (%#x)", flags);
@@ -544,7 +547,10 @@ static void test_vrcompositor_manual_dxmt_glue(void) {
 
     /* 2. Fallback when GetDevice() == NULL -> direct GetMetalTexture (signal_event=0) */
     memset(&st, 0, sizeof(st));
-    w_Texture_t direct_in = {.handle = &direct_rt->tex, .eType = TextureType_DirectX, .eColorSpace = 1};
+    memset(&direct_in, 0, sizeof(direct_in));
+    direct_in.handle = &direct_rt->tex;
+    direct_in.eType = TextureType_DirectX;
+    direct_in.eColorSpace = 1;
     bptr = &crop_in;
     conv = load_compositor_texture(1, &direct_in, &bptr, &flags, &st, 1);
     CHECK(conv != NULL && conv->eType == TextureType_Metal && st.mtdata.signal_event == 0 && st.mtdata.signal_value == 0 &&
@@ -563,24 +569,37 @@ static void test_vrcompositor_manual_dxmt_glue(void) {}
 #endif
 
 int main(void) {
-    init_ctx_vtbls();
-    init_dev_vtbls();
-
     struct dxmt_copy_ring ring;
-    memset(&ring, 0, sizeof(ring));
-    struct mock_device *dev = create_mock_device(0x1000, 0x5000);
+    struct mock_device *dev, *dev2;
     D3D11_TEXTURE2D_DESC eye_desc = {
         .Width = 1024, .Height = 1024, .MipLevels = 1, .ArraySize = 1,
         .Format = DXGI_FORMAT_R8G8B8A8_UNORM, .SampleDesc = {1, 0},
         .Usage = D3D11_USAGE_DEFAULT, .BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE,
     };
-    struct mock_texture *src_l = create_mock_tex(dev, &eye_desc);
-    struct mock_texture *src_r = create_mock_tex(dev, &eye_desc);
+    D3D11_TEXTURE2D_DESC wide_desc, msaa_desc, odd_desc;
+    struct mock_texture *src_l, *src_r, *wide_tex, *msaa_tex, *odd_tex, *src2;
+    struct dxmt_acquire_result acq, acq2;
+    int frame, i, textures_before_resize;
+    uint32_t eye, oldest_idx;
+    ID3D11Fence *oldest_fence;
+    UINT64 oldest_pending, prev_p, retired_val;
+    BOOL ok5;
+    unsigned waits_before;
+    float flipped_left[4] = {0.0f, 1.0f, 0.5f, 0.0f};
+    float right_half[4] = {0.5f, 0.0f, 1.0f, 1.0f};
+    struct mock_fence *retired_f;
+
+    init_ctx_vtbls();
+    init_dev_vtbls();
+
+    memset(&ring, 0, sizeof(ring));
+    dev = create_mock_device(0x1000, 0x5000);
+    src_l = create_mock_tex(dev, &eye_desc);
+    src_r = create_mock_tex(dev, &eye_desc);
 
     /* 1. Steady-state K=4 cycling: 0 Flush splits, 0 CPU waits, 0 GPU Waits */
-    struct dxmt_acquire_result acq;
-    for (int frame = 0; frame < 12; frame++) {
-        for (uint32_t eye = 0; eye < 2; eye++) {
+    for (frame = 0; frame < 12; frame++) {
+        for (eye = 0; eye < 2; eye++) {
             struct mock_texture *src = eye ? src_r : src_l;
             BOOL ok = dxmt_copy_ring_acquire(&ring, eye, (IUnknown *)&src->tex, NULL, ~0u, &acq);
             CHECK(ok, "steady acquire failed frame %d eye %u", frame, eye);
@@ -597,22 +616,22 @@ int main(void) {
     CHECK(dev->ctx->flush_calls == 0, "0 Flush splits, got %u", dev->ctx->flush_calls);
     CHECK(dev->ctx->gpu_wait_calls == 0, "0 GPU waits in steady state, got %u", dev->ctx->gpu_wait_calls);
     CHECK(dev->ctx->copy_calls == 24 && !dev->ctx->last_had_box, "24 whole-texture copies");
-    for (int i = 0; i < 4; i++) {
+    for (i = 0; i < 4; i++) {
         CHECK(fence_from_i(ring.eyes[0].slots[i].fence)->set_event_calls == 0, "0 CPU waits");
     }
 
     /* 2. All-4-slots busy -> GPU ctx4->Wait on oldest slot (still 0 CPU waits) */
-    for (int i = 0; i < 4; i++) {
+    for (i = 0; i < 4; i++) {
         BOOL ok = dxmt_copy_ring_acquire(&ring, 0, (IUnknown *)&src_l->tex, NULL, ~0u, &acq);
         CHECK(ok, "fill slot %d", i);
         dxmt_copy_ring_commit(&ring, &acq, 0);
         /* do NOT advance completed */
     }
     CHECK(dev->ctx->gpu_wait_calls == 0, "no wait while filling 4 busy slots");
-    uint32_t oldest_idx = ring.eyes[0].cursor;
-    ID3D11Fence *oldest_fence = ring.eyes[0].slots[oldest_idx].fence;
-    UINT64 oldest_pending = ring.eyes[0].slots[oldest_idx].pending_val;
-    BOOL ok5 = dxmt_copy_ring_acquire(&ring, 0, (IUnknown *)&src_l->tex, NULL, ~0u, &acq);
+    oldest_idx = ring.eyes[0].cursor;
+    oldest_fence = ring.eyes[0].slots[oldest_idx].fence;
+    oldest_pending = ring.eyes[0].slots[oldest_idx].pending_val;
+    ok5 = dxmt_copy_ring_acquire(&ring, 0, (IUnknown *)&src_l->tex, NULL, ~0u, &acq);
     CHECK(ok5 && acq.slot_idx == oldest_idx, "5th submit picks oldest busy slot");
     CHECK(dev->ctx->gpu_wait_calls == 1 && dev->ctx->last_wait_fence == oldest_fence &&
           dev->ctx->last_wait_val == oldest_pending, "ctx4->Wait on oldest slot fence/pending_val");
@@ -622,25 +641,23 @@ int main(void) {
     dxmt_copy_ring_commit(&ring, &acq, 108 /* VRCompositorError_DoNotHaveFocus */);
     CHECK(ring.eyes[0].slots[oldest_idx].pending_val == oldest_pending, "failed submit must not commit next_val");
     /* Now complete all 4 eye-0 slots and test free-slot failure leaves pending_val completed */
-    for (int i = 0; i < 4; i++) {
+    for (i = 0; i < 4; i++) {
         fence_from_i(ring.eyes[0].slots[i].fence)->completed = ring.eyes[0].slots[i].pending_val;
     }
-    unsigned waits_before = dev->ctx->gpu_wait_calls;
+    waits_before = dev->ctx->gpu_wait_calls;
     CHECK(dxmt_copy_ring_acquire(&ring, 0, (IUnknown *)&src_l->tex, NULL, ~0u, &acq), "acquire free slot");
-    UINT64 prev_p = ring.eyes[0].slots[acq.slot_idx].pending_val;
+    prev_p = ring.eyes[0].slots[acq.slot_idx].pending_val;
     dxmt_copy_ring_commit(&ring, &acq, 108);
     CHECK(ring.eyes[0].slots[acq.slot_idx].pending_val == prev_p, "failed submit keeps completed pending_val");
-    struct dxmt_acquire_result acq2;
     CHECK(dxmt_copy_ring_acquire(&ring, 0, (IUnknown *)&src_l->tex, NULL, ~0u, &acq2), "re-acquire same free slot");
     CHECK(acq2.slot_idx == acq.slot_idx && dev->ctx->gpu_wait_calls == waits_before, "still free with 0 GPU waits");
     dxmt_copy_ring_commit(&ring, &acq2, 0);
     fence_from_i(ring.eyes[0].slots[acq2.slot_idx].fence)->completed = acq2.next_val;
 
     /* 4. Sub-rect crop via CopySubresourceRegion (double-wide flipped left half) */
-    D3D11_TEXTURE2D_DESC wide_desc = eye_desc;
+    wide_desc = eye_desc;
     wide_desc.Width = 2000; wide_desc.Height = 1000;
-    struct mock_texture *wide_tex = create_mock_tex(dev, &wide_desc);
-    float flipped_left[4] = {0.0f, 1.0f, 0.5f, 0.0f};
+    wide_tex = create_mock_tex(dev, &wide_desc);
     CHECK(dxmt_copy_ring_acquire(&ring, 1, (IUnknown *)&wide_tex->tex, flipped_left, ~0u, &acq), "crop acquire");
     CHECK(acq.mtdata.width == 1000 && acq.mtdata.height == 1000, "cropped dimensions %ux%u", acq.mtdata.width, acq.mtdata.height);
     CHECK(acq.bounds_cropped && acq.cropped_bounds[0] == 0.0f && acq.cropped_bounds[1] == 1.0f &&
@@ -649,16 +666,16 @@ int main(void) {
           dev->ctx->last_box.right == 1000 && dev->ctx->last_box.bottom == 1000, "CopySubresourceRegion box");
     dxmt_copy_ring_commit(&ring, &acq, 0);
     /* Remember 1000x1000 eye-1 slot is STILL pending (completed=0 < pending_val) -> test retired list next! */
-    struct mock_fence *retired_f = fence_from_i(ring.eyes[1].slots[acq.slot_idx].fence);
-    UINT64 retired_val = acq.next_val;
+    retired_f = fence_from_i(ring.eyes[1].slots[acq.slot_idx].fence);
+    retired_val = acq.next_val;
     /* 5. Array slice + MSAA ResolveSubresource + typeless format -> retires old pending eye-1 slot without freeing yet */
-    D3D11_TEXTURE2D_DESC msaa_desc = eye_desc;
+    msaa_desc = eye_desc;
     msaa_desc.Width = 1600; msaa_desc.Height = 1200;
     msaa_desc.ArraySize = 2;
     msaa_desc.SampleDesc.Count = 4;
     msaa_desc.Format = DXGI_FORMAT_R8G8B8A8_TYPELESS;
-    struct mock_texture *msaa_tex = create_mock_tex(dev, &msaa_desc);
-    int textures_before_resize = live_textures;
+    msaa_tex = create_mock_tex(dev, &msaa_desc);
+    textures_before_resize = live_textures;
     CHECK(dxmt_copy_ring_acquire(&ring, 1, (IUnknown *)&msaa_tex->tex, flipped_left, 1, &acq), "MSAA acquire");
     CHECK(dev->ctx->resolve_calls == 1 && dev->ctx->last_resolve_src_sub == 1 &&
           dev->ctx->last_resolve_fmt == DXGI_FORMAT_R8G8B8A8_UNORM, "ResolveSubresource slice & format");
@@ -684,11 +701,10 @@ int main(void) {
           "R10G10B10A2_TYPELESS resolves to UNORM");
     CHECK(dxmt_resolve_copy_format(DXGI_FORMAT_R16G16B16A16_FLOAT) == DXGI_FORMAT_R16G16B16A16_FLOAT,
           "R16G16B16A16_FLOAT passthrough");
-    D3D11_TEXTURE2D_DESC odd_desc = eye_desc;
+    odd_desc = eye_desc;
     odd_desc.Width = 1001; odd_desc.Height = 1001;
     odd_desc.Format = DXGI_FORMAT_R10G10B10A2_TYPELESS;
-    struct mock_texture *odd_tex = create_mock_tex(dev, &odd_desc);
-    float right_half[4] = {0.5f, 0.0f, 1.0f, 1.0f};
+    odd_tex = create_mock_tex(dev, &odd_desc);
     CHECK(dxmt_copy_ring_acquire(&ring, 0, (IUnknown *)&odd_tex->tex, right_half, ~0u, &acq), "odd-width crop acquire");
     CHECK(acq.mtdata.width == 500 && acq.mtdata.height == 1001 && acq.mtdata.dxgi_format == DXGI_FORMAT_R10G10B10A2_UNORM,
           "odd-width cropped=%ux%u fmt=%u", acq.mtdata.width, acq.mtdata.height, acq.mtdata.dxgi_format);
@@ -699,8 +715,8 @@ int main(void) {
     odd_tex->tex.lpVtbl->Release(&odd_tex->tex);
 
     /* 7. Device switch + destroy release every D3D11 object cleanly (0 leaks) */
-    struct mock_device *dev2 = create_mock_device(0x2000, 0x6000);
-    struct mock_texture *src2 = create_mock_tex(dev2, &eye_desc);
+    dev2 = create_mock_device(0x2000, 0x6000);
+    src2 = create_mock_tex(dev2, &eye_desc);
     CHECK(dxmt_copy_ring_acquire(&ring, 0, (IUnknown *)&src2->tex, NULL, ~0u, &acq), "device switch acquire");
     dxmt_copy_ring_commit(&ring, &acq, 0);
     CHECK(ring.device == &dev2->dev, "ring switched to new device");

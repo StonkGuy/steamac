@@ -5,12 +5,12 @@ Subject: [PATCH] vrclient: Add DXMT per-eye copy ring and export fence
 
 Co-Authored-By: Gemini <noreply@google.com>
 ---
- vrclient_x64/dxmt-copy-ring.h      | 496 +++++++++++++++++++++++++++++
+ vrclient_x64/dxmt-copy-ring.h      | 509 +++++++++++++++++++++++++++++
  vrclient_x64/dxmt-interop.h        |  24 +-
  vrclient_x64/vrclient_main.c       |   1 +
  vrclient_x64/vrclient_private.h    |   1 +
  vrclient_x64/vrcompositor_manual.c | 196 +++++++-----
- 5 files changed, 643 insertions(+), 75 deletions(-)
+ 5 files changed, 656 insertions(+), 75 deletions(-)
  create mode 100644 vrclient_x64/dxmt-copy-ring.h
 
 diff --git a/vrclient_x64/dxmt-copy-ring.h b/vrclient_x64/dxmt-copy-ring.h
@@ -18,7 +18,7 @@ new file mode 100644
 index 0000000..e25c9da
 --- /dev/null
 +++ b/vrclient_x64/dxmt-copy-ring.h
-@@ -0,0 +1,496 @@
+@@ -0,0 +1,509 @@
 +/*
 + * Per-eye K=4 copy ring for DXMT VR texture export (steamac).
 + * Copies/resolves the game's render target into a ring of staging D3D11 textures each paired
@@ -182,8 +182,10 @@ index 0000000..e25c9da
 +static inline void dxmt_retire_eye_locked( struct dxmt_copy_ring *ring, uint32_t eye )
 +{
 +    struct dxmt_eye_ring *er = &ring->eyes[eye];
-+    for (uint32_t i = 0; i < DXMT_COPY_RING_SIZE; i++)
++    uint32_t i;
++    for (i = 0; i < DXMT_COPY_RING_SIZE; i++)
 +    {
++        struct dxmt_retired_slot *r;
 +        if (!er->slots[i].tex && !er->slots[i].fence) continue;
 +        if (!er->slots[i].in_flight &&
 +            (!er->slots[i].fence || !er->slots[i].pending_val ||
@@ -192,7 +194,7 @@ index 0000000..e25c9da
 +            dxmt_release_slot( &er->slots[i] );
 +            continue;
 +        }
-+        struct dxmt_retired_slot *r = (struct dxmt_retired_slot *)calloc( 1, sizeof(*r) );
++        r = (struct dxmt_retired_slot *)calloc( 1, sizeof(*r) );
 +        if (r)
 +        {
 +            r->slot = er->slots[i];
@@ -214,9 +216,10 @@ index 0000000..e25c9da
 +
 +static inline void dxmt_copy_ring_reset_locked( struct dxmt_copy_ring *ring )
 +{
-+    for (uint32_t e = 0; e < 2; e++)
++    uint32_t e, i;
++    for (e = 0; e < 2; e++)
 +    {
-+        for (uint32_t i = 0; i < DXMT_COPY_RING_SIZE; i++)
++        for (i = 0; i < DXMT_COPY_RING_SIZE; i++)
 +            dxmt_release_slot( &ring->eyes[e].slots[i] );
 +        ring->eyes[e].cursor = 0;
 +        ring->eyes[e].gen++;
@@ -246,10 +249,14 @@ index 0000000..e25c9da
 +    ID3D11Device *dev = NULL;
 +    D3D11_TEXTURE2D_DESC src_desc = {0};
 +    uint32_t sx = 0, sy = 0, sw, sh, src_slice;
++    uint32_t j, chosen = DXMT_COPY_RING_SIZE;
 +    UINT src_sub;
-+    BOOL is_msaa, do_crop = FALSE, flip_y = FALSE;
++    BOOL is_msaa, do_crop = FALSE, flip_y = FALSE, waited_gpu = FALSE;
 +    DXGI_FORMAT slot_fmt;
 +    HRESULT hr;
++    struct dxmt_eye_ring *er;
++    struct dxmt_copy_slot *slot;
++    UINT64 handle = 0, event = 0, value = 0, next_val;
 +
 +    if (!ring || eye >= 2 || !texture_iface || !out) return FALSE;
 +    memset( out, 0, sizeof(*out) );
@@ -340,7 +347,7 @@ index 0000000..e25c9da
 +
 +    dxmt_drain_retired_locked( ring, FALSE );
 +
-+    struct dxmt_eye_ring *er = &ring->eyes[eye];
++    er = &ring->eyes[eye];
 +    if (er->width != sw || er->height != sh || er->format != slot_fmt)
 +    {
 +        dxmt_retire_eye_locked( ring, eye );
@@ -349,8 +356,7 @@ index 0000000..e25c9da
 +        er->format = slot_fmt;
 +    }
 +
-+    uint32_t chosen = DXMT_COPY_RING_SIZE;
-+    for (uint32_t j = 0; j < DXMT_COPY_RING_SIZE; j++)
++    for (j = 0; j < DXMT_COPY_RING_SIZE; j++)
 +    {
 +        uint32_t idx = (er->cursor + j) % DXMT_COPY_RING_SIZE;
 +        struct dxmt_copy_slot *s = &er->slots[idx];
@@ -367,10 +373,9 @@ index 0000000..e25c9da
 +        }
 +    }
 +
-+    BOOL waited_gpu = FALSE;
 +    if (chosen == DXMT_COPY_RING_SIZE)
 +    {
-+        for (uint32_t j = 0; j < DXMT_COPY_RING_SIZE; j++)
++        for (j = 0; j < DXMT_COPY_RING_SIZE; j++)
 +        {
 +            uint32_t idx = (er->cursor + j) % DXMT_COPY_RING_SIZE;
 +            if (!er->slots[idx].in_flight)
@@ -388,7 +393,7 @@ index 0000000..e25c9da
 +        waited_gpu = TRUE;
 +    }
 +
-+    struct dxmt_copy_slot *slot = &er->slots[chosen];
++    slot = &er->slots[chosen];
 +    if (!slot->tex)
 +    {
 +        D3D11_TEXTURE2D_DESC cdesc = {0};
@@ -435,12 +440,17 @@ index 0000000..e25c9da
 +    }
 +    else
 +    {
-+        D3D11_BOX src_box = { sx, sy, 0, sx + sw, sy + sh, 1 };
++        D3D11_BOX src_box;
++        src_box.left = sx;
++        src_box.top = sy;
++        src_box.front = 0;
++        src_box.right = sx + sw;
++        src_box.bottom = sy + sh;
++        src_box.back = 1;
 +        ring->ctx->lpVtbl->CopySubresourceRegion( ring->ctx, (ID3D11Resource *)slot->tex, 0, 0, 0, 0,
 +                                                   (ID3D11Resource *)src_tex2d, src_sub, do_crop ? &src_box : NULL );
 +    }
 +
-+    UINT64 handle = 0, event = 0, value = 0;
 +    hr = slot->exportable->lpVtbl->GetMetalTexture( slot->exportable, &handle, &event, &value );
 +    if (FAILED(hr))
 +    {
@@ -450,7 +460,7 @@ index 0000000..e25c9da
 +    }
 +
 +    slot->in_flight = TRUE;
-+    UINT64 next_val = ++er->next_val;
++    next_val = ++er->next_val;
 +
 +    out->used_ring = TRUE;
 +    out->eye = eye;
@@ -486,9 +496,12 @@ index 0000000..e25c9da
 +
 +static inline void dxmt_copy_ring_commit( struct dxmt_copy_ring *ring, const struct dxmt_acquire_result *acq, uint32_t submit_ret )
 +{
++    struct dxmt_eye_ring *er;
++    struct dxmt_retired_slot *r;
++
 +    if (!ring || !acq || !acq->used_ring || acq->eye >= 2 || acq->slot_idx >= DXMT_COPY_RING_SIZE) return;
 +    dxmt_ring_lock( ring );
-+    struct dxmt_eye_ring *er = &ring->eyes[acq->eye];
++    er = &ring->eyes[acq->eye];
 +    if (er->gen == acq->gen)
 +    {
 +        struct dxmt_copy_slot *s = &er->slots[acq->slot_idx];
@@ -501,7 +514,7 @@ index 0000000..e25c9da
 +    }
 +    else
 +    {
-+        for (struct dxmt_retired_slot *r = ring->retired; r; r = r->next)
++        for (r = ring->retired; r; r = r->next)
 +        {
 +            if (r->slot.in_flight && r->slot.fence_handle == acq->mtdata.signal_event)
 +            {
