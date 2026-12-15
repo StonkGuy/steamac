@@ -457,7 +457,8 @@ static void discovery()
 	CHECK(not rsa_encrypt("<RSAKeyValue>junk</RSAKeyValue>", plain));
 	CHECK(base64(std::vector<uint8_t>{1, 2, 3, 4}) == "AQIDBA==" and unbase64("AQIDBA==") == std::vector<uint8_t>({1, 2, 3, 4}));
 	CHECK(unbase64("AQ==") == std::vector<uint8_t>({1}));
-	CHECK(not unbase64("====") and not unbase64("=AAA") and not unbase64("!!!!"));
+	CHECK(not unbase64("====") and not unbase64("=AAA") and not unbase64("A===") and not unbase64("AA=A") and
+	      not unbase64("AA==AA==") and not unbase64("    ") and not unbase64("    AA==") and not unbase64("!!!!"));
 }
 
 static void settings()
@@ -610,9 +611,45 @@ static void malformed_wire()
 		block[3] = 0x80;
 		block[4] = 0x10;
 		CHECK(not chunk_unwrap(k, enc.update(block)));
+		// oversized chunk length (> available bytes and max_chunk_bytes)
+		std::vector<uint8_t> oversized(16, 0);
+		oversized[0] = 0xff;
+		oversized[1] = 0xff;
+		oversized[2] = 0xff;
+		oversized[3] = 0xff;
+		oversized[4] = 0x0f; // UINT32_MAX
+		CbcStream enc2(k, true);
+		CHECK(not chunk_unwrap(k, enc2.update(oversized)));
 		// non-block-aligned or empty ciphertext
 		CHECK(not chunk_unwrap(k, {}));
 		CHECK(not chunk_unwrap(k, std::vector<uint8_t>(17, 0)));
+	}
+
+	// encrypted Channel::next_chunk must reject overflowing varint and >64 MiB chunk lengths and mark channel closed
+	{
+		auto check_reject = [](std::span<const uint8_t> hdr) {
+			AesKey k = AesKey::random();
+			int sv[2];
+			REQUIRE(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+			Channel reader(sv[0]);
+			reader.encrypt(k);
+			std::vector<uint8_t> block(16, 0);
+			std::copy(hdr.begin(), hdr.end(), block.begin());
+			CbcStream enc(k, true);
+			auto ct = enc.update(block);
+			ssize_t wr = send(sv[1], ct.data(), ct.size(), 0);
+			CHECK(wr == ssize_t(ct.size()));
+			uint8_t byte = 0;
+			CHECK(not reader.read_exact(&byte, 1, 500));
+			CHECK(reader.closed());
+			close(sv[1]);
+		};
+		const uint8_t ovf[] = {0x80, 0x80, 0x80, 0x80, 0x10};       // 2^32 (varint overflow)
+		const uint8_t over64m[] = {0x81, 0x80, 0x80, 0x20};           // (64u << 20) + 1
+		const uint8_t max32[] = {0xff, 0xff, 0xff, 0xff, 0x0f};       // UINT32_MAX
+		check_reject(ovf);
+		check_reject(over64m);
+		check_reject(max32);
 	}
 
 	// LZ4_decompress_safe bounds on corrupt payload into fixed frame_data_face buffer

@@ -143,8 +143,6 @@ private:
 	uint32_t w = 0, h = 0, up_w = 0;
 	bool vd_fov = false;
 	std::array<uint32_t, 6> last_geometry{}; // eye image sizes, format, flags of the last frame (logged on change)
-	std::unique_ptr<SessionEncoderSink> sink;
-	std::unique_ptr<CompositorBridge> bridge;
 	CompositorOptions opt;
 	std::atomic<const char *> last_upscaler{""};
 	std::atomic<int64_t> last_compose_gpu_ns{0}, last_encode_ns{0};
@@ -158,6 +156,8 @@ private:
 	std::atomic<uint64_t> timings{0}, haptics{0};
 	std::atomic<float> refresh{0};
 	FramesInFlight in_flight;
+	std::unique_ptr<SessionEncoderSink> sink;
+	std::unique_ptr<CompositorBridge> bridge;
 	std::unique_ptr<VrLinkServer> server; // after the state its threads use
 	std::thread clock;                     // last: started when everything else exists
 };

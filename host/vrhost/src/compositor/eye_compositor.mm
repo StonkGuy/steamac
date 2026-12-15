@@ -727,8 +727,10 @@ bool EyeCompositor::compose(const EyeSource src_in[2], const EyeFov fov[2], cons
 					bx = foveation_boundaries(p->params[e].x, false, src[e].x, src[e].w, p->out_w);
 					by = foveation_boundaries(p->params[e].y, src[e].flip_y, src[e].y, src[e].h, p->out_h);
 				}
-				memcpy(p->bounds[e][0].contents, bx.data(), bx.size() * 4);
-				memcpy(p->bounds[e][1].contents, by.data(), by.size() * 4);
+				if (not bx.empty())
+					memcpy(p->bounds[e][0].contents, bx.data(), bx.size() * 4);
+				if (not by.empty())
+					memcpy(p->bounds[e][1].contents, by.data(), by.size() * 4);
 				p->key[e] = k;
 				p->key_valid[e] = true;
 			}
