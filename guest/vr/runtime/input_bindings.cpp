@@ -56,11 +56,14 @@ bool Manifest::load_bindings_text(const std::string &text, std::string *err) {
         b.click_deactivate = param(params, "click_deactivate_threshold", b.click_deactivate);
         if (b.click_deactivate > b.click_activate) b.click_deactivate = b.click_activate;
         b.dpad_touch = params && lower(params->get_str("sub_mode")) == "touch";
+        b.comp_id = parse_input_comp(b.component);
+        b.mode_id = parse_bind_mode(b.mode);
         const Json *inputs = src.get("inputs");
         if (!inputs || !inputs->is_obj()) continue;
         for (auto &ikv : inputs->obj) {
           Binding bi = b;
           bi.slot = lower(ikv.first);
+          bi.slot_id = parse_input_slot(bi.slot);
           bi.output = ikv.second.get_str("output");
           if (!bi.output.empty()) bindings.push_back(bi);
         }
@@ -80,6 +83,8 @@ bool Manifest::load_bindings_text(const std::string &text, std::string *err) {
                split_input_path(in.arr[0].str, "input", &ci.hand, &ci.component);
           if (!ok) break;
           ci.slot = lower(in.arr[1].str);
+          ci.comp_id = parse_input_comp(ci.component);
+          ci.slot_id = parse_input_slot(ci.slot);
           cb.inputs.push_back(ci);
         }
         if (ok) chords.push_back(cb);  // a chord with an input this runtime cannot read never fires
@@ -188,41 +193,147 @@ bool Manifest::load(const std::string &manifest_path, const std::string &control
   return true;
 }
 
-static float raw(const InputSnapshot &in, int hand, const std::string &comp, const std::string &sub) {
+InputComp parse_input_comp(const std::string &comp) {
+  if (comp == "trigger") return InputComp::Trigger;
+  if (comp == "grip") return InputComp::Grip;
+  if (comp == "joystick" || comp == "thumbstick") return InputComp::Joystick;
+  if (comp == "trackpad") return InputComp::Trackpad;
+  if (comp == "a" || comp == "x") return InputComp::A;
+  if (comp == "b" || comp == "y") return InputComp::B;
+  if (comp == "system") return InputComp::System;
+  if (comp == "application_menu" || comp == "menu") return InputComp::Menu;
+  if (comp == "thumbrest") return InputComp::Thumbrest;
+  return InputComp::Unknown;
+}
+
+InputSlot parse_input_slot(const std::string &slot) {
+  if (slot == "click") return InputSlot::Click;
+  if (slot == "touch") return InputSlot::Touch;
+  if (slot == "pull") return InputSlot::Pull;
+  if (slot == "position") return InputSlot::Position;
+  if (slot == "value") return InputSlot::Value;
+  if (slot == "force") return InputSlot::Force;
+  if (slot == "grab") return InputSlot::Grab;
+  if (slot == "held") return InputSlot::Held;
+  if (slot == "on") return InputSlot::On;
+  if (slot == "north") return InputSlot::North;
+  if (slot == "south") return InputSlot::South;
+  if (slot == "east") return InputSlot::East;
+  if (slot == "west") return InputSlot::West;
+  if (slot == "center") return InputSlot::Center;
+  if (slot == "x") return InputSlot::X;
+  if (slot == "y") return InputSlot::Y;
+  return InputSlot::Unknown;
+}
+
+BindMode parse_bind_mode(const std::string &mode) {
+  if (mode == "trigger") return BindMode::Trigger;
+  if (mode == "joystick") return BindMode::Joystick;
+  if (mode == "trackpad") return BindMode::Trackpad;
+  if (mode == "scalar_constant") return BindMode::ScalarConstant;
+  if (mode == "force_sensor") return BindMode::ForceSensor;
+  if (mode == "grab") return BindMode::Grab;
+  if (mode == "toggle_button") return BindMode::ToggleButton;
+  if (mode == "dpad") return BindMode::Dpad;
+  if (mode == "button") return BindMode::Button;
+  return BindMode::Unknown;
+}
+
+float read_raw_input(const InputSnapshot &in, int hand, InputComp comp, InputSlot sub) {
   const float *v = in.v[hand];
-  if (comp == "trigger") {
-    if (sub == "click") return fmaxf(v[SVR_IN_TRIGGER_CLICK], v[SVR_IN_TRIGGER_VALUE] >= 0.95f ? 1.0f : 0.0f);
-    if (sub == "touch") return fmaxf(v[SVR_IN_TRIGGER_TOUCH], v[SVR_IN_TRIGGER_VALUE] > 0.05f ? 1.0f : 0.0f);
-    return v[SVR_IN_TRIGGER_VALUE];
+  switch (comp) {
+    case InputComp::Trigger:
+      if (sub == InputSlot::Click) return fmaxf(v[SVR_IN_TRIGGER_CLICK], v[SVR_IN_TRIGGER_VALUE] >= 0.95f ? 1.0f : 0.0f);
+      if (sub == InputSlot::Touch) return fmaxf(v[SVR_IN_TRIGGER_TOUCH], v[SVR_IN_TRIGGER_VALUE] > 0.05f ? 1.0f : 0.0f);
+      return v[SVR_IN_TRIGGER_VALUE];
+    case InputComp::Grip:
+      if (sub == InputSlot::Click) return fmaxf(v[SVR_IN_SQUEEZE_CLICK], v[SVR_IN_SQUEEZE_VALUE] >= 0.95f ? 1.0f : 0.0f);
+      if (sub == InputSlot::Touch) return v[SVR_IN_SQUEEZE_VALUE] > 0.05f ? 1.0f : 0.0f;
+      if (sub == InputSlot::Force) return v[SVR_IN_SQUEEZE_FORCE];
+      return v[SVR_IN_SQUEEZE_VALUE];
+    case InputComp::Joystick:
+      if (sub == InputSlot::X) return v[SVR_IN_THUMBSTICK_X];
+      if (sub == InputSlot::Y) return v[SVR_IN_THUMBSTICK_Y];
+      if (sub == InputSlot::Click) return v[SVR_IN_THUMBSTICK_CLICK];
+      if (sub == InputSlot::Touch) return v[SVR_IN_THUMBSTICK_TOUCH];
+      return 0;
+    case InputComp::Trackpad:
+      if (sub == InputSlot::X) return v[SVR_IN_TRACKPAD_X];
+      if (sub == InputSlot::Y) return v[SVR_IN_TRACKPAD_Y];
+      if (sub == InputSlot::Touch) return v[SVR_IN_TRACKPAD_TOUCH];
+      if (sub == InputSlot::Force) return v[SVR_IN_TRACKPAD_FORCE];
+      if (sub == InputSlot::Click) return v[SVR_IN_TRACKPAD_FORCE] > 0.6f ? 1.0f : 0.0f;
+      return 0;
+    case InputComp::A: return sub == InputSlot::Touch ? v[SVR_IN_A_TOUCH] : v[SVR_IN_A_CLICK];
+    case InputComp::B: return sub == InputSlot::Touch ? v[SVR_IN_B_TOUCH] : v[SVR_IN_B_CLICK];
+    case InputComp::System: return sub == InputSlot::Touch ? 0 : v[SVR_IN_SYSTEM_CLICK];
+    case InputComp::Menu: return sub == InputSlot::Touch ? 0 : v[SVR_IN_MENU_CLICK];
+    case InputComp::Thumbrest: return v[SVR_IN_THUMBREST_TOUCH];
+    default: return 0;
   }
-  if (comp == "grip") {
-    if (sub == "click") return fmaxf(v[SVR_IN_SQUEEZE_CLICK], v[SVR_IN_SQUEEZE_VALUE] >= 0.95f ? 1.0f : 0.0f);
-    if (sub == "touch") return v[SVR_IN_SQUEEZE_VALUE] > 0.05f ? 1.0f : 0.0f;
-    if (sub == "force") return v[SVR_IN_SQUEEZE_FORCE];
-    return v[SVR_IN_SQUEEZE_VALUE];
+}
+
+bool eval_binding(const Binding &b, const InputSnapshot &in, ActionValue *out) {
+  *out = ActionValue{};
+  InputComp c = b.comp_id != InputComp::Unset ? b.comp_id : parse_input_comp(b.component);
+  BindMode m = b.mode_id != BindMode::Unset ? b.mode_id : parse_bind_mode(b.mode);
+  InputSlot s = b.slot_id != InputSlot::Unset ? b.slot_id : parse_input_slot(b.slot);
+  auto digital = [&](float x) {
+    out->digital = x > 0.5f;
+    out->v[0] = out->digital ? 1.0f : 0.0f;
+  };
+  if (m == BindMode::Trigger && s == InputSlot::Pull) {
+    out->v[0] = read_raw_input(in, b.hand, c, InputSlot::Value);
+    bool press = b.latched ? out->v[0] > b.click_deactivate : out->v[0] >= b.click_activate;
+    b.latched = press;
+    out->digital = press;
+  } else if ((m == BindMode::Joystick || m == BindMode::Trackpad) && s == InputSlot::Position) {
+    out->v[0] = read_raw_input(in, b.hand, c, InputSlot::X);
+    out->v[1] = read_raw_input(in, b.hand, c, InputSlot::Y);
+    out->digital = fabsf(out->v[0]) + fabsf(out->v[1]) > 0.5f;
+  } else if (m == BindMode::ScalarConstant && s == InputSlot::Value) {
+    out->v[0] = read_raw_input(in, b.hand, c, InputSlot::Value);
+    out->digital = out->v[0] > 0.5f;
+  } else if (m == BindMode::ForceSensor && s == InputSlot::Force) {
+    out->v[0] = read_raw_input(in, b.hand, c, InputSlot::Force);
+    if (out->v[0] == 0 && c == InputComp::Grip) out->v[0] = read_raw_input(in, b.hand, c, InputSlot::Value);
+    out->digital = out->v[0] > 0.5f;
+  } else if (m == BindMode::Grab && (s == InputSlot::Grab || s == InputSlot::Held)) {
+    float v = read_raw_input(in, b.hand, c, InputSlot::Value);
+    float f = read_raw_input(in, b.hand, c, InputSlot::Force);
+    float x = fmaxf(v, f);
+    b.latched = b.latched ? x > 0.6f : x >= 0.7f;
+    out->digital = b.latched;
+    out->v[0] = x;
+  } else if (m == BindMode::ToggleButton && (s == InputSlot::Click || s == InputSlot::On)) {
+    bool press = read_raw_input(in, b.hand, c, InputSlot::Click) > 0.5f;
+    if (press && !b.prev_press) b.toggled = !b.toggled;
+    b.prev_press = press;
+    digital(b.toggled ? 1.0f : 0.0f);
+  } else if (m == BindMode::Dpad) {
+    float x = read_raw_input(in, b.hand, c, InputSlot::X), y = read_raw_input(in, b.hand, c, InputSlot::Y);
+    bool engaged = read_raw_input(in, b.hand, c, b.dpad_touch ? InputSlot::Touch : InputSlot::Click) > 0.5f;
+    InputSlot dir = InputSlot::Center;
+    if (x * x + y * y > 0.25f) {
+      float a = atan2f(y, x);  // radians, 0 = east
+      dir = fabsf(a) < 0.785f ? InputSlot::East
+          : a >= 0.785f && a < 2.356f ? InputSlot::North
+          : a <= -0.785f && a > -2.356f ? InputSlot::South
+          : InputSlot::West;
+    }
+    digital(engaged && s == dir ? 1.0f : 0.0f);
+  } else if (s == InputSlot::Click && b.click_threshold && (c == InputComp::Trigger || c == InputComp::Grip)) {
+    // a click the binding puts on the analog travel (Touch has no trigger or grip switch)
+    float x = fmaxf(read_raw_input(in, b.hand, c, InputSlot::Value), read_raw_input(in, b.hand, c, InputSlot::Force));
+    b.latched = b.latched ? x > b.click_deactivate : x >= b.click_activate;
+    digital(b.latched || read_raw_input(in, b.hand, c, InputSlot::Click) > 0.5f ? 1.0f : 0.0f);
+  } else if (s == InputSlot::Click || s == InputSlot::Touch) {
+    // button mode and the click/touch inputs of trigger/joystick/trackpad/grab modes
+    digital(read_raw_input(in, b.hand, c, s));
+  } else {
+    return false;  // slot this runtime does not produce (e.g. "double", "long", "held")
   }
-  if (comp == "joystick" || comp == "thumbstick") {
-    if (sub == "x") return v[SVR_IN_THUMBSTICK_X];
-    if (sub == "y") return v[SVR_IN_THUMBSTICK_Y];
-    if (sub == "click") return v[SVR_IN_THUMBSTICK_CLICK];
-    if (sub == "touch") return v[SVR_IN_THUMBSTICK_TOUCH];
-    return 0;
-  }
-  if (comp == "trackpad") {
-    if (sub == "x") return v[SVR_IN_TRACKPAD_X];
-    if (sub == "y") return v[SVR_IN_TRACKPAD_Y];
-    if (sub == "touch") return v[SVR_IN_TRACKPAD_TOUCH];
-    if (sub == "force") return v[SVR_IN_TRACKPAD_FORCE];
-    if (sub == "click") return v[SVR_IN_TRACKPAD_FORCE] > 0.6f ? 1.0f : 0.0f;
-    return 0;
-  }
-  // face buttons: a/x share the lower slot, b/y the upper (left hand reports X/Y)
-  if (comp == "a" || comp == "x") return sub == "touch" ? v[SVR_IN_A_TOUCH] : v[SVR_IN_A_CLICK];
-  if (comp == "b" || comp == "y") return sub == "touch" ? v[SVR_IN_B_TOUCH] : v[SVR_IN_B_CLICK];
-  if (comp == "system") return sub == "touch" ? 0 : v[SVR_IN_SYSTEM_CLICK];
-  if (comp == "application_menu" || comp == "menu") return sub == "touch" ? 0 : v[SVR_IN_MENU_CLICK];
-  if (comp == "thumbrest") return v[SVR_IN_THUMBREST_TOUCH];
-  return 0;
+  return true;
 }
 
 void evaluate(const Manifest &m, const std::vector<std::string> &active_sets, const InputSnapshot &in, int64_t now,
@@ -247,67 +358,16 @@ void evaluate(const Manifest &m, const std::vector<ActiveSet> &active_sets, cons
   for (const Binding &b : m.bindings) {
     if (!is_active(b.set, b.hand)) continue;
     ActionValue out;
-    const std::string &c = b.component, &s = b.slot;
-    auto digital = [&](float x) {
-      out.digital = x > 0.5f;
-      out.v[0] = out.digital ? 1.0f : 0.0f;
-    };
-    if (b.mode == "trigger" && s == "pull") {
-      out.v[0] = raw(in, b.hand, c, "value");
-      bool press = b.latched ? out.v[0] > b.click_deactivate : out.v[0] >= b.click_activate;
-      b.latched = press;
-      out.digital = press;
-    } else if ((b.mode == "joystick" || b.mode == "trackpad") && s == "position") {
-      out.v[0] = raw(in, b.hand, c, "x");
-      out.v[1] = raw(in, b.hand, c, "y");
-      out.digital = fabsf(out.v[0]) + fabsf(out.v[1]) > 0.5f;
-    } else if (b.mode == "scalar_constant" && s == "value") {
-      out.v[0] = raw(in, b.hand, c, "value");
-      out.digital = out.v[0] > 0.5f;
-    } else if (b.mode == "force_sensor" && s == "force") {
-      out.v[0] = raw(in, b.hand, c, "force");
-      if (out.v[0] == 0 && c == "grip") out.v[0] = raw(in, b.hand, c, "value");
-      out.digital = out.v[0] > 0.5f;
-    } else if (b.mode == "grab" && (s == "grab" || s == "held")) {
-      float v = raw(in, b.hand, c, "value");
-      float f = raw(in, b.hand, c, "force");
-      float x = fmaxf(v, f);
-      b.latched = b.latched ? x > 0.6f : x >= 0.7f;
-      out.digital = b.latched;
-      out.v[0] = x;
-    } else if (b.mode == "toggle_button" && (s == "click" || s == "on")) {
-      bool press = raw(in, b.hand, c, "click") > 0.5f;
-      if (press && !b.prev_press) b.toggled = !b.toggled;
-      b.prev_press = press;
-      digital(b.toggled ? 1.0f : 0.0f);
-    } else if (b.mode == "dpad") {
-      float x = raw(in, b.hand, c, "x"), y = raw(in, b.hand, c, "y");
-      bool engaged = raw(in, b.hand, c, b.dpad_touch ? "touch" : "click") > 0.5f;
-      const char *dir = "center";
-      if (x * x + y * y > 0.25f) {
-        float a = atan2f(y, x);  // radians, 0 = east
-        dir = fabsf(a) < 0.785f ? "east" : a >= 0.785f && a < 2.356f ? "north" : a <= -0.785f && a > -2.356f ? "south" : "west";
-      }
-      digital(engaged && s == dir ? 1.0f : 0.0f);
-    } else if (s == "click" && b.click_threshold && (c == "trigger" || c == "grip")) {
-      // a click the binding puts on the analog travel (Touch has no trigger or grip switch)
-      float x = fmaxf(raw(in, b.hand, c, "value"), raw(in, b.hand, c, "force"));
-      b.latched = b.latched ? x > b.click_deactivate : x >= b.click_activate;
-      digital(b.latched || raw(in, b.hand, c, "click") > 0.5f ? 1.0f : 0.0f);
-    } else if (s == "click" || s == "touch") {
-      // button mode and the click/touch inputs of trigger/joystick/trackpad/grab modes
-      digital(raw(in, b.hand, c, s));
-    } else {
-      continue;  // slot this runtime does not produce (e.g. "double", "long", "held")
-    }
-    emit(b.output, b.hand, out);
+    if (eval_binding(b, in, &out)) emit(b.output, b.hand, out);
   }
   for (const ChordBinding &cb : m.chords) {
     bool all = true, set_active = true;
     for (auto &ci : cb.inputs) {
       set_active = set_active && is_active(cb.set, ci.hand);
       // held/single/long/double are press variants of the same switch; the chord needs it down
-      all = all && raw(in, ci.hand, ci.component, ci.slot == "touch" ? "touch" : "click") > 0.5f;
+      InputComp comp = ci.comp_id != InputComp::Unset ? ci.comp_id : parse_input_comp(ci.component);
+      InputSlot slot = ci.slot_id != InputSlot::Unset ? ci.slot_id : parse_input_slot(ci.slot);
+      all = all && read_raw_input(in, ci.hand, comp, slot == InputSlot::Touch ? InputSlot::Touch : InputSlot::Click) > 0.5f;
     }
     if (!set_active) continue;
     ActionValue out;
@@ -324,6 +384,16 @@ void finger_curls(int, const std::function<float(int)> &in, float out[5]) {
   float trig = in(SVR_IN_TRIGGER_VALUE);
   out[1] = trig > 0 ? trig : (in(SVR_IN_TRIGGER_TOUCH) > 0.5f ? 0.35f : 0.0f);
   float grip = fmaxf(in(SVR_IN_SQUEEZE_VALUE), in(SVR_IN_SQUEEZE_FORCE));
+  out[2] = out[3] = out[4] = grip;
+}
+
+void finger_curls(int, const float v[SVR_IN_COUNT], float out[5]) {
+  bool thumb_down = v[SVR_IN_THUMBSTICK_TOUCH] > 0.5f || v[SVR_IN_A_TOUCH] > 0.5f || v[SVR_IN_B_TOUCH] > 0.5f ||
+                    v[SVR_IN_THUMBREST_TOUCH] > 0.5f || v[SVR_IN_TRACKPAD_TOUCH] > 0.5f;
+  out[0] = thumb_down ? 1.0f : 0.0f;
+  float trig = v[SVR_IN_TRIGGER_VALUE];
+  out[1] = trig > 0 ? trig : (v[SVR_IN_TRIGGER_TOUCH] > 0.5f ? 0.35f : 0.0f);
+  float grip = fmaxf(v[SVR_IN_SQUEEZE_VALUE], v[SVR_IN_SQUEEZE_FORCE]);
   out[2] = out[3] = out[4] = grip;
 }
 }  // namespace svr

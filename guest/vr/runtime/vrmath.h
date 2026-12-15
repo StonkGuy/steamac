@@ -37,13 +37,16 @@ inline svr_pose extrapolate(const svr_pose &p, float dt) {
   if (!(p.flags & SVR_POSE_VEL) || dt == 0) return r;
   for (int i = 0; i < 3; i++) r.position[i] = p.position[i] + p.lin_vel[i] * dt;
   float wx = p.ang_vel[0], wy = p.ang_vel[1], wz = p.ang_vel[2];
-  float rate = std::sqrt(wx * wx + wy * wy + wz * wz), angle = rate * dt;  // angle < 0 for dt < 0
-  if (std::fabs(angle) > 1e-9f) {
-    float s = std::sin(angle / 2) / rate;
-    Quat dq{wx * s, wy * s, wz * s, std::cos(angle / 2)};
-    Quat q{p.orientation[0], p.orientation[1], p.orientation[2], p.orientation[3]};
-    q = qnorm(qmul(dq, q));  // world-space angular velocity: pre-multiply
-    r.orientation[0] = q.x, r.orientation[1] = q.y, r.orientation[2] = q.z, r.orientation[3] = q.w;
+  float w2 = wx * wx + wy * wy + wz * wz;
+  if (w2 > 0.0f) {
+    float rate = std::sqrt(w2), angle = rate * dt;  // angle < 0 for dt < 0
+    if (std::fabs(angle) > 1e-9f) {
+      float s = std::sin(angle / 2) / rate;
+      Quat dq{wx * s, wy * s, wz * s, std::cos(angle / 2)};
+      Quat q{p.orientation[0], p.orientation[1], p.orientation[2], p.orientation[3]};
+      q = qnorm(qmul(dq, q));  // world-space angular velocity: pre-multiply
+      r.orientation[0] = q.x, r.orientation[1] = q.y, r.orientation[2] = q.z, r.orientation[3] = q.w;
+    }
   }
   return r;
 }
@@ -59,8 +62,9 @@ inline vr::HmdMatrix34_t to_matrix34(const float q4[4], const float pos[3]) {
 }
 
 inline vr::HmdMatrix34_t identity34() {
-  static const float q[4] = {0, 0, 0, 1}, p[3] = {0, 0, 0};
-  return to_matrix34(q, p);
+  vr::HmdMatrix34_t m{};
+  m.m[0][0] = m.m[1][1] = m.m[2][2] = 1.0f;
+  return m;
 }
 
 inline vr::TrackedDevicePose_t to_openvr(const svr_pose &p, bool connected) {

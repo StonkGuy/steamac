@@ -1,20 +1,29 @@
 // SPDX-License-Identifier: Apache-2.0
 // Unit tests for the runtime's pure parts: JSON, binding parsing and evaluation, pose math, the hand skeleton
 // and the overlay state.
+#include <errno.h>
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
 #include <unistd.h>
 
+#include <atomic>
+#include <cmath>
+#include <condition_variable>
 #include <map>
+#include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 
 #include "input_bindings.h"
 #include "interfaces.h"
 #include "json.h"
+#include "runtime.h"
 #include "skeleton.h"
 #include "trackers.h"
+#include "transport.h"
 #include "vrmath.h"
 
 using namespace svr;
@@ -546,6 +555,72 @@ static void test_trackers() {
   CHECK(!v.mirror_live(r, t, &mo));  // first sight
   w.write_mirror(m);
   CHECK(v.mirror_live(r, t + 10, &mo) && !v.mirror_live(r, t + 10 + SVR_TRK_STALE_NS, &mo));
+
+  // concurrent write_mirror must never expose dst.seq == 0 or tear fields
+  {
+    svr_trk_mirror init_m{};
+    init_m.connected = 1;
+    init_m.refresh_hz = 90.0f;
+    init_m.pose[SVR_DEV_HEAD].position[1] = 1.5f;
+    w.write_mirror(init_m);
+    std::atomic<bool> stop_writer{false};
+    std::thread writer([&] {
+      for (int i = 0; i < 8000; i++) {
+        svr_trk_mirror wm{};
+        wm.connected = 1;
+        bool odd = (i & 1) != 0;
+        wm.refresh_hz = odd ? 120.0f : 90.0f;
+        wm.pose[SVR_DEV_HEAD].position[1] = odd ? 2.0f : 1.5f;
+        w.write_mirror(wm);
+        if ((i & 15) == 0) std::this_thread::yield();
+      }
+      stop_writer.store(true, std::memory_order_release);
+    });
+    int raw_zero = 0, torn_reads = 0, ok_reads = 0;
+    while (!stop_writer.load(std::memory_order_acquire) || ok_reads == 0) {
+      if (__atomic_load_n(&r.raw()->mirror.seq, __ATOMIC_ACQUIRE) == 0) raw_zero++;
+      svr_trk_mirror rm{};
+      uint32_t seq = r.read_mirror(&rm);
+      if (seq != 0) {
+        ok_reads++;
+        float want_y = near(rm.refresh_hz, 120.0f) ? 2.0f : 1.5f;
+        if (!near(rm.pose[SVR_DEV_HEAD].position[1], want_y)) torn_reads++;
+      }
+    }
+    writer.join();
+    CHECK(ok_reads > 0 && raw_zero == 0 && torn_reads == 0);
+  }
+
+  // unchanged sequence skips copies cleanly while still tracking stale timeout and slot takeover
+  {
+    w.release(0);
+    svr_trk_device d2{};
+    strcpy(d2.serial, "unit-fast");
+    strcpy(d2.model, "model-1");
+    int s2 = w.claim(d2);
+    CHECK(s2 == 0);
+    int64_t t2 = t + 3 * SVR_TRK_STALE_NS;
+    CHECK(v.refresh(r, t2) == 0 && v.dev[s2].present && !v.dev[s2].connected);
+    svr_pose p2{};
+    p2.orientation[3] = 1, p2.position[1] = 0.75f, p2.flags = SVR_POSE_VALID;
+    w.update(s2, p2, t2);
+    CHECK((v.refresh(r, t2 + 1000) & (1u << s2)) && v.dev[s2].connected && near(v.dev[s2].d.pose.position[1], 0.75f));
+    // unchanged sequence stays connected before SVR_TRK_STALE_NS, then disconnects when stale
+    CHECK(v.refresh(r, t2 + 2000) == 0 && v.dev[s2].connected);
+    CHECK((v.refresh(r, t2 + 1000 + SVR_TRK_STALE_NS) & (1u << s2)) && !v.dev[s2].connected);
+    // takeover with a new serial replaces strings and requires a fresh sequence bump to connect
+    w.update(s2, p2, t2 + SVR_TRK_STALE_NS);
+    CHECK((v.refresh(r, t2 + SVR_TRK_STALE_NS + 10) & (1u << s2)) && v.dev[s2].connected);
+    svr_trk_device d3{};
+    strcpy(d3.serial, "unit-takeover");
+    strcpy(d3.model, "model-2");
+    w.release(s2);
+    int s3 = w.claim(d3);
+    CHECK(s3 == s2);
+    CHECK((v.refresh(r, t2 + SVR_TRK_STALE_NS + 20) & (1u << s3)) && !v.dev[s3].connected &&
+          !strcmp(v.dev[s3].d.serial, "unit-takeover") && !strcmp(v.dev[s3].d.model, "model-2"));
+  }
+
   // an incompatible file is refused
   w.raw()->version = 99;
   TrackerTable bad;
@@ -553,9 +628,403 @@ static void test_trackers() {
   unlink(path);
 }
 
+namespace {
+class MockTransport : public Transport {
+ public:
+  std::atomic<int> hello_calls{0}, frame_calls{0}, submit_calls{0}, haptic_calls{0};
+  int64_t next_wake_offset_ns = 0;
+  int pacer_pending_replies = 0;
+  uint64_t next_frame_id = 1;
+  float trigger_l = 0, trigger_r = 0, a_click_r = 0, b_click_l = 0, b_click_r = 0, stick_x_l = 0, stick_y_l = 0;
+  bool submit_checked_runtime = false;
+  bool haptic_checked_runtime = false;
+  uint64_t last_submit_frame = 0;
+  std::mutex block_m;
+  std::condition_variable block_cv;
+  bool block_next_frame = false;
+  bool in_frame_call = false;
+  bool unblock_frame = false;
+
+  int call(const svr_hdr *req, svr_hdr *rep, uint32_t rep_cap) override {
+    if (req->op == SVR_HELLO && rep_cap >= sizeof(svr_hello_rep)) {
+      hello_calls++;
+      svr_hello_rep r{};
+      r.h = {SVR_HELLO, sizeof(r)};
+      r.version = SVR_VERSION;
+      r.connected = 1;
+      r.eye_width = 1680;
+      r.eye_height = 1760;
+      r.refresh_hz = 90.0f;
+      r.ipd_m = 0.064f;
+      r.profile = SVR_PROFILE_TOUCH;
+      for (int e = 0; e < 2; e++) {
+        r.fov[e][0] = -0.8f;
+        r.fov[e][1] = 0.8f;
+        r.fov[e][2] = 0.8f;
+        r.fov[e][3] = -0.8f;
+      }
+      snprintf(r.name, sizeof(r.name), "MockHMD");
+      memcpy(rep, &r, sizeof(r));
+      return 0;
+    }
+    if (req->op == SVR_FRAME && rep_cap >= sizeof(svr_frame_rep)) {
+      {
+        std::unique_lock<std::mutex> lk(block_m);
+        if (block_next_frame) {
+          block_next_frame = false;
+          in_frame_call = true;
+          block_cv.notify_all();
+          block_cv.wait(lk, [&] { return unblock_frame; });
+        }
+      }
+      frame_calls++;
+      int64_t now = now_ns();
+      svr_frame_rep r{};
+      r.h = {SVR_FRAME, sizeof(r)};
+      r.host_now = now;
+      if (pacer_pending_replies > 0) {
+        pacer_pending_replies--;
+        r.frame_id = next_frame_id;
+        r.flags = SVR_FRAME_PACER_LIVE;
+        r.wake_up = now;
+      } else {
+        r.frame_id = next_frame_id++;
+        r.flags = SVR_FRAME_PACER_LIVE | SVR_FRAME_FROM_PACER;
+        r.wake_up = now + next_wake_offset_ns;
+        next_wake_offset_ns = 0;
+      }
+      r.predicted_display = r.wake_up + 22222222LL;
+      r.pose_time = r.predicted_display;
+      r.refresh_hz = 90.0f;
+      r.connected = 1;
+      r.profile = SVR_PROFILE_TOUCH;
+      r.ipd_m = 0.064f;
+      for (int e = 0; e < 2; e++) {
+        r.fov[e][0] = -0.8f;
+        r.fov[e][1] = 0.8f;
+        r.fov[e][2] = 0.8f;
+        r.fov[e][3] = -0.8f;
+      }
+      for (int d = 0; d < SVR_DEV_COUNT; d++) {
+        r.pose[d].orientation[3] = 1.0f;
+        r.pose[d].flags = SVR_POSE_VALID | SVR_POSE_TRACKED | SVR_POSE_VEL;
+      }
+      r.pose[SVR_DEV_HEAD].position[1] = 1.7f;
+      r.pose[SVR_DEV_HEAD].ang_vel[1] = 0.5f;
+      r.pose[SVR_DEV_LEFT_GRIP].position[0] = -0.2f;
+      r.pose[SVR_DEV_RIGHT_GRIP].position[0] = 0.2f;
+      r.input[0][SVR_IN_TRIGGER_VALUE] = trigger_l;
+      r.input[1][SVR_IN_TRIGGER_VALUE] = trigger_r;
+      r.input[1][SVR_IN_A_CLICK] = a_click_r;
+      r.input[0][SVR_IN_B_CLICK] = b_click_l;
+      r.input[1][SVR_IN_B_CLICK] = b_click_r;
+      r.input[0][SVR_IN_THUMBSTICK_X] = stick_x_l;
+      r.input[0][SVR_IN_THUMBSTICK_Y] = stick_y_l;
+      memcpy(rep, &r, sizeof(r));
+      return 0;
+    }
+    if (req->op == SVR_HAPTIC && rep_cap >= sizeof(svr_ack)) {
+      haptic_calls++;
+      // Verify Runtime::m_ is not held across Transport::call (would deadlock if held).
+      (void)Runtime::get().frame_id();
+      haptic_checked_runtime = true;
+      svr_ack a{{SVR_HAPTIC, sizeof(a)}, 0, 0};
+      memcpy(rep, &a, sizeof(a));
+      return 0;
+    }
+    return -EINVAL;
+  }
+
+  int submit(const svr_wmtvr_submit &info) override {
+    submit_calls++;
+    last_submit_frame = info.frame_id;
+    // Verify Runtime::m_ is not held across Transport::submit (would deadlock if held).
+    if (Runtime::get().device_connected(kHmd)) submit_checked_runtime = Runtime::get().frame_id() == info.frame_id;
+    return 0;
+  }
+
+  const char *name() const override { return "mock"; }
+};
+}  // namespace
+
+static void test_runtime_and_interfaces(const std::string &dir) {
+  char trk_path[] = "/tmp/svr-rt-unitXXXXXX";
+  int fd = mkstemp(trk_path);
+  CHECK(fd >= 0);
+  close(fd);
+  const char *old_env = getenv("STEAMAC_VR_TRACKERS");
+  std::string saved_env = old_env ? old_env : "";
+  setenv("STEAMAC_VR_TRACKERS", trk_path, 1);
+
+  Runtime &rt = Runtime::get();
+  rt.shutdown();
+  input_reset();
+
+  auto mock_owned = std::make_unique<MockTransport>();
+  MockTransport *mock = mock_owned.get();
+  mock->next_wake_offset_ns = 3000000LL;  // 3 ms in future: triggers wake-up sleep + 2nd fetch
+
+  CHECK(rt.init_with_transport(std::move(mock_owned), vr::VRApplication_Scene) == vr::VRInitError_None);
+  CHECK(rt.ready() && mock->hello_calls == 1);
+
+  auto *sys = (vr::IVRSystem *)system_iface();
+  auto *comp = (vr::IVRCompositor *)compositor_iface();
+  auto *in = (vr::IVRInput *)input_iface();
+  CHECK(sys && comp && in);
+
+  // 1. WaitGetPoses with future wake_up fetches twice, yet commits mirror ONCE
+  vr::TrackedDevicePose_t render[vr::k_unMaxTrackedDeviceCount]{}, game[vr::k_unMaxTrackedDeviceCount]{};
+  CHECK(comp->WaitGetPoses(render, vr::k_unMaxTrackedDeviceCount, game, vr::k_unMaxTrackedDeviceCount) ==
+        vr::VRCompositorError_None);
+  CHECK(mock->frame_calls == 2);
+  CHECK(render[0].bDeviceIsConnected && render[0].bPoseIsValid && near(render[0].mDeviceToAbsoluteTracking.m[1][3], 1.7f));
+  CHECK(render[1].bDeviceIsConnected && render[2].bDeviceIsConnected);
+  CHECK(!render[3].bDeviceIsConnected && !render[3].bPoseIsValid);
+  CHECK(!render[vr::k_unMaxTrackedDeviceCount - 1].bDeviceIsConnected);
+  // game[0] is extrapolated 1 frame period (~11.1 ms) ahead at 0.5 rad/s yaw
+  float ryaw = atan2f(render[0].mDeviceToAbsoluteTracking.m[0][2], render[0].mDeviceToAbsoluteTracking.m[2][2]);
+  float gyaw = atan2f(game[0].mDeviceToAbsoluteTracking.m[0][2], game[0].mDeviceToAbsoluteTracking.m[2][2]);
+  CHECK(near(gyaw - ryaw, 0.5f / 90.0f, 1e-3f));
+
+  TrackerTable trk_reader;
+  CHECK(trk_reader.open(trk_path, false));
+  svr_trk_mirror mir{};
+  uint32_t seq1 = trk_reader.read_mirror(&mir);
+  CHECK(seq1 == 2 && mir.connected == 1);
+
+  // 2. Pacer polling loop: 2 pending replies + 1 ready reply -> commits mirror ONCE
+  mock->pacer_pending_replies = 2;
+  int before_pacer_calls = mock->frame_calls;
+  CHECK(comp->WaitGetPoses(render, vr::k_unMaxTrackedDeviceCount, nullptr, 0) == vr::VRCompositorError_None);
+  CHECK(mock->frame_calls == before_pacer_calls + 3);
+  uint32_t seq2 = trk_reader.read_mirror(&mir);
+  CHECK(seq2 == seq1 + 2);
+
+  // 3. Immediately following WaitGetPoses (<1 ms): GetDeviceToAbsoluteTrackingPose, GetControllerState,
+  //    UpdateActionState must NOT trigger redundant SVR_FRAME IPCs; explicit rt.poll() still does.
+  std::string manifest = dir + "/actions.json";
+  CHECK(in->SetActionManifestPath(manifest.c_str()) == vr::VRInputError_None);
+  vr::VRActionSetHandle_t global_set = 0, one_hand_set = 0;
+  vr::VRActionHandle_t act_jump = 0, act_interact = 0, act_move = 0, act_pose = 0, act_haptic = 0, act_skel_l = 0,
+                       act_use = 0, act_head = 0, act_safe = 0;
+  vr::VRInputValueHandle_t h_left = 0, h_right = 0, h_foot = 0;
+  in->GetActionSetHandle("/actions/global", &global_set);
+  in->GetActionSetHandle("/actions/one_hand", &one_hand_set);
+  in->GetActionHandle("/actions/global/in/jump", &act_jump);
+  in->GetActionHandle("/actions/global/in/interact", &act_interact);
+  in->GetActionHandle("/actions/global/in/move", &act_move);
+  in->GetActionHandle("/actions/global/in/pose", &act_pose);
+  in->GetActionHandle("/actions/global/out/haptic", &act_haptic);
+  in->GetActionHandle("/actions/global/in/skeletonlefthand", &act_skel_l);
+  in->GetActionHandle("/actions/one_hand/in/use", &act_use);
+  in->GetActionHandle("/actions/global/in/headsetonhead", &act_head);
+  in->GetActionHandle("/actions/global/in/safe_mode", &act_safe);
+  in->GetInputSourceHandle("/user/hand/left", &h_left);
+  in->GetInputSourceHandle("/user/hand/right", &h_right);
+  in->GetInputSourceHandle("/user/foot/left", &h_foot);
+
+  mock->trigger_r = 0.8f;
+  mock->a_click_r = 1.0f;
+  mock->stick_x_l = 0.5f;
+  mock->stick_y_l = -0.5f;
+  CHECK(comp->WaitGetPoses(render, vr::k_unMaxTrackedDeviceCount, nullptr, 0) == vr::VRCompositorError_None);
+  int calls_after_wait = mock->frame_calls;
+  vr::TrackedDevicePose_t abs0[vr::k_unMaxTrackedDeviceCount]{}, abs1[vr::k_unMaxTrackedDeviceCount]{};
+  sys->GetDeviceToAbsoluteTrackingPose(vr::TrackingUniverseStanding, 0.0f, abs0, vr::k_unMaxTrackedDeviceCount);
+  sys->GetDeviceToAbsoluteTrackingPose(vr::TrackingUniverseStanding, 0.1f, abs1, vr::k_unMaxTrackedDeviceCount);
+  vr::VRControllerState_t cs{};
+  CHECK(sys->GetControllerState(2, &cs, sizeof(cs)));
+  vr::VRActiveActionSet_t as[2]{};
+  as[0].ulActionSet = global_set;
+  as[1].ulActionSet = one_hand_set;
+  as[1].ulRestrictedToDevice = h_right;
+  CHECK(in->UpdateActionState(as, sizeof(as[0]), 2) == vr::VRInputError_None);
+  CHECK(mock->frame_calls == calls_after_wait);  // no redundant SVR_FRAME polls right after WaitGetPoses
+  float y0 = atan2f(abs0[0].mDeviceToAbsoluteTracking.m[0][2], abs0[0].mDeviceToAbsoluteTracking.m[2][2]);
+  float y1 = atan2f(abs1[0].mDeviceToAbsoluteTracking.m[0][2], abs1[0].mDeviceToAbsoluteTracking.m[2][2]);
+  CHECK(near(y1 - y0, 0.05f, 1e-3f));
+  CHECK((cs.ulButtonPressed & vr::ButtonMaskFromId(vr::k_EButton_A)) && near(cs.rAxis[1].x, 0.8f));
+
+  // Verify compiled IVRInput evaluation + pose/skeleton action paths
+  vr::InputDigitalActionData_t dj{}, di{}, du_r{}, du_l{};
+  vr::InputAnalogActionData_t am{};
+  vr::InputPoseActionData_t pl{}, pr{}, pf{}, pskel{}, pwrong{};
+  vr::InputSkeletalActionData_t sk{};
+  vr::VRSkeletalSummaryData_t ssum{};
+  CHECK(in->GetDigitalActionData(act_jump, &dj, sizeof(dj), 0) == vr::VRInputError_None && dj.bActive && dj.bState &&
+        dj.activeOrigin == h_right);
+  CHECK(in->GetDigitalActionData(act_interact, &di, sizeof(di), h_right) == vr::VRInputError_None && di.bActive &&
+        di.bState);
+  CHECK(in->GetDigitalActionData(act_use, &du_r, sizeof(du_r), h_right) == vr::VRInputError_None && du_r.bActive &&
+        du_r.bState);
+  CHECK(in->GetDigitalActionData(act_use, &du_l, sizeof(du_l), h_left) == vr::VRInputError_None && !du_l.bActive);
+  CHECK(in->GetAnalogActionData(act_move, &am, sizeof(am), 0) == vr::VRInputError_None && am.bActive &&
+        near(am.x, 0.5f) && near(am.y, -0.5f));
+  CHECK(in->GetPoseActionDataForNextFrame(act_pose, vr::TrackingUniverseStanding, &pl, sizeof(pl), h_left) ==
+            vr::VRInputError_None &&
+        pl.bActive && near(pl.pose.mDeviceToAbsoluteTracking.m[0][3], -0.2f));
+  CHECK(in->GetPoseActionDataRelativeToNow(act_pose, vr::TrackingUniverseStanding, 0.0f, &pr, sizeof(pr), h_right) ==
+            vr::VRInputError_None &&
+        pr.bActive && near(pr.pose.mDeviceToAbsoluteTracking.m[0][3], 0.2f));
+  CHECK(in->GetPoseActionDataForNextFrame(act_pose, vr::TrackingUniverseStanding, &pf, sizeof(pf), h_foot) ==
+            vr::VRInputError_None &&
+        !pf.bActive);
+  CHECK(in->GetPoseActionDataForNextFrame(act_jump, vr::TrackingUniverseStanding, &pwrong, sizeof(pwrong), 0) ==
+        vr::VRInputError_WrongType);
+  CHECK(in->GetPoseActionDataForNextFrame(act_skel_l, vr::TrackingUniverseStanding, &pskel, sizeof(pskel), 0) ==
+            vr::VRInputError_None &&
+        pskel.bActive && near(pskel.pose.mDeviceToAbsoluteTracking.m[0][3], -0.2f));
+  CHECK(in->GetSkeletalActionData(act_skel_l, &sk, sizeof(sk)) == vr::VRInputError_None && sk.bActive);
+  CHECK(in->GetSkeletalSummaryData(act_skel_l, vr::VRSummaryType_FromDevice, &ssum) == vr::VRInputError_None);
+
+  // CompiledHead & CompiledChord paths
+  vr::InputDigitalActionData_t dhead{}, dsafe{};
+  CHECK(in->GetDigitalActionData(act_head, &dhead, sizeof(dhead), 0) == vr::VRInputError_None && dhead.bActive &&
+        dhead.bState);
+  CHECK(in->GetDigitalActionData(act_safe, &dsafe, sizeof(dsafe), 0) == vr::VRInputError_None && dsafe.bActive &&
+        !dsafe.bState);
+  mock->trigger_l = 1.0f;
+  mock->trigger_r = 1.0f;
+  mock->b_click_l = 1.0f;
+  mock->b_click_r = 1.0f;
+  CHECK(rt.poll());
+  CHECK(in->UpdateActionState(as, sizeof(as[0]), 2) == vr::VRInputError_None);
+  CHECK(in->GetDigitalActionData(act_safe, &dsafe, sizeof(dsafe), 0) == vr::VRInputError_None && dsafe.bActive &&
+        dsafe.bState);
+  mock->trigger_l = 0;
+  mock->b_click_l = 0;
+  mock->b_click_r = 0;
+
+  // Explicit rt.poll() still forces an immediate SVR_FRAME
+  CHECK(rt.poll());
+  CHECK(mock->frame_calls == calls_after_wait + 2);
+
+  // 4. Submit & Haptic release Runtime::m_ before invoking transport IPC
+  svr_metal_texture mt[2]{};
+  vr::Texture_t tex[2]{};
+  for (int e = 0; e < 2; e++) {
+    mt[e].magic = SVR_METAL_TEXTURE_MAGIC;
+    mt[e].size = sizeof(mt[e]);
+    mt[e].handle = 0x100 + (uint64_t)e;
+    mt[e].width = 1680;
+    mt[e].height = 1760;
+    mt[e].dxgi_format = 28;
+    mt[e].array_size = 1;
+    mt[e].sample_count = 1;
+    tex[e] = {&mt[e], vr::TextureType_Metal, vr::ColorSpace_Gamma};
+  }
+  CHECK(comp->Submit(vr::Eye_Left, &tex[0], nullptr, vr::Submit_Default) == vr::VRCompositorError_None);
+  CHECK(comp->Submit(vr::Eye_Right, &tex[1], nullptr, vr::Submit_Default) == vr::VRCompositorError_None);
+  CHECK(mock->submit_calls == 1 && mock->submit_checked_runtime);
+  CHECK(in->TriggerHapticVibrationAction(act_haptic, 0, 0.1f, 150.0f, 0.5f, h_right) == vr::VRInputError_None);
+  CHECK(mock->haptic_calls == 1 && mock->haptic_checked_runtime);
+
+  // 5. Trackers through Runtime + IVRSystem property and enumeration paths
+  svr_trk_device td1{}, td2{};
+  strcpy(td1.serial, "trk-w");
+  td1.role = SVR_TRK_ROLE_WAIST;
+  strcpy(td2.serial, "trk-f");
+  strcpy(td2.tracking_system, "lighthouse");
+  td2.role = SVR_TRK_ROLE_LEFT_FOOT;
+  int s_w = trk_reader.claim(td1), s_f = trk_reader.claim(td2);
+  CHECK(s_w == 0 && s_f == 1);
+  svr_pose tp{};
+  tp.orientation[3] = 1.0f;
+  tp.position[1] = 0.9f;
+  tp.flags = SVR_POSE_VALID | SVR_POSE_TRACKED;
+  trk_reader.update(s_w, tp, now_ns());
+  trk_reader.update(s_f, tp, now_ns());
+  CHECK(comp->WaitGetPoses(render, vr::k_unMaxTrackedDeviceCount, nullptr, 0) == vr::VRCompositorError_None);
+  // First sight is not connected; a second update connects them on the next frame
+  trk_reader.update(s_w, tp, now_ns());
+  trk_reader.update(s_f, tp, now_ns());
+  CHECK(comp->WaitGetPoses(render, vr::k_unMaxTrackedDeviceCount, nullptr, 0) == vr::VRCompositorError_None);
+  CHECK(render[3].bDeviceIsConnected && render[3].bPoseIsValid && near(render[3].mDeviceToAbsoluteTracking.m[1][3], 0.9f));
+  vr::TrackedDeviceIndex_t tids[16]{};
+  CHECK(sys->GetSortedTrackedDeviceIndicesOfClass(vr::TrackedDeviceClass_GenericTracker, tids, 16) == 2);
+  CHECK(tids[0] == 3 && tids[1] == 4);
+  char pbuf[128]{};
+  vr::ETrackedPropertyError perr = vr::TrackedProp_UnknownProperty;
+  CHECK(sys->GetStringTrackedDeviceProperty(3, vr::Prop_ControllerType_String, pbuf, sizeof(pbuf), &perr) > 0 &&
+        perr == vr::TrackedProp_Success && !strcmp(pbuf, "vive_tracker_waist"));
+  CHECK(sys->GetStringTrackedDeviceProperty(4, vr::Prop_RegisteredDeviceType_String, pbuf, sizeof(pbuf), &perr) > 0 &&
+        perr == vr::TrackedProp_Success && !strcmp(pbuf, "lighthouse/trk-f"));
+  CHECK(sys->GetStringTrackedDeviceProperty(3, vr::Prop_SerialNumber_String, pbuf, 2, &perr) == 6 &&
+        perr == vr::TrackedProp_BufferTooSmall);
+  CHECK(sys->GetInt32TrackedDeviceProperty(3, vr::Prop_ControllerRoleHint_Int32, &perr) ==
+            vr::TrackedControllerRole_OptOut &&
+        perr == vr::TrackedProp_Success);
+
+  // GetLastPoses & GetTimeSinceLastVsync (set wake_up 3 ms ahead after a 1 ms display lead on prev frame)
+  vr::TrackedDevicePose_t last_r[vr::k_unMaxTrackedDeviceCount]{}, last_g[vr::k_unMaxTrackedDeviceCount]{};
+  CHECK(comp->GetLastPoses(last_r, vr::k_unMaxTrackedDeviceCount, last_g, vr::k_unMaxTrackedDeviceCount) ==
+        vr::VRCompositorError_None);
+  CHECK(last_r[0].bPoseIsValid && last_g[3].bPoseIsValid);
+  float since = 0;
+  uint64_t fid = 0;
+  CHECK(sys->GetTimeSinceLastVsync(&since, &fid) && fid == rt.frame_id() && std::isfinite(since));
+
+  // Manifest reload: loading a second manifest clears old compiled actions/bindings cleanly
+  std::string manifest2 = dir + "/../actions.json";
+  CHECK(in->SetActionManifestPath(manifest2.c_str()) == vr::VRInputError_None);
+  vr::VRActionSetHandle_t main_set = 0;
+  vr::VRActionHandle_t act_main_jump = 0, act_main_aim = 0;
+  in->GetActionSetHandle("/actions/main", &main_set);
+  in->GetActionHandle("/actions/main/in/jump", &act_main_jump);
+  in->GetActionHandle("/actions/main/in/rightaim", &act_main_aim);
+  vr::VRActiveActionSet_t main_as{};
+  main_as.ulActionSet = main_set;
+  CHECK(in->UpdateActionState(&main_as, sizeof(main_as), 1) == vr::VRInputError_None);
+  CHECK(in->GetDigitalActionData(act_use, &du_r, sizeof(du_r), h_right) == vr::VRInputError_None && !du_r.bActive);
+  CHECK(in->GetDigitalActionData(act_main_jump, &dj, sizeof(dj), 0) == vr::VRInputError_None && dj.bActive &&
+        dj.bState);
+  CHECK(in->GetPoseActionDataForNextFrame(act_main_aim, vr::TrackingUniverseStanding, &pr, sizeof(pr), h_right) ==
+            vr::VRInputError_None &&
+        pr.bActive);
+
+  // Drain any queued events before testing concurrent shutdown() race
+  vr::VREvent_t ev{};
+  while (rt.pop_event(&ev, sizeof(ev))) {}
+
+  // Concurrent shutdown() while WaitGetPoses is blocked in Transport::call must not re-populate state
+  {
+    std::lock_guard<std::mutex> lk(mock->block_m);
+    mock->block_next_frame = true;
+    mock->in_frame_call = false;
+    mock->unblock_frame = false;
+  }
+  std::thread killer([&] {
+    {
+      std::unique_lock<std::mutex> lk(mock->block_m);
+      mock->block_cv.wait(lk, [&] { return mock->in_frame_call; });
+    }
+    rt.shutdown();
+    {
+      std::lock_guard<std::mutex> lk(mock->block_m);
+      mock->unblock_frame = true;
+    }
+    mock->block_cv.notify_all();
+  });
+  CHECK(comp->WaitGetPoses(render, vr::k_unMaxTrackedDeviceCount, nullptr, 0) == vr::VRCompositorError_DoNotHaveFocus);
+  killer.join();
+  CHECK(!rt.ready());
+  CHECK(!rt.device_connected(kHmd));
+  CHECK(!rt.pop_event(&ev, sizeof(ev)));
+  CHECK(!rt.tracker_present(kTrackerBase));
+
+  trk_reader.close();
+  input_reset();
+  rt.shutdown();
+  unlink(trk_path);
+  if (old_env) setenv("STEAMAC_VR_TRACKERS", saved_env.c_str(), 1);
+  else unsetenv("STEAMAC_VR_TRACKERS");
+}
+
 int main(int argc, char **argv) {
+  std::string data_dir = argc > 1 ? argv[1] : "tests/data/vrchat";
   test_trackers();
-  test_title_bindings(argc > 1 ? argv[1] : "tests/data/vrchat");
+  test_runtime_and_interfaces(data_dir);
+  test_title_bindings(data_dir);
   test_skeleton();
   test_overlay();
   test_json();

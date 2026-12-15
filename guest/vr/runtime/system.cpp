@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // IVRSystem: headset geometry, tracked devices and their properties, events, legacy controller state.
+#include <stdio.h>
 #include <string.h>
 
 #include <cmath>
-#include <string>
 
 #include "interfaces.h"
 #include "runtime.h"
@@ -12,10 +12,10 @@
 
 namespace svr {
 namespace {
-uint32_t copy_string(const std::string &s, char *buf, uint32_t size, vr::ETrackedPropertyError *err) {
-  uint32_t need = (uint32_t)s.size() + 1;
+uint32_t copy_string(const char *s, char *buf, uint32_t size, vr::ETrackedPropertyError *err) {
+  uint32_t need = (uint32_t)strlen(s) + 1;
   if (buf && size >= need) {
-    memcpy(buf, s.c_str(), need);
+    memcpy(buf, s, need);
     if (err) *err = vr::TrackedProp_Success;
   } else if (err) {
     *err = vr::TrackedProp_BufferTooSmall;
@@ -33,20 +33,28 @@ T prop_result(vr::ETrackedPropertyError *err, vr::ETrackedPropertyError e, T v) 
 // Vive Tracker 3.0 in that role (titles such as VRChat key FBT on the class; role-aware ones on the controller type).
 uint32_t tracker_string(const svr_trk_device &d, vr::ETrackedDeviceProperty p, char *buf, uint32_t size,
                         vr::ETrackedPropertyError *e) {
-  auto pick = [](const char *own, const std::string &def) { return own[0] ? std::string(own) : def; };
-  std::string role = tracker_role_name(d.role);
-  std::string type = role.empty() ? "vive_tracker" : "vive_tracker_" + role;
+  auto pick = [](const char *own, const char *def) { return own[0] ? own : def; };
   switch (p) {
     case vr::Prop_SerialNumber_String: return copy_string(d.serial, buf, size, e);
     case vr::Prop_TrackingSystemName_String: return copy_string(pick(d.tracking_system, "steamac"), buf, size, e);
     case vr::Prop_ModelNumber_String: return copy_string(pick(d.model, "steamac tracker"), buf, size, e);
     case vr::Prop_ManufacturerName_String: return copy_string(pick(d.manufacturer, "steamac"), buf, size, e);
     case vr::Prop_RenderModelName_String: return copy_string(pick(d.render_model, "{htc}vr_tracker_vive_3_0"), buf, size, e);
-    case vr::Prop_ControllerType_String: return copy_string(pick(d.controller_type, type), buf, size, e);
+    case vr::Prop_ControllerType_String: {
+      if (d.controller_type[0]) return copy_string(d.controller_type, buf, size, e);
+      const char *role = tracker_role_name(d.role);
+      if (!role[0]) return copy_string("vive_tracker", buf, size, e);
+      char tmp[64];
+      snprintf(tmp, sizeof(tmp), "vive_tracker_%s", role);
+      return copy_string(tmp, buf, size, e);
+    }
     case vr::Prop_InputProfilePath_String:
       return copy_string(pick(d.input_profile, "{htc}/input/vive_tracker_profile.json"), buf, size, e);
-    case vr::Prop_RegisteredDeviceType_String:
-      return copy_string(pick(d.tracking_system, "steamac") + "/" + d.serial, buf, size, e);
+    case vr::Prop_RegisteredDeviceType_String: {
+      char tmp[96];
+      snprintf(tmp, sizeof(tmp), "%s/%s", pick(d.tracking_system, "steamac"), d.serial);
+      return copy_string(tmp, buf, size, e);
+    }
     default: return prop_result(e, vr::TrackedProp_UnknownProperty, 0u);
   }
 }
@@ -80,18 +88,18 @@ class System : public StubIVRSystem {
   }
 
   HmdMatrix34_t GetEyeToHeadTransform(EVREye eye) override {
-    float ipd = Runtime::get().hello().ipd_m;
-    if (ipd <= 0) ipd = 0.063f;
+    float ipd = Runtime::get().ipd_m();
     static const float q[4] = {0, 0, 0, 1};
     float p[3] = {(eye == Eye_Left ? -0.5f : 0.5f) * ipd, 0, 0};
     return to_matrix34(q, p);
   }
 
   bool GetTimeSinceLastVsync(float *seconds, uint64_t *frame) override {
-    Runtime &rt = Runtime::get();
-    int64_t v = rt.last_vsync_guest();
+    int64_t v = 0;
+    uint64_t f = 0;
+    Runtime::get().vsync_info(&v, &f);
     if (seconds) *seconds = v ? (float)((now_ns() - v) * 1e-9) : 0.0f;
-    if (frame) *frame = rt.frame_id();
+    if (frame) *frame = f;
     return true;
   }
 
@@ -110,8 +118,8 @@ class System : public StubIVRSystem {
     Runtime &rt = Runtime::get();
     rt.pose_stats().abs_pose++;
     if (origin == TrackingUniverseSeated) rt.pose_stats().abs_seated++;
-    rt.poll();
-    for (uint32_t i = 0; i < count; i++) poses[i] = rt.device_pose(i, seconds);
+    rt.poll_recent(1000000);
+    rt.poses_at(seconds, poses, count);
   }
 
   HmdMatrix34_t GetSeatedZeroPoseToStandingAbsoluteTrackingPose() override { return identity34(); }
@@ -119,13 +127,7 @@ class System : public StubIVRSystem {
 
   uint32_t GetSortedTrackedDeviceIndicesOfClass(ETrackedDeviceClass cls, vr::TrackedDeviceIndex_t *out, uint32_t size,
                                                 vr::TrackedDeviceIndex_t) override {
-    uint32_t n = 0;
-    for (vr::TrackedDeviceIndex_t i = 0; i < kMaxDevices; i++) {
-      if (GetTrackedDeviceClass(i) != cls || !IsTrackedDeviceConnected(i)) continue;
-      if (out && n < size) out[n] = i;
-      n++;
-    }
-    return n;
+    return Runtime::get().sorted_devices_of_class(cls, out, size);
   }
 
   EDeviceActivityLevel GetTrackedDeviceActivityLevel(vr::TrackedDeviceIndex_t) override {
@@ -154,10 +156,10 @@ class System : public StubIVRSystem {
   ETrackedDeviceClass GetTrackedDeviceClass(vr::TrackedDeviceIndex_t i) override {
     if (i >= kTrackerBase) {
       // a table device keeps its class while present (SteamVR keeps an index's class for the session)
-      svr_trk_device d;
-      if (!Runtime::get().tracker(i, &d)) return TrackedDeviceClass_Invalid;
+      ETrackedDeviceClass c = Runtime::get().tracker_class(i);
+      if (c == TrackedDeviceClass_Invalid) return TrackedDeviceClass_Invalid;
       Runtime::get().pose_stats().tracker_class++;  // shows in the 5 s pose line whether the title looks at trackers
-      return (ETrackedDeviceClass)d.device_class;
+      return c;
     }
     return i == kHmd ? TrackedDeviceClass_HMD : (i == kLeft || i == kRight) ? TrackedDeviceClass_Controller
                                                                             : TrackedDeviceClass_Invalid;
@@ -172,7 +174,7 @@ class System : public StubIVRSystem {
 
   bool GetBoolTrackedDeviceProperty(vr::TrackedDeviceIndex_t i, ETrackedDeviceProperty p,
                                     ETrackedPropertyError *e) override {
-    if (i >= kTrackerBase && Runtime::get().tracker(i, nullptr)) {
+    if (i >= kTrackerBase && Runtime::get().tracker_present(i)) {
       switch (p) {
         case Prop_DeviceProvidesBatteryStatus_Bool: return prop_result(e, TrackedProp_Success, false);
         case Prop_DeviceIsWireless_Bool: return prop_result(e, TrackedProp_Success, true);
@@ -198,7 +200,7 @@ class System : public StubIVRSystem {
 
   float GetFloatTrackedDeviceProperty(vr::TrackedDeviceIndex_t i, ETrackedDeviceProperty p,
                                       ETrackedPropertyError *e) override {
-    if (i >= kTrackerBase && Runtime::get().tracker(i, nullptr))
+    if (i >= kTrackerBase && Runtime::get().tracker_present(i))
       return p == Prop_DeviceBatteryPercentage_Float ? prop_result(e, TrackedProp_Success, 1.0f)
                                                      : prop_result(e, TrackedProp_UnknownProperty, 0.0f);
     if (i >= kDeviceCount) return prop_result(e, TrackedProp_InvalidDevice, 0.0f);
@@ -207,10 +209,7 @@ class System : public StubIVRSystem {
         if (i == kHmd) return prop_result(e, TrackedProp_Success, Runtime::get().refresh_hz());
         break;
       case Prop_UserIpdMeters_Float:
-        if (i == kHmd) {
-          float ipd = Runtime::get().hello().ipd_m;
-          return prop_result(e, TrackedProp_Success, ipd > 0 ? ipd : 0.063f);
-        }
+        if (i == kHmd) return prop_result(e, TrackedProp_Success, Runtime::get().ipd_m());
         break;
       case Prop_SecondsFromVsyncToPhotons_Float:
         if (i == kHmd) return prop_result(e, TrackedProp_Success, 0.0f);
@@ -223,13 +222,17 @@ class System : public StubIVRSystem {
 
   int32_t GetInt32TrackedDeviceProperty(vr::TrackedDeviceIndex_t i, ETrackedDeviceProperty p,
                                         ETrackedPropertyError *e) override {
-    if (i >= kTrackerBase && Runtime::get().tracker(i, nullptr)) {
-      switch (p) {
-        case Prop_DeviceClass_Int32: return prop_result(e, TrackedProp_Success, (int32_t)GetTrackedDeviceClass(i));
-        // trackers stay out of the left/right hand assignment, as SteamVR's Vive Trackers do
-        case Prop_ControllerRoleHint_Int32: return prop_result(e, TrackedProp_Success, (int32_t)TrackedControllerRole_OptOut);
-        default: return prop_result(e, TrackedProp_UnknownProperty, 0);
+    if (i >= kTrackerBase) {
+      if (p == Prop_DeviceClass_Int32) {
+        ETrackedDeviceClass c = GetTrackedDeviceClass(i);
+        if (c == TrackedDeviceClass_Invalid) return prop_result(e, TrackedProp_InvalidDevice, 0);
+        return prop_result(e, TrackedProp_Success, (int32_t)c);
       }
+      if (!Runtime::get().tracker_present(i)) return prop_result(e, TrackedProp_InvalidDevice, 0);
+      // trackers stay out of the left/right hand assignment, as SteamVR's Vive Trackers do
+      if (p == Prop_ControllerRoleHint_Int32)
+        return prop_result(e, TrackedProp_Success, (int32_t)TrackedControllerRole_OptOut);
+      return prop_result(e, TrackedProp_UnknownProperty, 0);
     }
     if (i >= kDeviceCount) return prop_result(e, TrackedProp_InvalidDevice, 0);
     switch (p) {
@@ -252,7 +255,7 @@ class System : public StubIVRSystem {
 
   uint64_t GetUint64TrackedDeviceProperty(vr::TrackedDeviceIndex_t i, ETrackedDeviceProperty p,
                                           ETrackedPropertyError *e) override {
-    if (i >= kTrackerBase && Runtime::get().tracker(i, nullptr)) {
+    if (i >= kTrackerBase && Runtime::get().tracker_present(i)) {
       if (p == Prop_CurrentUniverseId_Uint64) return prop_result(e, TrackedProp_Success, (uint64_t)1);
       if (p == Prop_SupportedButtons_Uint64) return prop_result(e, TrackedProp_Success, (uint64_t)0);
       return prop_result(e, TrackedProp_UnknownProperty, (uint64_t)0);
@@ -293,14 +296,16 @@ class System : public StubIVRSystem {
     }
     if (i >= kDeviceCount) return prop_result(e, TrackedProp_InvalidDevice, 0u);
     if (i == kHmd) {
-      svr_hello_rep hi = Runtime::get().hello();
+      char model[64];
+      uint32_t prof = SVR_PROFILE_TOUCH;
+      Runtime::get().hmd_info(model, sizeof(model), &prof);
       // The headset presents itself as SteamVR presents that family's HMD (OpenComposite XrHMD/XrTrackedDevice, values
       // validated against SteamVR): titles key on these. VRChat ignores an HMD without Prop_ControllerType_String
       // entirely (no head tracking: picture glued to the face, camera at floor height).
-      bool index = Runtime::get().profile() == SVR_PROFILE_INDEX;
+      bool index = prof == SVR_PROFILE_INDEX;
       switch (p) {
         case Prop_TrackingSystemName_String: return copy_string(index ? "lighthouse" : "oculus", buf, size, e);
-        case Prop_ModelNumber_String: return copy_string(hi.name[0] ? hi.name : "steamac HMD", buf, size, e);
+        case Prop_ModelNumber_String: return copy_string(model, buf, size, e);
         case Prop_ManufacturerName_String: return copy_string(index ? "Valve" : "Oculus", buf, size, e);
         case Prop_SerialNumber_String: return copy_string("steamac-hmd", buf, size, e);
         case Prop_RenderModelName_String: return copy_string("generic_hmd", buf, size, e);
@@ -349,13 +354,16 @@ class System : public StubIVRSystem {
 
   bool GetControllerState(vr::TrackedDeviceIndex_t i, vr::VRControllerState_t *st, uint32_t size) override {
     if ((i != kLeft && i != kRight) || !st || size < sizeof(vr::VRControllerState001_t)) return false;
-    Runtime::get().poll();
+    Runtime::get().poll_recent(1000000);
     return legacy_controller_state(i == kLeft ? 0 : 1, st);
   }
   bool GetControllerStateWithPose(ETrackingUniverseOrigin, vr::TrackedDeviceIndex_t i, vr::VRControllerState_t *st,
                                   uint32_t size, TrackedDevicePose_t *pose) override {
-    if (pose) *pose = Runtime::get().device_pose(i, 0);
-    return GetControllerState(i, st, size);
+    if ((i != kLeft && i != kRight) || !st || size < sizeof(vr::VRControllerState001_t)) return false;
+    Runtime &rt = Runtime::get();
+    rt.poll_recent(1000000);
+    if (pose) *pose = rt.device_pose(i, 0);
+    return legacy_controller_state(i == kLeft ? 0 : 1, st);
   }
   void TriggerHapticPulse(vr::TrackedDeviceIndex_t i, uint32_t, unsigned short us) override {
     if (i == kLeft || i == kRight) Runtime::get().haptic(i == kLeft ? 0 : 1, us * 1e-6f, 0, 1.0f);
@@ -396,8 +404,12 @@ ControllerInfo controller_info(int hand) {
 bool legacy_controller_state(int hand, vr::VRControllerState_t *st) {
   Runtime &rt = Runtime::get();
   memset(st, 0, sizeof(vr::VRControllerState001_t));
-  auto in = [&](int id) { return rt.input(hand, id); };
-  st->unPacketNum = (uint32_t)rt.frame_id();
+  float vals[SVR_IN_COUNT];
+  rt.hand_inputs(hand, vals);
+  auto in = [&](int id) { return vals[id]; };
+  uint64_t fid = 0;
+  rt.vsync_info(nullptr, &fid);
+  st->unPacketNum = (uint32_t)fid;
   auto press = [&](vr::EVRButtonId b, bool on) {
     if (on) st->ulButtonPressed |= vr::ButtonMaskFromId(b);
   };

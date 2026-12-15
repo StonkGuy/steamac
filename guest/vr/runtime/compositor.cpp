@@ -18,26 +18,20 @@ class Compositor : public StubIVRCompositor {
                                   uint32_t ngame) override {
     Runtime &rt = Runtime::get();
     rt.pose_stats().wait++;
-    if (!rt.wait_frame()) {
+    int64_t fstart = 0;
+    if (!rt.wait_frame(render, nrender, game, ngame, &fstart)) {
       rt.pose_stats().wait_fail++;
       return VRCompositorError_DoNotHaveFocus;
     }
-    frame_start_ = now_ns();
-    fill(render, nrender);
-    if (render && nrender) rt.note_render_head(render[kHmd]);
-    // "game" poses are predicted one frame further (SteamVR semantics); same snapshot, extrapolated
-    if (game) {
-      int64_t t = rt.frame_display_guest() + (int64_t)(1e9f / rt.refresh_hz());
-      for (uint32_t i = 0; i < ngame; i++) game[i] = rt.device_pose_at(i, t);
-    }
+    frame_start_ = fstart;
     return VRCompositorError_None;
   }
 
   EVRCompositorError GetLastPoses(TrackedDevicePose_t *render, uint32_t nrender, TrackedDevicePose_t *game,
                                   uint32_t ngame) override {
-    Runtime::get().pose_stats().last_poses++;
-    fill(render, nrender);
-    fill(game, ngame);
+    Runtime &rt = Runtime::get();
+    rt.pose_stats().last_poses++;
+    rt.last_poses(render, nrender, game, ngame);
     return VRCompositorError_None;
   }
 
@@ -132,10 +126,6 @@ class Compositor : public StubIVRCompositor {
   static uint32_t empty(char *buf, uint32_t size) {
     if (buf && size) buf[0] = 0;
     return 1;
-  }
-  void fill(TrackedDevicePose_t *p, uint32_t n) {
-    if (!p) return;
-    for (uint32_t i = 0; i < n; i++) p[i] = Runtime::get().device_frame_pose(i);
   }
 
   ETrackingUniverseOrigin origin_ = TrackingUniverseStanding;

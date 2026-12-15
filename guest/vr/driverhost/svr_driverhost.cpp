@@ -155,6 +155,7 @@ struct Device {
   PropMap props;
   svr_pose pose{};
   bool has_pose = false;
+  int64_t last_table_update = 0;
 };
 
 struct Driver;
@@ -176,7 +177,10 @@ class Host : public IVRDriverContext,
   svr::TrackerTable table;
   svr::TrackerView view;
   std::mutex m;
+  std::mutex view_m;
   std::vector<std::unique_ptr<Device>> devices;
+  Device *by_slot[SVR_TRK_MAX] = {};
+  bool has_unactivated = false;
   std::vector<std::string> driver_names, driver_dirs;
   std::string current_driver;  // the driver being initialised / logging
   std::map<std::string, svr::Json> settings;  // section -> object (defaults from the drivers' default.vrsettings)
@@ -230,6 +234,8 @@ class Host : public IVRDriverContext,
       return false;
     }
     d->object_id = 3 + (uint32_t)d->slot;  // svr::kTrackerBase
+    by_slot[d->slot] = d.get();
+    has_unactivated = true;
     logf("%s: device %s class %d -> device index %u", current_driver.c_str(), serial, (int)cls, d->object_id);
     devices.push_back(std::move(d));
     return true;  // Activate follows from the main loop, outside the driver's call (as in vrserver)
@@ -237,14 +243,20 @@ class Host : public IVRDriverContext,
 
   void TrackedDevicePoseUpdated(uint32_t id, const DriverPose_t &pose, uint32_t size) override {
     if (size < sizeof(DriverPose_t) - sizeof(bool) * 2) return;
+    svr_pose stage = to_stage(pose);
     std::lock_guard<std::mutex> g(m);
     Device *d = by_id(id);
     if (!d) return;
-    d->pose = to_stage(pose);
+    d->pose = stage;
     bool first = !d->has_pose;
     d->has_pose = true;
-    if (d->published) table.update(d->slot, d->pose, now_ns());
-    else if (first && d->activated) publish(d);
+    if (d->published) {
+      int64_t now = now_ns();
+      table.update(d->slot, d->pose, now);
+      d->last_table_update = now;
+    } else if (first && d->activated) {
+      publish(d);
+    }
   }
 
   void VsyncEvent(double) override {}
@@ -254,26 +266,38 @@ class Host : public IVRDriverContext,
 
   // poses of every device as the games see them: headset and hands from the scene app's mirror, table devices
   void GetRawTrackedDevicePoses(float predict, TrackedDevicePose_t *out, uint32_t count) override {
-    if (!out) return;
-    std::lock_guard<std::mutex> g(m);
-    int64_t now = now_ns();
+    if (!out || !count) return;
     svr_trk_mirror mir{};
-    bool live = view.mirror_live(table, now, &mir);
-    view.refresh(table, now);
-    for (uint32_t i = 0; i < count; i++) {
-      svr_pose p{};
-      bool conn = false;
+    bool live = false;
+    svr_pose trk_pose[SVR_TRK_MAX];
+    bool trk_conn[SVR_TRK_MAX]{};
+    uint32_t trk_count = count > 3 ? (count - 3 < SVR_TRK_MAX ? count - 3 : SVR_TRK_MAX) : 0;
+    {
+      std::lock_guard<std::mutex> g(view_m);
+      int64_t now = now_ns();
+      live = view.mirror_live(table, now, &mir);
+      if (trk_count) {
+        view.refresh(table, now);
+        for (uint32_t k = 0; k < trk_count; k++) {
+          trk_pose[k] = view.dev[k].d.pose;
+          trk_conn[k] = view.dev[k].connected;
+        }
+      }
+    }
+    const TrackedDevicePose_t idle = to_openvr(svr_pose{}, false, 0);
+    uint32_t limit = count < 3 + SVR_TRK_MAX ? count : 3 + SVR_TRK_MAX;
+    for (uint32_t i = 0; i < limit; i++) {
       if (i < 3) {
         static const int map[3] = {SVR_DEV_HEAD, SVR_DEV_LEFT_GRIP, SVR_DEV_RIGHT_GRIP};
-        p = mir.pose[map[i]];
-        conn = live && (i == 0 || (p.flags & SVR_POSE_VALID));
-      } else if (i < 3 + SVR_TRK_MAX) {
-        const svr::TrackerView::Dev &v = view.dev[i - 3];
-        p = v.d.pose;
-        conn = v.connected;
+        const svr_pose &p = mir.pose[map[i]];
+        bool conn = live && (i == 0 || (p.flags & SVR_POSE_VALID));
+        out[i] = conn ? to_openvr(p, true, predict) : idle;
+      } else {
+        uint32_t k = i - 3;
+        out[i] = trk_conn[k] ? to_openvr(trk_pose[k], true, predict) : idle;
       }
-      out[i] = to_openvr(p, conn, predict);
     }
+    for (uint32_t i = limit; i < count; i++) out[i] = idle;
   }
   void RequestRestart(const char *reason, const char *, const char *, const char *) override {
     logf("%s requests a restart: %s", current_driver.c_str(), reason ? reason : "");
@@ -385,9 +409,9 @@ class Host : public IVRDriverContext,
   // ---------- IVRDriverLog ----------
   void Log(const char *msg) override {
     if (!msg) return;
-    std::string s = msg;
-    while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) s.pop_back();
-    fprintf(stderr, "svr-driverhost: [%s] %s\n", current_driver.c_str(), s.c_str());
+    size_t len = strlen(msg);
+    while (len && (msg[len - 1] == '\n' || msg[len - 1] == '\r')) len--;
+    fprintf(stderr, "svr-driverhost: [%s] %.*s\n", current_driver.c_str(), (int)len, msg);
   }
 
   // ---------- IVRDriverInput (accepted, ignored: trackers carry no input a game reads) ----------
@@ -493,9 +517,8 @@ class Host : public IVRDriverContext,
   }
 
   Device *by_id(uint32_t id) {
-    for (auto &d : devices)
-      if (d->object_id == id) return d.get();
-    return nullptr;
+    if (id < 3 || id >= 3 + SVR_TRK_MAX) return nullptr;
+    return by_slot[id - 3];
   }
   Device *by_container(PropertyContainerHandle_t c) {
     return c >= kDeviceContainerBase && c < kDeviceContainerBase + 64 ? by_id((uint32_t)(c - kDeviceContainerBase))
@@ -534,13 +557,31 @@ class Host : public IVRDriverContext,
     desc.writer_pid = (uint32_t)getpid_();
     desc.updated = now_ns();
     int slot = table.claim(desc);  // same serial: the same slot, strings replaced
-    if (slot != d->slot) logf("device %s moved from slot %d to %d", d->serial.c_str(), d->slot, slot);
+    if (slot < 0) {
+      logf("device %s: tracked-device table full on publish", d->serial.c_str());
+      if (d->slot >= 0 && d->slot < SVR_TRK_MAX && by_slot[d->slot] == d) by_slot[d->slot] = nullptr;
+      d->slot = -1;
+      return;
+    }
+    if (slot != d->slot) {
+      logf("device %s moved from slot %d to %d", d->serial.c_str(), d->slot, slot);
+      if (d->slot >= 0 && d->slot < SVR_TRK_MAX && by_slot[d->slot] == d) by_slot[d->slot] = nullptr;
+      if (slot < SVR_TRK_MAX) {
+        d->slot = slot;
+        d->object_id = 3 + (uint32_t)slot;
+        by_slot[slot] = d;
+      }
+    }
     if (!d->published)
       logf("device %s published: index %u type %s model %s role %s", d->serial.c_str(), d->object_id,
            desc.controller_type[0] ? desc.controller_type : "(default)", desc.model[0] ? desc.model : "(default)",
            svr::tracker_role_setting(desc.role));
     d->published = true;
-    if (d->has_pose) table.update(d->slot, d->pose, now_ns());
+    if (d->has_pose) {
+      int64_t now = now_ns();
+      table.update(d->slot, d->pose, now);
+      d->last_table_update = now;
+    }
   }
 
   // activates added devices; refreshes every published device's pose so it stays connected while the driver runs
@@ -549,24 +590,33 @@ class Host : public IVRDriverContext,
     std::vector<Device *> todo;
     {
       std::lock_guard<std::mutex> g(m);
-      for (auto &d : devices)
-        if (!d->activating) d->activating = true, todo.push_back(d.get());
+      if (has_unactivated) {
+        has_unactivated = false;
+        for (auto &d : devices)
+          if (!d->activating) d->activating = true, todo.push_back(d.get());
+      }
     }
     for (Device *d : todo) {
       EVRInitError e = d->driver->Activate(d->object_id);  // outside the lock: the driver writes properties here
       std::lock_guard<std::mutex> g(m);
       if (e != VRInitError_None) {
         logf("device %s: Activate failed (%d)", d->serial.c_str(), (int)e);
+        if (d->slot >= 0 && d->slot < SVR_TRK_MAX && by_slot[d->slot] == d) by_slot[d->slot] = nullptr;
         table.release(d->slot);
+        d->slot = -1;
         continue;
       }
       d->activated = true;
       if (d->has_pose) publish(d);  // else on its first pose update
     }
+    static constexpr int64_t kKeepaliveNs = 50000000LL;  // refresh unchanged poses well inside SVR_TRK_STALE_NS
     std::lock_guard<std::mutex> g(m);
     int64_t now = now_ns();
     for (auto &d : devices)
-      if (d->published && d->has_pose) table.update(d->slot, d->pose, now);
+      if (d->published && d->has_pose && now - d->last_table_update >= kKeepaliveNs) {
+        table.update(d->slot, d->pose, now);
+        d->last_table_update = now;
+      }
   }
 
   void shutdown() {
@@ -850,7 +900,7 @@ int run(int argc, char **argv) {
   while (!g_exit && (!end || now_ns() < end) && (then.empty() || child.running())) {
     h.service();
     for (auto &l : drivers) {
-      h.current_driver = l.name;
+      if (h.current_driver != l.name) h.current_driver = l.name;
       l.provider->RunFrame();
     }
     sleep_ms(period_ms);

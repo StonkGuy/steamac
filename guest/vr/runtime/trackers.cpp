@@ -2,6 +2,7 @@
 #include "trackers.h"
 
 #include <ctype.h>
+#include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -96,7 +97,11 @@ uint32_t tracker_role_from_name(const char *name) {
   if (!strncmp(name, "vive_tracker_", 13)) name += 13;
   for (uint32_t r = 1; r < SVR_TRK_ROLE_COUNT; r++) {
     if (iequal(name, kRoles[r].name) || iequal(name, kRoles[r].setting)) return r;
-    if (!strncmp(name, "TrackerRole_", 12) && snake(name + 12) == kRoles[r].name) return r;
+  }
+  if (!strncmp(name, "TrackerRole_", 12)) {
+    std::string camel_snake = snake(name + 12);
+    for (uint32_t r = 1; r < SVR_TRK_ROLE_COUNT; r++)
+      if (camel_snake == kRoles[r].name) return r;
   }
   return SVR_TRK_ROLE_NONE;
 }
@@ -239,10 +244,9 @@ void TrackerTable::release(int slot) {
 void TrackerTable::write_mirror(const svr_trk_mirror &m) {
   if (!t_) return;
   svr_trk_mirror &dst = t_->mirror;
+  static_assert(offsetof(svr_trk_mirror, seq) == 0, "seq must be first field");
   seq_begin(&dst.seq);
-  uint32_t seq = dst.seq;
-  memcpy((void *)&dst, (const void *)&m, sizeof m);
-  dst.seq = seq;
+  memcpy((char *)&dst + sizeof(dst.seq), (const char *)&m + sizeof(m.seq), sizeof(m) - sizeof(m.seq));
   seq_end(&dst.seq);
 }
 
@@ -261,24 +265,43 @@ uint32_t TrackerTable::read_mirror(svr_trk_mirror *out) const {
 
 uint32_t TrackerView::refresh(const TrackerTable &t, int64_t now) {
   uint32_t changed = 0;
+  const svr_trk_table *raw = t.raw();
   for (int i = 0; i < SVR_TRK_MAX; i++) {
     Dev &v = dev[i];
-    svr_trk_device d;
-    bool present = t.read_device(i, &d);
     bool was = v.connected;
-    if (!present) {
+    if (!raw) {
+      v.present = v.connected = false;
+      if (v.connected != was) changed |= 1u << i;
+      continue;
+    }
+    const svr_trk_device &src = raw->dev[i];
+    if (load_acq(&src.state) != SVR_TRK_PRESENT) {
+      v.present = v.connected = false;
+      if (v.connected != was) changed |= 1u << i;
+      continue;
+    }
+    uint32_t s = load_acq(&src.seq);
+    if (v.present && s != 0 && !(s & 1u) && s == v.seq) {
+      // Unchanged sequence in a present slot: only refresh the stale timeout check.
+      v.connected = now - v.seen < SVR_TRK_STALE_NS;
+      if (v.connected != was) changed |= 1u << i;
+      continue;
+    }
+    bool was_present = v.present;
+    char prev_serial[sizeof v.d.serial];
+    if (was_present) memcpy(prev_serial, v.d.serial, sizeof prev_serial);
+    if (!t.read_device(i, &v.d)) {
       v.present = v.connected = false;
     } else {
-      if (!v.present || strncmp(v.d.serial, d.serial, sizeof d.serial)) {
+      if (!was_present || strncmp(prev_serial, v.d.serial, sizeof prev_serial)) {
         // first sight: connected only once the sequence moves (a crashed source's slot never does)
-        v.seq = d.seq;
+        v.seq = v.d.seq;
         v.seen = now - SVR_TRK_STALE_NS;
-      } else if (d.seq != v.seq) {
-        v.seq = d.seq;
+      } else if (v.d.seq != v.seq) {
+        v.seq = v.d.seq;
         v.seen = now;
       }
       v.present = true;
-      v.d = d;
       v.connected = now - v.seen < SVR_TRK_STALE_NS;
     }
     if (v.connected != was) changed |= 1u << i;
