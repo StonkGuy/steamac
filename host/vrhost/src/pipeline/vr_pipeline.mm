@@ -13,8 +13,9 @@
 
 namespace vrhost
 {
-SessionEncoderSink::SessionEncoderSink(VrSession & session, uint32_t w, uint32_t h, Sent sent) :
-        session(session), sent(std::move(sent))
+SessionEncoderSink::SessionEncoderSink(VrSession & session, uint32_t w, uint32_t h, Sent sent,
+                                       std::atomic<uint64_t> * superseded_to) :
+        session(session), sent(std::move(sent)), superseded_to(superseded_to)
 {
 	NSDictionary * attrs = @{
 		(id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange),
@@ -68,12 +69,16 @@ void SessionEncoderSink::encode(int eye, CVPixelBufferRef buffer, const LinkFram
 	if (eye != 1 or not building.buf[0])
 		return;
 	building.frame = lf;
+	for (auto & e: building.frame.eye)
+		e.surface = nullptr; // the game's images: released when the compositor is done
 	{
 		std::lock_guard l(jm);
 		if (has_job)
 		{
 			clear(queued);
 			n_superseded++;
+			if (superseded_to)
+				(*superseded_to)++;
 		}
 		queued = std::exchange(building, Job{});
 		has_job = true;
@@ -390,11 +395,10 @@ void VrPipeline::on_frame(const LinkFrame & f)
 	    sink->failed())
 	{
 		bridge.reset();
-		if (sink)
-			st.superseded += sink->superseded();
 		sink.reset();
 		sink = std::make_unique<SessionEncoderSink>(session, info->eye_width, info->eye_height,
-		                                            [this](const LinkFrame & lf, int64_t sent) { on_sent(lf, sent); });
+		                                            [this](const LinkFrame & lf, int64_t sent) { on_sent(lf, sent); },
+		                                            &st.superseded);
 		bridge = std::make_unique<CompositorBridge>(info->eye_width, info->eye_height, *sink, o);
 		up_w = o.upscale_w;
 		vd_fov = o.vd_foveation;

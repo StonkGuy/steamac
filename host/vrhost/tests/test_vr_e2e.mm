@@ -532,9 +532,9 @@ int main()
 		wmtr_vr_stats st;
 		wmtr_vr_get_stats(vr, &st);
 		auto & ps = pipeline->stats();
-		printf("exporter: submits %llu sent %llu dropped %llu errors %llu; pipeline: received %llu submitted %llu no-headset %llu\n",
+		printf("exporter: submits %llu sent %llu dropped %llu errors %llu; pipeline: received %llu submitted %llu no-headset %llu superseded %llu\n",
 		       st.submits, st.sent, st.dropped, st.errors, (unsigned long long)ps.received, (unsigned long long)ps.submitted,
-		       (unsigned long long)ps.no_headset);
+		       (unsigned long long)ps.no_headset, (unsigned long long)ps.superseded);
 		CHECK(st.errors == 0);
 		// 3. teardown as steamac-vm does it: closing the exporter closes the link, the host sees it
 		wmtr_vr_destroy(vr);

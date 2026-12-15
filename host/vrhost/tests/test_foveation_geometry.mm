@@ -257,6 +257,51 @@ void check_sharpness_and_srgb()
 	CFRelease(edge);
 }
 
+// Upscale with eyes of different sizes: prepare_upscale() rebuilds the crop/upscale textures between the eyes, so the
+// first eye's commands must keep theirs alive (a retained command buffer on this path). Each eye's flat colour must
+// come out on its own output, frame after frame.
+void check_upscale_mixed_eyes()
+{
+	const uint32_t n = 64;
+	IOSurfaceRef bright = flat_surface(200, 40), dark = flat_surface(60, 48);
+	for (auto up: {CompositorOptions::Upscaler::metalfx, CompositorOptions::Upscaler::bilinear})
+	{
+		CompositorOptions opt;
+		opt.upscaler = up;
+		opt.upscale_w = opt.upscale_h = 96;
+		EyeCompositor comp(n, n, opt);
+		CVPixelBufferPoolRef pool = nv12_pool(n, n);
+		EyeSource src[2] = {{bright, uint32_t(MTLPixelFormatBGRA8Unorm), true, 0, 0, 40, 40, false},
+		                    {dark, uint32_t(MTLPixelFormatBGRA8Unorm), true, 0, 0, 48, 48, false}};
+		EyeFov fov[2] = {{-0.8f, 0.8f, 0.8f, -0.8f}, {-0.8f, 0.8f, 0.8f, -0.8f}};
+		float ex[2] = {-0.032f, 0.032f};
+		FoveationParams params[2];
+		int bad = 0;
+		for (int i = 0; i < 20; i++)
+		{
+			CVPixelBufferRef out[2] = {};
+			for (auto & b: out)
+				CVPixelBufferPoolCreatePixelBuffer(nullptr, pool, &b);
+			if (not comp.compose(src, fov, ex, out, params))
+				bad++;
+			for (int e = 0; e < 2; e++)
+			{
+				CVPixelBufferLockBaseAddress(out[e], kCVPixelBufferLock_ReadOnly);
+				uint8_t y = ((uint8_t *)CVPixelBufferGetBaseAddressOfPlane(out[e], 0))[n / 2 * CVPixelBufferGetBytesPerRowOfPlane(out[e], 0) + n / 2];
+				CVPixelBufferUnlockBaseAddress(out[e], kCVPixelBufferLock_ReadOnly);
+				if (std::abs(int(y) - (e ? 60 : 200)) > 3)
+					bad++;
+				CVPixelBufferRelease(out[e]);
+			}
+		}
+		printf("upscale with eyes %ux%u and %ux%u (%s): %d bad of 40\n", 40, 40, 48, 48, comp.last_upscaler(), bad);
+		CHECK(bad == 0);
+		CVPixelBufferPoolRelease(pool);
+	}
+	CFRelease(bright);
+	CFRelease(dark);
+}
+
 // The parameters (and the per-pixel source ranges) depend on the eye's x offset in head space. CompositorBridge
 // derived it from stage-space x, which shrinks to 0 when the head turns 90 degrees: the foveation centre then moved
 // with head yaw and the parameters were recomputed every frame.
@@ -467,6 +512,7 @@ int main()
 		printf("upscale cost over the plain compose: metalfx +%.3f ms, bilinear +%.3f ms (both eyes)\n",
 		       (t_fx - base) / 1e6, (t_bl - base) / 1e6);
 		check_sharpness_and_srgb();
+		check_upscale_mixed_eyes();
 		run("double-wide", true, false);
 		run("bottom-up", false, true);
 	}

@@ -126,6 +126,10 @@ swapchain keeps the eye texture's MTLPixelFormat (RGBA8/BGRA8 (+_sRGB), RGBA16Fl
   and submits the frame's slot (`d3d11bench --vr` renders into the ring; **M2's `vrclient_x64` must copy the game's
   eye texture into such a ring** before `GetMetalTexture`, since the game reuses its texture next frame, which is what
   an OpenVR runtime's Submit copy guarantees on Windows). Without it `vr_e2e` decoded frame N carrying frame N+1.
+  **Open:** no ring of a fixed depth is safe without a copy-done signal back to the producer: the exporter keeps up
+  to 3 copies pending, and a frame whose copy lags that far reads a slot the producer already rendered again
+  (`vr_e2e` under `ctest -j2` with a ring of 3: 2 of 12 runs; the test uses 8 slots). The vrclient patch
+  (`guest/proton-vrclient/patches/0001`) exports the game's texture itself, without the ring.
 * **steamac-vrhost** (`host/vrhost/src/compositor/`, `compositor.cmake`): `VrLinkServer(fd, mach_name, sink)` receives
   swapchains/submits and releases images after the sink returns; `CompositorBridge(out_w, out_h, EyeEncoderSink&)` runs
   `EyeCompositor` per frame: Metal compute port of WiVRn's `foveation.comp` (same per-pixel source ranges from a port of

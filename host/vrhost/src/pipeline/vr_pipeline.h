@@ -41,7 +41,9 @@ class SessionEncoderSink final : public EyeEncoderSink
 public:
 	// sent: on the sink's thread after each submit (the frame and the host ns it was handed to the session's sender)
 	using Sent = std::function<void(const LinkFrame &, int64_t sent)>;
-	SessionEncoderSink(VrSession & session, uint32_t w, uint32_t h, Sent sent = {});
+	// superseded_to: also counted there (the pipeline's live stats)
+	SessionEncoderSink(VrSession & session, uint32_t w, uint32_t h, Sent sent = {},
+	                   std::atomic<uint64_t> * superseded_to = nullptr);
 	~SessionEncoderSink() override;
 	CVPixelBufferRef acquire(int eye) override;
 	void encode(int eye, CVPixelBufferRef buffer, const LinkFrame & frame, const FoveationParams & params) override;
@@ -61,6 +63,7 @@ private:
 	void run();
 	VrSession & session;
 	Sent sent;
+	std::atomic<uint64_t> * superseded_to;
 	CVPixelBufferPoolRef pool = nullptr;
 	Job building;
 	std::mutex jm;
@@ -74,7 +77,8 @@ private:
 
 struct PipelineStats
 {
-	std::atomic<uint64_t> received{0}, submitted{0}, no_headset{0}, superseded{0};
+	std::atomic<uint64_t> received{0}, submitted{0}, no_headset{0};
+	std::atomic<uint64_t> superseded{0}; // composed, then replaced by a newer frame before its encode started
 	std::atomic<int64_t> last_compose_gpu_ns{0}, last_latency_ns{0}; // app submit -> encoded + sent
 };
 

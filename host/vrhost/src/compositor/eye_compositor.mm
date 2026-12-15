@@ -477,7 +477,12 @@ bool EyeCompositor::compose(const EyeSource src_in[2], const EyeFov fov[2], cons
 {
 	@autoreleasepool
 	{
-		id<MTLCommandBuffer> cb = [p->queue commandBufferWithUnretainedReferences];
+		// Unretained references only without the upscale path: prepare_upscale() may replace crop/up/fx between the
+		// eyes (different rects or formats), and MetalFX/MPS keep their own resources.
+		bool upscaling = false;
+		for (int e = 0; e < 2; e++)
+			upscaling |= p->opt.upscale_w > src_in[e].w && p->opt.upscale_h > src_in[e].h;
+		id<MTLCommandBuffer> cb = upscaling ? [p->queue commandBuffer] : [p->queue commandBufferWithUnretainedReferences];
 		CVMetalTextureRef planes[2][2] = {};
 		bool need_cache_flush = false;
 		id<MTLTexture> in[2], in_raw[2];
@@ -614,14 +619,16 @@ bool EyeCompositor::compose(const EyeSource src_in[2], const EyeFov fov[2], cons
 			ok = cb.status == MTLCommandBufferStatusCompleted;
 			p->gpu_ns = int64_t((cb.GPUEndTime - cb.GPUStartTime) * 1e9);
 		}
+		// also a plane left from a failed acquire_output_textures
+		for (auto & e: planes)
+			for (auto t: e)
+				if (t)
+				{
+					CFRelease(t);
+					need_cache_flush = true;
+				}
 		if (need_cache_flush)
-		{
-			for (auto & e: planes)
-				for (auto t: e)
-					if (t)
-						CFRelease(t);
 			CVMetalTextureCacheFlush(p->cache, 0);
-		}
 		return ok;
 	}
 }
