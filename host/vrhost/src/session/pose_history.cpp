@@ -17,24 +17,39 @@ static std::array<float, 4> qmul(const std::array<float, 4> & a, const std::arra
 
 static std::array<float, 4> normalize(std::array<float, 4> q)
 {
-	float n = std::sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
-	if (n == 0)
+	float n2 = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
+	if (not std::isfinite(n2) or n2 <= 1e-24f)
 		return {0, 0, 0, 1};
+	float inv = 1.0f / std::sqrt(n2);
 	for (auto & c: q)
-		c /= n;
+		c *= inv;
 	return q;
 }
 
-std::array<float, 3> rotate(const std::array<float, 4> & q, const std::array<float, 3> & v)
+static std::array<float, 3> finite_vec(const std::array<float, 3> & v)
 {
-	auto r = qmul(qmul(q, {v[0], v[1], v[2], 0}), {-q[0], -q[1], -q[2], q[3]});
-	return {r[0], r[1], r[2]};
+	if (std::isfinite(v[0]) and std::isfinite(v[1]) and std::isfinite(v[2]))
+		return v;
+	return {0.0f, 0.0f, 0.0f};
+}
+
+std::array<float, 3> rotate(const std::array<float, 4> & q_in, const std::array<float, 3> & v)
+{
+	auto q = normalize(q_in);
+	float tx = 2.0f * (q[1] * v[2] - q[2] * v[1]);
+	float ty = 2.0f * (q[2] * v[0] - q[0] * v[2]);
+	float tz = 2.0f * (q[0] * v[1] - q[1] * v[0]);
+	return {
+	        v[0] + q[3] * tx + (q[1] * tz - q[2] * ty),
+	        v[1] + q[3] * ty + (q[2] * tx - q[0] * tz),
+	        v[2] + q[3] * tz + (q[0] * ty - q[1] * tx),
+	};
 }
 
 Pose multiply(const Pose & a, const Pose & b)
 {
 	Pose r;
-	r.orientation = normalize(qmul(a.orientation, b.orientation));
+	r.orientation = normalize(qmul(normalize(a.orientation), normalize(b.orientation)));
 	auto p = rotate(a.orientation, b.position);
 	for (int i = 0; i < 3; ++i)
 		r.position[i] = a.position[i] + p[i];
@@ -43,6 +58,10 @@ Pose multiply(const Pose & a, const Pose & b)
 
 std::array<float, 4> slerp(std::array<float, 4> a, std::array<float, 4> b, float t)
 {
+	a = normalize(a);
+	b = normalize(b);
+	if (not std::isfinite(t))
+		t = 0.0f;
 	float d = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3];
 	if (d < 0)
 	{
@@ -50,6 +69,7 @@ std::array<float, 4> slerp(std::array<float, 4> a, std::array<float, 4> b, float
 			c = -c;
 		d = -d;
 	}
+	d = std::min(d, 1.0f);
 	if (d > 0.9995f)
 	{
 		std::array<float, 4> r;
@@ -59,7 +79,7 @@ std::array<float, 4> slerp(std::array<float, 4> a, std::array<float, 4> b, float
 	}
 	float theta = std::acos(d);
 	float s = std::sin(theta);
-	float wa = std::sin((1 - t) * theta) / s, wb = std::sin(t * theta) / s;
+	float wa = std::sin((1.0f - t) * theta) / s, wb = std::sin(t * theta) / s;
 	std::array<float, 4> r;
 	for (int i = 0; i < 4; ++i)
 		r[i] = wa * a[i] + wb * b[i];
@@ -69,69 +89,213 @@ std::array<float, 4> slerp(std::array<float, 4> a, std::array<float, 4> b, float
 // Integrate angular velocity (rad/s, world frame) for dt seconds.
 static std::array<float, 4> integrate(const std::array<float, 4> & q, const std::array<float, 3> & w, float dt)
 {
-	float angle = std::sqrt(w[0] * w[0] + w[1] * w[1] + w[2] * w[2]) * dt;
-	if (angle < 1e-9f)
-		return q;
-	float s = std::sin(angle / 2) / (angle / dt);
-	std::array<float, 4> dq{w[0] * s, w[1] * s, w[2] * s, std::cos(angle / 2)};
-	return normalize(qmul(dq, q));
+	auto qn = normalize(q);
+	float w2 = w[0] * w[0] + w[1] * w[1] + w[2] * w[2];
+	if (not std::isfinite(w2) or not std::isfinite(dt) or dt == 0.0f)
+		return qn;
+	float speed = std::sqrt(w2);
+	float angle = speed * dt;
+	if (not std::isfinite(angle) or std::abs(angle) < 1e-9f or speed == 0.0f)
+		return qn;
+	float half = angle * 0.5f;
+	float s = std::sin(half) / speed;
+	std::array<float, 4> dq{w[0] * s, w[1] * s, w[2] * s, std::cos(half)};
+	return normalize(qmul(dq, qn));
 }
 
 void PoseHistory::add(const TrackedPose & p)
 {
 	std::lock_guard lock(mutex);
-	auto it = std::upper_bound(samples.begin(), samples.end(), p.time, [](ns t, const TrackedPose & s) { return t < s.time; });
-	if (it != samples.begin() and std::prev(it)->time == p.time)
-		*std::prev(it) = p;
-	else
-		samples.insert(it, p);
-	while (samples.size() > max_samples)
-		samples.pop_front();
+	auto at_idx = [&](size_t i) -> TrackedPose & { return samples[(head + i) % max_samples]; };
+	if (count == 0)
+	{
+		samples[0] = p;
+		head = 0;
+		count = 1;
+		return;
+	}
+	TrackedPose & newest = at_idx(count - 1);
+	if (p.time > newest.time)
+	{
+		if (count < max_samples)
+		{
+			at_idx(count) = p;
+			++count;
+		}
+		else
+		{
+			samples[head] = p;
+			head = (head + 1) % max_samples;
+		}
+		return;
+	}
+	if (p.time == newest.time)
+	{
+		newest = p;
+		return;
+	}
+
+	// Out-of-order sample: p.time < newest.time. Find first index with time >= p.time.
+	size_t lo = 0, hi = count - 1;
+	while (lo < hi)
+	{
+		size_t mid = lo + (hi - lo) / 2;
+		if (at_idx(mid).time < p.time)
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
+	if (at_idx(lo).time == p.time)
+	{
+		at_idx(lo) = p;
+		return;
+	}
+	if (count == max_samples)
+	{
+		if (lo == 0)
+			return; // older than all max_samples retained samples
+		for (size_t k = 0; k + 1 < lo; ++k)
+			at_idx(k) = at_idx(k + 1);
+		at_idx(lo - 1) = p;
+		return;
+	}
+	for (size_t k = count; k > lo; --k)
+		at_idx(k) = at_idx(k - 1);
+	at_idx(lo) = p;
+	++count;
 }
 
 void PoseHistory::clear()
 {
 	std::lock_guard lock(mutex);
-	samples.clear();
+	head = 0;
+	count = 0;
 }
 
 std::optional<TrackedPose> PoseHistory::at(ns t) const
 {
-	std::lock_guard lock(mutex);
-	if (samples.empty())
-		return std::nullopt;
-
-	auto it = std::lower_bound(samples.begin(), samples.end(), t, [](const TrackedPose & s, ns t) { return s.time < t; });
-	if (it != samples.end() and it->time == t)
-		return *it;
-
-	if (it != samples.begin() and it != samples.end())
+	enum class Mode
 	{
-		const TrackedPose & a = *std::prev(it);
-		const TrackedPose & b = *it;
-		float f = float(t - a.time) / float(b.time - a.time);
-		TrackedPose r = b;
-		r.time = t;
-		r.pose.orientation = slerp(a.pose.orientation, b.pose.orientation, f);
-		for (int i = 0; i < 3; ++i)
+		exact,
+		before,
+		interp,
+		after
+	};
+	Mode mode;
+	TrackedPose a{}, b{};
+	{
+		std::lock_guard lock(mutex);
+		if (count == 0)
+			return std::nullopt;
+		auto at_idx = [&](size_t i) -> const TrackedPose & { return samples[(head + i) % max_samples]; };
+		const TrackedPose & first = at_idx(0);
+		const TrackedPose & last = at_idx(count - 1);
+		if (t == last.time)
 		{
-			r.pose.position[i] = a.pose.position[i] + f * (b.pose.position[i] - a.pose.position[i]);
-			r.linear_velocity[i] = a.linear_velocity[i] + f * (b.linear_velocity[i] - a.linear_velocity[i]);
-			r.angular_velocity[i] = a.angular_velocity[i] + f * (b.angular_velocity[i] - a.angular_velocity[i]);
+			a = last;
+			mode = Mode::exact;
+		}
+		else if (t > last.time)
+		{
+			a = last;
+			mode = Mode::after;
+		}
+		else if (t <= first.time)
+		{
+			a = first;
+			mode = (t == first.time) ? Mode::exact : Mode::before;
+		}
+		else
+		{
+			size_t lo = 0, hi = count - 1;
+			while (lo < hi)
+			{
+				size_t mid = lo + (hi - lo) / 2;
+				if (at_idx(mid).time < t)
+					lo = mid + 1;
+				else
+					hi = mid;
+			}
+			const TrackedPose & cur = at_idx(lo);
+			if (cur.time == t)
+			{
+				a = cur;
+				mode = Mode::exact;
+			}
+			else
+			{
+				a = at_idx(lo - 1);
+				b = cur;
+				mode = Mode::interp;
+			}
+		}
+	}
+
+	if (mode == Mode::exact)
+		return a;
+	if (mode == Mode::before)
+	{
+		TrackedPose r = a;
+		r.time = t;
+		r.linear_velocity = {};
+		r.angular_velocity = {};
+		return r;
+	}
+	if (mode == Mode::after)
+	{
+		TrackedPose r = a;
+		r.time = t;
+		if (not a.orientation_valid and not a.position_valid)
+		{
+			r.linear_velocity = {};
+			r.angular_velocity = {};
+			return r;
+		}
+		uint64_t diff = uint64_t(t) - uint64_t(a.time);
+		bool clamped = diff >= uint64_t(max_extrapolation);
+		ns dt_ns = clamped ? max_extrapolation : ns(diff);
+		float dt = float(double(dt_ns) * 1e-9);
+		auto ang_vel = finite_vec(a.angular_velocity);
+		auto lin_vel = finite_vec(a.linear_velocity);
+		auto pos = finite_vec(a.pose.position);
+		if (a.orientation_valid)
+			r.pose.orientation = integrate(a.pose.orientation, ang_vel, dt);
+		else
+			r.pose.orientation = normalize(a.pose.orientation);
+		for (int i = 0; i < 3; ++i)
+			r.pose.position[i] = pos[i] + lin_vel[i] * dt;
+		if (clamped)
+		{
+			r.linear_velocity = {};
+			r.angular_velocity = {};
+		}
+		else
+		{
+			r.linear_velocity = lin_vel;
+			r.angular_velocity = ang_vel;
 		}
 		return r;
 	}
 
-	// Before the oldest sample: hold it. After the newest: extrapolate with velocities, bounded.
-	const TrackedPose & s = it == samples.begin() ? samples.front() : samples.back();
-	TrackedPose r = s;
+	uint64_t span = uint64_t(b.time) - uint64_t(a.time);
+	float f = span ? std::clamp(float(double(uint64_t(t) - uint64_t(a.time)) / double(span)), 0.0f, 1.0f) : 0.0f;
+	TrackedPose r = b;
 	r.time = t;
-	if (t > s.time)
+	r.orientation_valid = a.orientation_valid and b.orientation_valid;
+	r.position_valid = a.position_valid and b.position_valid;
+	if (a.orientation_valid and b.orientation_valid)
+		r.pose.orientation = slerp(a.pose.orientation, b.pose.orientation, f);
+	else
+		r.pose.orientation = normalize(a.orientation_valid ? a.pose.orientation : b.pose.orientation);
+	auto pos_a = finite_vec(a.pose.position);
+	auto pos_b = finite_vec(b.pose.position);
+	auto lv_a = finite_vec(a.linear_velocity), lv_b = finite_vec(b.linear_velocity);
+	auto av_a = finite_vec(a.angular_velocity), av_b = finite_vec(b.angular_velocity);
+	for (int i = 0; i < 3; ++i)
 	{
-		float dt = float(std::min<ns>(t - s.time, max_extrapolation)) * 1e-9f;
-		r.pose.orientation = integrate(s.pose.orientation, s.angular_velocity, dt);
-		for (int i = 0; i < 3; ++i)
-			r.pose.position[i] += s.linear_velocity[i] * dt;
+		r.pose.position[i] = pos_a[i] + f * (pos_b[i] - pos_a[i]);
+		r.linear_velocity[i] = lv_a[i] + f * (lv_b[i] - lv_a[i]);
+		r.angular_velocity[i] = av_a[i] + f * (av_b[i] - av_a[i]);
 	}
 	return r;
 }
