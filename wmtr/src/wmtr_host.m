@@ -1172,6 +1172,18 @@ push_event(WMTRCallbackState *state, uint64_t listener, uint64_t event_handle) {
   pthread_mutex_unlock(&state->lock);
 }
 
+/* WMTUpdateDisplaySetting (updates: 1) or ReleaseMetalView: what was published may no longer hold, so the client
+ * asks the host until the next present publishes again */
+static void
+display_invalidate(struct wmtr_host *h, int updates) {
+  struct wmtr_display_state *d = &h->ring->display;
+  uint64_t seq = d->seq;
+  __atomic_store_n(&d->seq, seq + 1, __ATOMIC_SEQ_CST);
+  d->layer = 0;
+  if (updates) d->updates = d->updates + 1;
+  __atomic_store_n(&d->seq, seq + 2, __ATOMIC_SEQ_CST);
+}
+
 static NTSTATUS
 host_call(struct wmtr_host *h, uint16_t call, uint8_t *params, const struct wmtr_req_ext *r, const uint32_t *relocs,
           const uint64_t *orig) {
@@ -1260,6 +1272,7 @@ host_call(struct wmtr_host *h, uint16_t call, uint8_t *params, const struct wmtr
   }
   case 73: {
     uint64_t v = ((struct unixcall_generic_obj_noret *)params)->handle;
+    display_invalidate(h, 0); /* its layer's address can come back for another view */
     if (view_untrack(h, v) && h->ops->release_view) h->ops->release_view(h->ctx, v);
     return STATUS_SUCCESS;
   }
@@ -1659,6 +1672,7 @@ call_done:;
       }
     } else st = STATUS_INVALID_PARAMETER;
   }
+  if (r->h.call == 100 && !(r->h.flags & WMTR_F_CONTROL)) display_invalidate(h, 1); /* counted whatever its status */
   if (w0) memcpy(payload, &w0, 8); /* the caller gets its own handle back */
   reply_aux(h, r, outs, r->n_out, payload, st, aux);
   if (orig != orig_small) free(orig);

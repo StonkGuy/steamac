@@ -33,6 +33,10 @@ static int client_handles = 1;
 /* WMTR_PUBLISHED_STATE=0 turns off the use of the state the host publishes in the ring (wmtr_proto.h: command
  * buffer state, display setting): every question is a request again */
 static int published_on = 1;
+/* WMTUpdateDisplaySetting calls sent: the published display setting is only current once the host has executed
+ * as many (wmtr_display_state.updates). A host older than that field never counts: after the first update every
+ * question goes to it, as without the published state */
+static uint32_t display_updates;
 
 /* small decimal parser: libc's atoi binds to a glibc 2.38 symbol in new headers (see wmtr_glibc_compat.h) */
 static int
@@ -216,8 +220,10 @@ arena_trim_locked(void) {
   }
 }
 
+/* zero: the memory must read as zeros (a new MTLBuffer). A new blob is zero-filled by the kernel; a reused
+ * range holds a freed buffer's or a staged payload's bytes */
 static void *
-arena_alloc(uint64_t size, uint32_t *blob_out, uint32_t *off_out) {
+arena_alloc(uint64_t size, uint32_t *blob_out, uint32_t *off_out, int zero) {
   size = (size + WMTR_PAGE - 1) & ~(uint64_t)(WMTR_PAGE - 1);
   pthread_mutex_lock(&arena_lock);
   drain_host_frees_locked();
@@ -232,9 +238,11 @@ arena_alloc(uint64_t size, uint32_t *blob_out, uint32_t *off_out) {
         uint64_t off = f->r[i].off;
         f->r[i].off += size; f->r[i].size -= size;
         if (!f->r[i].size) { memmove(&f->r[i], &f->r[i + 1], (f->n - i - 1) * sizeof(*f->r)); f->n--; }
+        uint8_t *p = blobs[b].base + off;
         pthread_mutex_unlock(&arena_lock);
+        if (zero) memset(p, 0, size);
         *blob_out = b; *off_out = (uint32_t)off;
-        return blobs[b].base + off;
+        return p;
       }
     }
   }
@@ -332,7 +340,7 @@ b_in(uint32_t field_off, const void *src, uint64_t size) {
   if (!src) { uint64_t z = 0; memcpy(B.buf + field_off, &z, 8); return UINT32_MAX; }
   if (size > INLINE_IN_MAX && B.n_stage < MAX_STAGE) {
     uint32_t blob, off;
-    uint8_t *p = arena_alloc(size, &blob, &off);
+    uint8_t *p = arena_alloc(size, &blob, &off, 0);
     if (p) {
       memcpy(p, src, size);
       B.stages[B.n_stage++] = (struct stage){blob, off, size};
@@ -356,7 +364,7 @@ b_out(uint32_t field_off, void *dst, uint64_t size, int inout) {
   for (int i = 0; i < B.n_out; i++) if (!B.dsts[i].arena) used += B.outs[i].size;
   if (size > INLINE_OUT_MAX || used + size + B.params_size > WMTR_SLOT_BYTES) {
     uint32_t blob, off;
-    uint8_t *p = (B.n_stage < MAX_STAGE) ? arena_alloc(size, &blob, &off) : NULL;
+    uint8_t *p = (B.n_stage < MAX_STAGE) ? arena_alloc(size, &blob, &off, 0) : NULL;
     if (!p) { B.error = 1; return; }
     if (inout) memcpy(p, dst, size);
     B.stages[B.n_stage++] = (struct stage){blob, off, size};
@@ -982,7 +990,7 @@ dispatch(uint16_t call, void *params, uint32_t size, int sync) {
     if (!private_storage || info->memory.ptr) {
       /* caller-placed memory (DXMT's CpuPlaced buffers) is not host-visible: back the buffer with arena
        * memory holding the same initial bytes; DXMT reads the pointer back from info->memory */
-      mem = arena_alloc(info->length, &blob, &off);
+      mem = arena_alloc(info->length, &blob, &off, !info->memory.ptr); /* Metal zero-fills a new buffer */
       if (!mem) return STATUS_UNSUCCESSFUL;
       if (info->memory.ptr) memcpy(mem, info->memory.ptr, info->length);
     }
@@ -1160,7 +1168,7 @@ dispatch(uint16_t call, void *params, uint32_t size, int sync) {
         b_in(o + (uint32_t)(i * sizeof *cs) + OFF(struct WMTFunctionConstant, data), cs[i].data.ptr, data_type_size(cs[i].type));
     break; }
   case 99: b_begin(params, size); b_out(OFF(struct unixcall_query_display_setting, hdr_metadata), ((struct unixcall_query_display_setting *)params)->hdr_metadata.ptr, sizeof(struct WMTHDRMetadata), 0); break;
-  case 100: b_begin(params, size); b_in(OFF(struct unixcall_update_display_setting, hdr_metadata), ((struct unixcall_update_display_setting *)params)->hdr_metadata.ptr, sizeof(struct WMTHDRMetadata)); break;
+  case 100: __atomic_fetch_add(&display_updates, 1, __ATOMIC_SEQ_CST); b_begin(params, size); b_in(OFF(struct unixcall_update_display_setting, hdr_metadata), ((struct unixcall_update_display_setting *)params)->hdr_metadata.ptr, sizeof(struct WMTHDRMetadata)); break;
   case 101: { /* WMTQueryDisplaySettingForLayer: from the published display setting when it is this layer's */
     struct unixcall_query_display_setting_for_layer *p = params;
     const struct wmtr_display_state *d = &R->display;
@@ -1168,10 +1176,10 @@ dispatch(uint16_t call, void *params, uint32_t size, int sync) {
     if (published_on && p->layer && p->hdr_metadata.ptr && !(seq & 1) && d->layer == p->layer) {
       struct WMTHDRMetadata hdr;
       uint64_t version = d->version;
-      uint32_t colorspace = d->colorspace;
+      uint32_t colorspace = d->colorspace, updates = d->updates;
       float edr[2] = {d->edr[0], d->edr[1]};
       memcpy(&hdr, (const void *)d->hdr_metadata, sizeof hdr);
-      if (__atomic_load_n(&d->seq, __ATOMIC_SEQ_CST) == seq) {
+      if (__atomic_load_n(&d->seq, __ATOMIC_SEQ_CST) == seq && updates == __atomic_load_n(&display_updates, __ATOMIC_SEQ_CST)) {
         p->version = version;
         p->colorspace = (enum WMTColorSpace)colorspace;
         p->edr_value.maximum_edr_color_component_value = edr[0];
