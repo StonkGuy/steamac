@@ -306,7 +306,8 @@ int main()
 		MockControl mc(ms);
 		mc.bat = SessionControl::Battery{std::numeric_limits<float>::quiet_NaN(), true};
 		std::vector<uint32_t> fif;
-		ControlServer ctl(sock, mc, {.pipeline_latency_ms = [] { return std::numeric_limits<double>::infinity(); },
+		double lat_val = std::numeric_limits<double>::infinity();
+		ControlServer ctl(sock, mc, {.pipeline_latency_ms = [&] { return lat_val; },
 		                             .set_frames_in_flight = [&](uint32_t n) { fif.push_back(n); return true; }});
 
 		auto st = ctl.handle("status");
@@ -315,6 +316,12 @@ int main()
 		CHECK(has(st, "\"battery\":{\"charge\":0.00,\"charging\":true}"));
 		CHECK(has(st, "\"pipeline_ms\":0.00"));
 		CHECK(not has(st, "nan") and not has(st, "inf") and st.back() == '}');
+
+		// large finite double (DBL_MAX) must format completely without truncating the closing json
+		lat_val = std::numeric_limits<double>::max();
+		auto st_big = ctl.handle("status");
+		CHECK(has(st_big, "\"idr_requests\":0}") and st_big.back() == '}');
+		lat_val = std::numeric_limits<double>::infinity();
 
 		// strict numeric / argument / NUL validation (all of these must error without mutating state)
 		for (const char * bad_fif: {"frames-in-flight ", "frames-in-flight  1", "frames-in-flight +1",

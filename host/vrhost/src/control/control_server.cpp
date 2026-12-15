@@ -10,6 +10,7 @@
 #include <cerrno>
 #include <cinttypes>
 #include <cmath>
+#include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -77,6 +78,25 @@ bool parse_positive_decimal(std::string_view sv, float & out)
 double finite_or(double v, double fallback = 0.0)
 {
 	return std::isfinite(v) ? v : fallback;
+}
+
+__attribute__((format(printf, 2, 3))) void append_fmt(std::string & out, const char * fmt, ...)
+{
+	va_list ap, ap2;
+	va_start(ap, fmt);
+	va_copy(ap2, ap);
+	char buf[512];
+	int n = std::vsnprintf(buf, sizeof buf, fmt, ap);
+	va_end(ap);
+	if (n >= 0 and size_t(n) < sizeof buf)
+		out.append(buf, size_t(n));
+	else if (n > 0)
+	{
+		std::string big(size_t(n) + 1, '\0');
+		std::vsnprintf(big.data(), big.size(), fmt, ap2);
+		out.append(big.data(), size_t(n));
+	}
+	va_end(ap2);
 }
 } // namespace
 std::string ControlServer::json_string(const std::string & s)
@@ -316,7 +336,6 @@ std::string ControlServer::status()
 	VrSession & session = control.session();
 	auto info = session.connected() ? session.headset() : std::nullopt;
 	const char * state = info ? "connected" : control.pairing_state() == SessionControl::PairingState::pairing ? "pairing" : "waiting";
-	char num[256];
 	std::string out = "{\"v\":" + std::to_string(protocol_version) + ",\"state\":\"" + state + "\"";
 	out += ",\"adapter\":" + json_string(control.protocol());
 	for (auto & p: control.params())
@@ -334,23 +353,19 @@ std::string ControlServer::status()
 		{
 			if (not std::isfinite(r))
 				continue;
-			snprintf(num, sizeof num, "%s%.0f", rates.empty() ? "" : ",", r);
-			rates += num;
+			append_fmt(rates, "%s%.0f", rates.empty() ? "" : ",", r);
 		}
 		float current = control.refresh_rate();
 		double shown_hz = current > 0 and std::isfinite(current) ? current : finite_or(info->preferred_refresh_rate);
 		out += ",\"headset\":{\"name\":" + json_string(info->name);
-		snprintf(num, sizeof num,
-		         ",\"eye_width\":%u,\"eye_height\":%u,\"render_width\":%u,\"render_height\":%u,"
-		         "\"refresh_hz\":%.1f,\"refresh_rates\":[",
-		         info->eye_width, info->eye_height, info->render_eye_width, info->render_eye_height, shown_hz);
-		out += num + rates + "],\"codec\":" + json_string(control.codec_name());
+		append_fmt(out,
+		           ",\"eye_width\":%u,\"eye_height\":%u,\"render_width\":%u,\"render_height\":%u,"
+		           "\"refresh_hz\":%.1f,\"refresh_rates\":[",
+		           info->eye_width, info->eye_height, info->render_eye_width, info->render_eye_height, shown_hz);
+		out += rates + "],\"codec\":" + json_string(control.codec_name());
 		if (auto b = control.battery())
-		{
-			snprintf(num, sizeof num, ",\"battery\":{\"charge\":%.2f,\"charging\":%s}",
-			         finite_or(b->charge), b->charging ? "true" : "false");
-			out += num;
-		}
+			append_fmt(out, ",\"battery\":{\"charge\":%.2f,\"charging\":%s}",
+			           finite_or(b->charge), b->charging ? "true" : "false");
 		out += "}";
 	}
 	else
@@ -363,14 +378,14 @@ std::string ControlServer::status()
 	auto app = control.app_request();
 	out += ",\"app_request\":{\"id\":" + json_string(app.id) + ",\"seq\":" + std::to_string(app.seq) + "}";
 	double pipeline = hooks.pipeline_latency_ms ? hooks.pipeline_latency_ms() : 0;
-	snprintf(num, sizeof num,
-	         ",\"stream\":{\"frames\":%" PRIu64 ",\"bitrate_mbps\":%.1f,\"target_mbps\":%.1f,\"encode_ms\":%.2f,"
-	         "\"decode_ms\":%.2f,\"pipeline_ms\":%.2f",
-	         c.frames_sent, mbps, control.bitrate_bps() / 1e6, finite_or(c.last_encode_ns / 1e6),
-	         finite_or(c.last_decode_ns / 1e6), finite_or(pipeline));
-	out += num;
-	snprintf(num, sizeof num, ",\"idr_requests\":%" PRIu64 "}", c.idr_requests);
-	out += (hooks.stream_json ? hooks.stream_json() : std::string()) + num;
+	append_fmt(out,
+	           ",\"stream\":{\"frames\":%" PRIu64 ",\"bitrate_mbps\":%.1f,\"target_mbps\":%.1f,\"encode_ms\":%.2f,"
+	           "\"decode_ms\":%.2f,\"pipeline_ms\":%.2f",
+	           c.frames_sent, mbps, control.bitrate_bps() / 1e6, finite_or(c.last_encode_ns / 1e6),
+	           finite_or(c.last_decode_ns / 1e6), finite_or(pipeline));
+	if (hooks.stream_json)
+		out += hooks.stream_json();
+	append_fmt(out, ",\"idr_requests\":%" PRIu64 "}", c.idr_requests);
 	return out + "}";
 }
 } // namespace vrhost
