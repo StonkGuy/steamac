@@ -120,6 +120,8 @@ std::optional<std::vector<uint8_t>> unbase64(const std::string & s)
 		return std::nullopt;
 	// EVP_DecodeBlock keeps the bytes of the '=' padding
 	size_t pad = s.ends_with("==") ? 2 : s.ends_with('=') ? 1 : 0;
+	if (n < 0 or size_t(n) < pad)
+		return std::nullopt;
 	out.resize(n - pad);
 	return out;
 }

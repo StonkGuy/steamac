@@ -988,7 +988,9 @@ struct VdSession::impl
 	void on_tracking_sample(const TrackingSample & s)
 	{
 		ns t = now_ns(); // VD-FACT(clock): no clock sync; the sample time is the arrival time
-		stats.last_latency_us = int32_t(s.latency_s * 1e6f);
+		stats.last_latency_us = std::isfinite(s.latency_s)
+		                              ? int32_t(std::clamp(double(s.latency_s) * 1e6, double(INT32_MIN), double(INT32_MAX)))
+		                              : 0;
 		auto & hd = s.head;
 		auto ctl = [&](Device d, int i) {
 			auto & c = s.controller[i];

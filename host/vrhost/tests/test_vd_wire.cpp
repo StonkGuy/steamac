@@ -459,6 +459,7 @@ static void discovery()
 	CHECK(not encode_reply(big.public_xml(), rec)); // the Streamer copies exactly 128 bytes: 1024-bit keys only
 	CHECK(not rsa_encrypt("<RSAKeyValue>junk</RSAKeyValue>", plain));
 	CHECK(base64(std::vector<uint8_t>{1, 2, 3, 4}) == "AQIDBA==" and unbase64("AQIDBA==") == std::vector<uint8_t>({1, 2, 3, 4}));
+	CHECK(unbase64("AQ==") == std::vector<uint8_t>({1}) and not unbase64("====") and not unbase64("!!!!"));
 }
 
 static void settings()

@@ -186,8 +186,12 @@ bool Channel::next_chunk(int timeout_ms)
 	auto block = dec->update(first);
 	size_t used = 0;
 	auto len = get_varint(block, used);
-	if (not len)
+	constexpr uint32_t max_chunk_bytes = 64u << 20;
+	if (not len or *len > max_chunk_bytes)
+	{
+		dead = true;
 		return false;
+	}
 	size_t total = used + *len;
 	total += (16 - total % 16) % 16;
 	std::vector<uint8_t> rest(total - 16);

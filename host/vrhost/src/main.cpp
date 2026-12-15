@@ -607,8 +607,11 @@ static int serve_link(Adapter & adapter, int link_fd, const std::string & mach_n
 			if (pipeline.release_adaptive())
 			{
 				auto e = pipeline.release_estimate();
-				printf("frame release auto: CPU %.1f ms, GPU %.1f ms, %s\n", e.cpu / 1e6, e.gpu / 1e6,
+				printf("frame release auto: CPU %.1f ms, GPU %.1f ms, %s", e.cpu / 1e6, e.gpu / 1e6,
 				       e.holding ? "GPU-bound: held" : "not held");
+				if (e.throttled)
+					printf(", encode throttle %.1f ms", e.throttle_ns / 1e6);
+				printf("\n");
 			}
 			fflush(stdout);
 			last_report = now_ns();

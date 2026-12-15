@@ -186,6 +186,8 @@ double vd_foveation_encoded(double s)
 
 std::vector<uint32_t> vd_foveation_boundaries(bool flip, uint32_t offset, uint32_t size, uint32_t out_dim)
 {
+	if (out_dim == 0)
+		return {};
 	std::vector<uint32_t> b(out_dim + 1);
 	for (uint32_t k = 0; k <= out_dim; ++k)
 	{

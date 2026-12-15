@@ -384,6 +384,7 @@ int main()
 		// boundaries: monotonic, cover the source, flip mirrors
 		auto b = vd_foveation_boundaries(false, 0, 1728, 1152);
 		auto bf = vd_foveation_boundaries(true, 0, 1728, 1152);
+		CHECK(vd_foveation_boundaries(false, 0, 1728, 0).empty());
 		CHECK(b.front() == 0 and b.back() == 1728 and bf.front() == 1728 and bf.back() == 0);
 		bool mono = true;
 		for (size_t i = 1; i < b.size(); i++)
