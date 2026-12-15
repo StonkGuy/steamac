@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
 Date: Mon, 14 Dec 2026 21:11:51 +0100
-Subject: [PATCH 36/44] dxmt: downgrade render-pass store actions when a later
+Subject: [PATCH 36/47] dxmt: downgrade render-pass store actions when a later
  pass clears the attachment
 
 flushCommands() optimizes encoders back-to-front, so a Clear before a Render pass is absorbed into the latter pass's WMTLoadActionClear and turned into EncoderType::Null before earlier render passes are visited. checkEncoderRelation(Render, Render) never checked whether the latter pass cleared an attachment of the former, and Render->Clear only checked depth/stencil (not color or MSAA resolve).

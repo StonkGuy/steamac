@@ -1,0 +1,493 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 19:28:39 +0100
+Subject: [PATCH 45/47] d3d11, winemetal: add exportable fence interface and VR
+ copy-done signal ABI
+
+Add IMTLD3D11ExportableFence::GetMetalSharedEvent(UINT64*) on MTLD3D11FenceImpl (returning the underlying MTLSharedEvent winemetal handle with null/invalid guards), extend WMTVRSubmitInfo with per-eye signal_event[2]/signal_value[2]/flags/reserved plus WMTVR_SUBMIT_SIGNAL_ONLY while preserving the 184-byte v1 prefix, and add regression coverage in tests/regression/exportable_fence.cpp.
+
+Co-Authored-By: Gemini <noreply@google.com>
+---
+ src/d3d11/d3d11_fence.cpp             |  23 +-
+ src/d3d11/d3d11_interfaces.hpp        |  11 +
+ src/winemetal/winemetal.h             |   9 +
+ tests/regression/exportable_fence.cpp | 298 ++++++++++++++++++++++++++
+ tests/regression/meson.build          |   7 +
+ tests/regression/stubs/d3d11.h        |  15 ++
+ tests/regression/stubs/d3d11_3.h      |  13 ++
+ 7 files changed, 373 insertions(+), 3 deletions(-)
+ create mode 100644 tests/regression/exportable_fence.cpp
+ create mode 100644 tests/regression/stubs/d3d11.h
+ create mode 100644 tests/regression/stubs/d3d11_3.h
+
+diff --git a/src/d3d11/d3d11_fence.cpp b/src/d3d11/d3d11_fence.cpp
+index 0bdce7b5689962d7c4d476eadc65bbf1ac34d2e9..eb84c6aba108a3a08d8c2bf94bed52237daf53e6 100644
+--- a/src/d3d11/d3d11_fence.cpp
++++ b/src/d3d11/d3d11_fence.cpp
+@@ -1,14 +1,16 @@
+ #include "d3d11_fence.hpp"
+ #include "d3d11_device_child.hpp"
++#include "d3d11_interfaces.hpp"
+ #include "d3d11_resource.hpp"
+ #include "util_win32_compat.h"
+ 
+ namespace dxmt {
+ 
+-class MTLD3D11FenceImpl : public MTLD3D11DeviceChild<MTLD3D11Fence> {
++class MTLD3D11FenceImpl
++    : public MTLD3D11DeviceChild<MTLD3D11Fence, IMTLD3D11ExportableFence> {
+ public:
+   MTLD3D11FenceImpl(MTLD3D11Device *pDevice, WMT::Reference<WMT::SharedEvent> event, D3DKMT_HANDLE handle) :
+-      MTLD3D11DeviceChild<MTLD3D11Fence>(pDevice) {
++      MTLD3D11DeviceChild<MTLD3D11Fence, IMTLD3D11ExportableFence>(pDevice) {
+     this->event = std::move(event);
+     local_kmt = handle;
+   };
+@@ -30,7 +32,12 @@ public:
+ 
+     if (riid == __uuidof(IUnknown) || riid == __uuidof(ID3D11DeviceChild) ||
+         riid == __uuidof(ID3D11Fence)) {
+-      *ppvObject = ref(this);
++      *ppvObject = ref_and_cast<ID3D11Fence>(this);
++      return S_OK;
++    }
++
++    if (riid == __uuidof(IMTLD3D11ExportableFence)) {
++      *ppvObject = ref_and_cast<IMTLD3D11ExportableFence>(this);
+       return S_OK;
+     }
+ 
+@@ -41,6 +48,16 @@ public:
+     return E_NOINTERFACE;
+   };
+ 
++  HRESULT STDMETHODCALLTYPE GetMetalSharedEvent(UINT64 *pSharedEvent) final {
++    if (!pSharedEvent)
++      return E_POINTER;
++    *pSharedEvent = 0;
++    if (!event)
++      return E_FAIL;
++    *pSharedEvent = event.handle;
++    return S_OK;
++  };
++
+   HRESULT STDMETHODCALLTYPE
+   CreateSharedHandle(const SECURITY_ATTRIBUTES *pAttributes, DWORD Access,
+                      const WCHAR *Name, HANDLE *pHandle) final {
+diff --git a/src/d3d11/d3d11_interfaces.hpp b/src/d3d11/d3d11_interfaces.hpp
+index 661c2049b620680afe82bf273e8f066b888aa3d4..673b89769f2ff41ffa957d6f6f001bb4a1f9e6bd 100644
+--- a/src/d3d11/d3d11_interfaces.hpp
++++ b/src/d3d11/d3d11_interfaces.hpp
+@@ -55,3 +55,14 @@ DEFINE_COM_INTERFACE("ad6245d1-3a11-4dd6-87b7-7a58048b55d3", IMTLD3D11Exportable
+      and is not renamed (render targets are never renamed). */
+   virtual HRESULT STDMETHODCALLTYPE GetMetalTexture(UINT64 *pTexture, UINT64 *pSharedEvent, UINT64 *pSignalValue) = 0;
+ };
++
++/* Export of a fence's Metal shared event to an out-of-process consumer (VR compositor). The handle is a
++   winemetal object handle (obj_handle_t) as seen by the unix side, i.e. an MTLSharedEvent id that the
++   winemetal unix implementation (or a remoting executor) can resolve. Not a D3D11 API. */
++DEFINE_COM_INTERFACE("fd549674-9002-4316-aa4e-4dcdab3ccc7b", IMTLD3D11ExportableFence)
++    : public IUnknown {
++  /* On success *pSharedEvent is the MTLSharedEvent backing this fence. The handle stays valid while the
++     fence lives; callers that submit it asynchronously (e.g. via WMTVRSubmit) must keep a reference to the
++     fence or rely on the receiver retaining the underlying event. */
++  virtual HRESULT STDMETHODCALLTYPE GetMetalSharedEvent(UINT64 *pSharedEvent) = 0;
++};
+diff --git a/src/winemetal/winemetal.h b/src/winemetal/winemetal.h
+index 7684f41af3b5ab6556eb50bed9ac338212c9fc16..e6fccf4a58e3ed753a63a915f9f9c4fda7c8072b 100644
+--- a/src/winemetal/winemetal.h
++++ b/src/winemetal/winemetal.h
+@@ -2154,6 +2154,8 @@ WINEMETAL_API void MTLTexture_getBytes(
+ #define WMTVR_EYE_FLIP_Y 1u /* source rows are bottom-up */
+ #define WMTVR_EYE_SRGB 2u   /* data is gamma encoded (sRGB view of a UNORM texture) */
+ 
++#define WMTVR_SUBMIT_SIGNAL_ONLY 1u /* signal signal_event[e] without presenting; no texture read/blit */
++
+ struct WMTVREye {
+   obj_handle_t texture; /* MTLTexture (IMTLD3D11ExportableTexture::GetMetalTexture) */
+   uint32_t x, y, w, h;  /* sub-rect in texels; w == 0 means the whole texture */
+@@ -2169,8 +2171,15 @@ struct WMTVRSubmitInfo {
+   float fov[2][4];  /* per eye: left, right, up, down in radians (left/down negative) */
+   obj_handle_t wait_event; /* MTLSharedEvent; the export waits until it reaches wait_value (0: no wait) */
+   uint64_t wait_value;
++  obj_handle_t signal_event[2]; /* per-eye MTLSharedEvent signaled when host finishes reading eye[e].texture (0: none) */
++  uint64_t signal_value[2];
++  uint32_t flags; /* WMTVR_SUBMIT_* */
++  uint32_t reserved;
+ };
+ 
++STATIC_ASSERT(sizeof(WMTVREye) == 32);
++STATIC_ASSERT(sizeof(WMTVRSubmitInfo) == 224);
++
+ WINEMETAL_API uint32_t WMTVRSubmit(const struct WMTVRSubmitInfo *info);
+ 
+ #endif
+\ No newline at end of file
+diff --git a/tests/regression/exportable_fence.cpp b/tests/regression/exportable_fence.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..48b699119413fac34333a1a42641f2c0fd3c502b
+--- /dev/null
++++ b/tests/regression/exportable_fence.cpp
+@@ -0,0 +1,298 @@
++#include "../../src/d3d11/d3d11_interfaces.hpp"
++#include "Metal.hpp"
++#include "com/com_object.hpp"
++#include "com/com_pointer.hpp"
++#include "d3d11_3.h"
++#include "winemetal.h"
++#include "winemetal_thunks.h"
++
++#include <cassert>
++#include <cstddef>
++#include <cstdint>
++#include <cstdio>
++#include <type_traits>
++#include <unordered_map>
++#include <utility>
++
++static std::unordered_map<obj_handle_t, unsigned> g_shared_event_refs;
++
++extern "C" void
++NSObject_retain(obj_handle_t handle) {
++  if (!handle)
++    return;
++  auto it = g_shared_event_refs.find(handle);
++  assert(it != g_shared_event_refs.end());
++  ++it->second;
++}
++
++extern "C" void
++NSObject_release(obj_handle_t handle) {
++  if (!handle)
++    return;
++  auto it = g_shared_event_refs.find(handle);
++  assert(it != g_shared_event_refs.end() && it->second > 0);
++  if (--it->second == 0)
++    g_shared_event_refs.erase(it);
++}
++
++static WMT::Reference<WMT::SharedEvent>
++make_shared_event(obj_handle_t handle) {
++  if (handle) {
++    auto [it, inserted] = g_shared_event_refs.emplace(handle, 1u);
++    assert(inserted);
++  }
++  return WMT::Reference<WMT::SharedEvent>(handle);
++}
++
++namespace {
++
++struct TestFenceBase : public ID3D11Fence {
++  WMT::Reference<WMT::SharedEvent> event;
++};
++
++class TestFenceImpl final : public dxmt::ComObject<TestFenceBase, IMTLD3D11ExportableFence> {
++public:
++  explicit TestFenceImpl(WMT::Reference<WMT::SharedEvent> shared_event) {
++    this->event = std::move(shared_event);
++  }
++
++  HRESULT STDMETHODCALLTYPE
++  QueryInterface(REFIID riid, void **ppvObject) final {
++    if (ppvObject == nullptr)
++      return E_POINTER;
++
++    *ppvObject = nullptr;
++
++    if (riid == __uuidof(IUnknown) || riid == __uuidof(ID3D11DeviceChild) || riid == __uuidof(ID3D11Fence)) {
++      *ppvObject = dxmt::ref_and_cast<ID3D11Fence>(this);
++      return S_OK;
++    }
++
++    if (riid == __uuidof(IMTLD3D11ExportableFence)) {
++      *ppvObject = dxmt::ref_and_cast<IMTLD3D11ExportableFence>(this);
++      return S_OK;
++    }
++
++    return E_NOINTERFACE;
++  }
++
++  void STDMETHODCALLTYPE
++  GetDevice(ID3D11Device **ppDevice) final {
++    if (ppDevice)
++      *ppDevice = nullptr;
++  }
++
++  HRESULT STDMETHODCALLTYPE
++  GetPrivateData(REFGUID, UINT *, void *) final {
++    return E_NOTIMPL;
++  }
++
++  HRESULT STDMETHODCALLTYPE
++  SetPrivateData(REFGUID, UINT, const void *) final {
++    return E_NOTIMPL;
++  }
++
++  HRESULT STDMETHODCALLTYPE
++  SetPrivateDataInterface(REFGUID, const IUnknown *) final {
++    return E_NOTIMPL;
++  }
++
++  HRESULT STDMETHODCALLTYPE
++  CreateSharedHandle(const SECURITY_ATTRIBUTES *, DWORD, const WCHAR *, HANDLE *pHandle) final {
++    if (pHandle)
++      *pHandle = nullptr;
++    return E_NOTIMPL;
++  }
++
++  UINT64 STDMETHODCALLTYPE
++  GetCompletedValue() final {
++    return 0;
++  }
++
++  HRESULT STDMETHODCALLTYPE
++  SetEventOnCompletion(UINT64, HANDLE) final {
++    return E_NOTIMPL;
++  }
++
++  HRESULT STDMETHODCALLTYPE
++  GetMetalSharedEvent(UINT64 *pSharedEvent) final {
++    if (!pSharedEvent)
++      return E_POINTER;
++    *pSharedEvent = 0;
++    if (!event)
++      return E_FAIL;
++    *pSharedEvent = event.handle;
++    return S_OK;
++  }
++};
++
++void
++test_vr_submit_abi() {
++  static_assert(sizeof(obj_handle_t) == 8);
++  static_assert(sizeof(WMTVREye) == 32);
++  static_assert(alignof(WMTVREye) == 8);
++  static_assert(offsetof(WMTVREye, texture) == 0);
++  static_assert(offsetof(WMTVREye, x) == 8);
++  static_assert(offsetof(WMTVREye, y) == 12);
++  static_assert(offsetof(WMTVREye, w) == 16);
++  static_assert(offsetof(WMTVREye, h) == 20);
++  static_assert(offsetof(WMTVREye, flags) == 24);
++  static_assert(offsetof(WMTVREye, slice) == 28);
++
++  // V1 ABI prefix (184 bytes) must remain binary-identical.
++  static_assert(offsetof(WMTVRSubmitInfo, frame_id) == 0);
++  static_assert(offsetof(WMTVRSubmitInfo, display_time) == 8);
++  static_assert(offsetof(WMTVRSubmitInfo, eye) == 16);
++  static_assert(offsetof(WMTVRSubmitInfo, pose) == 80);
++  static_assert(offsetof(WMTVRSubmitInfo, fov) == 136);
++  static_assert(offsetof(WMTVRSubmitInfo, wait_event) == 168);
++  static_assert(offsetof(WMTVRSubmitInfo, wait_value) == 176);
++
++  // Appended copy-done signaling suffix (40 bytes -> total 224 bytes, zero padding).
++  static_assert(offsetof(WMTVRSubmitInfo, signal_event) == 184);
++  static_assert(offsetof(WMTVRSubmitInfo, signal_value) == 200);
++  static_assert(offsetof(WMTVRSubmitInfo, flags) == 216);
++  static_assert(offsetof(WMTVRSubmitInfo, reserved) == 220);
++  static_assert(sizeof(WMTVRSubmitInfo) == 224);
++  static_assert(alignof(WMTVRSubmitInfo) == 8);
++
++  static_assert(sizeof(unixcall_wmtvr_submit) == sizeof(WMTVRSubmitInfo));
++  static_assert(offsetof(unixcall_wmtvr_submit, info) == 0);
++
++  static_assert(WMTVR_EYE_FLIP_Y == 1u);
++  static_assert(WMTVR_EYE_SRGB == 2u);
++  static_assert(WMTVR_SUBMIT_SIGNAL_ONLY == 1u);
++
++  // V1 aggregate initialization leaves all new signal fields zeroed.
++  WMTVRSubmitInfo v1_compat{};
++  v1_compat.frame_id = 42;
++  v1_compat.wait_event = 0x1001ULL;
++  v1_compat.wait_value = 7;
++  assert(v1_compat.signal_event[0] == 0 && v1_compat.signal_event[1] == 0);
++  assert(v1_compat.signal_value[0] == 0 && v1_compat.signal_value[1] == 0);
++  assert(v1_compat.flags == 0 && v1_compat.reserved == 0);
++
++  // Signal-only submission fields carry independent per-eye events and values.
++  WMTVRSubmitInfo signal_only{};
++  signal_only.frame_id = 99;
++  signal_only.signal_event[0] = 0xaaaa000000000001ULL;
++  signal_only.signal_event[1] = 0xbbbb000000000002ULL;
++  signal_only.signal_value[0] = 11;
++  signal_only.signal_value[1] = 12;
++  signal_only.flags = WMTVR_SUBMIT_SIGNAL_ONLY;
++  assert((signal_only.flags & WMTVR_SUBMIT_SIGNAL_ONLY) == WMTVR_SUBMIT_SIGNAL_ONLY);
++  assert(signal_only.signal_event[0] != signal_only.signal_event[1]);
++  assert(signal_only.signal_value[0] == 11 && signal_only.signal_value[1] == 12);
++}
++
++void
++test_exportable_fence_interface() {
++  static_assert(std::is_base_of_v<IUnknown, IMTLD3D11ExportableFence>);
++  static_assert(std::is_same_v<
++                decltype(&IMTLD3D11ExportableFence::GetMetalSharedEvent),
++                HRESULT (STDMETHODCALLTYPE IMTLD3D11ExportableFence::*)(UINT64 *)>);
++
++  const GUID zero_guid{};
++  assert(__uuidof(IMTLD3D11ExportableFence) != zero_guid);
++#ifndef __MINGW32__
++  assert(__uuidof(IMTLD3D11ExportableFence) == IID_IMTLD3D11ExportableFence);
++#endif
++  assert(__uuidof(IMTLD3D11ExportableFence) != __uuidof(IUnknown));
++  assert(__uuidof(IMTLD3D11ExportableFence) != __uuidof(ID3D11DeviceChild));
++  assert(__uuidof(IMTLD3D11ExportableFence) != __uuidof(ID3D11Fence));
++  assert(__uuidof(IMTLD3D11ExportableFence) != __uuidof(IMTLD3D11ExportableTexture));
++  assert(__uuidof(IMTLD3D11ExportableFence) != __uuidof(IMTLD3D11DeviceExt));
++  assert(__uuidof(IMTLD3D11ExportableFence) != __uuidof(IMTLD3D11ContextExt));
++  assert(__uuidof(IMTLD3D11ExportableFence) != __uuidof(IMTLD3D11ContextExt1));
++}
++
++void
++test_fence_com_and_guards() {
++  constexpr obj_handle_t kEventHandle = 0x123456789abcdef0ULL;
++
++  // 1. Valid shared event: QI, COM identity across multiple inheritance, 64-bit handle export, null guards.
++  {
++    dxmt::Com<ID3D11Fence> fence(static_cast<ID3D11Fence *>(new TestFenceImpl(make_shared_event(kEventHandle))));
++    assert(g_shared_event_refs.at(kEventHandle) == 1);
++
++    assert(fence->QueryInterface(__uuidof(IMTLD3D11ExportableFence), nullptr) == E_POINTER);
++
++    void *sentinel = reinterpret_cast<void *>(0x1);
++    assert(fence->QueryInterface(__uuidof(IMTLD3D11ExportableTexture), &sentinel) == E_NOINTERFACE);
++    assert(sentinel == nullptr);
++
++    dxmt::Com<IMTLD3D11ExportableFence> exportable;
++    assert(fence->QueryInterface(IID_PPV_ARGS(&exportable)) == S_OK);
++    assert(exportable != nullptr);
++    assert(static_cast<void *>(exportable.ptr()) != static_cast<void *>(fence.ptr()));
++    assert(exportable->QueryInterface(__uuidof(IMTLD3D11ExportableFence), nullptr) == E_POINTER);
++
++    // COM identity invariant: IUnknown from both interfaces must resolve to the same pointer.
++    dxmt::Com<IUnknown> unk_from_fence;
++    dxmt::Com<IUnknown> unk_from_exportable;
++    assert(fence->QueryInterface(IID_PPV_ARGS(&unk_from_fence)) == S_OK);
++    assert(exportable->QueryInterface(IID_PPV_ARGS(&unk_from_exportable)) == S_OK);
++    assert(unk_from_fence.ptr() == unk_from_exportable.ptr());
++
++    // Round-trip QI back to ID3D11Fence recovers the primary fence pointer.
++    dxmt::Com<ID3D11Fence> roundtrip = exportable.as<ID3D11Fence>();
++    assert(roundtrip.ptr() == fence.ptr());
++    roundtrip = nullptr;
++    unk_from_fence = nullptr;
++    unk_from_exportable = nullptr;
++
++    assert(exportable->GetMetalSharedEvent(nullptr) == E_POINTER);
++
++    UINT64 exported_handle = 0;
++    assert(exportable->GetMetalSharedEvent(&exported_handle) == S_OK);
++    assert(exported_handle == kEventHandle);
++
++    // Releasing ID3D11Fence keeps the object and shared event alive while IMTLD3D11ExportableFence is held.
++    fence = nullptr;
++    assert(g_shared_event_refs.at(kEventHandle) == 1);
++    exported_handle = 0;
++    assert(exportable->GetMetalSharedEvent(&exported_handle) == S_OK);
++    assert(exported_handle == kEventHandle);
++  }
++  assert(g_shared_event_refs.empty());
++
++  // 2. CreateFence/OpenSharedFence flow: Com(new Impl) -> QI(IMTLD3D11ExportableFence) -> drop Com -> caller Release.
++  {
++    void *raw = nullptr;
++    {
++      dxmt::Com<TestFenceImpl> created = new TestFenceImpl(make_shared_event(kEventHandle));
++      assert(created->QueryInterface(__uuidof(IMTLD3D11ExportableFence), &raw) == S_OK);
++      assert(raw != nullptr);
++    }
++    assert(g_shared_event_refs.at(kEventHandle) == 1);
++    auto *exportable = static_cast<IMTLD3D11ExportableFence *>(raw);
++    UINT64 exported_handle = 0;
++    assert(exportable->GetMetalSharedEvent(&exported_handle) == S_OK);
++    assert(exported_handle == kEventHandle);
++    assert(exportable->Release() == 0);
++  }
++  assert(g_shared_event_refs.empty());
++
++  // 3. Null shared event: E_POINTER on null out-ptr, E_FAIL + zeroed output on missing underlying event.
++  {
++    dxmt::Com<IMTLD3D11ExportableFence> exportable(
++        static_cast<IMTLD3D11ExportableFence *>(new TestFenceImpl(make_shared_event(NULL_OBJECT_HANDLE))));
++    assert(exportable->GetMetalSharedEvent(nullptr) == E_POINTER);
++
++    UINT64 exported_handle = 0xfeedfacecafebeefULL;
++    assert(exportable->GetMetalSharedEvent(&exported_handle) == E_FAIL);
++    assert(exported_handle == 0);
++  }
++  assert(g_shared_event_refs.empty());
++}
++
++} // namespace
++
++int
++main() {
++  test_vr_submit_abi();
++  test_exportable_fence_interface();
++  test_fence_com_and_guards();
++  std::puts("exportable-fence: ok");
++  return 0;
++}
+diff --git a/tests/regression/meson.build b/tests/regression/meson.build
+index 2b0bcd2bf9166f5ed8bb74de24c390b68b6b37aa..60c775e037acc06cbc9aabf7cd223e4bb3937acd 100644
+--- a/tests/regression/meson.build
++++ b/tests/regression/meson.build
+@@ -1,5 +1,6 @@
+ project('dxmt-regression', 'cpp', default_options: ['cpp_std=c++20', 'warning_level=2'])
+ 
++fs = import('fs')
+ inc = include_directories('../../src/util', '../../src/winemetal',
+                           '../../include/native/windows', '../../include/native/directx')
+ threads = dependency('threads')
+@@ -36,6 +37,12 @@ test('pipeline-prewarm-catalog', executable('pipeline-prewarm-catalog', 'pipelin
+      include_directories: inc, dependencies: threads), timeout: 30)
+ test('pixel-format-view-defer', executable('pixel-format-view-defer', 'pixel_format_view_defer.cpp',
+      include_directories: inc))
++exportable_fence_inc = [inc]
++if not fs.is_file(meson.current_source_dir() / '../../include/native/directx/d3d11.h')
++  exportable_fence_inc += [include_directories('stubs')]
++endif
++test('exportable-fence', executable('exportable-fence', 'exportable_fence.cpp',
++     include_directories: exportable_fence_inc))
+ if host_machine.system() == 'darwin' and add_languages('objcpp', required: false, native: false)
+   metal_dep = dependency('appleframeworks', modules: ['Metal', 'Foundation'])
+   test('pixel-format-view-metal', executable('pixel-format-view-metal', 'pixel_format_view_metal.mm',
+diff --git a/tests/regression/stubs/d3d11.h b/tests/regression/stubs/d3d11.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..c9d3f379bd24b831ddb6ab5707b29cd71c7f81ba
+--- /dev/null
++++ b/tests/regression/stubs/d3d11.h
+@@ -0,0 +1,15 @@
++#pragma once
++
++#include "unknwn.h"
++
++struct ID3D11Resource;
++struct ID3D11Device;
++
++DEFINE_GUID(IID_ID3D11DeviceChild, 0x1841e5c8, 0x16b0, 0x489b, 0xbc, 0xc8, 0x44, 0xcf, 0xb0, 0xd5, 0xde, 0xae)
++struct ID3D11DeviceChild : public IUnknown {
++  virtual void STDMETHODCALLTYPE GetDevice(ID3D11Device **ppDevice) = 0;
++  virtual HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID guid, UINT *pDataSize, void *pData) = 0;
++  virtual HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID guid, UINT DataSize, const void *pData) = 0;
++  virtual HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID guid, const IUnknown *pData) = 0;
++};
++DECLARE_UUIDOF_HELPER(ID3D11DeviceChild, 0x1841e5c8, 0x16b0, 0x489b, 0xbc, 0xc8, 0x44, 0xcf, 0xb0, 0xd5, 0xde, 0xae)
+diff --git a/tests/regression/stubs/d3d11_3.h b/tests/regression/stubs/d3d11_3.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..f7f46c3cbf00510a2308017f8bfd2daa28f6a1ad
+--- /dev/null
++++ b/tests/regression/stubs/d3d11_3.h
+@@ -0,0 +1,13 @@
++#pragma once
++
++#include "d3d11.h"
++
++DEFINE_GUID(IID_ID3D11Fence, 0xaffde9d1, 0x1df7, 0x4bb7, 0x8a, 0x34, 0x0f, 0x46, 0x25, 0x1d, 0xab, 0x80)
++struct ID3D11Fence : public ID3D11DeviceChild {
++  virtual HRESULT STDMETHODCALLTYPE CreateSharedHandle(
++      const SECURITY_ATTRIBUTES *pAttributes, DWORD Access, const WCHAR *Name, HANDLE *pHandle
++  ) = 0;
++  virtual UINT64 STDMETHODCALLTYPE GetCompletedValue() = 0;
++  virtual HRESULT STDMETHODCALLTYPE SetEventOnCompletion(UINT64 Value, HANDLE Event) = 0;
++};
++DECLARE_UUIDOF_HELPER(ID3D11Fence, 0xaffde9d1, 0x1df7, 0x4bb7, 0x8a, 0x34, 0x0f, 0x46, 0x25, 0x1d, 0xab, 0x80)

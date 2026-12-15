@@ -1,0 +1,1803 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 19:46:17 +0100
+Subject: [PATCH 47/47] d3d11,dxmt: optimize state dirty tracking, linear
+ texture pooling, and deferred PFV clear skip
+
+- d3d11.optimizeStateUpdates: slot-targeted Map(WRITE_DISCARD) dirty tracking, IA/OM dedupe, masked clear_dirty_mask, and chunk-allocated encoder argbuf sizes
+
+- dxmt.poolLinearTextureBuffers: pool shared linear-texture backing Metal buffers via GlobalBufferPool(), clearing cached views and texture wrapper first
+
+- d3d11.skipCopyOnClearDeferredPFV: skip promotion blit copy on full-subresource clear/discard and fix PromotePixelFormatView pass-invalidation ordering
+
+Co-Authored-By: Gemini <noreply@google.com>
+---
+ dxmt.conf                                     |  15 +
+ src/d3d11/d3d11_context_def.cpp               |  32 +-
+ src/d3d11/d3d11_context_dirty.hpp             | 160 ++++++++
+ src/d3d11/d3d11_context_imm.cpp               |  34 +-
+ src/d3d11/d3d11_context_impl.cpp              | 130 ++++---
+ src/d3d11/d3d11_view.hpp                      |   4 +
+ src/dxmt/dxmt_binding_set.hpp                 |   7 +-
+ src/dxmt/dxmt_buffer.cpp                      |   6 +-
+ src/dxmt/dxmt_buffer_pool.hpp                 |   4 +
+ src/dxmt/dxmt_context.cpp                     |   8 +-
+ src/dxmt/dxmt_context.hpp                     |   7 +-
+ src/dxmt/dxmt_format_view.hpp                 |  16 +
+ src/dxmt/dxmt_texture.cpp                     |  55 ++-
+ src/dxmt/dxmt_texture.hpp                     |  19 +-
+ src/util/util_bit.hpp                         |  11 +-
+ tests/regression/context_state_dirty.cpp      | 309 +++++++++++++++
+ .../regression/linear_texture_buffer_pool.cpp | 358 ++++++++++++++++++
+ tests/regression/meson.build                  |   5 +
+ tests/regression/pixel_format_view_defer.cpp  |  15 +
+ tests/regression/pixel_format_view_metal.mm   | 113 ++++++
+ 20 files changed, 1201 insertions(+), 107 deletions(-)
+ create mode 100644 src/d3d11/d3d11_context_dirty.hpp
+ create mode 100644 tests/regression/context_state_dirty.cpp
+ create mode 100644 tests/regression/linear_texture_buffer_pool.cpp
+
+diff --git a/dxmt.conf b/dxmt.conf
+index 7375cd14801d0d9fd35ee8b4c9b38184b90d9d92..dafc92bd87313fa4ab0bc1572fbe39e787f22bf5 100644
+--- a/dxmt.conf
++++ b/dxmt.conf
+@@ -140,3 +140,18 @@
+ #
+ # Supported values: True, False
+ # d3d11.cpuCachedDynamicResources = False
++
++# Enables slot-targeted Map(WRITE_DISCARD) dirty tracking and redundant IA/OM state update filtering.
++#
++# Supported values: True, False
++# d3d11.optimizeStateUpdates = True
++
++# Pools shared linear-texture Metal backing buffers through the global buffer pool.
++#
++# Supported values: True, False
++# dxmt.poolLinearTextureBuffers = True
++
++# Skips the promotion copy on deferred pixel-format-view textures when performing a full-texture clear or discard.
++#
++# Supported values: True, False
++# d3d11.skipCopyOnClearDeferredPFV = True
+diff --git a/src/d3d11/d3d11_context_def.cpp b/src/d3d11/d3d11_context_def.cpp
+index 4edec7b5fc4a911c3b33b9a9a3753def7325165a..efd0fe927b21fdd506e4652cd6c847cbcea3c8cd 100644
+--- a/src/d3d11/d3d11_context_def.cpp
++++ b/src/d3d11/d3d11_context_def.cpp
+@@ -160,19 +160,13 @@ public:
+       case D3D11_MAP_READ_WRITE:
+         return E_INVALIDARG;
+       case D3D11_MAP_WRITE_DISCARD: {
+-        if (bind_flag & D3D11_BIND_VERTEX_BUFFER) {
+-          state_.InputAssembler.VertexBuffers.set_dirty();
+-        }
+-        if (bind_flag & D3D11_BIND_CONSTANT_BUFFER) {
+-          for (auto &stage : state_.ShaderStages) {
+-            stage.ConstantBuffers.set_dirty();
+-          }
+-        }
+-        if (bind_flag & D3D11_BIND_SHADER_RESOURCE) {
+-          for (auto &stage : state_.ShaderStages) {
+-            stage.SRVs.set_dirty();
+-          }
+-        }
++        MarkResourceDirtyOnDiscard(
++            state_, GetResourceCommon(pResource),
++            (bind_flag & D3D11_BIND_VERTEX_BUFFER) != 0,
++            (bind_flag & D3D11_BIND_CONSTANT_BUFFER) != 0,
++            (bind_flag & D3D11_BIND_SHADER_RESOURCE) != 0,
++            optimize_state_updates_
++        );
+ 
+         pMappedResource->pData = MapDynamicBuffer(dynamic);
+         pMappedResource->RowPitch = buffer_length;
+@@ -203,9 +197,9 @@ public:
+       case D3D11_MAP_READ_WRITE:
+         return E_INVALIDARG;
+       case D3D11_MAP_WRITE_DISCARD: {
+-        for (auto &stage : state_.ShaderStages) {
+-            stage.SRVs.set_dirty();
+-        }
++        MarkResourceDirtyOnDiscard(
++            state_, GetResourceCommon(pResource), false, false, true, optimize_state_updates_
++        );
+         Rc<TextureAllocation> new_allocation = dynamic->allocate(ctx_state.cmd_queue.CoherentSeqId());
+         uint32_t id = ctx_state.current_cmdlist->used_dynamic_lineartextures.size();
+         // track the current allocation in case of a following NO_OVERWRITE map
+@@ -253,9 +247,9 @@ public:
+       case D3D11_MAP_WRITE_NO_OVERWRITE:
+         return E_INVALIDARG;
+       case D3D11_MAP_WRITE_DISCARD: {
+-        for (auto &stage : state_.ShaderStages) {
+-            stage.SRVs.set_dirty();
+-        }
++        MarkResourceDirtyOnDiscard(
++            state_, GetResourceCommon(pResource), false, false, true, optimize_state_updates_
++        );
+         pMappedResource->pData = MapDynamicBuffer(dynamic);
+         pMappedResource->RowPitch = row_pitch;
+         pMappedResource->DepthPitch = depth_pitch;
+diff --git a/src/d3d11/d3d11_context_dirty.hpp b/src/d3d11/d3d11_context_dirty.hpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..efb10303de57039448fdd5de1019400179dd1b5b
+--- /dev/null
++++ b/src/d3d11/d3d11_context_dirty.hpp
+@@ -0,0 +1,160 @@
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++#include <cstring>
++
++namespace dxmt {
++
++/**
++ * \brief Marks bound slots matching a predicate as dirty inside a BindingSet.
++ */
++template <typename BindingSetT, typename Pred>
++inline void
++MarkMatchingBindingsDirty(BindingSetT &bindings, Pred &&matches) {
++  for (const auto &[slot, entry] : bindings) {
++    if (matches(entry)) {
++      bindings.set_dirty(slot);
++    }
++  }
++}
++
++/**
++ * \brief Marks dirty binding slots after Map(D3D11_MAP_WRITE_DISCARD).
++ *
++ * When optimize is true, only slots actually bound to `resource` are marked
++ * dirty; otherwise falls back to marking all slots of each enabled stage/type.
++ */
++template <typename ContextStateT, typename ResourceT>
++inline void
++MarkResourceDirtyOnDiscard(
++    ContextStateT &state, const ResourceT *resource, bool dirty_vb, bool dirty_cb, bool dirty_srv, bool optimize
++) {
++  if (!optimize) {
++    if (dirty_vb) {
++      state.InputAssembler.VertexBuffers.set_dirty();
++    }
++    if (dirty_cb) {
++      for (auto &stage : state.ShaderStages) {
++        stage.ConstantBuffers.set_dirty();
++      }
++    }
++    if (dirty_srv) {
++      for (auto &stage : state.ShaderStages) {
++        stage.SRVs.set_dirty();
++      }
++    }
++    return;
++  }
++
++  if (dirty_vb) {
++    MarkMatchingBindingsDirty(state.InputAssembler.VertexBuffers, [resource](const auto &entry) {
++      return entry.Buffer.ptr() == resource;
++    });
++  }
++  if (dirty_cb || dirty_srv) {
++    for (auto &stage : state.ShaderStages) {
++      if (dirty_cb) {
++        MarkMatchingBindingsDirty(stage.ConstantBuffers, [resource](const auto &entry) {
++          return entry.Buffer.ptr() == resource;
++        });
++      }
++      if (dirty_srv) {
++        MarkMatchingBindingsDirty(stage.SRVs, [resource](const auto &entry) {
++          return entry.SRV && entry.SRV->resourcePtr() == resource;
++        });
++      }
++    }
++  }
++}
++
++/**
++ * \brief Returns true if IASetInputLayout can skip updating pipeline state.
++ */
++template <typename InputLayoutT>
++inline bool
++ShouldSkipInputLayoutUpdate(const InputLayoutT *current, const InputLayoutT *target, bool optimize) {
++  return optimize && current == target;
++}
++
++/**
++ * \brief Returns true if IASetIndexBuffer needs to rebind the index buffer.
++ */
++template <typename BufferT>
++inline bool
++ShouldEmitIndexBufferUpdate(const BufferT *current, const BufferT *target, bool optimize) {
++  return !optimize || current != target;
++}
++
++/**
++ * \brief Updates cached stride/offset on a retained vertex buffer binding.
++ *
++ * Returns true if a bindVertexBufferOffset command should be emitted.
++ */
++template <typename BindingSetT, typename EntryT, typename StrideT, typename OffsetT>
++inline bool
++UpdateVertexBufferBindingOffset(
++    BindingSetT &vertex_buffers, size_t slot, EntryT &entry, const StrideT *stride, const OffsetT *offset, bool optimize
++) {
++  bool changed = false;
++  if (stride && *stride != entry.Stride) {
++    entry.Stride = *stride;
++    changed = true;
++  }
++  if (offset && *offset != entry.Offset) {
++    entry.Offset = *offset;
++    changed = true;
++  }
++  if (changed) {
++    vertex_buffers.set_dirty(slot);
++  }
++  return !optimize || changed;
++}
++
++/**
++ * \brief Updates cached blend factor and returns true if dirty state must be set.
++ */
++inline bool
++UpdateBlendFactor(float (&current)[4], const float *blend_factor, bool optimize) {
++  float target[4] = {1.0f, 1.0f, 1.0f, 1.0f};
++  if (blend_factor) {
++    std::memcpy(target, blend_factor, sizeof(target));
++  }
++  if (optimize && std::memcmp(current, target, sizeof(target)) == 0) {
++    return false;
++  }
++  std::memcpy(current, target, sizeof(target));
++  return true;
++}
++
++enum class DepthStencilDirtyAction {
++  None,
++  DepthStencilState,
++  StencilRefOnly,
++};
++
++/**
++ * \brief Evaluates what dirty flag OMSetDepthStencilState needs to set.
++ */
++template <typename DepthStencilStateT, typename StencilRefT>
++inline DepthStencilDirtyAction
++UpdateDepthStencilState(
++    DepthStencilStateT *&current_state, StencilRefT &current_stencil_ref, DepthStencilStateT *target_state,
++    StencilRefT target_stencil_ref, bool optimize
++) {
++  if (!optimize) {
++    current_state = target_state;
++    current_stencil_ref = target_stencil_ref;
++    return DepthStencilDirtyAction::DepthStencilState;
++  }
++  bool state_changed = current_state != target_state;
++  bool stencil_changed = current_stencil_ref != target_stencil_ref;
++  if (!state_changed && !stencil_changed) {
++    return DepthStencilDirtyAction::None;
++  }
++  current_state = target_state;
++  current_stencil_ref = target_stencil_ref;
++  return state_changed ? DepthStencilDirtyAction::DepthStencilState : DepthStencilDirtyAction::StencilRefOnly;
++}
++
++} // namespace dxmt
+diff --git a/src/d3d11/d3d11_context_imm.cpp b/src/d3d11/d3d11_context_imm.cpp
+index e0275900ccb5a959c917cf7cb0432a4147a8c1ca..523020d1bbc7f8301ae38e3ab90f3206d808da6a 100644
+--- a/src/d3d11/d3d11_context_imm.cpp
++++ b/src/d3d11/d3d11_context_imm.cpp
+@@ -164,19 +164,13 @@ public:
+       case D3D11_MAP_READ_WRITE:
+         return E_INVALIDARG;
+       case D3D11_MAP_WRITE_DISCARD: {
+-        if (bind_flag & D3D11_BIND_VERTEX_BUFFER) {
+-          state_.InputAssembler.VertexBuffers.set_dirty();
+-        }
+-        if (bind_flag & D3D11_BIND_CONSTANT_BUFFER) {
+-          for (auto &stage : state_.ShaderStages) {
+-            stage.ConstantBuffers.set_dirty();
+-          }
+-        }
+-        if (bind_flag & D3D11_BIND_SHADER_RESOURCE) {
+-          for (auto &stage : state_.ShaderStages) {
+-            stage.SRVs.set_dirty();
+-          }
+-        }
++        MarkResourceDirtyOnDiscard(
++            state_, GetResourceCommon(pResource),
++            (bind_flag & D3D11_BIND_VERTEX_BUFFER) != 0,
++            (bind_flag & D3D11_BIND_CONSTANT_BUFFER) != 0,
++            (bind_flag & D3D11_BIND_SHADER_RESOURCE) != 0,
++            optimize_state_updates_
++        );
+ 
+         pMappedResource->pData = MapDynamicBuffer(dynamic, current_seq_id, coherent_seq_id);
+         pMappedResource->RowPitch = buffer_length;
+@@ -202,9 +196,9 @@ public:
+       case D3D11_MAP_WRITE_NO_OVERWRITE:
+         return E_INVALIDARG;
+       case D3D11_MAP_WRITE_DISCARD: {
+-        for (auto &stage : state_.ShaderStages) {
+-          stage.SRVs.set_dirty();
+-        }
++        MarkResourceDirtyOnDiscard(
++            state_, GetResourceCommon(pResource), false, false, true, optimize_state_updates_
++        );
+ 
+         pMappedResource->pData = MapDynamicBuffer(dynamic, current_seq_id, coherent_seq_id);
+         pMappedResource->RowPitch = row_pitch;
+@@ -223,9 +217,9 @@ public:
+       case D3D11_MAP_READ_WRITE:
+         return E_INVALIDARG;
+       case D3D11_MAP_WRITE_DISCARD: {
+-        for (auto &stage : state_.ShaderStages) {
+-          stage.SRVs.set_dirty();
+-        }
++        MarkResourceDirtyOnDiscard(
++            state_, GetResourceCommon(pResource), false, false, true, optimize_state_updates_
++        );
+ 
+         dynamic->updateImmediateName(current_seq_id, dynamic->allocate(coherent_seq_id), false);
+         EmitST([allocation = dynamic->immediateName(),
+@@ -644,7 +638,7 @@ public:
+   void
+   Commit() override {
+     promote_flush = false;
+-    // promotions emitted so far are in the committed chunk; don't keep their textures alive
++    // promotions tracked here have already been emitted into this chunk before Commit(); drop refs before committing
+     pixel_format_view_promotions_.clear();
+     D3D11_ASSERT(cmdbuf_state == CommandBufferState::Idle);
+     ctx_state.cmd_queue.CommitCurrentChunk();
+diff --git a/src/d3d11/d3d11_context_impl.cpp b/src/d3d11/d3d11_context_impl.cpp
+index a1134c5ad78fd80227af5bee2f3fb48772716534..163b330d8abb032422fd1420d027b467f4002102 100644
+--- a/src/d3d11/d3d11_context_impl.cpp
++++ b/src/d3d11/d3d11_context_impl.cpp
+@@ -21,8 +21,10 @@
+  */
+ 
+ #include "Metal.hpp"
++#include "config/config.hpp"
+ #include "d3d11_annotation.hpp"
+ #include "d3d11_context.hpp"
++#include "d3d11_context_dirty.hpp"
+ #include "d3d11_device_child.hpp"
+ #include "d3d11_enumerable.hpp"
+ #include "d3d11_interfaces.hpp"
+@@ -1333,7 +1335,7 @@ public:
+         return;
+       if (!coversFullArea(rtv->description().Width, rtv->description().Height))
+         return;
+-      PromotePixelFormatView(tex.ptr());
++      PromotePixelFormatView(tex.ptr(), CanSkipCopyForRTV(rtv));
+       InvalidateCurrentPass(true);
+       EmitOP([texture = std::move(tex), view = rtv->viewId()](ArgumentEncodingContext &enc) mutable {
+         enc.discardTexture(forward_rc(texture), view, 1, false);
+@@ -2006,11 +2008,14 @@ public:
+   IASetInputLayout(ID3D11InputLayout *pInputLayout) override {
+     std::lock_guard<mutex_t> lock(mutex);
+ 
++    Com<IMTLD3D11InputLayout> target;
+     if (auto expected = com_cast<IMTLD3D11InputLayout>(pInputLayout)) {
+-      state_.InputAssembler.InputLayout = std::move(expected);
+-    } else {
+-      state_.InputAssembler.InputLayout = nullptr;
++      target = std::move(expected);
++    }
++    if (ShouldSkipInputLayoutUpdate(state_.InputAssembler.InputLayout.ptr(), target.ptr(), optimize_state_updates_)) {
++      return;
+     }
++    state_.InputAssembler.InputLayout = std::move(target);
+     InvalidateRenderPipeline();
+   }
+   void
+@@ -2052,14 +2057,18 @@ public:
+     std::lock_guard<mutex_t> lock(mutex);
+ 
+     auto pBuffer = GetResourceCommon(pIndexBuffer);
+-    if (pBuffer && (pBuffer->bindFlags() & D3D11_BIND_INDEX_BUFFER) && ValidateIAHazard(pBuffer)) {
+-      state_.InputAssembler.IndexBuffer = pBuffer;
+-      EmitST([buffer = state_.InputAssembler.IndexBuffer->buffer()](ArgumentEncodingContext &enc) mutable {
+-        enc.bindIndexBuffer(forward_rc(buffer));
+-      });
+-    } else {
+-      state_.InputAssembler.IndexBuffer = nullptr;
+-      EmitST([](ArgumentEncodingContext &enc) { enc.bindIndexBuffer({}); });
++    D3D11ResourceCommon *target_ib =
++        (pBuffer && (pBuffer->bindFlags() & D3D11_BIND_INDEX_BUFFER) && ValidateIAHazard(pBuffer)) ? pBuffer : nullptr;
++    if (ShouldEmitIndexBufferUpdate(state_.InputAssembler.IndexBuffer.ptr(), target_ib, optimize_state_updates_)) {
++      if (target_ib) {
++        state_.InputAssembler.IndexBuffer = target_ib;
++        EmitST([buffer = state_.InputAssembler.IndexBuffer->buffer()](ArgumentEncodingContext &enc) mutable {
++          enc.bindIndexBuffer(forward_rc(buffer));
++        });
++      } else {
++        state_.InputAssembler.IndexBuffer = nullptr;
++        EmitST([](ArgumentEncodingContext &enc) { enc.bindIndexBuffer({}); });
++      }
+     }
+     state_.InputAssembler.IndexBufferFormat = Format;
+     state_.InputAssembler.IndexBufferOffset = Offset;
+@@ -3072,13 +3081,8 @@ public:
+         should_invalidate_pipeline = true;
+       }
+     }
+-    if (BlendFactor) {
+-      memcpy(state_.OutputMerger.BlendFactor, BlendFactor, sizeof(float[4]));
+-    } else {
+-      state_.OutputMerger.BlendFactor[0] = 1.0f;
+-      state_.OutputMerger.BlendFactor[1] = 1.0f;
+-      state_.OutputMerger.BlendFactor[2] = 1.0f;
+-      state_.OutputMerger.BlendFactor[3] = 1.0f;
++    if (UpdateBlendFactor(state_.OutputMerger.BlendFactor, BlendFactor, optimize_state_updates_)) {
++      dirty_state.set(DirtyState::BlendFactorAndStencilRef);
+     }
+     if (state_.OutputMerger.SampleMask != SampleMask) {
+       state_.OutputMerger.SampleMask = SampleMask;
+@@ -3087,7 +3091,6 @@ public:
+     if (should_invalidate_pipeline) {
+       InvalidateRenderPipeline();
+     }
+-    dirty_state.set(DirtyState::BlendFactorAndStencilRef);
+   }
+   void
+   STDMETHODCALLTYPE
+@@ -3114,13 +3117,22 @@ public:
+   OMSetDepthStencilState(ID3D11DepthStencilState *pDepthStencilState, UINT StencilRef) override {
+     std::lock_guard<mutex_t> lock(mutex);
+ 
++    IMTLD3D11DepthStencilState *target = nullptr;
+     if (auto expected = com_cast<IMTLD3D11DepthStencilState>(pDepthStencilState)) {
+-      state_.OutputMerger.DepthStencilState = expected.ptr();
+-    } else {
+-      state_.OutputMerger.DepthStencilState = nullptr;
++      target = expected.ptr();
++    }
++    switch (UpdateDepthStencilState(
++        state_.OutputMerger.DepthStencilState, state_.OutputMerger.StencilRef, target, StencilRef,
++        optimize_state_updates_)) {
++    case DepthStencilDirtyAction::None:
++      break;
++    case DepthStencilDirtyAction::DepthStencilState:
++      dirty_state.set(DirtyState::DepthStencilState);
++      break;
++    case DepthStencilDirtyAction::StencilRefOnly:
++      dirty_state.set(DirtyState::BlendFactorAndStencilRef);
++      break;
+     }
+-    state_.OutputMerger.StencilRef = StencilRef;
+-    dirty_state.set(DirtyState::DepthStencilState);
+   }
+ 
+   void
+@@ -3403,7 +3415,7 @@ public:
+       EmitST([=, cb = managed_shader->constant_buffers_info()](ArgumentEncodingContext &enc) {
+         enc.encodeConstantBuffers<stage, kind>(reflection, cb, offset);
+       });
+-      ShaderStage.ConstantBuffers.clear_dirty();
++      ShaderStage.ConstantBuffers.clear_dirty_mask(reflection->ConstantBufferSlotMask);
+     }
+ 
+     if (reflection->NumArguments && (dirty_sampler || dirty_srv || uav_bound)) {
+@@ -3412,10 +3424,10 @@ public:
+       EmitST([=, arg = managed_shader->arguments_info()](ArgumentEncodingContext &enc) {
+         enc.encodeShaderResources<stage, kind>(reflection, arg, offset);
+       });
+-      ShaderStage.Samplers.clear_dirty();
+-      ShaderStage.SRVs.clear_dirty();
++      ShaderStage.Samplers.clear_dirty_mask(reflection->SamplerSlotMask);
++      ShaderStage.SRVs.clear_dirty_mask(reflection->SRVSlotMaskHi, reflection->SRVSlotMaskLo);
+       if (stage == PipelineStage::Pixel || stage == PipelineStage::Compute) {
+-        UAVBindingSet.clear_dirty();
++        UAVBindingSet.clear_dirty_mask(reflection->UAVSlotMask);
+       }
+     }
+   }
+@@ -3825,18 +3837,14 @@ public:
+         bool replaced = false;
+         auto &entry = VertexBuffers.bind(slot, {pVertexBuffer}, replaced, !pVertexBuffer->hazardsFree());
+         if (!replaced) {
+-          if (pStrides && pStrides[slot - StartSlot] != entry.Stride) {
+-            VertexBuffers.set_dirty(slot);
+-            entry.Stride = pStrides[slot - StartSlot];
+-          }
+-          if (pOffsets && pOffsets[slot - StartSlot] != entry.Offset) {
+-            VertexBuffers.set_dirty(slot);
+-            entry.Offset = pOffsets[slot - StartSlot];
++          if (UpdateVertexBufferBindingOffset(
++                  VertexBuffers, slot, entry, pStrides ? &pStrides[slot - StartSlot] : nullptr,
++                  pOffsets ? &pOffsets[slot - StartSlot] : nullptr, optimize_state_updates_)) {
++            EmitST([=, offset = entry.Offset,
++                  stride = entry.Stride](ArgumentEncodingContext &enc) mutable {
++              enc.bindVertexBufferOffset(slot, offset, stride);
++            });
+           }
+-          EmitST([=, offset = entry.Offset,
+-                stride = entry.Stride](ArgumentEncodingContext &enc) mutable {
+-            enc.bindVertexBufferOffset(slot, offset, stride);
+-          });
+           continue;
+         }
+         if (pStrides) {
+@@ -4494,7 +4502,7 @@ public:
+ 
+   void
+   ClearRenderTargetView(D3D11RenderTargetView *pRenderTargetView, const FLOAT ColorRGBA[4]) {
+-    PromotePixelFormatView(pRenderTargetView->texturePtr());
++    PromotePixelFormatView(pRenderTargetView->texturePtr(), CanSkipCopyForRTV(pRenderTargetView));
+     InvalidateCurrentPass();
+     auto clear_color = WMTClearColor{ColorRGBA[0], ColorRGBA[1], ColorRGBA[2], ColorRGBA[3]};
+     auto &props = pRenderTargetView->description();
+@@ -4630,15 +4638,16 @@ public:
+         uav_only = true;
+       }
+ 
+-      auto allocated_encoder_argbuf_size = std::make_unique<uint64_t>(0);
+-      allocated_encoder_argbuf_size_ = allocated_encoder_argbuf_size.get();
++      auto allocated_encoder_argbuf_size = AllocateCommandData<uint64_t>(1);
++      allocated_encoder_argbuf_size[0] = 0;
++      allocated_encoder_argbuf_size_ = allocated_encoder_argbuf_size.data();
+ 
+       EmitST([rtvs = std::move(rtvs), dsv = std::move(dsv_info), effective_render_target, uav_only,
+             render_target_height, render_target_width, sample_count,
+             render_target_array, encoder_argbuf_size = std::move(allocated_encoder_argbuf_size)](ArgumentEncodingContext &ctx) {
+         auto pool = WMT::MakeAutoreleasePool();
+         uint32_t dsv_planar_flags = DepthStencilPlanarFlags(dsv.PixelFormat);
+-        auto& info = *ctx.startRenderPass(dsv_planar_flags, dsv.ReadOnlyFlags, rtvs.size(), *encoder_argbuf_size.get());
++        auto& info = *ctx.startRenderPass(dsv_planar_flags, dsv.ReadOnlyFlags, rtvs.size(), *encoder_argbuf_size.data());
+ 
+         for (auto &rtv : rtvs.span()) {
+           if (rtv.PixelFormat == WMTPixelFormatInvalid) {
+@@ -4726,12 +4735,13 @@ public:
+     state_.ShaderStages[PipelineStage::Compute].SRVs.set_dirty();
+     state_.ComputeStageUAV.UAVs.set_dirty();
+ 
+-    auto allocated_encoder_argbuf_size = std::make_unique<uint64_t>(0);
+-    allocated_encoder_argbuf_size_ = allocated_encoder_argbuf_size.get();
++    auto allocated_encoder_argbuf_size = AllocateCommandData<uint64_t>(1);
++    allocated_encoder_argbuf_size[0] = 0;
++    allocated_encoder_argbuf_size_ = allocated_encoder_argbuf_size.data();
+ 
+     EmitST([encoder_argbuf_size = std::move(allocated_encoder_argbuf_size)](
+                ArgumentEncodingContext &enc) {
+-      enc.startComputePass(*encoder_argbuf_size.get());
++      enc.startComputePass(*encoder_argbuf_size.data());
+     });
+ 
+     cmdbuf_state = CommandBufferState::ComputeEncoderActive;
+@@ -5239,12 +5249,26 @@ public:
+     }
+   }
+ 
++  bool
++  CanSkipCopyForRTV(D3D11RenderTargetView *rtv) const {
++    if (!skip_copy_on_clear_deferred_pfv_ || !rtv)
++      return false;
++    auto *texture = rtv->texturePtr();
++    if (!texture || texture->textureType() == WMTTextureType3D)
++      return false;
++    TextureViewKey key(rtv->viewId());
++    return CanSkipCopyOnClearDeferredPFV(
++        key.mip_start, key.mip_end, texture->miplevelCount(),
++        key.array_start, key.array_end, texture->arrayLength()
++    );
++  }
++
+   /**
+   Emits `ArgumentEncodingContext::promotePixelFormatView` once per command stream for a texture whose deferred
+   pixel-format-view usage became necessary (see `Texture::deferPixelFormatView()`), before any use of the view.
+   */
+   void
+-  PromotePixelFormatView(Texture *texture) {
++  PromotePixelFormatView(Texture *texture, bool skip_copy = false) {
+     if (likely(!texture || !texture->pixelFormatViewPending()))
+       return;
+     std::erase_if(pixel_format_view_promotions_, [](const Rc<Texture> &t) { return !t->pixelFormatViewPending(); });
+@@ -5252,10 +5276,10 @@ public:
+       if (t.ptr() == texture)
+         return;
+     }
+-    pixel_format_view_promotions_.push_back(texture);
+     InvalidateCurrentPass();
+-    EmitOP([texture = Rc<Texture>(texture)](ArgumentEncodingContext &enc) mutable {
+-      enc.promotePixelFormatView(std::move(texture));
++    pixel_format_view_promotions_.push_back(texture);
++    EmitOP([texture = Rc<Texture>(texture), skip_copy](ArgumentEncodingContext &enc) mutable {
++      enc.promotePixelFormatView(std::move(texture), skip_copy);
+     });
+   }
+ 
+@@ -5301,6 +5325,8 @@ protected:
+   D3D11UserDefinedAnnotation annotation_;
+   MTLD3D11ContextExt<ContextInternalState> ext_;
+   uint64_t max_object_threadgroups_;
++  bool optimize_state_updates_;
++  bool skip_copy_on_clear_deferred_pfv_;
+ 
+ public:
+   MTLD3D11DeviceContextImplBase(MTLD3D11Device *pDevice, ContextInternalState &ctx_state, ContextInternalState::device_mutex_t &mutex) :
+@@ -5322,6 +5348,8 @@ public:
+     default_depth_stencil_state->Release();
+ 
+     max_object_threadgroups_ = m_parent->GetDXMTDevice().maxObjectThreadgroups();
++    optimize_state_updates_ = Config::getInstance().getOption<bool>("d3d11.optimizeStateUpdates", true);
++    skip_copy_on_clear_deferred_pfv_ = Config::getInstance().getOption<bool>("d3d11.skipCopyOnClearDeferredPFV", true);
+   }
+ };
+ 
+diff --git a/src/d3d11/d3d11_view.hpp b/src/d3d11/d3d11_view.hpp
+index 28e80329cf7c697776d1ea30ce85c0d64223488e..1b299a546633ba3808c5c79679328b1b705f4097 100644
+--- a/src/d3d11/d3d11_view.hpp
++++ b/src/d3d11/d3d11_view.hpp
+@@ -61,6 +61,10 @@ struct D3D11ShaderResourceView : ID3D11ShaderResourceView1 {
+   texturePtr() const {
+     return texture_;
+   };
++  D3D11ResourceCommon *
++  resourcePtr() const {
++    return resource_.ptr();
++  };
+   uint64_t
+   viewId() const {
+     return view_id_;
+diff --git a/src/dxmt/dxmt_binding_set.hpp b/src/dxmt/dxmt_binding_set.hpp
+index ad9256df18ea2c598c1c98e38f1d787316000c43..998c153cd8a8a2f49868950ffc185e4bdc806aa0 100644
+--- a/src/dxmt/dxmt_binding_set.hpp
++++ b/src/dxmt/dxmt_binding_set.hpp
+@@ -108,10 +108,15 @@ public:
+   }
+ 
+   inline void
+-  clear_dirty_mask(uint32_t mask) {
++  clear_dirty_mask(uint64_t mask) {
+     dirty.clearMask(mask);
+   }
+ 
++  inline void
++  clear_dirty_mask(uint64_t hi, uint64_t lo) {
++    dirty.clearMask(hi, lo);
++  }
++
+   inline void
+   set_dirty() {
+     dirty.setAll();
+diff --git a/src/dxmt/dxmt_buffer.cpp b/src/dxmt/dxmt_buffer.cpp
+index d577aee2173fb77b566422d12c559dcf8beb23ed..4206d3c5f5f48a8bfae75a0e0aca2c0e21f9830e 100644
+--- a/src/dxmt/dxmt_buffer.cpp
++++ b/src/dxmt/dxmt_buffer.cpp
+@@ -38,7 +38,9 @@ BufferPoolEnabled() {
+   return !env || std::strcmp(env, "0") != 0;
+ }
+ 
+-/* Immortal singleton: BufferAllocation::free() can run during process teardown
++} // namespace
++
++/* Immortal singleton: BufferAllocation::free() and TextureAllocation::free() can run during process teardown
+  * after winemetal has shut down, so never destroy pooled Metal buffers at exit. */
+ BufferPool<WMT::Reference<WMT::Buffer>, dxmt::mutex> &
+ GlobalBufferPool() {
+@@ -46,8 +48,6 @@ GlobalBufferPool() {
+   return *pool;
+ }
+ 
+-} // namespace
+-
+ std::atomic_uint64_t global_buffer_seq = {0};
+ 
+ BufferAllocation::BufferAllocation(WMT::Device device, const WMTBufferInfo &info, Flags<BufferAllocationFlag> flags) :
+diff --git a/src/dxmt/dxmt_buffer_pool.hpp b/src/dxmt/dxmt_buffer_pool.hpp
+index c5e56f12032247d78e549d64d6fb6a50dc86cf55..2f4988307076da408b0241f047c3b674109caf23 100644
+--- a/src/dxmt/dxmt_buffer_pool.hpp
++++ b/src/dxmt/dxmt_buffer_pool.hpp
+@@ -1,5 +1,7 @@
+ #pragma once
+ 
++#include "Metal.hpp"
++#include "thread.hpp"
+ #include <cstddef>
+ #include <cstdint>
+ #include <cstring>
+@@ -132,4 +134,6 @@ private:
+   size_t total_bytes_ = 0;
+ };
+ 
++BufferPool<WMT::Reference<WMT::Buffer>, dxmt::mutex> &GlobalBufferPool();
++
+ } // namespace dxmt
+diff --git a/src/dxmt/dxmt_context.cpp b/src/dxmt/dxmt_context.cpp
+index f7a6c7b8efd7f0e61be3f708cfffc5ce166211af..5b57d51aeaf920c40a6f36c5aa02ac61a3a646bf 100644
+--- a/src/dxmt/dxmt_context.cpp
++++ b/src/dxmt/dxmt_context.cpp
+@@ -532,7 +532,7 @@ ArgumentEncodingContext::resolveTexture(
+ };
+ 
+ void
+-ArgumentEncodingContext::promotePixelFormatView(Rc<Texture> &&texture) {
++ArgumentEncodingContext::promotePixelFormatView(Rc<Texture> &&texture, bool skip_copy) {
+   assert(!encoder_current);
+   if (!texture->pixelFormatViewPending())
+     return;
+@@ -546,6 +546,12 @@ ArgumentEncodingContext::promotePixelFormatView(Rc<Texture> &&texture) {
+   flags.set(TextureAllocationFlag::PixelFormatView);
+   auto new_allocation = texture->allocate(flags);
+ 
++  if (skip_copy) {
++    texture->rename(std::move(new_allocation));
++    texture->markPixelFormatViewPromoted();
++    return;
++  }
++
+   startBlitPass();
+   retainAllocation(old_allocation);
+   for (auto &tracker : old_allocation->fenceTrackers)
+diff --git a/src/dxmt/dxmt_context.hpp b/src/dxmt/dxmt_context.hpp
+index 3fb04751ccbbd326b093b04758edae45cb0972dd..e7e5f4bcaca91e8fc2534cf5387baf7a7a3b6cc0 100644
+--- a/src/dxmt/dxmt_context.hpp
++++ b/src/dxmt/dxmt_context.hpp
+@@ -730,10 +730,11 @@ public:
+ 
+   /**
+    * Gives a texture created with deferred pixel-format-view usage (see `Texture::deferPixelFormatView()`) an
+-   * allocation that has the usage: copies the current allocation into a new one and renames. Must be encoded outside
+-   * any encoder and before the first use of the view that needs it. No-op once promoted.
++   * allocation that has the usage: copies the current allocation into a new one (unless `skip_copy` is true because
++   * the caller is about to overwrite/discard the entire texture) and renames. Must be encoded outside any encoder and
++   * before the first use of the view that needs it. No-op once promoted.
+    */
+-  void promotePixelFormatView(Rc<Texture> &&texture);
++  void promotePixelFormatView(Rc<Texture> &&texture, bool skip_copy = false);
+   void discardTexture(Rc<Texture> &&texture, uint64_t viewId, unsigned planeMask, bool fullResource);
+   bool isTextureDiscarded(Rc<Texture> const &texture, uint64_t viewId, unsigned planeBit) const;
+ 
+diff --git a/src/dxmt/dxmt_format_view.hpp b/src/dxmt/dxmt_format_view.hpp
+index f7859be93d984a176c366554852365bafe159711..9715e4d0d32a5c5359874630eb4ad01f5bdca9bd 100644
+--- a/src/dxmt/dxmt_format_view.hpp
++++ b/src/dxmt/dxmt_format_view.hpp
+@@ -1,6 +1,7 @@
+ #pragma once
+ 
+ #include "winemetal.h"
++#include <cstdint>
+ 
+ namespace dxmt {
+ 
+@@ -77,4 +78,19 @@ ShouldDeferPixelFormatView(const DeferPixelFormatViewQuery &q) {
+          q.default_usage && !q.cpu_access && !q.unordered_access && !q.shared;
+ }
+ 
++/**
++ * Whether a full-subresource clear or discard on a view of a deferred-PFV texture covers all mip levels and array
++ * slices, so promoting the texture can skip copying the old allocation's contents. Partial mip/slice views must
++ * still copy to preserve untouched subresources.
++ */
++constexpr bool
++CanSkipCopyOnClearDeferredPFV(
++    uint32_t mip_start, uint32_t mip_end, uint32_t total_mip_count,
++    uint32_t array_start, uint32_t array_end, uint32_t total_array_length
++) {
++  return total_mip_count > 0 && total_array_length > 0 &&
++         mip_start == 0 && mip_end == total_mip_count &&
++         array_start == 0 && array_end == total_array_length;
++}
++
+ } // namespace dxmt
+diff --git a/src/dxmt/dxmt_texture.cpp b/src/dxmt/dxmt_texture.cpp
+index f8755dedbe253ba9f0712d282a9cd1765aea4a4a..ff296e07e3583f26c4ef7a27284b006fcfefe37b 100644
+--- a/src/dxmt/dxmt_texture.cpp
++++ b/src/dxmt/dxmt_texture.cpp
+@@ -17,6 +17,8 @@
+  */
+ 
+ #include "dxmt_texture.hpp"
++#include "config/config.hpp"
++#include "dxmt_buffer_pool.hpp"
+ #include "log/log.hpp"
+ #include "dxmt_residency.hpp"
+ #include "wsi_platform.hpp"
+@@ -25,6 +27,16 @@
+ 
+ namespace dxmt {
+ 
++namespace {
++
++bool
++PoolLinearTextureBuffers() {
++  static const bool enabled = Config::getInstance().getOption<bool>("dxmt.poolLinearTextureBuffers", true);
++  return enabled;
++}
++
++} // namespace
++
+ std::atomic_uint64_t global_texture_seq = {0};
+ 
+ void
+@@ -69,12 +81,18 @@ TextureView::TextureView(TextureAllocation *allocation, unsigned index, TextureV
+ }
+ 
+ TextureAllocation::TextureAllocation(
+-    Texture *descriptor, WMT::Reference<WMT::Buffer> &&buffer, void *mapped_buffer, const WMTTextureInfo &info,
+-    unsigned bytes_per_row, Flags<TextureAllocationFlag> flags
++    Texture *descriptor, WMT::Device device, WMT::Reference<WMT::Buffer> &&buffer, void *mapped_buffer,
++    uint64_t buffer_gpu_address, uint64_t buffer_length, uint64_t buffer_options, bool placed_buffer,
++    const WMTTextureInfo &info, unsigned bytes_per_row, Flags<TextureAllocationFlag> flags
+ ) :
+     descriptor(descriptor),
+     mappedMemory(mapped_buffer),
+     buffer_(std::move(buffer)),
++    device_(device),
++    buffer_length_(buffer_length),
++    buffer_options_(buffer_options),
++    buffer_gpu_address_(buffer_gpu_address),
++    placed_buffer_(placed_buffer),
+     flags_(flags),
+     usage_(info.usage) {
+   auto info_copy = info;
+@@ -105,8 +123,19 @@ TextureAllocation::TextureAllocation(
+ 
+ void
+ TextureAllocation::free(){
++  cached_view_.clear();
++  obj_ = nullptr;
++  if (buffer_ && device_ &&
++      LinearTextureBufferPoolable(flags_, placed_buffer_, PoolLinearTextureBuffers())) {
++    GlobalBufferPool().release(
++        device_.handle, buffer_length_, buffer_options_, std::move(buffer_), buffer_gpu_address_, mappedMemory
++    );
++  }
+ #ifdef __i386__
+-  wsi::aligned_free(mappedMemory);
++  if (placed_buffer_) {
++    buffer_ = nullptr;
++    wsi::aligned_free(mappedMemory);
++  }
+ #endif
+   delete this;
+ };
+@@ -224,11 +253,27 @@ Texture::allocate(Flags<TextureAllocationFlag> flags) {
+     buffer_info.length = bytes_per_image_;
+     buffer_info.options = options;
+     buffer_info.memory.set(nullptr);
++    bool placed_buffer = false;
+ #ifdef __i386__
++    placed_buffer = true;
+     buffer_info.memory.set(wsi::aligned_malloc(bytes_per_image_, DXMT_PAGE_SIZE));
+ #endif
+-    auto buffer = device_.newBuffer(buffer_info);
+-    return new TextureAllocation(this, std::move(buffer), buffer_info.memory.get(), info, bytes_per_row_, flags);
++    WMT::Reference<WMT::Buffer> buffer;
++    uint64_t gpu_address = 0;
++    void *mapped = nullptr;
++    bool poolable = LinearTextureBufferPoolable(flags, placed_buffer, PoolLinearTextureBuffers());
++    if (!poolable ||
++        !GlobalBufferPool().acquire(
++            device_.handle, buffer_info.length, buffer_info.options, buffer, gpu_address, mapped
++        )) {
++      buffer = device_.newBuffer(buffer_info);
++      gpu_address = buffer_info.gpu_address;
++      mapped = buffer_info.memory.get_accessible_or_null();
++    }
++    return new TextureAllocation(
++        this, device_, std::move(buffer), mapped, gpu_address, buffer_info.length, buffer_info.options,
++        placed_buffer, info, bytes_per_row_, flags
++    );
+   }
+   auto texture = flags.test(TextureAllocationFlag::Shared) ? device_.newSharedTexture(info) : device_.newTexture(info);
+   return new TextureAllocation(this, std::move(texture), info, flags);
+diff --git a/src/dxmt/dxmt_texture.hpp b/src/dxmt/dxmt_texture.hpp
+index c436db3e515423963b3d0aeda52b31c791cfd33d..64203d85c0cbe2bcbc200be40b6af937d2896782 100644
+--- a/src/dxmt/dxmt_texture.hpp
++++ b/src/dxmt/dxmt_texture.hpp
+@@ -43,6 +43,15 @@ enum class TextureAllocationFlag : uint32_t {
+   PixelFormatView = 8,
+ };
+ 
++inline bool
++LinearTextureBufferPoolable(
++    Flags<TextureAllocationFlag> flags, bool placed_buffer, bool pool_enabled
++) {
++  return pool_enabled && !placed_buffer && !flags.test(TextureAllocationFlag::GpuManaged) &&
++         !flags.test(TextureAllocationFlag::AllocatedOnHeap) &&
++         !flags.test(TextureAllocationFlag::CpuInvisible);
++}
++
+ 
+ 
+ struct TextureViewDescriptor {
+@@ -170,8 +179,9 @@ public:
+ 
+ private:
+   TextureAllocation(
+-      Texture *descriptor, WMT::Reference<WMT::Buffer> &&buffer, void *mapped_buffer, const WMTTextureInfo &info,
+-      unsigned bytes_per_row, Flags<TextureAllocationFlag> flags
++      Texture *descriptor, WMT::Device device, WMT::Reference<WMT::Buffer> &&buffer, void *mapped_buffer,
++      uint64_t buffer_gpu_address, uint64_t buffer_length, uint64_t buffer_options, bool placed_buffer,
++      const WMTTextureInfo &info, unsigned bytes_per_row, Flags<TextureAllocationFlag> flags
+   );
+   TextureAllocation(
+       Texture *descriptor, WMT::Reference<WMT::Texture> &&texture, const WMTTextureInfo &textureDescriptor,
+@@ -185,6 +195,11 @@ private:
+ 
+   WMT::Reference<WMT::Texture> obj_;
+   WMT::Reference<WMT::Buffer> buffer_;
++  WMT::Device device_;
++  uint64_t buffer_length_ = 0;
++  uint64_t buffer_options_ = 0;
++  uint64_t buffer_gpu_address_ = 0;
++  bool placed_buffer_ = false;
+   uint32_t version_ = 0;
+   Flags<TextureAllocationFlag> flags_;
+   WMTTextureUsage usage_;
+diff --git a/src/util/util_bit.hpp b/src/util/util_bit.hpp
+index f2af5d671a91988aa4cd46818d83da9a53627d42..658c5e7b4668baea5874320a76fe4079da18702c 100644
+--- a/src/util/util_bit.hpp
++++ b/src/util/util_bit.hpp
+@@ -322,8 +322,15 @@ public:
+       m_qwords[i] = 0;
+   }
+ 
+-  constexpr void clearMask(uint32_t mask) {
+-    m_qwords[0] &= ~((uint64_t)mask);
++  constexpr void clearMask(uint64_t mask) {
++    m_qwords[0] &= ~mask;
++  }
++
++  constexpr void clearMask(uint64_t hi, uint64_t lo) {
++    m_qwords[0] &= ~lo;
++    if constexpr (Qwords > 1) {
++      m_qwords[1] &= ~hi;
++    }
+   }
+ 
+   constexpr bool any() const {
+diff --git a/tests/regression/context_state_dirty.cpp b/tests/regression/context_state_dirty.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..b3e34d93df67efd53b8662136eab9507f3e92701
+--- /dev/null
++++ b/tests/regression/context_state_dirty.cpp
+@@ -0,0 +1,309 @@
++#include <array>
++#include <cassert>
++#include <cstddef>
++#include <cstdint>
++#include "../../src/util/util_bit.hpp"
++#include "../../src/dxmt/dxmt_binding_set.hpp"
++#include "../../src/d3d11/d3d11_context_dirty.hpp"
++
++namespace {
++
++struct FakeResource {
++  int id = 0;
++};
++
++struct FakeSRV {
++  FakeResource *res = nullptr;
++  FakeResource *
++  resourcePtr() const {
++    return res;
++  }
++};
++
++template <typename T> struct FakePtr {
++  T *p = nullptr;
++  FakePtr() = default;
++  FakePtr(T *ptr) : p(ptr) {}
++  T *
++  ptr() const {
++    return p;
++  }
++  T *
++  operator->() const {
++    return p;
++  }
++  explicit operator bool() const { return p != nullptr; }
++};
++
++struct FakeVB {
++  FakeResource *RawPointer = nullptr;
++  FakePtr<FakeResource> Buffer{};
++  uint32_t Stride = 0;
++  uint32_t Offset = 0;
++};
++
++struct FakeCB {
++  FakeResource *RawPointer = nullptr;
++  FakePtr<FakeResource> Buffer{};
++};
++
++struct FakeSRVBinding {
++  FakeSRV *RawPointer = nullptr;
++  FakePtr<FakeSRV> SRV{};
++};
++
++struct FakeUAVBinding {
++  FakeResource *RawPointer = nullptr;
++};
++
++struct FakeStageState {
++  dxmt::BindingSet<FakeSRVBinding, 128> SRVs;
++  dxmt::BindingSet<FakeCB, 14> ConstantBuffers;
++};
++
++struct FakeContextState {
++  std::array<FakeStageState, 6> ShaderStages{};
++  struct {
++    dxmt::BindingSet<FakeVB, 32> VertexBuffers;
++  } InputAssembler{};
++};
++
++} // namespace
++
++namespace dxmt {
++
++template <> struct redundant_binding_trait<FakeVB> {
++  static bool
++  is_redundant(const FakeVB &left, const FakeVB &right) {
++    return left.RawPointer == right.RawPointer;
++  }
++};
++
++template <> struct redundant_binding_trait<FakeCB> {
++  static bool
++  is_redundant(const FakeCB &left, const FakeCB &right) {
++    return left.RawPointer == right.RawPointer;
++  }
++};
++
++template <> struct redundant_binding_trait<FakeSRVBinding> {
++  static bool
++  is_redundant(const FakeSRVBinding &left, const FakeSRVBinding &right) {
++    return left.RawPointer == right.RawPointer;
++  }
++};
++
++template <> struct redundant_binding_trait<FakeUAVBinding> {
++  static bool
++  is_redundant(const FakeUAVBinding &left, const FakeUAVBinding &right) {
++    return left.RawPointer == right.RawPointer;
++  }
++};
++
++} // namespace dxmt
++
++int
++main() {
++  // 1. bitset::clearMask(hi, lo) and BindingSet::clear_dirty_mask(hi, lo)
++  {
++    dxmt::bit::bitset<64> bs64;
++    bs64.setAll();
++    bs64.clearMask(0x1234ull, 0x0full);
++    assert(bs64.qword(0) == ~0x0full);
++
++    dxmt::BindingSet<FakeSRVBinding, 128> srvs;
++    FakeResource r0{1};
++    FakeSRV srv{&r0};
++    for (size_t slot : {size_t(0), size_t(5), size_t(63), size_t(64), size_t(95), size_t(127)}) {
++      bool replaced = false;
++      auto &e = srvs.bind(slot, {&srv, {&srv}}, replaced);
++      assert(replaced);
++      (void)e;
++    }
++    srvs.clear_dirty_mask((1ull << 0) | (1ull << (127 - 64)), (1ull << 0) | (1ull << 63));
++    assert(!srvs.test_dirty(0));
++    assert(srvs.test_dirty(5));
++    assert(!srvs.test_dirty(63));
++    assert(!srvs.test_dirty(64));
++    assert(srvs.test_dirty(95));
++    assert(!srvs.test_dirty(127));
++
++    dxmt::BindingSet<FakeCB, 14> cbs;
++    FakeResource cb_res{2};
++    for (size_t slot : {size_t(0), size_t(2), size_t(13)}) {
++      bool replaced = false;
++      cbs.bind(slot, {&cb_res, {&cb_res}}, replaced);
++    }
++    cbs.clear_dirty_mask(uint16_t((1u << 0) | (1u << 13)));
++    assert(!cbs.test_dirty(0));
++    assert(cbs.test_dirty(2));
++    assert(!cbs.test_dirty(13));
++  }
++
++  // 2. MarkResourceDirtyOnDiscard: slot-targeted vs fallback
++  {
++    FakeResource bufA{1}, bufB{2}, texX{3}, texY{4}, unbound{5};
++    FakeSRV srvX{&texX}, srvY{&texY}, srvBufA{&bufA};
++    FakeContextState state;
++
++    auto bind_vb = [&](size_t slot, FakeResource *r, uint32_t stride, uint32_t offset) {
++      bool rep = false;
++      auto &e = state.InputAssembler.VertexBuffers.bind(slot, {r, {r}, stride, offset}, rep);
++      e.Buffer = {r};
++      e.Stride = stride;
++      e.Offset = offset;
++    };
++    auto bind_cb = [&](size_t stage, size_t slot, FakeResource *r) {
++      bool rep = false;
++      auto &e = state.ShaderStages[stage].ConstantBuffers.bind(slot, {r, {r}}, rep);
++      e.Buffer = {r};
++    };
++    auto bind_srv = [&](size_t stage, size_t slot, FakeSRV *s) {
++      bool rep = false;
++      auto &e = state.ShaderStages[stage].SRVs.bind(slot, {s, {s}}, rep);
++      e.SRV = {s};
++    };
++
++    bind_vb(1, &bufA, 16, 0);
++    bind_vb(2, &bufB, 32, 4);
++    bind_vb(4, &bufA, 16, 64);
++    bind_cb(0, 0, &bufA);
++    bind_cb(0, 3, &bufB);
++    bind_cb(1, 2, &bufB);
++    bind_srv(0, 2, &srvX);
++    bind_srv(0, 70, &srvY);
++    bind_srv(1, 1, &srvX);
++    bind_srv(1, 65, &srvBufA);
++    bind_srv(5, 0, nullptr);
++
++    auto clear_all_dirty = [&]() {
++      state.InputAssembler.VertexBuffers.clear_dirty();
++      for (auto &stage : state.ShaderStages) {
++        stage.ConstantBuffers.clear_dirty();
++        stage.SRVs.clear_dirty();
++      }
++    };
++
++    // Discard bufA bound to VB(1,4), VS CB(0), PS SRV(65)
++    clear_all_dirty();
++    dxmt::MarkResourceDirtyOnDiscard(state, &bufA, true, true, true, true);
++    assert(state.InputAssembler.VertexBuffers.test_dirty(1));
++    assert(!state.InputAssembler.VertexBuffers.test_dirty(2));
++    assert(state.InputAssembler.VertexBuffers.test_dirty(4));
++    assert(state.ShaderStages[0].ConstantBuffers.test_dirty(0));
++    assert(!state.ShaderStages[0].ConstantBuffers.test_dirty(3));
++    assert(!state.ShaderStages[1].ConstantBuffers.test_dirty(2));
++    assert(!state.ShaderStages[0].SRVs.test_dirty(2));
++    assert(!state.ShaderStages[0].SRVs.test_dirty(70));
++    assert(!state.ShaderStages[1].SRVs.test_dirty(1));
++    assert(state.ShaderStages[1].SRVs.test_dirty(65));
++    assert(!state.ShaderStages[5].SRVs.test_dirty(0));
++
++    // Discard texX bound to VS SRV(2) and PS SRV(1)
++    clear_all_dirty();
++    dxmt::MarkResourceDirtyOnDiscard(state, &texX, false, false, true, true);
++    assert(!state.InputAssembler.VertexBuffers.any_dirty());
++    for (auto &stage : state.ShaderStages)
++      assert(!stage.ConstantBuffers.any_dirty());
++    assert(state.ShaderStages[0].SRVs.test_dirty(2));
++    assert(!state.ShaderStages[0].SRVs.test_dirty(70));
++    assert(state.ShaderStages[1].SRVs.test_dirty(1));
++    assert(!state.ShaderStages[1].SRVs.test_dirty(65));
++
++    // Discard unbound resource marks nothing dirty
++    clear_all_dirty();
++    dxmt::MarkResourceDirtyOnDiscard(state, &unbound, true, true, true, true);
++    assert(!state.InputAssembler.VertexBuffers.any_dirty());
++    for (auto &stage : state.ShaderStages) {
++      assert(!stage.ConstantBuffers.any_dirty());
++      assert(!stage.SRVs.any_dirty());
++    }
++
++    // Fallback when optimize == false marks all slots dirty for enabled types
++    clear_all_dirty();
++    dxmt::MarkResourceDirtyOnDiscard(state, &unbound, true, false, false, false);
++    assert(state.InputAssembler.VertexBuffers.test_dirty(0));
++    assert(state.InputAssembler.VertexBuffers.test_dirty(31));
++    for (auto &stage : state.ShaderStages) {
++      assert(!stage.ConstantBuffers.any_dirty());
++      assert(!stage.SRVs.any_dirty());
++    }
++
++    clear_all_dirty();
++    dxmt::MarkResourceDirtyOnDiscard(state, &unbound, false, true, true, false);
++    assert(!state.InputAssembler.VertexBuffers.any_dirty());
++    for (auto &stage : state.ShaderStages) {
++      assert(stage.ConstantBuffers.test_dirty(0) && stage.ConstantBuffers.test_dirty(13));
++      assert(stage.SRVs.test_dirty(0) && stage.SRVs.test_dirty(127));
++    }
++  }
++
++  // 3. IA/OM dedupe helpers
++  {
++    int il1 = 0, il2 = 0;
++    assert(dxmt::ShouldSkipInputLayoutUpdate(&il1, &il1, true));
++    assert(dxmt::ShouldSkipInputLayoutUpdate<int>(nullptr, nullptr, true));
++    assert(!dxmt::ShouldSkipInputLayoutUpdate(&il1, &il2, true));
++    assert(!dxmt::ShouldSkipInputLayoutUpdate(&il1, &il1, false));
++
++    int ib1 = 0, ib2 = 0;
++    assert(!dxmt::ShouldEmitIndexBufferUpdate(&ib1, &ib1, true));
++    assert(!dxmt::ShouldEmitIndexBufferUpdate<int>(nullptr, nullptr, true));
++    assert(dxmt::ShouldEmitIndexBufferUpdate(&ib1, &ib2, true));
++    assert(dxmt::ShouldEmitIndexBufferUpdate<int>(&ib1, nullptr, true));
++    assert(dxmt::ShouldEmitIndexBufferUpdate(&ib1, &ib1, false));
++
++    dxmt::BindingSet<FakeVB, 32> vbs;
++    FakeResource vb_res{10};
++    bool rep = false;
++    auto &entry = vbs.bind(0, {&vb_res, {&vb_res}, 16, 32}, rep);
++    entry.Stride = 16;
++    entry.Offset = 32;
++    vbs.clear_dirty();
++
++    uint32_t same_stride = 16, same_offset = 32;
++    assert(!dxmt::UpdateVertexBufferBindingOffset(vbs, 0, entry, &same_stride, &same_offset, true));
++    assert(!vbs.test_dirty(0));
++    const uint32_t *null_u32 = nullptr;
++    assert(!dxmt::UpdateVertexBufferBindingOffset(vbs, 0, entry, null_u32, null_u32, true));
++    assert(!vbs.test_dirty(0));
++    assert(dxmt::UpdateVertexBufferBindingOffset(vbs, 0, entry, &same_stride, &same_offset, false));
++    assert(!vbs.test_dirty(0));
++
++    uint32_t new_stride = 24;
++    assert(dxmt::UpdateVertexBufferBindingOffset(vbs, 0, entry, &new_stride, &same_offset, true));
++    assert(entry.Stride == 24 && entry.Offset == 32);
++    assert(vbs.test_dirty(0));
++    vbs.clear_dirty();
++
++    uint32_t new_offset = 64;
++    assert(dxmt::UpdateVertexBufferBindingOffset(vbs, 0, entry, &new_stride, &new_offset, true));
++    assert(entry.Stride == 24 && entry.Offset == 64);
++    assert(vbs.test_dirty(0));
++
++    float blend_factor[4] = {0.0f, 0.0f, 0.0f, 0.0f};
++    assert(dxmt::UpdateBlendFactor(blend_factor, nullptr, true));
++    assert(blend_factor[0] == 1.0f && blend_factor[3] == 1.0f);
++    assert(!dxmt::UpdateBlendFactor(blend_factor, nullptr, true));
++    assert(dxmt::UpdateBlendFactor(blend_factor, nullptr, false));
++
++    float f1[4] = {0.0f, 0.25f, 0.5f, 1.0f};
++    assert(dxmt::UpdateBlendFactor(blend_factor, f1, true));
++    assert(!dxmt::UpdateBlendFactor(blend_factor, f1, true));
++    // Bit-exact comparison detects -0.0f vs +0.0f
++    float f_neg0[4] = {-0.0f, 0.25f, 0.5f, 1.0f};
++    assert(dxmt::UpdateBlendFactor(blend_factor, f_neg0, true));
++
++    int dss1 = 0, dss2 = 0;
++    int *cur_dss = &dss1;
++    uint32_t cur_ref = 7;
++    assert(dxmt::UpdateDepthStencilState(cur_dss, cur_ref, &dss1, 7u, true) == dxmt::DepthStencilDirtyAction::None);
++    assert(dxmt::UpdateDepthStencilState(cur_dss, cur_ref, &dss1, 9u, true) == dxmt::DepthStencilDirtyAction::StencilRefOnly);
++    assert(cur_dss == &dss1 && cur_ref == 9u);
++    assert(dxmt::UpdateDepthStencilState(cur_dss, cur_ref, &dss2, 9u, true) == dxmt::DepthStencilDirtyAction::DepthStencilState);
++    assert(cur_dss == &dss2 && cur_ref == 9u);
++    assert(dxmt::UpdateDepthStencilState(cur_dss, cur_ref, &dss2, 9u, false) == dxmt::DepthStencilDirtyAction::DepthStencilState);
++  }
++
++  return 0;
++}
+diff --git a/tests/regression/linear_texture_buffer_pool.cpp b/tests/regression/linear_texture_buffer_pool.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..66ecdefaa2fae8e1b6f50a4a35071417eef53ab0
+--- /dev/null
++++ b/tests/regression/linear_texture_buffer_pool.cpp
+@@ -0,0 +1,358 @@
++#include "../../src/dxmt/dxmt_texture.hpp"
++#include "../../src/dxmt/dxmt_buffer_pool.hpp"
++#include "../../src/util/config/config.hpp"
++#include "../../src/util/log/log.hpp"
++#include <cassert>
++#include <cstdint>
++#include <cstring>
++#include <unordered_map>
++#include <vector>
++
++namespace {
++
++enum class ObjKind {
++  Buffer,
++  Texture,
++  View,
++};
++
++struct MockObj {
++  ObjKind kind;
++  uint32_t refcount = 1;
++  std::vector<uint8_t> storage;
++  uint64_t gpu_address = 0;
++};
++
++static uint64_t next_handle = 100;
++static std::unordered_map<obj_handle_t, MockObj> mock_objects;
++static std::vector<ObjKind> release_order;
++static uint32_t new_buffer_calls = 0;
++static uint32_t new_texture_from_buffer_calls = 0;
++static uint32_t live_buffers = 0;
++static uint32_t live_textures = 0;
++static uint32_t live_views = 0;
++static size_t pool_size_on_texture_release = 0;
++static bool pool_config_enabled = true;
++
++} // namespace
++
++namespace dxmt {
++
++void
++Logger::err(const std::string &) {}
++
++Config::Config() = default;
++Config::~Config() = default;
++
++Config &
++Config::getInstance() {
++  static Config instance;
++  return instance;
++}
++
++std::string
++Config::getOptionValue(const char *option) const {
++  if (std::strcmp(option, "dxmt.poolLinearTextureBuffers") == 0) {
++    return pool_config_enabled ? "True" : "False";
++  }
++  return "";
++}
++
++bool
++Config::parseOptionValue(const std::string &value, bool &result) {
++  if (value == "True") {
++    result = true;
++    return true;
++  }
++  if (value == "False") {
++    result = false;
++    return true;
++  }
++  return false;
++}
++
++BufferPool<WMT::Reference<WMT::Buffer>, dxmt::mutex> &
++GlobalBufferPool() {
++  static auto *pool = new BufferPool<WMT::Reference<WMT::Buffer>, dxmt::mutex>(true);
++  return *pool;
++}
++
++} // namespace dxmt
++
++extern "C" void
++NSObject_retain(obj_handle_t obj) {
++  if (!obj)
++    return;
++  auto it = mock_objects.find(obj);
++  if (it != mock_objects.end())
++    ++it->second.refcount;
++}
++
++extern "C" void
++NSObject_release(obj_handle_t obj) {
++  if (!obj)
++    return;
++  auto it = mock_objects.find(obj);
++  if (it == mock_objects.end())
++    return;
++  assert(it->second.refcount > 0);
++  if (--it->second.refcount == 0) {
++    release_order.push_back(it->second.kind);
++    switch (it->second.kind) {
++    case ObjKind::Buffer:
++      --live_buffers;
++      break;
++    case ObjKind::Texture:
++      // Cached views must already be cleared before the linear texture wrapper is released,
++      // and the backing buffer must not yet have been released into GlobalBufferPool().
++      assert(live_views == 0);
++      pool_size_on_texture_release = dxmt::GlobalBufferPool().size();
++      --live_textures;
++      break;
++    case ObjKind::View:
++      --live_views;
++      break;
++    }
++    mock_objects.erase(it);
++  }
++}
++
++extern "C" obj_handle_t
++MTLDevice_newBuffer(obj_handle_t, struct WMTBufferInfo *info) {
++  ++new_buffer_calls;
++  obj_handle_t h = next_handle++;
++  MockObj obj;
++  obj.kind = ObjKind::Buffer;
++  obj.gpu_address = h * 0x1000ull;
++  bool has_mapping = (info->options & 0xf0) != WMTResourceStorageModePrivate;
++  if (has_mapping) {
++    obj.storage.assign(info->length, 0);
++    info->memory.set(obj.storage.data());
++  } else {
++    info->memory.set(nullptr);
++  }
++  info->gpu_address = obj.gpu_address;
++  mock_objects.emplace(h, std::move(obj));
++  ++live_buffers;
++  return h;
++}
++
++extern "C" obj_handle_t
++MTLBuffer_newTexture(obj_handle_t buffer, struct WMTTextureInfo *info, uint64_t, uint64_t) {
++  ++new_texture_from_buffer_calls;
++  assert(mock_objects.contains(buffer));
++  obj_handle_t h = next_handle++;
++  MockObj obj;
++  obj.kind = ObjKind::Texture;
++  mock_objects.emplace(h, std::move(obj));
++  info->gpu_resource_id = h * 0x100ull;
++  ++live_textures;
++  return h;
++}
++
++extern "C" obj_handle_t
++MTLTexture_newTextureView(
++    obj_handle_t texture, enum WMTPixelFormat, enum WMTTextureType, uint16_t, uint16_t, uint16_t, uint16_t,
++    struct WMTTextureSwizzleChannels, uint64_t *gpu_resource_id
++) {
++  assert(mock_objects.contains(texture));
++  obj_handle_t h = next_handle++;
++  MockObj obj;
++  obj.kind = ObjKind::View;
++  mock_objects.emplace(h, std::move(obj));
++  *gpu_resource_id = h * 0x100ull;
++  ++live_views;
++  return h;
++}
++
++extern "C" obj_handle_t
++MTLDevice_newTexture(obj_handle_t, struct WMTTextureInfo *info) {
++  obj_handle_t h = next_handle++;
++  MockObj obj;
++  obj.kind = ObjKind::Texture;
++  mock_objects.emplace(h, std::move(obj));
++  info->gpu_resource_id = h * 0x100ull;
++  ++live_textures;
++  return h;
++}
++
++extern "C" obj_handle_t
++MTLDevice_newSharedTexture(obj_handle_t device, struct WMTTextureInfo *info) {
++  return MTLDevice_newTexture(device, info);
++}
++
++extern "C" obj_handle_t
++MTLHeap_newTexture(obj_handle_t, struct WMTTextureInfo *info, uint64_t) {
++  obj_handle_t h = next_handle++;
++  MockObj obj;
++  obj.kind = ObjKind::Texture;
++  mock_objects.emplace(h, std::move(obj));
++  info->gpu_resource_id = h * 0x100ull;
++  ++live_textures;
++  return h;
++}
++
++extern "C" void
++MTLResidencySet_addAllocations(obj_handle_t, const obj_handle_t *, uint64_t) {}
++extern "C" void
++MTLResidencySet_removeAllocations(obj_handle_t, const obj_handle_t *, uint64_t) {}
++extern "C" void
++MTLResidencySet_removeAllAllocations(obj_handle_t) {}
++extern "C" void
++MTLResidencySet_commit(obj_handle_t) {}
++
++int
++main() {
++  using namespace dxmt;
++
++  // 1. Policy helper checks
++  {
++    Flags<TextureAllocationFlag> shared_flags;
++    shared_flags.set(TextureAllocationFlag::ShaderReadonly);
++    shared_flags.set(TextureAllocationFlag::CpuWriteCombined);
++    assert(LinearTextureBufferPoolable(shared_flags, false, true));
++    assert(!LinearTextureBufferPoolable(shared_flags, true, true));
++    assert(!LinearTextureBufferPoolable(shared_flags, false, false));
++
++    auto managed = shared_flags;
++    managed.set(TextureAllocationFlag::GpuManaged);
++    assert(!LinearTextureBufferPoolable(managed, false, true));
++
++    auto heap = shared_flags;
++    heap.set(TextureAllocationFlag::AllocatedOnHeap);
++    assert(!LinearTextureBufferPoolable(heap, false, true));
++
++    auto priv = shared_flags;
++    priv.set(TextureAllocationFlag::CpuInvisible);
++    assert(!LinearTextureBufferPoolable(priv, false, true));
++  }
++
++  WMT::Device dev(obj_handle_t(1));
++  WMTTextureInfo info{};
++  info.type = WMTTextureType2D;
++  info.width = 64;
++  info.height = 16;
++  info.depth = 1;
++  info.array_length = 1;
++  info.mipmap_level_count = 1;
++  info.sample_count = 1;
++  info.pixel_format = WMTPixelFormatRGBA8Unorm;
++  info.usage = WMTTextureUsageShaderRead;
++
++  Rc<Texture> tex = new Texture(4096, 256, info, dev);
++  auto alt_view = tex->createView({
++      .format = WMTPixelFormatRGBA8Unorm_sRGB,
++      .type = WMTTextureType2D,
++      .firstMiplevel = 0,
++      .miplevelCount = 1,
++      .firstArraySlice = 0,
++      .arraySize = 1,
++  });
++
++  Flags<TextureAllocationFlag> shared_flags;
++  shared_flags.set(TextureAllocationFlag::ShaderReadonly);
++  shared_flags.set(TextureAllocationFlag::CpuWriteCombined);
++
++  // 2. Shared linear texture allocation pools backing buffer and clears cached_view_ & obj_ before release
++  {
++    auto a1 = tex->allocate(shared_flags);
++    assert(new_buffer_calls == 1);
++    assert(new_texture_from_buffer_calls == 1);
++    assert(a1->mappedMemory != nullptr);
++    auto *bytes = static_cast<uint8_t *>(a1->mappedMemory);
++    for (size_t i = 0; i < 4096; ++i)
++      assert(bytes[i] == 0);
++    std::memset(bytes, 0xa5, 4096);
++
++    // Populate cached_view_ on a1
++    (void)tex->view(alt_view, a1.ptr());
++    assert(live_views == 1 && live_textures == 1 && live_buffers == 1);
++    obj_handle_t buf_handle = a1->residencyObject().handle;
++
++    release_order.clear();
++    pool_size_on_texture_release = ~size_t(0);
++    a1 = nullptr;
++
++    // View released first, then linear texture wrapper, and backing buffer stays alive in GlobalBufferPool()
++    assert(pool_size_on_texture_release == 0);
++    assert((release_order == std::vector<ObjKind>{ObjKind::View, ObjKind::Texture}));
++    assert(live_views == 0 && live_textures == 0 && live_buffers == 1);
++    assert(GlobalBufferPool().size() == 1);
++    assert(GlobalBufferPool().totalBytes() == 4096);
++
++    // Next allocation hits the pool with zero new Metal buffers and zeroed memory
++    auto a2 = tex->allocate(shared_flags);
++    assert(new_buffer_calls == 1);
++    assert(new_texture_from_buffer_calls == 2);
++    assert(GlobalBufferPool().size() == 0);
++    assert(a2->residencyObject().handle == buf_handle);
++    auto *bytes2 = static_cast<uint8_t *>(a2->mappedMemory);
++    for (size_t i = 0; i < 4096; ++i)
++      assert(bytes2[i] == 0);
++    std::memset(bytes2, 0x5a, 4096);
++    a2 = nullptr;
++    assert(GlobalBufferPool().size() == 1);
++  }
++
++  // 3. Pooled buffer preserves gpu_address for BufferAllocation consumers and vice versa
++  {
++    WMT::Reference<WMT::Buffer> acquired;
++    uint64_t gpu_addr = 0;
++    void *mapped = nullptr;
++    WMTResourceOptions expected_opt = WMTResourceHazardTrackingModeUntracked | WMTResourceOptionCPUCacheModeWriteCombined;
++    assert(GlobalBufferPool().acquire(dev.handle, 4096, expected_opt, acquired, gpu_addr, mapped));
++    assert(acquired && gpu_addr != 0 && mapped != nullptr);
++    std::memset(mapped, 0x77, 4096);
++    GlobalBufferPool().release(dev.handle, 4096, expected_opt, std::move(acquired), gpu_addr, mapped);
++    assert(GlobalBufferPool().size() == 1);
++
++    auto a3 = tex->allocate(shared_flags);
++    assert(new_buffer_calls == 1);
++    auto *bytes3 = static_cast<uint8_t *>(a3->mappedMemory);
++    for (size_t i = 0; i < 4096; ++i)
++      assert(bytes3[i] == 0);
++    a3 = nullptr;
++    assert(GlobalBufferPool().size() == 1);
++  }
++
++  // 4. Non-poolable linear texture allocations (GpuManaged, CpuInvisible, AllocatedOnHeap) bypass GlobalBufferPool()
++  {
++    unsigned bufs_before = new_buffer_calls;
++    Flags<TextureAllocationFlag> managed_flags;
++    managed_flags.set(TextureAllocationFlag::ShaderReadonly);
++    managed_flags.set(TextureAllocationFlag::GpuManaged);
++    auto m1 = tex->allocate(managed_flags);
++    assert(new_buffer_calls == bufs_before + 1);
++    release_order.clear();
++    pool_size_on_texture_release = ~size_t(0);
++    m1 = nullptr;
++    assert(pool_size_on_texture_release == 1);
++    assert((release_order == std::vector<ObjKind>{ObjKind::Texture, ObjKind::Buffer}));
++    assert(GlobalBufferPool().size() == 1);
++
++    Flags<TextureAllocationFlag> private_flags;
++    private_flags.set(TextureAllocationFlag::ShaderReadonly);
++    private_flags.set(TextureAllocationFlag::CpuInvisible);
++    auto p1 = tex->allocate(private_flags);
++    assert(new_buffer_calls == bufs_before + 2);
++    release_order.clear();
++    pool_size_on_texture_release = ~size_t(0);
++    p1 = nullptr;
++    assert(pool_size_on_texture_release == 1);
++    assert((release_order == std::vector<ObjKind>{ObjKind::Texture, ObjKind::Buffer}));
++    assert(GlobalBufferPool().size() == 1);
++
++    Flags<TextureAllocationFlag> heap_flags = shared_flags;
++    heap_flags.set(TextureAllocationFlag::AllocatedOnHeap);
++    auto h1 = tex->allocate(heap_flags);
++    assert(new_buffer_calls == bufs_before + 3);
++    release_order.clear();
++    pool_size_on_texture_release = ~size_t(0);
++    h1 = nullptr;
++    assert(pool_size_on_texture_release == 1);
++    assert((release_order == std::vector<ObjKind>{ObjKind::Texture, ObjKind::Buffer}));
++    assert(GlobalBufferPool().size() == 1);
++  }
++
++  return 0;
++}
+diff --git a/tests/regression/meson.build b/tests/regression/meson.build
+index 60c775e037acc06cbc9aabf7cd223e4bb3937acd..097e768470dbe54dcd1b8617408c02c31416c6a4 100644
+--- a/tests/regression/meson.build
++++ b/tests/regression/meson.build
+@@ -43,6 +43,11 @@ if not fs.is_file(meson.current_source_dir() / '../../include/native/directx/d3d
+ endif
+ test('exportable-fence', executable('exportable-fence', 'exportable_fence.cpp',
+      include_directories: exportable_fence_inc))
++test('context-state-dirty', executable('context-state-dirty', 'context_state_dirty.cpp',
++     include_directories: inc))
++test('linear-texture-buffer-pool', executable('linear-texture-buffer-pool',
++     'linear_texture_buffer_pool.cpp', '../../src/dxmt/dxmt_texture.cpp', '../../src/dxmt/dxmt_allocation.cpp',
++     include_directories: [inc, include_directories('../../include')]))
+ if host_machine.system() == 'darwin' and add_languages('objcpp', required: false, native: false)
+   metal_dep = dependency('appleframeworks', modules: ['Metal', 'Foundation'])
+   test('pixel-format-view-metal', executable('pixel-format-view-metal', 'pixel_format_view_metal.mm',
+diff --git a/tests/regression/pixel_format_view_defer.cpp b/tests/regression/pixel_format_view_defer.cpp
+index 9c0c1301ba22af11833e4df6325ebb33fc17e0d6..f4d5e1058ce07706f9c3a3b7789a23d25f8e3f90 100644
+--- a/tests/regression/pixel_format_view_defer.cpp
++++ b/tests/regression/pixel_format_view_defer.cpp
+@@ -56,6 +56,21 @@ int main() {
+   assert(!with([](auto &c) { c.unordered_access = true; }));
+   assert(!with([](auto &c) { c.shared = true; }));
+ 
++  // Clear-skip on deferred PFV: only allowed when the view covers mip 0..mipCount AND array 0..arrayLength.
++  static_assert(CanSkipCopyOnClearDeferredPFV(0, 1, 1, 0, 1, 1));
++  static_assert(CanSkipCopyOnClearDeferredPFV(0, 4, 4, 0, 6, 6));
++  static_assert(!CanSkipCopyOnClearDeferredPFV(0, 1, 4, 0, 1, 1));
++  static_assert(!CanSkipCopyOnClearDeferredPFV(1, 2, 4, 0, 1, 1));
++  static_assert(!CanSkipCopyOnClearDeferredPFV(0, 1, 1, 0, 1, 4));
++  static_assert(!CanSkipCopyOnClearDeferredPFV(0, 1, 1, 2, 3, 4));
++  static_assert(!CanSkipCopyOnClearDeferredPFV(0, 1, 1, 1, 3, 4));
++  static_assert(!CanSkipCopyOnClearDeferredPFV(0, 0, 0, 0, 0, 0));
++
++  assert(CanSkipCopyOnClearDeferredPFV(0, 1, 1, 0, 1, 1));
++  assert(CanSkipCopyOnClearDeferredPFV(0, 2, 2, 0, 4, 4));
++  assert(!CanSkipCopyOnClearDeferredPFV(0, 1, 2, 0, 4, 4));
++  assert(!CanSkipCopyOnClearDeferredPFV(0, 2, 2, 0, 2, 4));
++
+   std::puts("pixel-format-view-defer: ok");
+   return 0;
+ }
+diff --git a/tests/regression/pixel_format_view_metal.mm b/tests/regression/pixel_format_view_metal.mm
+index 6643297f018f86fc485613780a73d0f83d08100a..68cf4d0944fff13c84032a6e925a1f7bcf42d1bd 100644
+--- a/tests/regression/pixel_format_view_metal.mm
++++ b/tests/regression/pixel_format_view_metal.mm
+@@ -27,6 +27,14 @@ kernel void readback_half(texture2d_ms<half, access::read> t [[texture(0)]], dev
+                           uint2 gid [[thread_position_in_grid]]) {
+   for (uint s = 0; s < 4; s++) out[(gid.y * 64 + gid.x) * 4 + s] = as_type<ushort4>(t.read(gid, s));
+ }
++fragment uint4 fs_srv_uint(V in [[stage_in]], texture2d_ms<ushort, access::read> srv [[texture(0)]]) {
++  uint2 coord = uint2(in.pos.xy);
++  return uint4(srv.read(coord, 0));
++}
++kernel void readback_2d_uint(texture2d<uint, access::read> t [[texture(0)]], device uint4 *out [[buffer(0)]],
++                             uint2 gid [[thread_position_in_grid]]) {
++  out[gid.y * 64 + gid.x] = t.read(gid);
++}
+ )";
+ 
+ int main() {
+@@ -116,6 +124,111 @@ int main() {
+       std::puts("pixel-format-view-metal: promoted copy differs");
+       return 1;
+     }
++
++    // 3. Clear-without-copy: promote with skip_copy=true (fresh promoted texture, no blit copy), clear to known
++    //    color via LoadActionClear, and read back through an RGBA16Uint view.
++    id<MTLTexture> promoted_clear = [device newTextureWithDescriptor:desc];
++    id<MTLTexture> clear_uint_view = [promoted_clear newTextureViewWithPixelFormat:MTLPixelFormatRGBA16Uint];
++    assert(clear_uint_view);
++    id<MTLBuffer> clear_actual = [device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
++
++    id<MTLCommandBuffer> cb_clear = [queue commandBuffer];
++    MTLRenderPassDescriptor *rp_clear = [MTLRenderPassDescriptor renderPassDescriptor];
++    rp_clear.colorAttachments[0].texture = promoted_clear;
++    rp_clear.colorAttachments[0].loadAction = MTLLoadActionClear;
++    rp_clear.colorAttachments[0].clearColor = MTLClearColorMake(0.25, 0.5, 0.75, 1.0);
++    rp_clear.colorAttachments[0].storeAction = MTLStoreActionStore;
++    id<MTLRenderCommandEncoder> re_clear = [cb_clear renderCommandEncoderWithDescriptor:rp_clear];
++    [re_clear endEncoding];
++
++    id<MTLComputeCommandEncoder> ce_clear = [cb_clear computeCommandEncoder];
++    [ce_clear setComputePipelineState:read_uint];
++    [ce_clear setTexture:clear_uint_view atIndex:0];
++    [ce_clear setBuffer:clear_actual offset:0 atIndex:0];
++    [ce_clear dispatchThreads:MTLSizeMake(64, 64, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
++    [ce_clear endEncoding];
++    [cb_clear commit];
++    [cb_clear waitUntilCompleted];
++    assert(cb_clear.status == MTLCommandBufferStatusCompleted);
++
++    // IEEE-754 float16 bits for (0.25, 0.5, 0.75, 1.0) = {0x3400, 0x3800, 0x3a00, 0x3c00}
++    const uint16_t expected_clear[4] = {0x3400, 0x3800, 0x3a00, 0x3c00};
++    const uint16_t *ca = (const uint16_t *)clear_actual.contents;
++    for (size_t i = 0; i < 64 * 64 * 4; i++) {
++      if (memcmp(ca + i * 4, expected_clear, sizeof(expected_clear)) != 0) {
++        std::puts("pixel-format-view-metal: clear-without-copy sample differs");
++        return 1;
++      }
++    }
++
++    // 4. SRV-bind-first promote: render into a deferred texture, promote before binding an RGBA16Uint SRV in a
++    //    fragment shader (no RTV bind between render and SRV bind), and verify sampled sample-0 bits match.
++    MTLTextureDescriptor *srv_rt_desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA32Uint
++                                                                                           width:64 height:64 mipmapped:NO];
++    srv_rt_desc.storageMode = MTLStorageModePrivate;
++    srv_rt_desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
++    id<MTLTexture> srv_rt = [device newTextureWithDescriptor:srv_rt_desc];
++
++    MTLRenderPipelineDescriptor *srv_pd = [MTLRenderPipelineDescriptor new];
++    srv_pd.vertexFunction = [lib newFunctionWithName:@"vs"];
++    srv_pd.fragmentFunction = [lib newFunctionWithName:@"fs_srv_uint"];
++    srv_pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA32Uint;
++    id<MTLRenderPipelineState> srv_pso = [device newRenderPipelineStateWithDescriptor:srv_pd error:&error];
++    assert(srv_pso);
++    id<MTLComputePipelineState> read_2d_uint =
++        [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"readback_2d_uint"] error:&error];
++    assert(read_2d_uint);
++
++    desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
++    id<MTLTexture> deferred_srv = [device newTextureWithDescriptor:desc];
++    desc.usage |= MTLTextureUsagePixelFormatView;
++    id<MTLTexture> promoted_srv = [device newTextureWithDescriptor:desc];
++
++    id<MTLCommandBuffer> cb_srv = [queue commandBuffer];
++    MTLRenderPassDescriptor *rp_src = [MTLRenderPassDescriptor renderPassDescriptor];
++    rp_src.colorAttachments[0].texture = deferred_srv;
++    rp_src.colorAttachments[0].loadAction = MTLLoadActionClear;
++    rp_src.colorAttachments[0].storeAction = MTLStoreActionStore;
++    id<MTLRenderCommandEncoder> re_src = [cb_srv renderCommandEncoderWithDescriptor:rp_src];
++    [re_src setRenderPipelineState:pso];
++    [re_src drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
++    [re_src endEncoding];
++
++    id<MTLBlitCommandEncoder> blit_srv = [cb_srv blitCommandEncoder];
++    [blit_srv copyFromTexture:deferred_srv toTexture:promoted_srv];
++    [blit_srv endEncoding];
++
++    id<MTLTexture> srv_uint_view = [promoted_srv newTextureViewWithPixelFormat:MTLPixelFormatRGBA16Uint];
++    assert(srv_uint_view);
++
++    MTLRenderPassDescriptor *rp_dst = [MTLRenderPassDescriptor renderPassDescriptor];
++    rp_dst.colorAttachments[0].texture = srv_rt;
++    rp_dst.colorAttachments[0].loadAction = MTLLoadActionDontCare;
++    rp_dst.colorAttachments[0].storeAction = MTLStoreActionStore;
++    id<MTLRenderCommandEncoder> re_dst = [cb_srv renderCommandEncoderWithDescriptor:rp_dst];
++    [re_dst setRenderPipelineState:srv_pso];
++    [re_dst setFragmentTexture:srv_uint_view atIndex:0];
++    [re_dst drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
++    [re_dst endEncoding];
++
++    const size_t srv_bytes = 64 * 64 * sizeof(uint32_t) * 4;
++    id<MTLBuffer> srv_actual = [device newBufferWithLength:srv_bytes options:MTLResourceStorageModeShared];
++    id<MTLComputeCommandEncoder> ce_srv = [cb_srv computeCommandEncoder];
++    [ce_srv setComputePipelineState:read_2d_uint];
++    [ce_srv setTexture:srv_rt atIndex:0];
++    [ce_srv setBuffer:srv_actual offset:0 atIndex:0];
++    [ce_srv dispatchThreads:MTLSizeMake(64, 64, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
++    [ce_srv endEncoding];
++    [cb_srv commit];
++    [cb_srv waitUntilCompleted];
++    assert(cb_srv.status == MTLCommandBufferStatusCompleted);
++
++    const uint32_t *sa = (const uint32_t *)srv_actual.contents;
++    for (size_t px = 0; px < 64 * 64; px++) {
++      const uint16_t *exp_s0 = e + px * 4 * 4;
++      const uint32_t *got = sa + px * 4;
++      assert(got[0] == exp_s0[0] && got[1] == exp_s0[1] && got[2] == exp_s0[2] && got[3] == exp_s0[3]);
++    }
+     std::puts("pixel-format-view-metal: ok");
+   }
+   return 0;

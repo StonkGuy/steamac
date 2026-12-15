@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
 Date: Tue, 15 Dec 2026 11:26:12 +0100
-Subject: [PATCH 42/44] dxmt: zero-fill a pooled buffer outside the pool lock
+Subject: [PATCH 42/47] dxmt: zero-fill a pooled buffer outside the pool lock
 
 A fill of up to 16 MiB must not block other threads' allocations and
 releases while it runs.
