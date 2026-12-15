@@ -9,7 +9,9 @@ final class StreamVideoStream {
     private let config: StreamVideoConfig
     private let capture: StreamCapture
     private let encoder: StreamVideoEncoder
-    private let queue = DispatchQueue(label: "steamac.stream.video")
+    private let encodeQueue = DispatchQueue(label: "steamac.stream.video.encode", qos: .userInteractive)
+    private let sendQueue = DispatchQueue(label: "steamac.stream.video.send", qos: .userInteractive)
+    private let stateLock = NSLock()
     private let packetizer = StreamVideoPacketizer()
     private var source: DispatchSourceRead?
     private var socketClosed: DispatchGroup?
@@ -18,7 +20,7 @@ final class StreamVideoStream {
     private var peerLength: socklen_t = 0
     private var expected = Data()
     private var pingPayload = Data()
-    private var running = false
+    private var _running = false
     private var forceKeyFrame = true
     private var frameIndex: UInt32 = 1
     private var firstFrameTime: CMTime?
@@ -26,17 +28,26 @@ final class StreamVideoStream {
     private var receiveBuffer = [UInt8](repeating: 0, count: 256)
     var onError: ((String) -> Void)?
 
+    private var isRunning: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _running
+    }
+
     init(config: StreamVideoConfig, capture: StreamCapture) throws {
         self.config = config
         self.capture = capture
         encoder = try StreamVideoEncoder(config: config)
         encoder.output = { [weak self] result in
-            self?.queue.async { [weak self] in self?.encoded(result) }
+            self?.sendQueue.async { [weak self] in self?.encoded(result) }
         }
         encoder.onForcedFrameDropped = { [weak self] in self?.requestKeyFrame() }
     }
 
     deinit {
+        stateLock.lock()
+        _running = false
+        stateLock.unlock()
         if fd >= 0 {
             source?.cancel()
             if Thread.isMainThread { capture.stop() }
@@ -45,8 +56,8 @@ final class StreamVideoStream {
     }
 
     func start(clientAddress: String, pingPayload: Data) throws {
-        try queue.sync {
-            guard !running else { return }
+        try sendQueue.sync {
+            guard !isRunning else { return }
             guard pingPayload.count == 16 else { throw StreamError("Invalid video ping payload") }
             guard let normalized = StreamPeerAddress.normalized(clientAddress) else {
                 throw StreamError("Invalid video client address")
@@ -90,8 +101,10 @@ final class StreamVideoStream {
             _ = setsockopt(socketFD, SOL_SOCKET, SO_SNDBUF, &sendBuffer, socklen_t(MemoryLayout.size(ofValue: sendBuffer)))
             fd = socketFD
             self.pingPayload = pingPayload
-            running = true
-            let source = DispatchSource.makeReadSource(fileDescriptor: socketFD, queue: queue)
+            stateLock.lock()
+            _running = true
+            stateLock.unlock()
+            let source = DispatchSource.makeReadSource(fileDescriptor: socketFD, queue: sendQueue)
             source.setEventHandler { [weak self] in self?.receivePing() }
             let closed = DispatchGroup()
             closed.enter()
@@ -100,11 +113,12 @@ final class StreamVideoStream {
             self.source = source
             source.resume()
         }
+        encodeQueue.sync { forceKeyFrame = true }
     }
 
     func requestKeyFrame() {
-        queue.async { [weak self] in
-            guard let self, self.running else { return }
+        encodeQueue.async { [weak self] in
+            guard let self, self.isRunning else { return }
             self.forceKeyFrame = true
             DispatchQueue.main.async { [weak self] in self?.capture.refresh() }
         }
@@ -113,14 +127,17 @@ final class StreamVideoStream {
     func invalidateReferenceFrames(first: Int64, last: Int64) { requestKeyFrame() }
 
     func stop() {
-        let closed: DispatchGroup? = queue.sync {
-            running = false
+        stateLock.lock()
+        _running = false
+        stateLock.unlock()
+        let closed: DispatchGroup? = sendQueue.sync {
             source?.cancel(); source = nil
             fd = -1; peerLength = 0
             let closed = socketClosed
             socketClosed = nil
             return closed
         }
+        encodeQueue.sync { forceKeyFrame = true }
         // The cancel handler owns close; wait outside its queue so /resume can rebind immediately.
         closed?.wait()
         if Thread.isMainThread { capture.stop() }
@@ -129,7 +146,7 @@ final class StreamVideoStream {
     }
 
     private func receivePing() {
-        while running {
+        while isRunning {
             var address = sockaddr_storage(), length = socklen_t(MemoryLayout<sockaddr_storage>.size)
             let count = withUnsafeMutablePointer(to: &address) {
                 $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { recvfrom(fd, &receiveBuffer, receiveBuffer.count, 0, $0, &length) }
@@ -141,10 +158,11 @@ final class StreamVideoStream {
             peer = address; peerLength = length
             if first {
                 DispatchQueue.main.async { [weak self] in
-                    guard let self, self.queue.sync(execute: { self.running }) else { return }
-                    self.capture.start(width: self.config.width, height: self.config.height, fps: self.config.fps) { [weak self] buffer, time in
-                        self?.queue.async { [weak self] in
-                            guard let self, self.running else { return }
+                    guard let self, self.isRunning else { return }
+                    self.capture.start(width: self.config.width, height: self.config.height, fps: self.config.fps,
+                                       nv12: (self.config.fullRange, self.config.colorspace)) { [weak self] buffer, time in
+                        self?.encodeQueue.async { [weak self] in
+                            guard let self, self.isRunning else { return }
                             let key = self.forceKeyFrame; self.forceKeyFrame = false
                             do { try self.encoder.encode(buffer, time: time, keyFrame: key) }
                             catch { self.fail(String(describing: error)) }
@@ -172,8 +190,48 @@ final class StreamVideoStream {
         return UInt32(truncatingIfNeeded: max(0, relative.value))
     }
 
+    private static func sendUDP(fd: Int32, data: UnsafePointer<UInt8>, count: Int,
+                                peer: inout sockaddr_storage, peerLength: socklen_t,
+                                shouldContinue: () -> Bool) throws -> Int32 {
+        var sent = withUnsafePointer(to: &peer) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { sendto(fd, data, count, 0, $0, peerLength) }
+        }
+        if sent >= 0 { return 0 }
+        var error = errno
+        if error == EBADF || error == ENOTSOCK {
+            throw StreamError("Video socket unavailable: \(String(cString: strerror(error)))")
+        }
+        if error == EAGAIN || error == EWOULDBLOCK || error == ENOBUFS {
+            let deadline = DispatchTime.now().uptimeNanoseconds + 1_000_000
+            var attempts = 0
+            while attempts < 2, shouldContinue() {
+                attempts += 1
+                var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+                let ready = Darwin.poll(&pfd, 1, 1)
+                if ready < 0 {
+                    if errno == EINTR { continue }
+                    break
+                }
+                if ready == 0 { break }
+                if (pfd.revents & Int16(POLLERR | POLLHUP | POLLNVAL)) != 0 { break }
+                sent = withUnsafePointer(to: &peer) {
+                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { sendto(fd, data, count, 0, $0, peerLength) }
+                }
+                if sent >= 0 { return 0 }
+                error = errno
+                if error == EBADF || error == ENOTSOCK {
+                    throw StreamError("Video socket unavailable: \(String(cString: strerror(error)))")
+                }
+                if error != EAGAIN && error != EWOULDBLOCK && error != ENOBUFS { break }
+                if DispatchTime.now().uptimeNanoseconds >= deadline { break }
+                if error == ENOBUFS { usleep(250) }
+            }
+        }
+        return error
+    }
+
     private func encoded(_ result: Result<StreamVideoEncoder.Frame, Error>) {
-        guard running, peerLength > 0 else { return }
+        guard isRunning, peerLength > 0 else { return }
         do {
             let frame = try result.get()
             if firstFrameTime == nil { firstFrameTime = frame.time }
@@ -188,23 +246,19 @@ final class StreamVideoStream {
             let maxDelay = 0.5 / Double(config.fps)
             for block in blocks {
                 for index in 0..<block.count {
+                    guard isRunning else { return }
                     if index % 16 == 0 {
                         let target = min(Double(sentBytes) / bytesPerSecond, maxDelay)
                         let elapsed = Double(DispatchTime.now().uptimeNanoseconds - started) / 1_000_000_000
                         if target > elapsed { usleep(useconds_t((target - elapsed) * 1_000_000)) }
                     }
                     let data = block.pointer(index)
-                    let sent = withUnsafePointer(to: &peer) {
-                        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { sendto(fd, data, block.size, 0, $0, peerLength) }
-                    }
-                    if sent < 0 {
-                        let error = errno
-                        if error == EBADF || error == ENOTSOCK {
-                            throw StreamError("Video socket unavailable: \(String(cString: strerror(error)))")
-                        }
+                    let sendError = try Self.sendUDP(fd: fd, data: data, count: block.size,
+                                                     peer: &peer, peerLength: peerLength) { isRunning }
+                    if sendError != 0 {
                         let now = DispatchTime.now().uptimeNanoseconds
                         if lastSendErrorLog == nil || now - lastSendErrorLog! >= 5_000_000_000 {
-                            log("stream: dropping video datagram: \(String(cString: strerror(error)))")
+                            log("stream: dropping video datagram: \(String(cString: strerror(sendError)))")
                             lastSendErrorLog = now
                         }
                     }
@@ -215,8 +269,11 @@ final class StreamVideoStream {
     }
 
     private func fail(_ message: String) {
-        guard running else { return }
-        running = false
+        stateLock.lock()
+        let wasRunning = _running
+        _running = false
+        stateLock.unlock()
+        guard wasRunning else { return }
         log("stream: video: \(message)")
         let callback = onError
         DispatchQueue.main.async { callback?(message) }
@@ -229,6 +286,45 @@ final class StreamVideoStream {
             || timestamp(CMTimeAdd(origin, CMTime(value: 1, timescale: 60)), since: origin) != 1500 {
             failures.append("video RTP timestamp is not relative to the first frame")
         }
+        // Verify bounded UDP send helper over loopback and error handling.
+        do {
+            let rx = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+            let tx = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+            guard rx >= 0, tx >= 0 else { throw StreamError("video loopback socket create failed") }
+            defer { close(rx); close(tx) }
+            _ = fcntl(tx, F_SETFL, O_NONBLOCK)
+            var addr = sockaddr_in()
+            addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            addr.sin_family = sa_family_t(AF_INET)
+            addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+            addr.sin_port = 0
+            let len = socklen_t(MemoryLayout<sockaddr_in>.size)
+            guard withUnsafePointer(to: &addr, { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(rx, $0, len) } }) == 0 else {
+                throw StreamError("video loopback bind failed")
+            }
+            var boundStorage = sockaddr_storage()
+            var boundLen = socklen_t(MemoryLayout<sockaddr_storage>.size)
+            guard withUnsafeMutablePointer(to: &boundStorage, {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(rx, $0, &boundLen) }
+            }) == 0 else { throw StreamError("video loopback getsockname failed") }
+            let payload = [UInt8](repeating: 0x5A, count: 512)
+            let status = try payload.withUnsafeBufferPointer { buf in
+                try sendUDP(fd: tx, data: buf.baseAddress!, count: buf.count, peer: &boundStorage, peerLength: boundLen) { true }
+            }
+            if status != 0 { failures.append("video loopback sendUDP returned errno \(status)") }
+            var received = [UInt8](repeating: 0, count: 512)
+            if recv(rx, &received, received.count, 0) != 512 || received != payload {
+                failures.append("video loopback sendUDP payload mismatch")
+            }
+            var threwInvalidFD = false
+            do {
+                _ = try payload.withUnsafeBufferPointer { buf in
+                    try sendUDP(fd: -1, data: buf.baseAddress!, count: buf.count, peer: &boundStorage, peerLength: boundLen) { true }
+                }
+            } catch { threwInvalidFD = true }
+            if !threwInvalidFD { failures.append("video sendUDP did not throw on invalid fd") }
+        } catch { failures.append("video loopback sendUDP: \(error)") }
+
         for codec in [StreamCodec.h264, .hevc] {
             for (fullRange, colorspace) in [(false, 0), (false, 1), (true, 1), (true, 2)] {
                 do { try StreamVideoEncoder.selfCheck(codec: codec, fullRange: fullRange, colorspace: colorspace) }
@@ -248,10 +344,14 @@ private final class StreamVideoEncoder {
     let config: StreamVideoConfig
     private var session: VTCompressionSession?
     private var transfer: VTPixelTransferSession?
+    private(set) var lastEncodeUsedDirectSurface = false
     var output: ((Result<Frame, Error>) -> Void)?
     var onForcedFrameDropped: (() -> Void)?
     // Opaque per-frame context, never dereferenced or retained; no per-frame allocation.
     private static let forcedFrame = UnsafeMutableRawPointer(bitPattern: 1)!
+    private var targetPixelFormat: OSType {
+        config.fullRange ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+    }
 
     init(config: StreamVideoConfig) throws {
         guard config.width > 0, config.height > 0, config.fps > 0, config.bitrateKbps > 0,
@@ -342,15 +442,26 @@ private final class StreamVideoEncoder {
         guard let session, let transfer, let pool = VTCompressionSessionGetPixelBufferPool(session) else {
             throw StreamError("Video encoder stopped or has no pixel buffer pool")
         }
-        var converted: CVPixelBuffer?
-        try Self.check(CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &converted), "allocate encoder surface")
-        guard let converted else { throw StreamError("No encoder surface") }
-        try Self.check(VTPixelTransferSessionTransferImage(transfer, from: image, to: converted), "convert captured image")
-        CVBufferSetAttachment(converted, kCVImageBufferColorPrimariesKey, colorPrimaries, .shouldPropagate)
-        CVBufferSetAttachment(converted, kCVImageBufferTransferFunctionKey, colorTransfer, .shouldPropagate)
-        CVBufferSetAttachment(converted, kCVImageBufferYCbCrMatrixKey, colorMatrix, .shouldPropagate)
+        let sourceBuffer: CVPixelBuffer
+        if CVPixelBufferGetPixelFormatType(image) == targetPixelFormat,
+           CVPixelBufferGetWidth(image) == config.width,
+           CVPixelBufferGetHeight(image) == config.height,
+           CVPixelBufferGetIOSurface(image) != nil {
+            sourceBuffer = image
+            lastEncodeUsedDirectSurface = true
+        } else {
+            var converted: CVPixelBuffer?
+            try Self.check(CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &converted), "allocate encoder surface")
+            guard let converted else { throw StreamError("No encoder surface") }
+            try Self.check(VTPixelTransferSessionTransferImage(transfer, from: image, to: converted), "convert captured image")
+            sourceBuffer = converted
+            lastEncodeUsedDirectSurface = false
+        }
+        CVBufferSetAttachment(sourceBuffer, kCVImageBufferColorPrimariesKey, colorPrimaries, .shouldPropagate)
+        CVBufferSetAttachment(sourceBuffer, kCVImageBufferTransferFunctionKey, colorTransfer, .shouldPropagate)
+        CVBufferSetAttachment(sourceBuffer, kCVImageBufferYCbCrMatrixKey, colorMatrix, .shouldPropagate)
         let options = keyFrame ? [kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary : nil
-        try Self.check(VTCompressionSessionEncodeFrame(session, imageBuffer: converted, presentationTimeStamp: time,
+        try Self.check(VTCompressionSessionEncodeFrame(session, imageBuffer: sourceBuffer, presentationTimeStamp: time,
             duration: CMTime(value: 1, timescale: Int32(config.fps)), frameProperties: options,
             sourceFrameRefcon: keyFrame ? Self.forcedFrame : nil, infoFlagsOut: nil), "encode video frame")
     }
@@ -384,7 +495,7 @@ private final class StreamVideoEncoder {
         }
         let startCode: [UInt8] = [0, 0, 0, 1]
         let total = CMBlockBufferGetDataLength(block)
-        var result = Data(); result.reserveCapacity(total + 256)
+        var result = Data(); result.reserveCapacity(total + parameterCount * 64 + 64)
         if keyFrame {
             for index in 0..<parameterCount {
                 var pointer: UnsafePointer<UInt8>?, size = 0
@@ -396,22 +507,32 @@ private final class StreamVideoEncoder {
                 result.append(contentsOf: startCode); result.append(pointer, count: size)
             }
         }
-        var contiguous: CMBlockBuffer?
-        try Self.check(CMBlockBufferCreateContiguous(allocator: kCFAllocatorDefault, sourceBuffer: block, blockAllocator: kCFAllocatorDefault,
-            customBlockSource: nil, offsetToData: 0, dataLength: 0, flags: 0, blockBufferOut: &contiguous), "read encoded sample")
-        var bytes: UnsafeMutablePointer<Int8>?
-        try Self.check(CMBlockBufferGetDataPointer(contiguous!, atOffset: 0, lengthAtOffsetOut: nil, totalLengthOut: nil, dataPointerOut: &bytes), "read NAL bytes")
-        guard let bytes, (1...4).contains(Int(lengthBytes)) else { throw StreamError("Invalid NAL length prefix") }
-        let pointer = UnsafeRawPointer(bytes).assumingMemoryBound(to: UInt8.self)
-        var offset = 0
-        while offset < total {
-            guard offset + Int(lengthBytes) <= total else { throw StreamError("Truncated NAL length") }
-            var size = 0
-            for i in 0..<Int(lengthBytes) { size = size << 8 | Int(pointer[offset + i]) }
-            offset += Int(lengthBytes)
-            guard size > 0, size <= total - offset else { throw StreamError("Truncated NAL unit") }
-            result.append(contentsOf: startCode); result.append(pointer.advanced(by: offset), count: size)
-            offset += size
+        guard (1...4).contains(Int(lengthBytes)) else { throw StreamError("Invalid NAL length prefix") }
+        if total > 0 {
+            var lengthAtOffset = 0
+            var bytes: UnsafeMutablePointer<Int8>?
+            let directStatus = CMBlockBufferGetDataPointer(block, atOffset: 0, lengthAtOffsetOut: &lengthAtOffset,
+                                                           totalLengthOut: nil, dataPointerOut: &bytes)
+            var contiguous: CMBlockBuffer?
+            if directStatus != kCMBlockBufferNoErr || lengthAtOffset < total || bytes == nil {
+                try Self.check(CMBlockBufferCreateContiguous(allocator: kCFAllocatorDefault, sourceBuffer: block,
+                    blockAllocator: kCFAllocatorDefault, customBlockSource: nil, offsetToData: 0, dataLength: 0, flags: 0,
+                    blockBufferOut: &contiguous), "read encoded sample")
+                try Self.check(CMBlockBufferGetDataPointer(contiguous!, atOffset: 0, lengthAtOffsetOut: &lengthAtOffset,
+                    totalLengthOut: nil, dataPointerOut: &bytes), "read NAL bytes")
+            }
+            guard let bytes, lengthAtOffset >= total else { throw StreamError("Truncated NAL block") }
+            let pointer = UnsafeRawPointer(bytes).assumingMemoryBound(to: UInt8.self)
+            var offset = 0
+            while offset < total {
+                guard offset + Int(lengthBytes) <= total else { throw StreamError("Truncated NAL length") }
+                var size = 0
+                for i in 0..<Int(lengthBytes) { size = size << 8 | Int(pointer[offset + i]) }
+                offset += Int(lengthBytes)
+                guard size > 0, size <= total - offset else { throw StreamError("Truncated NAL unit") }
+                result.append(contentsOf: startCode); result.append(pointer.advanced(by: offset), count: size)
+                offset += size
+            }
         }
         return Frame(bytes: result, keyFrame: keyFrame, time: CMSampleBufferGetPresentationTimeStamp(sample))
     }
@@ -452,6 +573,7 @@ private final class StreamVideoEncoder {
             }
             CVPixelBufferUnlockBaseAddress(buffer!, [])
             try encoder.encode(buffer!, time: CMTime(value: Int64(index), timescale: 60), keyFrame: index == 0 || index == 2)
+            guard !encoder.lastEncodeUsedDirectSurface else { throw StreamError("BGRA surface unexpectedly bypassed VTPixelTransferSession") }
         }
         try encoder.complete()
         guard errors.isEmpty, frames.count == 4, frames[0].keyFrame, frames[2].keyFrame,
@@ -466,6 +588,40 @@ private final class StreamVideoEncoder {
         var format: CMVideoFormatDescription?
         let samples = try frames.map { try sampleFromAnnexB($0, codec: codec, format: &format) }
         guard let format else { throw StreamError("No test format") }
+        // Verify non-contiguous CMBlockBuffer fallback matches contiguous fast-path byte-for-byte.
+        if let firstBlock = CMSampleBufferGetDataBuffer(samples[0]) {
+            let totalLen = CMBlockBufferGetDataLength(firstBlock)
+            if totalLen >= 4 {
+                let split = totalLen / 2
+                var data = Data(count: totalLen)
+                try data.withUnsafeMutableBytes { ptr in
+                    try check(CMBlockBufferCopyDataBytes(firstBlock, atOffset: 0, dataLength: totalLen, destination: ptr.baseAddress!), "copy block for split")
+                }
+                var partA: CMBlockBuffer?, partB: CMBlockBuffer?, combined: CMBlockBuffer?
+                try check(CMBlockBufferCreateWithMemoryBlock(allocator: kCFAllocatorDefault, memoryBlock: nil, blockLength: split,
+                    blockAllocator: kCFAllocatorDefault, customBlockSource: nil, offsetToData: 0, dataLength: split, flags: 0, blockBufferOut: &partA), "alloc partA")
+                try check(CMBlockBufferCreateWithMemoryBlock(allocator: kCFAllocatorDefault, memoryBlock: nil, blockLength: totalLen - split,
+                    blockAllocator: kCFAllocatorDefault, customBlockSource: nil, offsetToData: 0, dataLength: totalLen - split, flags: 0, blockBufferOut: &partB), "alloc partB")
+                try data.withUnsafeBytes { ptr in
+                    try check(CMBlockBufferReplaceDataBytes(with: ptr.baseAddress!, blockBuffer: partA!, offsetIntoDestination: 0, dataLength: split), "fill partA")
+                    try check(CMBlockBufferReplaceDataBytes(with: ptr.baseAddress!.advanced(by: split), blockBuffer: partB!, offsetIntoDestination: 0, dataLength: totalLen - split), "fill partB")
+                }
+                try check(CMBlockBufferCreateEmpty(allocator: kCFAllocatorDefault, capacity: 2, flags: 0, blockBufferOut: &combined), "empty combined")
+                try check(CMBlockBufferAppendBufferReference(combined!, targetBBuf: partA!, offsetToData: 0, dataLength: split, flags: 0), "append partA")
+                try check(CMBlockBufferAppendBufferReference(combined!, targetBBuf: partB!, offsetToData: 0, dataLength: totalLen - split, flags: 0), "append partB")
+                guard !CMBlockBufferIsRangeContiguous(combined!, atOffset: 0, length: totalLen) else {
+                    throw StreamError("Expected non-contiguous CMBlockBuffer for fallback test")
+                }
+                var splitSample: CMSampleBuffer?
+                var timing = CMSampleTimingInfo(duration: .invalid, presentationTimeStamp: frames[0].time, decodeTimeStamp: .invalid)
+                var sampleSize = totalLen
+                try check(CMSampleBufferCreateReady(allocator: kCFAllocatorDefault, dataBuffer: combined, formatDescription: format,
+                    sampleCount: 1, sampleTimingEntryCount: 1, sampleTimingArray: &timing, sampleSizeEntryCount: 1,
+                    sampleSizeArray: &sampleSize, sampleBufferOut: &splitSample), "create split sample")
+                let splitFrame = try encoder.annexB(splitSample!)
+                guard splitFrame.bytes == frames[0].bytes else { throw StreamError("Non-contiguous CMBlockBuffer Annex-B mismatch") }
+            }
+        }
         let extensions = CMFormatDescriptionGetExtensions(format) as NSDictionary?
         guard (extensions?[kCMFormatDescriptionExtension_FullRangeVideo] as? Bool ?? false) == config.fullRange else {
             throw StreamError("Encoded range does not match requested range")
@@ -495,6 +651,81 @@ private final class StreamVideoEncoder {
         }
         try check(VTDecompressionSessionWaitForAsynchronousFrames(decoder!), "wait for test decoder")
         guard !state.failed, state.count == 4 else { throw StreamError("Decoder output check: \(state.count) frames") }
+
+        // Verify native matching NV12 surface skips VTPixelTransferSession while preserving range/color metadata and decoding.
+        lock.lock(); frames.removeAll(); errors.removeAll(); lock.unlock()
+        let nv12Encoder = try StreamVideoEncoder(config: config)
+        defer { nv12Encoder.stop() }
+        nv12Encoder.output = { result in
+            lock.lock(); defer { lock.unlock() }
+            switch result { case .success(let frame): frames.append(frame); case .failure(let error): errors.append(String(describing: error)) }
+        }
+        var nv12Pool: CVPixelBufferPool?
+        try check(CVPixelBufferPoolCreate(kCFAllocatorDefault, nil, [
+            kCVPixelBufferPixelFormatTypeKey: nv12Encoder.targetPixelFormat,
+            kCVPixelBufferWidthKey: config.width, kCVPixelBufferHeightKey: config.height,
+            kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary, &nv12Pool), "create NV12 test pool")
+        for index in 0..<2 {
+            var buffer: CVPixelBuffer?
+            try check(CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, nv12Pool!, &buffer), "create NV12 test frame")
+            CVPixelBufferLockBaseAddress(buffer!, [])
+            let yBase = CVPixelBufferGetBaseAddressOfPlane(buffer!, 0)!.assumingMemoryBound(to: UInt8.self)
+            let yStride = CVPixelBufferGetBytesPerRowOfPlane(buffer!, 0)
+            for y in 0..<config.height {
+                for x in 0..<config.width {
+                    yBase[y * yStride + x] = UInt8(truncatingIfNeeded: (x + y + index * 17) % 200 + 20)
+                }
+            }
+            let uvBase = CVPixelBufferGetBaseAddressOfPlane(buffer!, 1)!.assumingMemoryBound(to: UInt8.self)
+            let uvStride = CVPixelBufferGetBytesPerRowOfPlane(buffer!, 1)
+            for y in 0..<(config.height / 2) {
+                for x in 0..<(config.width / 2) {
+                    uvBase[y * uvStride + x * 2] = 128
+                    uvBase[y * uvStride + x * 2 + 1] = 128
+                }
+            }
+            CVPixelBufferUnlockBaseAddress(buffer!, [])
+            try nv12Encoder.encode(buffer!, time: CMTime(value: Int64(index), timescale: 60), keyFrame: index == 0)
+            guard nv12Encoder.lastEncodeUsedDirectSurface else {
+                throw StreamError("Matching NV12 surface did not bypass VTPixelTransferSession")
+            }
+        }
+        let mismatchedFormat = fullRange ? kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange : kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+        var mismatched: CVPixelBuffer?
+        try check(CVPixelBufferCreate(kCFAllocatorDefault, config.width, config.height, mismatchedFormat,
+            [kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary, &mismatched), "create mismatched NV12 frame")
+        CVPixelBufferLockBaseAddress(mismatched!, [])
+        for plane in 0..<CVPixelBufferGetPlaneCount(mismatched!) {
+            let h = CVPixelBufferGetHeightOfPlane(mismatched!, plane)
+            let stride = CVPixelBufferGetBytesPerRowOfPlane(mismatched!, plane)
+            CVPixelBufferGetBaseAddressOfPlane(mismatched!, plane)!.initializeMemory(as: UInt8.self, repeating: 128, count: h * stride)
+        }
+        CVPixelBufferUnlockBaseAddress(mismatched!, [])
+        try nv12Encoder.encode(mismatched!, time: CMTime(value: 2, timescale: 60), keyFrame: false)
+        guard !nv12Encoder.lastEncodeUsedDirectSurface else {
+            throw StreamError("Mismatched-range NV12 surface unexpectedly bypassed VTPixelTransferSession")
+        }
+        try nv12Encoder.complete()
+        guard errors.isEmpty, frames.count == 3 else { throw StreamError("NV12 direct encode check failed: \(errors), count=\(frames.count)") }
+        var nv12Format: CMVideoFormatDescription?
+        let nv12Samples = try frames.map { try sampleFromAnnexB($0, codec: codec, format: &nv12Format) }
+        guard let nv12Format, let nv12Ext = CMFormatDescriptionGetExtensions(nv12Format) as NSDictionary?,
+              (nv12Ext[kCMFormatDescriptionExtension_FullRangeVideo] as? Bool ?? false) == config.fullRange,
+              nv12Ext[kCMFormatDescriptionExtension_ColorPrimaries] as? String == nv12Encoder.colorPrimaries as String,
+              nv12Ext[kCMFormatDescriptionExtension_TransferFunction] as? String == nv12Encoder.colorTransfer as String,
+              nv12Ext[kCMFormatDescriptionExtension_YCbCrMatrix] as? String == nv12Encoder.colorMatrix as String else {
+            throw StreamError("NV12 direct encode metadata mismatch")
+        }
+        state.lock.lock(); state.count = 0; state.failed = false; state.lock.unlock()
+        var nv12Decoder: VTDecompressionSession?
+        try check(VTDecompressionSessionCreate(allocator: kCFAllocatorDefault, formatDescription: nv12Format,
+            decoderSpecification: nil, imageBufferAttributes: nil, outputCallback: &callback, decompressionSessionOut: &nv12Decoder), "create NV12 test decoder")
+        defer { VTDecompressionSessionInvalidate(nv12Decoder!) }
+        for sample in nv12Samples {
+            try check(VTDecompressionSessionDecodeFrame(nv12Decoder!, sampleBuffer: sample, flags: [], frameRefcon: nil, infoFlagsOut: nil), "decode NV12 frame")
+        }
+        try check(VTDecompressionSessionWaitForAsynchronousFrames(nv12Decoder!), "wait for NV12 decoder")
+        guard !state.failed, state.count == 3 else { throw StreamError("NV12 decoder output check: \(state.count) frames") }
     }
 
     private static func sampleFromAnnexB(_ frame: Frame, codec: StreamCodec,

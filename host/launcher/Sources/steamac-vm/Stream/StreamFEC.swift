@@ -9,26 +9,55 @@ enum StreamFEC {
 /// GameStream protects complete datagrams, including RTP and NV headers, with nanors.
 /// Parity headers are patched afterwards; the client restores those fields after recovery.
 final class StreamVideoPacketizer {
+    fileprivate final class Slab {
+        var bytes: UnsafeMutableRawPointer?
+        var byteCapacity = 0
+        func ensure(byteCount: Int) -> UnsafeMutableRawPointer {
+            if bytes == nil || byteCapacity < byteCount {
+                bytes?.deallocate()
+                bytes = UnsafeMutableRawPointer.allocate(byteCount: byteCount, alignment: 64)
+                byteCapacity = byteCount
+            }
+            return bytes!
+        }
+        deinit { bytes?.deallocate() }
+    }
+
     final class Block {
         let dataCount: Int
         let parityCount: Int
         let size: Int
         let stride: Int
         let bytes: UnsafeMutableRawPointer
+        private let slab: Slab
         var count: Int { dataCount + parityCount }
         init(dataCount: Int, parityCount: Int, size: Int) {
             self.dataCount = dataCount; self.parityCount = parityCount; self.size = size
             stride = (size + 63) & ~63
-            bytes = UnsafeMutableRawPointer.allocate(byteCount: stride * (dataCount + parityCount), alignment: 64)
+            let slab = Slab()
+            bytes = slab.ensure(byteCount: stride * (dataCount + parityCount))
             bytes.initializeMemory(as: UInt8.self, repeating: 0, count: stride * (dataCount + parityCount))
+            self.slab = slab
+        }
+        fileprivate init(dataCount: Int, parityCount: Int, size: Int, slab: Slab) {
+            self.dataCount = dataCount; self.parityCount = parityCount; self.size = size
+            stride = (size + 63) & ~63
+            bytes = slab.ensure(byteCount: stride * (dataCount + parityCount))
+            self.slab = slab
         }
         func pointer(_ index: Int) -> UnsafeMutablePointer<UInt8> {
             bytes.advanced(by: index * stride).assumingMemoryBound(to: UInt8.self)
         }
-        deinit { bytes.deallocate() }
     }
     private var sequence: UInt32 = 0
     private var codecs: [Int: OpaquePointer] = [:]
+    private var slabs: [Slab] = []
+
+    private func acquireSlab(index: Int) -> Slab {
+        while slabs.count <= index { slabs.append(Slab()) }
+        if !isKnownUniquelyReferenced(&slabs[index]) { slabs[index] = Slab() }
+        return slabs[index]
+    }
 
     private func codec(data: Int, parity: Int) throws -> OpaquePointer {
         StreamFEC.initialize()
@@ -82,65 +111,75 @@ final class StreamVideoPacketizer {
         // With more than 255 data shards in a block, the client reassembles without FEC.
         let dataPerProtectedBlock = 255 * 100 / 120
         let blockCount = min(4, (dataCount + dataPerProtectedBlock - 1) / dataPerProtectedBlock)
-        var header = [UInt8](repeating: 0, count: 8)
-        header[0] = 1; header[3] = keyFrame ? 2 : 1
-        let lastSize = (total - 1) % payloadSize + 1
-        header.withUnsafeMutableBufferPointer { Self.little(UInt32(lastSize), $0.baseAddress!.advanced(by: 4)) }
+        let lastSize = UInt32((total - 1) % payloadSize + 1)
+        var header: (UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8) = (
+            1, 0, 0, keyFrame ? 2 : 1,
+            UInt8(truncatingIfNeeded: lastSize),
+            UInt8(truncatingIfNeeded: lastSize >> 8),
+            UInt8(truncatingIfNeeded: lastSize >> 16),
+            UInt8(truncatingIfNeeded: lastSize >> 24)
+        )
         var blocks: [Block] = []; blocks.reserveCapacity(blockCount)
         var firstDataIndex = 0
         try frame.withUnsafeBytes { raw in
             let frameBytes = raw.bindMemory(to: UInt8.self)
-            for blockIndex in 0..<blockCount {
-                let count = dataCount / blockCount + (blockIndex < dataCount % blockCount ? 1 : 0)
-                let fec = Self.fecParameters(data: count, minimum: config.minRequiredFecPackets)
-                let block = Block(dataCount: count, parityCount: fec.parity, size: config.packetSize + 16)
-                let multi = UInt8(blockIndex << 4 | (blockCount - 1) << 6)
-                for index in 0..<count {
-                    let p = block.pointer(index)
-                    p[0] = 0x90
-                    p[2] = UInt8(truncatingIfNeeded: sequence >> 8); p[3] = UInt8(truncatingIfNeeded: sequence)
-                    Self.big(timestamp, p.advanced(by: 4))
-                    Self.little(sequence << 8, p.advanced(by: 16))
-                    Self.little(frameIndex, p.advanced(by: 20))
-                    p[24] = 1 | (index == 0 ? 4 : 0) | (index == count - 1 ? 2 : 0)
-                    p[26] = 0x10; p[27] = multi
-                    Self.little(UInt32(index << 12 | count << 22 | fec.percentage << 4), p.advanced(by: 28))
-                    let offset = (firstDataIndex + index) * payloadSize
-                    let length = max(0, min(payloadSize, total - offset))
-                    var written = 0
-                    if offset < 8 {
-                        let n = min(8 - offset, length)
-                        header.withUnsafeBytes { h in
-                            p.advanced(by: 32).update(from: h.bindMemory(to: UInt8.self).baseAddress!.advanced(by: offset), count: n)
+            try withUnsafeBytes(of: &header) { h in
+                let headerBytes = h.bindMemory(to: UInt8.self).baseAddress!
+                for blockIndex in 0..<blockCount {
+                    let count = dataCount / blockCount + (blockIndex < dataCount % blockCount ? 1 : 0)
+                    let fec = Self.fecParameters(data: count, minimum: config.minRequiredFecPackets)
+                    let slab = acquireSlab(index: blockIndex)
+                    let block = Block(dataCount: count, parityCount: fec.parity, size: config.packetSize + 16, slab: slab)
+                    let multi = UInt8(blockIndex << 4 | (blockCount - 1) << 6)
+                    for index in 0..<count {
+                        let p = block.pointer(index)
+                        p.initialize(repeating: 0, count: 32)
+                        p[0] = 0x90
+                        p[2] = UInt8(truncatingIfNeeded: sequence >> 8); p[3] = UInt8(truncatingIfNeeded: sequence)
+                        Self.big(timestamp, p.advanced(by: 4))
+                        Self.little(sequence << 8, p.advanced(by: 16))
+                        Self.little(frameIndex, p.advanced(by: 20))
+                        p[24] = 1 | (index == 0 ? 4 : 0) | (index == count - 1 ? 2 : 0)
+                        p[26] = 0x10; p[27] = multi
+                        Self.little(UInt32(index << 12 | count << 22 | fec.percentage << 4), p.advanced(by: 28))
+                        let offset = (firstDataIndex + index) * payloadSize
+                        let length = max(0, min(payloadSize, total - offset))
+                        var written = 0
+                        if offset < 8 {
+                            let n = min(8 - offset, length)
+                            p.advanced(by: 32).update(from: headerBytes.advanced(by: offset), count: n)
+                            written = n
                         }
-                        written = n
+                        if length > written {
+                            p.advanced(by: 32 + written).update(from: frameBytes.baseAddress!.advanced(by: offset + written - 8), count: length - written)
+                        }
+                        if 32 + length < block.size {
+                            p.advanced(by: 32 + length).initialize(repeating: 0, count: block.size - 32 - length)
+                        }
+                        sequence &+= 1
                     }
-                    if length > written {
-                        p.advanced(by: 32 + written).update(from: frameBytes.baseAddress!.advanced(by: offset + written - 8), count: length - written)
+                    if fec.parity > 0 {
+                        let rs = try codec(data: count, parity: fec.parity)
+                        let status = withUnsafeTemporaryAllocation(of: UnsafeMutablePointer<UInt8>?.self, capacity: block.count) { pointers in
+                            for index in 0..<block.count { pointers[index] = block.pointer(index) }
+                            return reed_solomon_encode(rs, pointers.baseAddress!, Int32(block.count), Int32(block.size))
+                        }
+                        guard status == 0 else {
+                            throw StreamError("Video FEC encoding failed")
+                        }
                     }
-                    sequence &+= 1
+                    for index in count..<block.count {
+                        let p = block.pointer(index)
+                        p[0] = 0x90; p[1] = 0
+                        p[2] = UInt8(truncatingIfNeeded: sequence >> 8); p[3] = UInt8(truncatingIfNeeded: sequence)
+                        Self.little(frameIndex, p.advanced(by: 20))
+                        p[27] = multi
+                        Self.little(UInt32(index << 12 | count << 22 | fec.percentage << 4), p.advanced(by: 28))
+                        sequence &+= 1
+                    }
+                    blocks.append(block)
+                    firstDataIndex += count
                 }
-                if fec.parity > 0 {
-                    let rs = try codec(data: count, parity: fec.parity)
-                    let status = withUnsafeTemporaryAllocation(of: UnsafeMutablePointer<UInt8>?.self, capacity: block.count) { pointers in
-                        for index in 0..<block.count { pointers[index] = block.pointer(index) }
-                        return reed_solomon_encode(rs, pointers.baseAddress!, Int32(block.count), Int32(block.size))
-                    }
-                    guard status == 0 else {
-                        throw StreamError("Video FEC encoding failed")
-                    }
-                }
-                for index in count..<block.count {
-                    let p = block.pointer(index)
-                    p[0] = 0x90; p[1] = 0
-                    p[2] = UInt8(truncatingIfNeeded: sequence >> 8); p[3] = UInt8(truncatingIfNeeded: sequence)
-                    Self.little(frameIndex, p.advanced(by: 20))
-                    p[27] = multi
-                    Self.little(UInt32(index << 12 | count << 22 | fec.percentage << 4), p.advanced(by: 28))
-                    sequence &+= 1
-                }
-                blocks.append(block)
-                firstDataIndex += count
             }
         }
         return blocks
@@ -242,6 +281,71 @@ final class StreamVideoPacketizer {
                 guard rebuilt[3] == 1, rebuilt.subdata(in: 8..<(8 + smallFrame.count)) == smallFrame else {
                     throw StreamError("Video frame differs at packetSize \(size)")
                 }
+            }
+            // Verify 4-slab recycling, header/tail zeroing over dirty slab memory, and retained-block isolation.
+            let reusePacketizer = StreamVideoPacketizer()
+            var reuseConfig = StreamVideoConfig(width: 1920, height: 1080, fps: 60, bitrateKbps: 20000, packetSize: 1024,
+                minRequiredFecPackets: 3, codec: .h264, fullRange: false, colorspace: 1, maxReferenceFrames: 1, slicesPerFrame: 1)
+            let fourBlockFrame = Data((0..<800_000).map { UInt8(truncatingIfNeeded: $0 * 19 + 7) })
+            func packetizeAndDrop(_ frame: Data, keyFrame: Bool, frameIndex: UInt32, dirty: Bool) throws -> [UnsafeMutableRawPointer] {
+                let blocks = try reusePacketizer.packetize(frame, keyFrame: keyFrame, config: reuseConfig, frameIndex: frameIndex, timestamp: 1000)
+                return blocks.map { block in
+                    if dirty { block.bytes.initializeMemory(as: UInt8.self, repeating: 0xA5, count: block.stride * block.count) }
+                    return block.bytes
+                }
+            }
+            let firstPtrs = try packetizeAndDrop(fourBlockFrame, keyFrame: true, frameIndex: 10, dirty: true)
+            guard firstPtrs.count == 4 else { throw StreamError("Expected 4 blocks for slab reuse test") }
+            let secondPtrs = try packetizeAndDrop(fourBlockFrame, keyFrame: false, frameIndex: 11, dirty: true)
+            guard secondPtrs == firstPtrs else { throw StreamError("Video FEC 4-slab pool did not recycle all 4 slabs") }
+            let smallDirtyFrame = Data((0..<1234).map { UInt8(truncatingIfNeeded: $0 * 31 + 3) })
+            reuseConfig.minRequiredFecPackets = 12
+            do {
+                let blocks = try reusePacketizer.packetize(smallDirtyFrame, keyFrame: false, config: reuseConfig, frameIndex: 12, timestamp: 2500)
+                guard blocks.count == 1, blocks[0].bytes == firstPtrs[0] else {
+                    throw StreamError("Video FEC slab 0 was not recycled for smaller frame")
+                }
+                let block = blocks[0]
+                for idx in 0..<block.dataCount {
+                    let p = block.pointer(idx)
+                    guard p[1] == 0, p[25] == 0, (8..<16).allSatisfy({ p[$0] == 0 }) else {
+                        throw StreamError("Stale byte leaked into recycled video packet header")
+                    }
+                    let offset = idx * (reuseConfig.packetSize - 16)
+                    let len = max(0, min(reuseConfig.packetSize - 16, smallDirtyFrame.count + 8 - offset))
+                    if 32 + len < block.size {
+                        guard (32 + len..<block.size).allSatisfy({ p[$0] == 0 }) else {
+                            throw StreamError("Stale byte leaked into recycled short-packet tail")
+                        }
+                    }
+                }
+                let rs = try reusePacketizer.codec(data: block.dataCount, parity: block.parityCount)
+                var pointers: [UnsafeMutablePointer<UInt8>?] = (0..<block.count).map { block.pointer($0) }
+                var marks = [UInt8](repeating: 0, count: block.count)
+                marks[0] = 1
+                marks[block.dataCount - 1] = 1
+                block.pointer(0).initialize(repeating: 0, count: block.size)
+                block.pointer(block.dataCount - 1).initialize(repeating: 0, count: block.size)
+                for i in 0..<block.count where marks[i] == 0 {
+                    let p = block.pointer(i)
+                    let first = p[2]; p[2] = p[3]; p[3] = first
+                }
+                guard reed_solomon_decode(rs, &pointers, &marks, Int32(block.count), Int32(block.size)) == 0 else {
+                    throw StreamError("Video FEC decode failed on recycled dirty slab")
+                }
+                var rebuilt = Data()
+                for i in 0..<block.dataCount { rebuilt.append(block.pointer(i).advanced(by: 32), count: reuseConfig.packetSize - 16) }
+                guard rebuilt.subdata(in: 8..<(8 + smallDirtyFrame.count)) == smallDirtyFrame else {
+                    throw StreamError("Recovered recycled-slab video frame differs")
+                }
+            }
+            reuseConfig.minRequiredFecPackets = 3
+            let held = try reusePacketizer.packetize(fourBlockFrame, keyFrame: true, config: reuseConfig, frameIndex: 13, timestamp: 3000)
+            let snapshot0 = Data(bytes: held[0].bytes, count: held[0].size)
+            let whileHeld = try reusePacketizer.packetize(smallDirtyFrame, keyFrame: false, config: reuseConfig, frameIndex: 14, timestamp: 4500)
+            guard whileHeld[0].bytes != held[0].bytes,
+                  Data(bytes: held[0].bytes, count: held[0].size) == snapshot0 else {
+                throw StreamError("Retained FEC block aliased across concurrent packetize")
             }
             return []
         } catch { return [String(describing: error)] }

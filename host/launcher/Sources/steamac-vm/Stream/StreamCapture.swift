@@ -30,12 +30,21 @@ final class StreamCapture {
     private var hookLibrary: UnsafeMutableRawPointer?
     private var lookupImageCount: UInt32?
     private var cache: CVMetalTextureCache?
+    private var gameCache: CVMetalTextureCache?
+    private let gameCacheLock = NSLock()
+    private let textureLoader: MTKTextureLoader
     private var pipeline: MTLRenderPipelineState?
     private var srgbPipeline: MTLRenderPipelineState?
     private var cursorPipeline: MTLRenderPipelineState?
+    private var nv12Pipeline: MTLComputePipelineState?
     private var sampler: MTLSamplerState?
     private var nearest: MTLSamplerState?
     private var pool: CVPixelBufferPool?
+    private var nv12Config: (fullRange: Bool, colorspace: Int)?
+    private var nv12StagingTexture: MTLTexture?
+    private var captureFrameCount: UInt64 = 0
+    private var gameFrameCount: UInt64 = 0
+    private static let cacheFlushInterval: UInt64 = 60
     private var timer: DispatchSourceTimer?
     private var deliver: ((CVPixelBuffer, CMTime) -> Void)?
     private var generation: UInt64 = 0
@@ -50,11 +59,19 @@ final class StreamCapture {
     private var cursorImage: CGImage?
     private var cursorTexture: MTLTexture?
 
+    private struct NV12Params {
+        var luma: SIMD4<Float>
+        var scaleBias: SIMD4<Float>
+        var uvScaleBias: SIMD4<Float>
+    }
+
     init(presenter: Presenter, renderer: Renderer, view: VMView) {
         self.presenter = presenter
         self.renderer = renderer
         self.view = view
+        self.textureLoader = MTKTextureLoader(device: renderer.device)
         CVMetalTextureCacheCreate(nil, nil, renderer.device, nil, &cache)
+        CVMetalTextureCacheCreate(nil, nil, renderer.device, nil, &gameCache)
         do {
             let library = try renderer.device.makeLibrary(source: Self.shader, options: nil)
             let descriptor = MTLRenderPipelineDescriptor()
@@ -72,6 +89,9 @@ final class StreamCapture {
             color.sourceAlphaBlendFactor = .one
             color.destinationAlphaBlendFactor = .oneMinusSourceAlpha
             cursorPipeline = try renderer.device.makeRenderPipelineState(descriptor: descriptor)
+            if let nv12Function = library.makeFunction(name: "bgraToNV12") {
+                nv12Pipeline = try renderer.device.makeComputePipelineState(function: nv12Function)
+            }
             let sd = MTLSamplerDescriptor()
             sd.minFilter = .linear; sd.magFilter = .linear
             sd.sAddressMode = .clampToEdge; sd.tAddressMode = .clampToEdge
@@ -81,18 +101,43 @@ final class StreamCapture {
         } catch { log("stream: capture Metal pipeline: \(error)") }
     }
 
-    /// Aspect-fit BGRA IOSurfaces; changed frames are rate-limited, idle pictures repeat each second.
+    /// Aspect-fit BGRA or NV12 IOSurfaces; changed frames are rate-limited, idle pictures repeat each second.
     /// Delivery runs off main and the consumer may retain the buffer through encoding.
-    func start(width: Int, height: Int, fps: Int, deliver: @escaping (CVPixelBuffer, CMTime) -> Void) {
+    func start(width: Int, height: Int, fps: Int, nv12: (fullRange: Bool, colorspace: Int)? = nil,
+               deliver: @escaping (CVPixelBuffer, CMTime) -> Void) {
         stop()
-        guard width > 0, height > 0, fps > 0, cache != nil, pipeline != nil,
-              let pool = Self.makePool(width: width, height: height) else {
+        guard width > 0, height > 0, fps > 0, cache != nil, pipeline != nil else {
+            log("stream: cannot allocate capture pool \(width)x\(height)")
+            return
+        }
+        var activeNV12: (fullRange: Bool, colorspace: Int)?
+        var selectedPool: CVPixelBufferPool?
+        var staging: MTLTexture?
+        if let nv12, nv12Pipeline != nil {
+            let td = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: width, height: height, mipmapped: false)
+            td.usage = [.renderTarget, .shaderRead]
+            td.storageMode = .private
+            let nv12Format = nv12.fullRange ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+            if let tex = renderer.device.makeTexture(descriptor: td),
+               let nv12Pool = Self.makePool(width: width, height: height, pixelFormat: nv12Format) {
+                activeNV12 = nv12
+                selectedPool = nv12Pool
+                staging = tex
+            }
+        }
+        if selectedPool == nil {
+            selectedPool = Self.makePool(width: width, height: height)
+        }
+        guard let pool = selectedPool else {
             log("stream: cannot allocate capture pool \(width)x\(height)")
             return
         }
         self.width = width; self.height = height
         interval = 1 / Double(fps)
         self.pool = pool
+        self.nv12Config = activeNV12
+        self.nv12StagingTexture = staging
+        self.captureFrameCount = 0
         self.deliver = deliver
         lastTime = -.infinity
         nextTime = CACurrentMediaTime()
@@ -139,11 +184,18 @@ final class StreamCapture {
         view.onStreamChange = nil
         view.streamCaptureActive = false
         pool = nil
+        nv12Config = nil
+        nv12StagingTexture = nil
+        captureFrameCount = 0
         deliver = nil
         gameFrame = nil
         cursorImage = nil
         cursorTexture = nil
         if let cache { CVMetalTextureCacheFlush(cache, 0) }
+        gameCacheLock.lock()
+        gameFrameCount = 0
+        if let gameCache { CVMetalTextureCacheFlush(gameCache, 0) }
+        gameCacheLock.unlock()
     }
 
     private func changed() {
@@ -196,10 +248,10 @@ final class StreamCapture {
         }, context)
     }
 
-    private static func makePool(width: Int, height: Int) -> CVPixelBufferPool? {
+    private static func makePool(width: Int, height: Int, pixelFormat: OSType = kCVPixelFormatType_32BGRA) -> CVPixelBufferPool? {
         let attributes: [String: Any] = [
             kCVPixelBufferWidthKey as String: width, kCVPixelBufferHeightKey as String: height,
-            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferPixelFormatTypeKey as String: pixelFormat,
             kCVPixelBufferMetalCompatibilityKey as String: true,
             kCVPixelBufferIOSurfacePropertiesKey as String: [:]
         ]
@@ -209,11 +261,15 @@ final class StreamCapture {
         return pool
     }
 
-    private func allocate(_ pool: CVPixelBufferPool) -> (CVPixelBuffer, CVMetalTexture, MTLTexture)? {
+    private func allocateMain(_ pool: CVPixelBufferPool) -> (CVPixelBuffer, CVMetalTexture, MTLTexture)? {
         var buffer: CVPixelBuffer?
         let limit = [kCVPixelBufferPoolAllocationThresholdKey as String: 6] as CFDictionary
         guard CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(nil, pool, limit, &buffer) == kCVReturnSuccess,
               let buffer, let cache else { return nil }
+        captureFrameCount &+= 1
+        if captureFrameCount % Self.cacheFlushInterval == 0 {
+            CVMetalTextureCacheFlush(cache, 0)
+        }
         var image: CVMetalTexture?
         guard CVMetalTextureCacheCreateTextureFromImage(nil, cache, buffer, nil, .bgra8Unorm,
                                                        CVPixelBufferGetWidth(buffer), CVPixelBufferGetHeight(buffer), 0,
@@ -222,24 +278,89 @@ final class StreamCapture {
         return (buffer, image, texture)
     }
 
+    private func allocateMainNV12(_ pool: CVPixelBufferPool) -> (CVPixelBuffer, CVMetalTexture, MTLTexture, CVMetalTexture, MTLTexture)? {
+        var buffer: CVPixelBuffer?
+        let limit = [kCVPixelBufferPoolAllocationThresholdKey as String: 6] as CFDictionary
+        guard CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(nil, pool, limit, &buffer) == kCVReturnSuccess,
+              let buffer, let cache else { return nil }
+        captureFrameCount &+= 1
+        if captureFrameCount % Self.cacheFlushInterval == 0 {
+            CVMetalTextureCacheFlush(cache, 0)
+        }
+        var imageY: CVMetalTexture?
+        var imageUV: CVMetalTexture?
+        guard CVMetalTextureCacheCreateTextureFromImage(nil, cache, buffer, nil, .r8Unorm,
+                                                       CVPixelBufferGetWidthOfPlane(buffer, 0),
+                                                       CVPixelBufferGetHeightOfPlane(buffer, 0), 0,
+                                                       &imageY) == kCVReturnSuccess,
+              CVMetalTextureCacheCreateTextureFromImage(nil, cache, buffer, nil, .rg8Unorm,
+                                                       CVPixelBufferGetWidthOfPlane(buffer, 1),
+                                                       CVPixelBufferGetHeightOfPlane(buffer, 1), 1,
+                                                       &imageUV) == kCVReturnSuccess,
+              let imageY, let yTex = CVMetalTextureGetTexture(imageY),
+              let imageUV, let uvTex = CVMetalTextureGetTexture(imageUV) else { return nil }
+        return (buffer, imageY, yTex, imageUV, uvTex)
+    }
+
+    private func allocateGame(_ pool: CVPixelBufferPool) -> (CVPixelBuffer, CVMetalTexture, MTLTexture)? {
+        var buffer: CVPixelBuffer?
+        let limit = [kCVPixelBufferPoolAllocationThresholdKey as String: 6] as CFDictionary
+        guard CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(nil, pool, limit, &buffer) == kCVReturnSuccess,
+              let buffer, let gameCache else { return nil }
+        gameCacheLock.lock()
+        gameFrameCount &+= 1
+        if gameFrameCount % Self.cacheFlushInterval == 0 {
+            CVMetalTextureCacheFlush(gameCache, 0)
+        }
+        var image: CVMetalTexture?
+        let status = CVMetalTextureCacheCreateTextureFromImage(nil, gameCache, buffer, nil, .bgra8Unorm,
+                                                               CVPixelBufferGetWidth(buffer), CVPixelBufferGetHeight(buffer), 0,
+                                                               &image)
+        gameCacheLock.unlock()
+        guard status == kCVReturnSuccess, let image, let texture = CVMetalTextureGetTexture(image) else { return nil }
+        return (buffer, image, texture)
+    }
+
     /// The drawable must be sampled before present, on the game's command buffer, not from main.
     private func copyGame(commandBuffer cb: MTLCommandBuffer, drawable: CAMetalDrawable) {
-        hookLock.lock()
-        defer { hookLock.unlock() }
+        let tex = drawable.texture
+        guard !tex.isFramebufferOnly, tex.device.registryID == renderer.device.registryID else { return }
         let now = CACurrentMediaTime()
+        let size = CGSize(width: tex.width, height: tex.height)
+
+        hookLock.lock()
         guard let layer = hookLayer, drawable.layer === layer,
-              !drawable.texture.isFramebufferOnly, now >= hookNextTime - hookInterval / 4,
-              drawable.texture.device.registryID == renderer.device.registryID else { return }
-        let size = CGSize(width: drawable.texture.width, height: drawable.texture.height)
-        if gameSize != size {
-            gamePool = Self.makePool(width: drawable.texture.width, height: drawable.texture.height)
-            gameSize = size
+              now >= hookNextTime - hookInterval / 4 else {
+            hookLock.unlock()
+            return
         }
-        guard let pool = gamePool, let (buffer, image, target) = allocate(pool),
-              encode(target: target, cb: cb, pictures: [(drawable.texture, CGRect(origin: .zero, size: size), false)],
-                     linear: hookLinear) else { return }
-        hookNextTime = max(hookNextTime + hookInterval, now)
+        let linear = hookLinear
+        let interval = hookInterval
         let session = hookGeneration
+        var pool = gameSize == size ? gamePool : nil
+        hookLock.unlock()
+
+        if pool == nil {
+            guard let created = Self.makePool(width: tex.width, height: tex.height) else { return }
+            hookLock.lock()
+            if hookGeneration == session {
+                if gameSize != size || gamePool == nil {
+                    gamePool = created
+                    gameSize = size
+                }
+                pool = gamePool
+            }
+            hookLock.unlock()
+        }
+        guard let pool,
+              let (buffer, image, target) = allocateGame(pool),
+              encode(target: target, cb: cb, pictures: [(tex, CGRect(origin: .zero, size: size), false)],
+                     linear: linear) else { return }
+        hookLock.lock()
+        if hookGeneration == session {
+            hookNextTime = max(hookNextTime + interval, now)
+        }
+        hookLock.unlock()
         cb.addCompletedHandler { [weak self] command in
             guard command.status == .completed else { return }
             DispatchQueue.main.async { [weak self] in
@@ -280,9 +401,37 @@ final class StreamCapture {
         hookLock.unlock()
         guard now >= retryAfter, now >= nextTime - interval / 4, dirty || now - lastTime >= 1 else { return }
         if let waitingForGameSince, now - max(lastTime, waitingForGameSince) < 1 { return }
-        guard let (buffer, image, target) = allocate(pool) else {
-            retryAfter = now + interval
-            return
+
+        enum AllocatedFrame {
+            case bgra(CVPixelBuffer, CVMetalTexture, MTLTexture)
+            case nv12(CVPixelBuffer, CVMetalTexture, MTLTexture, CVMetalTexture, MTLTexture, MTLTexture, (fullRange: Bool, colorspace: Int))
+            var buffer: CVPixelBuffer {
+                switch self {
+                case .bgra(let b, _, _): return b
+                case .nv12(let b, _, _, _, _, _, _): return b
+                }
+            }
+        }
+        let allocated: AllocatedFrame
+        if let nv12Config, let staging = nv12StagingTexture, nv12Pipeline != nil {
+            guard let (buffer, imageY, yTex, imageUV, uvTex) = allocateMainNV12(pool) else {
+                retryAfter = now + interval
+                return
+            }
+            let primaries = nv12Config.colorspace == 2 ? kCVImageBufferColorPrimaries_ITU_R_2020 :
+                (nv12Config.colorspace == 0 ? kCVImageBufferColorPrimaries_SMPTE_C : kCVImageBufferColorPrimaries_ITU_R_709_2)
+            let matrix = nv12Config.colorspace == 2 ? kCVImageBufferYCbCrMatrix_ITU_R_2020 :
+                (nv12Config.colorspace == 0 ? kCVImageBufferYCbCrMatrix_ITU_R_601_4 : kCVImageBufferYCbCrMatrix_ITU_R_709_2)
+            CVBufferSetAttachment(buffer, kCVImageBufferColorPrimariesKey, primaries, .shouldPropagate)
+            CVBufferSetAttachment(buffer, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2, .shouldPropagate)
+            CVBufferSetAttachment(buffer, kCVImageBufferYCbCrMatrixKey, matrix, .shouldPropagate)
+            allocated = .nv12(buffer, imageY, yTex, imageUV, uvTex, staging, nv12Config)
+        } else {
+            guard let (buffer, image, target) = allocateMain(pool) else {
+                retryAfter = now + interval
+                return
+            }
+            allocated = .bgra(buffer, image, target)
         }
         let bounds = CGRect(x: 0, y: 0, width: width, height: height)
         let parent = view.metalLayer.bounds
@@ -311,7 +460,7 @@ final class StreamCapture {
             if let (glyph, frame) = view.streamCursor {
                 if cursorImage !== glyph {
                     cursorImage = glyph
-                    cursorTexture = try? MTKTextureLoader(device: renderer.device).newTexture(cgImage: glyph, options: [.SRGB: false])
+                    cursorTexture = try? textureLoader.newTexture(cgImage: glyph, options: [.SRGB: false])
                 }
                 if let cursorTexture, shown.width > 0, shown.height > 0 {
                     let old = mapped(frame)
@@ -329,19 +478,72 @@ final class StreamCapture {
         lastTime = now
         nextTime = max(nextTime + interval, now)
         renderer.submitCapture { cb in
-            guard encode(target: target, cb: cb, pictures: pictures) else { dirty = true; return }
-            cb.addCompletedHandler { [weak self, image, retainedGame, retainedGameImage] command in
-                _ = image; _ = retainedGame; _ = retainedGameImage
-                guard command.status == .completed else { return }
-                self?.deliveryQueue.async { [weak self] in
-                    guard let self else { return }
-                    self.hookLock.lock()
-                    let current = self.hookGeneration == session
-                    self.hookLock.unlock()
-                    if current { deliver(buffer, pts) }
+            let buffer = allocated.buffer
+            switch allocated {
+            case .bgra(_, let image, let target):
+                guard encode(target: target, cb: cb, pictures: pictures) else { dirty = true; return }
+                cb.addCompletedHandler { [weak self, image, retainedGame, retainedGameImage] command in
+                    _ = image; _ = retainedGame; _ = retainedGameImage
+                    guard command.status == .completed else { return }
+                    self?.deliveryQueue.async { [weak self] in
+                        guard let self else { return }
+                        self.hookLock.lock()
+                        let current = self.hookGeneration == session
+                        self.hookLock.unlock()
+                        if current { deliver(buffer, pts) }
+                    }
+                }
+            case .nv12(_, let imageY, let yTex, let imageUV, let uvTex, let staging, let cfg):
+                guard encode(target: staging, cb: cb, pictures: pictures),
+                      encodeNV12(source: staging, yTarget: yTex, uvTarget: uvTex, cb: cb,
+                                 fullRange: cfg.fullRange, colorspace: cfg.colorspace) else { dirty = true; return }
+                cb.addCompletedHandler { [weak self, imageY, imageUV, retainedGame, retainedGameImage] command in
+                    _ = imageY; _ = imageUV; _ = retainedGame; _ = retainedGameImage
+                    guard command.status == .completed else { return }
+                    self?.deliveryQueue.async { [weak self] in
+                        guard let self else { return }
+                        self.hookLock.lock()
+                        let current = self.hookGeneration == session
+                        self.hookLock.unlock()
+                        if current { deliver(buffer, pts) }
+                    }
                 }
             }
         }
+    }
+
+    @discardableResult
+    private func encodeNV12(source: MTLTexture, yTarget: MTLTexture, uvTarget: MTLTexture,
+                            cb: MTLCommandBuffer, fullRange: Bool, colorspace: Int) -> Bool {
+        guard let nv12Pipeline, let encoder = cb.makeComputeCommandEncoder() else { return false }
+        let (kr, kg, kb): (Float, Float, Float)
+        switch colorspace {
+        case 0: (kr, kg, kb) = (0.299, 0.587, 0.114)
+        case 2: (kr, kg, kb) = (0.2627, 0.6780, 0.0593)
+        default: (kr, kg, kb) = (0.2126, 0.7152, 0.0722)
+        }
+        let invCb = 0.5 / (1.0 - kb)
+        let invCr = 0.5 / (1.0 - kr)
+        let yScale: Float = fullRange ? 1.0 : (219.0 / 255.0)
+        let yBias: Float = fullRange ? 0.0 : (16.0 / 255.0)
+        let uvScale: Float = fullRange ? 1.0 : (224.0 / 255.0)
+        let uvBias: Float = 128.0 / 255.0
+        var params = NV12Params(luma: SIMD4<Float>(kr, kg, kb, 0),
+                                scaleBias: SIMD4<Float>(invCb, invCr, yScale, yBias),
+                                uvScaleBias: SIMD4<Float>(uvScale, uvBias, 0, 0))
+        encoder.setComputePipelineState(nv12Pipeline)
+        encoder.setTexture(source, index: 0)
+        encoder.setTexture(yTarget, index: 1)
+        encoder.setTexture(uvTarget, index: 2)
+        encoder.setBytes(&params, length: MemoryLayout<NV12Params>.size, index: 0)
+        let gridW = (yTarget.width + 1) / 2
+        let gridH = (yTarget.height + 1) / 2
+        let tgW = max(1, min(16, nv12Pipeline.threadExecutionWidth))
+        let tgH = max(1, min(16, nv12Pipeline.maxTotalThreadsPerThreadgroup / tgW))
+        encoder.dispatchThreadgroups(MTLSize(width: (gridW + tgW - 1) / tgW, height: (gridH + tgH - 1) / tgH, depth: 1),
+                                     threadsPerThreadgroup: MTLSize(width: tgW, height: tgH, depth: 1))
+        encoder.endEncoding()
+        return true
     }
 
     @discardableResult
@@ -398,6 +600,49 @@ final class StreamCapture {
     fragment float4 cursorFragment(CaptureVertex v [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) {
         return t.sample(s, v.uv);
     }
+    struct NV12Params {
+        float4 luma;
+        float4 scaleBias;
+        float4 uvScaleBias;
+    };
+    kernel void bgraToNV12(texture2d<float, access::read> src [[texture(0)]],
+                           texture2d<float, access::write> yDst [[texture(1)]],
+                           texture2d<float, access::write> uvDst [[texture(2)]],
+                           constant NV12Params &p [[buffer(0)]],
+                           uint2 gid [[thread_position_in_grid]]) {
+        uint w = yDst.get_width();
+        uint h = yDst.get_height();
+        uint2 p00 = gid * 2;
+        if (p00.x >= w || p00.y >= h) return;
+        uint2 p10 = uint2(min(p00.x + 1, w - 1), p00.y);
+        uint2 p01 = uint2(p00.x, min(p00.y + 1, h - 1));
+        uint2 p11 = uint2(p10.x, p01.y);
+        float3 c00 = src.read(p00).rgb;
+        float3 c10 = src.read(p10).rgb;
+        float3 c01 = src.read(p01).rgb;
+        float3 c11 = src.read(p11).rgb;
+        float3 l = p.luma.xyz;
+        float ys = p.scaleBias.z;
+        float yb = p.scaleBias.w;
+        yDst.write(float4(clamp(dot(c00, l) * ys + yb, 0.0f, 1.0f), 0, 0, 1), p00);
+        if (p00.x + 1 < w) {
+            yDst.write(float4(clamp(dot(c10, l) * ys + yb, 0.0f, 1.0f), 0, 0, 1), p10);
+        }
+        if (p00.y + 1 < h) {
+            yDst.write(float4(clamp(dot(c01, l) * ys + yb, 0.0f, 1.0f), 0, 0, 1), p01);
+            if (p00.x + 1 < w) {
+                yDst.write(float4(clamp(dot(c11, l) * ys + yb, 0.0f, 1.0f), 0, 0, 1), p11);
+            }
+        }
+        if (gid.x < uvDst.get_width() && gid.y < uvDst.get_height()) {
+            float3 avg = (c00 + c10 + c01 + c11) * 0.25f;
+            float yAvg = dot(avg, l);
+            float cb = (avg.b - yAvg) * p.scaleBias.x;
+            float cr = (avg.r - yAvg) * p.scaleBias.y;
+            float2 uv = clamp(float2(cb, cr) * p.uvScaleBias.x + p.uvScaleBias.y, 0.0f, 1.0f);
+            uvDst.write(float4(uv, 0, 1), gid);
+        }
+    }
     """
 
     static func selfCheck() -> [String] {
@@ -452,7 +697,6 @@ final class StreamCapture {
         capture.stop()
         capture.deliveryQueue.sync {}
         lock.lock()
-        defer { lock.unlock() }
         if timestamps.count < 3 { failures.append("capture pacing delivered only \(timestamps.count) frames") }
         // Deadlines are phase-locked and accept a quarter frame early, and the first frame may land
         // anywhere in its period: over the run, at most half a frame more than fps × span.
@@ -464,6 +708,102 @@ final class StreamCapture {
         // deadline check, so allow 1 ms of stamping jitter.
         for (a, b) in zip(timestamps, timestamps.dropFirst()) where b - a < 0.074 {
             failures.append("capture pacing interval \(b - a) < 0.074")
+        }
+        lock.unlock()
+
+        // Verify optional Metal NV12 compute output across video and full range Rec.709.
+        let nv12Checks: [(Bool, [(Int, Int, Int, Int, Int)])] = [
+            (false, [(1, 0, 16, 128, 128), (1, 3, 63, 102, 240), (6, 3, 173, 42, 26),
+                     (1, 5, 32, 240, 118), (6, 5, 235, 128, 128), (1, 7, 16, 128, 128)]),
+            (true, [(1, 0, 0, 128, 128), (1, 3, 54, 99, 255), (6, 3, 182, 30, 12),
+                    (1, 5, 18, 255, 116), (6, 5, 255, 128, 128), (1, 7, 0, 128, 128)])
+        ]
+        for (fullRange, points) in nv12Checks {
+            var delivered: CVPixelBuffer?
+            capture.start(width: 8, height: 8, fps: 60, nv12: (fullRange: fullRange, colorspace: 1)) { buffer, _ in
+                lock.lock()
+                if delivered == nil { delivered = buffer }
+                lock.unlock()
+            }
+            let waitEnd = CACurrentMediaTime() + 0.25
+            while CACurrentMediaTime() < waitEnd {
+                lock.lock()
+                let done = delivered != nil
+                lock.unlock()
+                if done { break }
+                RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.005))
+            }
+            capture.stop()
+            capture.deliveryQueue.sync {}
+            lock.lock()
+            let buffer = delivered
+            lock.unlock()
+            guard let buffer else {
+                failures.append("capture NV12 fullRange=\(fullRange) delivered no frame")
+                continue
+            }
+            let expectedFormat = fullRange ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+            if CVPixelBufferGetPixelFormatType(buffer) != expectedFormat || CVPixelBufferGetIOSurface(buffer) == nil {
+                failures.append("capture NV12 fullRange=\(fullRange) wrong format or missing IOSurface")
+                continue
+            }
+            CVPixelBufferLockBaseAddress(buffer, .readOnly)
+            let yBase = CVPixelBufferGetBaseAddressOfPlane(buffer, 0)!.assumingMemoryBound(to: UInt8.self)
+            let yStride = CVPixelBufferGetBytesPerRowOfPlane(buffer, 0)
+            let uvBase = CVPixelBufferGetBaseAddressOfPlane(buffer, 1)!.assumingMemoryBound(to: UInt8.self)
+            let uvStride = CVPixelBufferGetBytesPerRowOfPlane(buffer, 1)
+            for (x, y, ey, ecb, ecr) in points {
+                let gy = Int(yBase[y * yStride + x])
+                let uvOff = (y / 2) * uvStride + (x / 2) * 2
+                let gcb = Int(uvBase[uvOff])
+                let gcr = Int(uvBase[uvOff + 1])
+                if abs(gy - ey) > 2 || abs(gcb - ecb) > 2 || abs(gcr - ecr) > 2 {
+                    failures.append("capture NV12(\(fullRange)) (\(x),\(y)) got (\(gy),\(gcb),\(gcr)) != (\(ey),\(ecb),\(ecr))")
+                }
+            }
+            CVPixelBufferUnlockBaseAddress(buffer, .readOnly)
+        }
+
+        // Verify off-main copyGame + dedicated gameCache + 60-frame periodic cache flush.
+        if let queue = renderer.device.makeCommandQueue(),
+           let testPool = Self.makePool(width: 8, height: 8) {
+            let gameLayer = CAMetalLayer()
+            gameLayer.device = renderer.device
+            gameLayer.pixelFormat = .bgra8Unorm
+            gameLayer.framebufferOnly = false
+            gameLayer.drawableSize = CGSize(width: 8, height: 8)
+            gameLayer.isHidden = false
+            view.metalLayer.addSublayer(gameLayer)
+            defer { gameLayer.removeFromSuperlayer() }
+            capture.start(width: 8, height: 8, fps: 120) { _, _ in }
+            let bgDone = DispatchSemaphore(value: 0)
+            var bgFailed: String?
+            DispatchQueue.global(qos: .userInitiated).async {
+                let deadline = CACurrentMediaTime() + 0.5
+                for i in 0..<65 {
+                    if capture.allocateGame(testPool) == nil {
+                        bgFailed = "capture gameCache allocation failed at frame \(i)"
+                        break
+                    }
+                }
+                if CACurrentMediaTime() < deadline,
+                   let cb = queue.makeCommandBuffer(),
+                   let drawable = gameLayer.nextDrawable() {
+                    capture.hookLock.lock()
+                    capture.hookNextTime = 0
+                    capture.hookLock.unlock()
+                    capture.copyGame(commandBuffer: cb, drawable: drawable)
+                    cb.commit()
+                    cb.waitUntilCompleted()
+                }
+                bgDone.signal()
+            }
+            while bgDone.wait(timeout: .now()) == .timedOut {
+                RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.002))
+            }
+            if let bgFailed { failures.append(bgFailed) }
+            capture.stop()
+            capture.deliveryQueue.sync {}
         }
         return failures
     }
