@@ -33,6 +33,7 @@
 #include <map>
 #include <poll.h>
 #include <random>
+#include <shared_mutex>
 #include <unistd.h>
 
 using namespace std::chrono_literals;
@@ -276,6 +277,14 @@ struct WivrnSession::impl
 
 	// connection state (valid while connected)
 	mutable std::mutex cnx_mutex;
+	// A video send uses control/stream outside cnx_mutex (one eye is ~150 datagrams, about 1 ms on loopback, and held
+	// cnx_mutex up to twice that per frame: the other eye's send, send_audio, haptics, set_microphone and the headset's
+	// battery packets waited behind it). Shared while a send runs, exclusive (then cnx_mutex) to replace or destroy the
+	// sockets, so a socket is never destroyed under a send and the stream socket's port (bound to the listening port)
+	// is free again before the next headset's handshake. Concurrent sends on one socket are WiVRn's own design:
+	// UDP::send_raw keeps its encrypter and iovecs thread_local and draws IV counters from an atomic, each datagram is
+	// one writev; TCP::send_raw serialises a whole packet (encryption + sendmsg) under the socket's own mutex.
+	std::shared_mutex sockets_mutex;
 	std::unique_ptr<control_socket> control;
 	std::unique_ptr<stream_socket> stream;
 	std::optional<HeadsetInfo> info;
@@ -939,6 +948,7 @@ void WivrnSession::impl::run_connection(wivrn::TCP && tcp)
 	if (not strm->get_fd() or cfg.tcp_only)
 		strm.reset();
 	{
+		std::unique_lock sockets(sockets_mutex);
 		std::lock_guard lock(cnx_mutex);
 		control = std::move(ctl);
 		stream = std::move(strm);
@@ -1012,6 +1022,7 @@ void WivrnSession::impl::accept_loop()
 		}
 		bool was = is_connected.exchange(false);
 		{
+			std::unique_lock sockets(sockets_mutex); // waits for a video send still using them
 			std::lock_guard lock(cnx_mutex);
 			control.reset();
 			stream.reset();
@@ -1079,16 +1090,24 @@ void WivrnSession::impl::send_frame_eye(int eye, const Frame & f, uint64_t wire,
 	        .send_end = 0,
 	};
 
-	std::unique_lock lock(cnx_mutex);
-	if (not control)
+	// Only the pointers under cnx_mutex; the send itself under sockets_mutex (shared), see there.
+	std::shared_lock sockets(sockets_mutex);
+	control_socket * ctl;
+	stream_socket * strm;
+	{
+		std::lock_guard lock(cnx_mutex);
+		ctl = control.get();
+		strm = stream.get();
+	}
+	if (not ctl)
 		return; // disconnected while encoding
 	// All of a frame on one channel, as WiVRn's server does (its `control` SendData is only for the H.264 Vulkan
 	// parameter sets): the client drops shards older than its current frame, so an IDR on TCP that arrives after
 	// the next P frames on UDP was thrown away and the decoder fed P frames with no reference (live run with a
 	// d3d11bench --vr frame stream: "Drop shard for old frame 1 (current 4)", then avcodec_send_packet failed
 	// and the client closed the session). A lost IDR is re-requested by the feedback path (idr[]).
-	bool on_control = not stream or cfg.tcp_only;
-	stats.bytes_sent += send_video_shards(control.get(), on_control ? nullptr : stream.get(), shard, out.annexb, timing,
+	bool on_control = not strm or cfg.tcp_only;
+	stats.bytes_sent += send_video_shards(ctl, on_control ? nullptr : strm, shard, out.annexb, timing,
 	                                      [this] { return clock.to_headset(now_ns()); });
 	stats.frames_sent++;
 	if (out.idr)

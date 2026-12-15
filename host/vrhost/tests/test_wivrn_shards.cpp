@@ -3,7 +3,8 @@
 // compared byte for byte with the packets WiVRn's serializer gives for the same shards, on the stream socket (UDP, one
 // datagram per shard, AES-128-CTR with the IV counter in front) and on the control socket (TCP, one length-prefixed
 // packet, one continuous AES-128-CTR stream). A SHA-256 of the plaintext packets pins the bytes as the sender produced
-// them before its send path was optimised (any change to the wire shows up here first).
+// them before its send path was optimised (any change to the wire shows up here first). Last, both eyes are sent at
+// once from two threads on one socket, as WivrnSession does now.
 #include "check.h"
 
 #include "wivrn/video_shards.h"
@@ -18,6 +19,7 @@
 #include <array>
 #include <cstring>
 #include <map>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -288,6 +290,54 @@ static void tcp_wire(bool encrypted, const char * golden)
 	close(lfd);
 }
 
+// Both eyes from two threads at once on one encrypted stream socket (WivrnSession no longer serialises the eyes'
+// sends): every datagram decrypts to one of the expected packets, each exactly once, in order per eye, and no IV
+// counter is used twice.
+static void concurrent_eyes()
+{
+	UdpPeer peer;
+	auto sender = udp_sender(peer, true);
+	constexpr int frames = 6;
+	std::array<Bytes, 2> data{eye_data(100'000, 21), eye_data(90'000, 22)};
+	std::map<Bytes, std::pair<int, size_t>> where; // plaintext -> (eye, position in the eye's packet sequence)
+	std::array<size_t, 2> count{};
+	for (int eye = 0; eye < 2; ++eye)
+		for (int f = 0; f < frames; ++f)
+			for (auto & p: reference_packets(first_shard(uint8_t(eye), 100 + f), data[eye], false))
+				where[p] = {eye, count[eye]++};
+	std::thread right([&] {
+		for (int f = 0; f < frames; ++f)
+		{
+			auto shard = first_shard(1, 100 + f);
+			Bytes d = data[1];
+			send_video_shards(nullptr, sender.get(), shard, d, timing, fixed_now);
+		}
+	});
+	for (int f = 0; f < frames; ++f)
+	{
+		auto shard = first_shard(0, 100 + f);
+		Bytes d = data[0];
+		send_video_shards(nullptr, sender.get(), shard, d, timing, fixed_now);
+	}
+	right.join();
+	auto got = peer.receive(count[0] + count[1]);
+	REQUIRE(got.size() == count[0] + count[1]);
+	std::set<uint64_t> counters;
+	std::array<size_t, 2> next{};
+	for (auto & d: got)
+	{
+		counters.insert(counter_of(d));
+		auto it = where.find(decrypt_datagram(d));
+		REQUIRE(it != where.end());
+		auto [eye, pos] = it->second;
+		CHECK(pos == next[eye]);
+		next[eye] = pos + 1;
+		where.erase(it);
+	}
+	CHECK(where.empty() and counters.size() == got.size());
+	CHECK(next[0] == count[0] and next[1] == count[1]);
+}
+
 int main()
 {
 	// plaintext bytes are the same with and without AES
@@ -297,5 +347,6 @@ int main()
 	udp_wire(true, udp_golden);
 	tcp_wire(false, tcp_golden);
 	tcp_wire(true, tcp_golden);
+	concurrent_eyes();
 	return test_result("wivrn_shards");
 }

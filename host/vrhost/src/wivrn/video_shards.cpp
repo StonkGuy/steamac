@@ -15,6 +15,9 @@ size_t send_video_shards(control_socket * control, stream_socket * stream, th::v
 {
 	bool on_control = stream == nullptr;
 	ssize_t max_payload = on_control ? std::numeric_limits<uint32_t>::max() : th::video_stream_data_shard::max_payload_size;
+	// Serialized in place, no copy of the shard per packet: the packet's buffers keep their capacity across shards and
+	// frames (typed_socket::send does the same with its own thread_local packet; send_raw only reads it).
+	thread_local wivrn::serialization_packet packet;
 	size_t sent = 0;
 	auto begin = data.begin(), end = data.end();
 	while (begin != end)
@@ -30,9 +33,15 @@ size_t send_video_shards(control_socket * control, stream_socket * stream, th::v
 		try
 		{
 			if (on_control)
-				control->send(th::video_stream_data_shard{shard});
+			{
+				control_socket::serialize(packet, shard);
+				control->send_raw(std::move(packet));
+			}
 			else
-				stream->send(th::video_stream_data_shard{shard});
+			{
+				stream_socket::serialize(packet, shard);
+				stream->send_raw(std::move(packet));
+			}
 		}
 		catch (...)
 		{
