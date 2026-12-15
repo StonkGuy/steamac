@@ -188,7 +188,7 @@ static int objects_walk(struct object_walk *w, uint8_t *payload, int output) {
     if (output) return 1;
     uint64_t value = *(uint64_t *)payload;
     if (is_vpool(w->h, value))
-      return !object_validating(w->mode) || ((struct vpool *)(uintptr_t)value)->used;
+      return !object_validating(w->mode) || atomic_load_explicit(&((struct vpool *)(uintptr_t)value)->used, memory_order_acquire);
     return object_field(w, (void *)payload);
   }
   if (!output) switch (call) {

@@ -5,6 +5,7 @@
  * The implementations are small fakes with the real param layouts, plus real Metal for newBuffer. */
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#import <QuartzCore/CAMetalLayer.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -93,12 +94,12 @@ static NTSTATUS f_argsinfo(void *a) { (void)a; return 0; }
 static NTSTATUS f_noop(void *a) { (void)a; return 0; }
 static NTSTATUS f_fault(void *a) { (void)a; return *(volatile int *)(uintptr_t)0x10; }
 /* an autoreleased result whose lifetime the test watches */
-static int probe_alive;
+static _Atomic int probe_alive;
 @interface Probe : NSObject
 @end
 @implementation Probe
-- (instancetype)init { if ((self = [super init])) probe_alive = 1; return self; }
-- (void)dealloc { probe_alive = 0; [super dealloc]; }
+- (instancetype)init { if ((self = [super init])) atomic_fetch_add(&probe_alive, 1); return self; }
+- (void)dealloc { atomic_fetch_sub(&probe_alive, 1); [super dealloc]; }
 @end
 /* A shared event keeps the actual notification block registered by host_call(104). Delivering it
  * explicitly makes the after-destroy race deterministic, without depending on Metal queue timing. */
@@ -238,17 +239,44 @@ static NTSTATUS f_display(void *a) {
 - (id)layer { return fakeLayer; }
 - (id)texture { return fakeTexture; }
 @end
-static _Atomic int drawable_tex_asked;
+static _Atomic int drawable_tex_asked, drawable_hold, drawable_in_flight, force_nil_drawable;
+static _Atomic uint64_t last_next_drawable, last_drawable_tex, last_render_color0_tex, last_present_drawable, present_calls;
 static id next_drawable_obj;
 static NTSTATUS f_next_drawable(void *a) {
   struct unixcall_generic_obj_obj_ret *p = a;
-  p->ret = (obj_handle_t)next_drawable_obj;
+  if (next_drawable_obj) {
+    p->ret = (obj_handle_t)next_drawable_obj;
+    return 0;
+  }
+  if (atomic_load(&drawable_hold)) {
+    atomic_store(&drawable_in_flight, 1);
+    while (atomic_load(&drawable_hold)) usleep(1000);
+  }
+  p->ret = atomic_load(&force_nil_drawable) ? 0 : (obj_handle_t)[(CAMetalLayer *)p->handle nextDrawable];
+  atomic_store(&last_next_drawable, p->ret);
   return 0;
 }
 static NTSTATUS f_drawable_tex(void *a) {
   struct unixcall_generic_obj_obj_ret *p = a;
   atomic_fetch_add(&drawable_tex_asked, 1);
-  p->ret = p->handle ? (obj_handle_t)[(FakeDrawable *)p->handle texture] : 0;
+  p->ret = p->handle ? (obj_handle_t)[(id<CAMetalDrawable>)p->handle texture] : 0;
+  atomic_store(&last_drawable_tex, p->ret);
+  return 0;
+}
+static NTSTATUS f_present(void *a) {
+  struct unixcall_generic_obj_obj_noret *p = a;
+  atomic_store(&last_present_drawable, p->arg);
+  atomic_fetch_add(&present_calls, 1);
+  return 0;
+}
+static NTSTATUS f_slack_dirty_async(void *a) {
+  memset((uint8_t *)a + sizeof(struct unixcall_generic_obj_obj_noret), 0xbb, 512);
+  return 0;
+}
+static NTSTATUS f_slack_probe(void *a) {
+  const uint8_t *p = (const uint8_t *)a + sizeof(struct unixcall_generic_obj_ret);
+  for (size_t i = 0; i < 512; i++) if (p[i] != 0) return (NTSTATUS)0xC0000001;
+  ((struct unixcall_generic_obj_ret *)a)->ret = 1;
   return 0;
 }
 /* waitUntilCompleted and status as DXMT's unix side, counting what reaches the host */
@@ -271,13 +299,14 @@ static NTSTATUS f_compute_enc(void *a) { struct unixcall_generic_obj_uint64_obj_
 static NTSTATUS f_render_enc(void *a) {
   struct unixcall_generic_obj_uint64_obj_ret *p = a;
   const struct WMTRenderPassInfo *i = (const void *)(uintptr_t)p->arg;
-  return f_new_encoder(&p->ret, 32, !i || i->render_target_width != 640);
+  if (i && i->colors[0].texture) atomic_store(&last_render_color0_tex, i->colors[0].texture);
+  return f_new_encoder(&p->ret, 32, !i || (i->render_target_width != 640 && i->render_target_width != 16));
 }
 static NTSTATUS f_end_encoding(void *a) { enc_note(33, ((struct unixcall_generic_obj_noret *)a)->handle); return 0; }
 static NTSTATUS f_compute_encode(void *a) { enc_note(37, ((struct unixcall_generic_obj_cmd_noret *)a)->encoder); return 0; }
 const void *wmtr_impl_funcs[WMTR_NCALLS] = {[120] = f_newshared, [123] = f_eventport, [124] = f_eventwithport, [12] = f_commit, [1] = f_release, [17] = f_signal, [25] = f_newlibrary, [76] = f_sm50compile, [11] = f_command_buffer, [101] = f_display, [100] = f_update_display, [13] = f_cb_wait, [14] = f_cb_status, [102] = f_cb_wait_event, [30] = f_blit_enc, [31] = f_compute_enc, [32] = f_render_enc,
-                                    [33] = f_end_encoding, [37] = f_compute_encode, [8] = f_getcstring, [26] = f_newfunction, [38] = f_render_encode,
-                                    [21] = f_newtexture, [24] = f_align, [40] = f_width, [41] = f_height, [29] = f_compile, [116] = f_cache_get, [42] = f_slow, [39] = f_pixelformat, [47] = f_noop, [48] = f_noop, [53] = f_autoreleased, [5] = f_fault, [66] = f_drawable_tex, [67] = f_next_drawable, [88] = f_argsinfo, [45] = f_replace, [145] = f_getbytes};
+                                    [33] = f_end_encoding, [37] = f_compute_encode, [8] = f_getcstring, [26] = f_newfunction, [38] = f_render_encode, [4] = f_slack_probe, [65] = f_slack_dirty_async,
+                                    [21] = f_newtexture, [24] = f_align, [40] = f_width, [41] = f_height, [29] = f_compile, [116] = f_cache_get, [42] = f_slow, [39] = f_pixelformat, [47] = f_present, [48] = f_present, [53] = f_autoreleased, [5] = f_fault, [66] = f_drawable_tex, [67] = f_next_drawable, [88] = f_argsinfo, [45] = f_replace, [145] = f_getbytes};
 
 /* ---------------- loopback transport ---------------- */
 static struct wmtr_host *H;
@@ -1052,15 +1081,16 @@ int main(void) {
       if (pthread_create(&wd, NULL, burst_watchdog, NULL) == 0) pthread_detach(wd);
       for (int i = 0; i < nbuf; i++) remote(1, &bh[i]); /* async: no allocation or sync call drains the ring */
       /* a sync call drains the ring and the host moves queued frees into it before handling its request */
-      for (int i = 0; i < 8 && R->free_head - h0 < (uint64_t)nbuf; i++) {
+      for (int i = 0; i < 8 && __atomic_load_n(&R->free_head, __ATOMIC_ACQUIRE) - h0 < (uint64_t)nbuf; i++) {
         struct unixcall_generic_obj_uint64_ret q = {0};
         remote(39, &q);
         usleep(1000);
       }
-      CHECK(R->free_head - h0 == (uint64_t)nbuf, "burst: %llu of %d frees delivered",
-            (unsigned long long)(R->free_head - h0), nbuf);
-      CHECK(R->free_head - R->free_tail <= WMTR_FREE_RING, "free ring overrun: %llu entries",
-            (unsigned long long)(R->free_head - R->free_tail));
+      uint64_t fh_after = __atomic_load_n(&R->free_head, __ATOMIC_ACQUIRE);
+      CHECK(fh_after - h0 == (uint64_t)nbuf, "burst: %llu of %d frees delivered",
+            (unsigned long long)(fh_after - h0), nbuf);
+      CHECK(fh_after - __atomic_load_n(&R->free_tail, __ATOMIC_ACQUIRE) <= WMTR_FREE_RING, "free ring overrun: %llu entries",
+            (unsigned long long)(fh_after - __atomic_load_n(&R->free_tail, __ATOMIC_ACQUIRE)));
       atomic_store_explicit(&burst_done, 1, memory_order_relaxed);
     }
     test_vr(dev);
@@ -1512,6 +1542,303 @@ int main(void) {
         void *cret = NULL;
         pthread_join(ct, &cret);
         CHECK((NTSTATUS)(intptr_t)cret == 0, "CacheReader_get returned %d", (int)(intptr_t)cret);
+      }
+      { /* async drawable chain (67 -> 66 -> 32 -> 38 -> 33 -> 47 -> 12 -> 13 -> 14):
+           0 sync RPCs per steady-state presenting frame, WMTR_ASYNC_DRAWABLE=0 fallback,
+           non-blocking executor during slow nextDrawable, cross-slot pool pop ordering (dec_slot=1),
+           mid-flight nil-drawable fallback + recovery, CB slot collision/error safety, and scratch mark. */
+        int ch_on = !getenv("WMTR_CLIENT_HANDLES") || atoi(getenv("WMTR_CLIENT_HANDLES"));
+        int ps_on = !getenv("WMTR_PUBLISHED_STATE") || atoi(getenv("WMTR_PUBLISHED_STATE"));
+        int ad_on = !getenv("WMTR_ASYNC_DRAWABLE") || atoi(getenv("WMTR_ASYNC_DRAWABLE"));
+        CAMetalLayer *layer = [[CAMetalLayer layer] retain];
+        layer.device = dev;
+        layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+        layer.drawableSize = CGSizeMake(16, 16);
+        layer.maximumDrawableCount = 3;
+        id<MTLCommandQueue> real_cb_queue = [dev newCommandQueue];
+        /* fresh zero-size layer is not ready -> sync call 67 returns 0 and call 66(0) returns 0 */
+        CAMetalLayer *zlayer = [[CAMetalLayer layer] retain];
+        zlayer.device = dev;
+        zlayer.drawableSize = CGSizeMake(0, 0);
+        struct unixcall_generic_obj_obj_ret dz = {(obj_handle_t)zlayer, 0xdead};
+        CHECK(remote(67, &dz) == 0 && dz.ret == 0, "zero-size layer nextDrawable returned %llx (want 0)", dz.ret);
+        struct unixcall_generic_obj_obj_ret tz = {0, 0xdead};
+        CHECK(remote(66, &tz) == 0 && tz.ret == 0, "drawable.texture(0) returned %llx (want 0)", tz.ret);
+        [zlayer release];
+        /* prime display cache + ready_layers with frame 1 (1 sync call 101 + 1 sync call 67) */
+        struct WMTHDRMetadata meta = {0};
+        struct unixcall_query_display_setting_for_layer dq = {.layer = (obj_handle_t)layer, .hdr_metadata = {&meta}};
+        CHECK(remote(101, &dq) == 0, "prime display cache");
+        struct unixcall_generic_obj_ret p1_pool = {0};
+        CHECK(remote(10, &p1_pool) == 0 && p1_pool.ret, "frame 1 pool");
+        struct unixcall_generic_obj_obj_ret d0 = {(obj_handle_t)layer, 0};
+        CHECK(remote(67, &d0) == 0 && d0.ret, "frame 1 nextDrawable");
+        struct unixcall_generic_obj_obj_ret t0 = {d0.ret, 0};
+        CHECK(remote(66, &t0) == 0 && t0.ret, "frame 1 drawable.texture");
+        struct unixcall_generic_obj_obj_ret cb0 = {(obj_handle_t)real_cb_queue, 0};
+        CHECK(remote(11, &cb0) == 0 && cb0.ret, "frame 1 cb");
+        struct unixcall_generic_obj_obj_noret p0 = {cb0.ret, d0.ret};
+        CHECK(remote(47, &p0) == 0, "frame 1 present");
+        struct unixcall_generic_obj_noret cm0 = {cb0.ret}, wt0 = {cb0.ret};
+        CHECK(remote(12, &cm0) == 0 && remote(13, &wt0) == 0, "frame 1 commit+wait");
+        obj_handle_t p1h = p1_pool.ret;
+        CHECK(remote(1, &p1h) == 0, "frame 1 pool release");
+        { struct unixcall_generic_obj_uint64_ret sync_q = {0}; remote(39, &sync_q); }
+        /* steady-state frames 2..4: full present pipeline */
+        struct wmtr_host_stats s0, s1;
+        wmtr_host_get_stats(H, &s0);
+        for (int f = 0; f < 3; f++) {
+          atomic_store(&last_next_drawable, 0);
+          atomic_store(&last_drawable_tex, 0);
+          atomic_store(&last_render_color0_tex, 0);
+          atomic_store(&last_present_drawable, 0);
+          struct unixcall_generic_obj_ret pool = {0};
+          CHECK(remote(10, &pool) == 0 && pool.ret, "steady frame %d pool", f);
+          struct unixcall_query_display_setting_for_layer q = {.layer = (obj_handle_t)layer, .hdr_metadata = {&meta}};
+          CHECK(remote(101, &q) == 0, "steady frame %d query display", f);
+          struct unixcall_generic_obj_obj_ret cb = {(obj_handle_t)real_cb_queue, 0};
+          CHECK(remote(11, &cb) == 0 && cb.ret, "steady frame %d cb", f);
+          struct unixcall_generic_obj_obj_ret dr = {(obj_handle_t)layer, 0};
+          CHECK(remote(67, &dr) == 0 && dr.ret, "steady frame %d nextDrawable", f);
+          struct unixcall_generic_obj_obj_ret tx = {dr.ret, 0};
+          CHECK(remote(66, &tx) == 0 && tx.ret, "steady frame %d drawable.texture", f);
+          struct WMTRenderPassInfo rpi; memset(&rpi, 0, sizeof rpi);
+          rpi.render_target_width = 16; rpi.render_target_height = 16;
+          rpi.colors[0].texture = tx.ret;
+          struct unixcall_generic_obj_uint64_obj_ret enc = {cb.ret, (uint64_t)(uintptr_t)&rpi, 0};
+          CHECK(remote(32, &enc) == 0 && enc.ret, "steady frame %d renderEncoder", f);
+          struct wmtcmd_base nop = {.type = WMTRenderCommandNop};
+          struct unixcall_generic_obj_cmd_noret ecmd = {enc.ret, {&nop}};
+          CHECK(remote(38, &ecmd) == 0, "steady frame %d encodeCommands", f);
+          struct unixcall_generic_obj_noret end = {enc.ret};
+          CHECK(remote(33, &end) == 0, "steady frame %d endEncoding", f);
+          struct unixcall_generic_obj_obj_noret pres = {cb.ret, dr.ret};
+          CHECK(remote(47, &pres) == 0, "steady frame %d presentDrawable", f);
+          struct unixcall_generic_obj_noret cm = {cb.ret};
+          CHECK(remote(12, &cm) == 0, "steady frame %d commit", f);
+          if (ch_on && ps_on) {
+            /* Poll published cb_state in SHM (0 sync round trips) */
+            struct unixcall_generic_obj_uint64_ret st = {cb.ret, 0};
+            for (int w = 0; w < 5000 && remote(14, &st) == 0 && st.ret < WMTCommandBufferStatusCompleted; w++) usleep(1000);
+            CHECK(st.ret == WMTCommandBufferStatusCompleted, "steady frame %d status %llu", f, st.ret);
+          } else {
+            struct unixcall_generic_obj_noret wt = {cb.ret};
+            struct unixcall_generic_obj_uint64_ret st = {cb.ret, 0};
+            CHECK(remote(13, &wt) == 0, "steady frame %d wait", f);
+            CHECK(remote(14, &st) == 0 && st.ret == WMTCommandBufferStatusCompleted, "steady frame %d status %llu", f, st.ret);
+          }
+          obj_handle_t ph = pool.ret;
+          CHECK(remote(1, &ph) == 0, "steady frame %d pool release", f);
+          uint64_t hd = atomic_load(&last_next_drawable), ht = atomic_load(&last_drawable_tex);
+          CHECK(hd && (hd & WMTR_REF_MASK) != WMTR_HANDLE_TAG, "resolved drawable %llx", hd);
+          if (ps_on && !(ch_on && ad_on)) {
+            /* sync nextDrawable sideband answers MetalDrawable_texture without calling f_drawable_tex on host */
+            CHECK(ht == 0 && (tx.ret & WMTR_REF_MASK) != WMTR_HANDLE_TAG, "sideband tex %llx (host asked=%llx)", tx.ret, ht);
+            CHECK(atomic_load(&last_render_color0_tex) == tx.ret, "render pass color0 %llx != sideband tex %llx",
+                  atomic_load(&last_render_color0_tex), tx.ret);
+          } else {
+            CHECK(ht && (ht & WMTR_REF_MASK) != WMTR_HANDLE_TAG, "resolved texture %llx", ht);
+            CHECK(atomic_load(&last_render_color0_tex) == ht, "render pass color0 %llx != drawable tex %llx",
+                  atomic_load(&last_render_color0_tex), ht);
+          }
+          CHECK(atomic_load(&last_present_drawable) == hd, "present drawable %llx != host drawable %llx",
+                atomic_load(&last_present_drawable), hd);
+        }
+        wmtr_host_get_stats(H, &s1);
+        { struct unixcall_generic_obj_uint64_ret sync_q = {0}; remote(39, &sync_q); }
+        printf("steady-state 3 frames (%s): %llu sync requests\n",
+               (ch_on && ps_on && ad_on) ? "async-drawable" : (!ad_on ? "WMTR_ASYNC_DRAWABLE=0" : "fallback"),
+               s1.sync_requests - s0.sync_requests);
+        if (ch_on && ps_on && ad_on) {
+          CHECK(s1.sync_requests - s0.sync_requests == 0,
+                "3 full steady-state presenting frames: %llu sync requests (want 0)", s1.sync_requests - s0.sync_requests);
+        } else if (ch_on && ps_on && !ad_on) {
+          /* WMTR_ASYNC_DRAWABLE=0 preserves sync nextDrawable (1 sync/frame across 3 frames) */
+          CHECK(s1.sync_requests - s0.sync_requests == 3,
+                "WMTR_ASYNC_DRAWABLE=0 across 3 frames: %llu sync requests (want 3)", s1.sync_requests - s0.sync_requests);
+        }
+        /* non-blocking present_q + cross-slot autorelease pool pop ordering (dec_slot = 1) */
+        if (ch_on && ps_on && ad_on) {
+          atomic_store(&drawable_in_flight, 0);
+          atomic_store(&drawable_hold, 1);
+          struct unixcall_generic_obj_obj_ret cb = {(obj_handle_t)real_cb_queue, 0};
+          struct unixcall_generic_obj_obj_ret dr = {(obj_handle_t)layer, 0};
+          struct unixcall_generic_obj_obj_ret tx = {0, 0};
+          remote(11, &cb);
+          remote(67, &dr);
+          tx.handle = dr.ret;
+          remote(66, &tx);
+          struct unixcall_generic_obj_obj_noret pres = {cb.ret, dr.ret};
+          struct unixcall_generic_obj_noret cm = {cb.ret};
+          remote(47, &pres);
+          remote(12, &cm);
+          for (int i = 0; i < 2000 && !atomic_load(&drawable_in_flight); i++) usleep(1000);
+          CHECK(atomic_load(&drawable_in_flight) == 1, "async nextDrawable did not enter present_q");
+          /* another untouched thread's sync call 39 completes immediately while present_q is held */
+          __block NTSTATUS other_st = -1;
+          __block uint64_t other_ret = 0;
+          __block _Atomic int other_done = 0;
+          dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            struct unixcall_generic_obj_uint64_ret q = {0};
+            other_st = remote(39, &q);
+            other_ret = q.ret;
+            atomic_store(&other_done, 1);
+          });
+          for (int i = 0; i < 500 && !atomic_load(&other_done); i++) usleep(1000);
+          CHECK(atomic_load(&other_done) == 1 && other_st == 0 && other_ret == 70,
+                "executor stalled behind blocked async nextDrawable (done=%d st=%x ret=%llu)",
+                atomic_load(&other_done), other_st, other_ret);
+          /* cross-slot pool pop while present_q is active (dec_slot=1 invariant):
+             slot X drains P1 (deferred to present_q), then opens P2 and allocates Probe2 into P2;
+             with dec_slot=1, P2 waits behind P1's pop so Probe2 stays alive until P2 pops */
+          atomic_store(&probe_alive, 0);
+          __block _Atomic int slotx_stage = 0;
+          __block _Atomic int slotx_alive_after_p1 = -1;
+          __block _Atomic int slotx_alive_after_p2 = -1;
+          __block _Atomic int slotx_done = 0;
+          dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            struct unixcall_generic_obj_ret p1 = {0}, p2 = {0}, ar1 = {0}, ar2 = {0};
+            remote(10, &p1);
+            remote(53, &ar1);
+            struct unixcall_generic_obj_uint64_ret q = {0};
+            remote(39, &q); /* flush P1 + ar1 creation while present_q is blocked */
+            obj_handle_t h1 = p1.ret;
+            remote(1, &h1);  /* deferred to present_q behind blocked nextDrawable */
+            remote(10, &p2); /* must wait behind h1 release (dec_slot=1) */
+            atomic_store(&slotx_stage, 1);
+            remote(53, &ar2); /* sync: blocks behind h1 + p2 on present_q because slot_deferred > 0 */
+            struct unixcall_generic_obj_uint64_ret q2_sync = {0};
+            remote(39, &q2_sync);
+            atomic_store(&slotx_alive_after_p1, atomic_load(&probe_alive));
+            obj_handle_t h2 = p2.ret;
+            remote(1, &h2);
+            remote(39, &q);
+            atomic_store(&slotx_alive_after_p2, atomic_load(&probe_alive));
+            atomic_store(&slotx_done, 1);
+          });
+          for (int i = 0; i < 2000 && !atomic_load(&slotx_stage); i++) usleep(1000);
+          CHECK(atomic_load(&slotx_stage) == 1, "cross-slot pool test did not reach deferred release");
+          usleep(20000);
+          CHECK(atomic_load(&slotx_done) == 0, "cross-slot P2 ran ahead of deferred P1 pop (dec_slot=1 missing)");
+          atomic_store(&drawable_hold, 0);
+          for (int i = 0; i < 2000 && !atomic_load(&slotx_done); i++) usleep(1000);
+          CHECK(atomic_load(&slotx_done) == 1 && atomic_load(&slotx_alive_after_p1) == 1 &&
+                atomic_load(&slotx_alive_after_p2) == 0,
+                "cross-slot deferred pool pop: done=%d alive_after_p1=%d alive_after_p2=%d",
+                atomic_load(&slotx_done), atomic_load(&slotx_alive_after_p1), atomic_load(&slotx_alive_after_p2));
+          struct unixcall_generic_obj_noret wt = {cb.ret};
+          CHECK(remote(13, &wt) == 0, "wait after unblocked present_q");
+        }
+        /* mid-flight nil drawable transition: forced nil skips present cleanly, clears ready_layers, then recovers */
+        atomic_store(&force_nil_drawable, 1);
+        uint64_t pres_before = atomic_load(&present_calls);
+        {
+          struct unixcall_generic_obj_obj_ret cb = {(obj_handle_t)real_cb_queue, 0};
+          struct unixcall_generic_obj_obj_ret dr = {(obj_handle_t)layer, 0};
+          CHECK(remote(11, &cb) == 0 && remote(67, &dr) == 0, "nil-transition cb+nextDrawable");
+          struct unixcall_generic_obj_obj_ret tx = {dr.ret, 0};
+          CHECK(remote(66, &tx) == 0, "nil-transition drawable.texture");
+          struct WMTRenderPassInfo rpi; memset(&rpi, 0, sizeof rpi);
+          rpi.render_target_width = 16; rpi.render_target_height = 16;
+          rpi.colors[0].texture = tx.ret;
+          struct unixcall_generic_obj_uint64_obj_ret enc = {cb.ret, (uint64_t)(uintptr_t)&rpi, 0};
+          remote(32, &enc);
+          struct unixcall_generic_obj_noret end = {enc.ret};
+          remote(33, &end);
+          struct unixcall_generic_obj_obj_noret pres = {cb.ret, dr.ret};
+          CHECK(remote(47, &pres) == 0, "nil-transition present");
+          struct unixcall_generic_obj_noret cm = {cb.ret}, wt = {cb.ret};
+          CHECK(remote(12, &cm) == 0 && remote(13, &wt) == 0, "nil-transition commit+wait");
+          struct unixcall_generic_obj_uint64_ret st = {cb.ret, 0};
+          CHECK(remote(14, &st) == 0 && st.ret == WMTCommandBufferStatusCompleted, "nil-transition CB status %llu", st.ret);
+        }
+        CHECK(atomic_load(&present_calls) == pres_before, "nil drawable must skip presentDrawable");
+        /* next call 67 while unavailable must now be sync and return 0 (ready_layers cleared) */
+        struct unixcall_generic_obj_obj_ret dnil = {(obj_handle_t)layer, 0xdead};
+        CHECK(remote(67, &dnil) == 0 && dnil.ret == 0, "post-nil nextDrawable returned %llx (want 0)", dnil.ret);
+        /* restore availability and verify recovery */
+        atomic_store(&force_nil_drawable, 0);
+        struct unixcall_generic_obj_obj_ret drec = {(obj_handle_t)layer, 0};
+        CHECK(remote(67, &drec) == 0 && drec.ret != 0, "recovered nextDrawable failed");
+        /* CB slot collision + out-of-order publish + failed CB error publish safety */
+        if (ch_on && ps_on) {
+          id<MTLCommandQueue> q2 = [dev newCommandQueue];
+          id<MTLSharedEvent> cev = [dev newSharedEvent];
+          struct unixcall_generic_obj_obj_ret cb1 = {(obj_handle_t)real_cb_queue, 0};
+          CHECK(remote(11, &cb1) == 0 && cb1.ret, "collision cb1");
+          struct unixcall_generic_obj_obj_uint64_noret wev = {cb1.ret, (obj_handle_t)cev, 1};
+          remote(102, &wev);
+          struct unixcall_generic_obj_noret cm1 = {cb1.ret};
+          remote(12, &cm1);
+          /* advance next_cb_handle by WMTR_CB_STATES so cb2 collides with cb1's cb_state index;
+             use dummy probe queue 0x97 so we do not exhaust Metal's 64-uncommitted-CB queue semaphore */
+          struct unixcall_generic_obj_ret cpool = {0};
+          for (uint32_t i = 0; i < WMTR_CB_STATES - 1; i++) {
+            if ((i & 63) == 0) {
+              if (cpool.ret) { obj_handle_t ch = cpool.ret; remote(1, &ch); }
+              remote(10, &cpool);
+            }
+            struct unixcall_generic_obj_obj_ret dummy = {0x97, 0};
+            remote(11, &dummy);
+          }
+          if (cpool.ret) { obj_handle_t ch = cpool.ret; remote(1, &ch); }
+          struct unixcall_generic_obj_obj_ret cb2 = {(obj_handle_t)q2, 0};
+          CHECK(remote(11, &cb2) == 0 && cb2.ret && WMTR_CB_INDEX(cb2.ret) == WMTR_CB_INDEX(cb1.ret),
+                "collision index mismatch %llu vs %llu",
+                (unsigned long long)WMTR_CB_INDEX(cb2.ret), (unsigned long long)WMTR_CB_INDEX(cb1.ret));
+          struct unixcall_generic_obj_noret cm2 = {cb2.ret};
+          remote(12, &cm2);
+          struct unixcall_generic_obj_uint64_ret sync_q = {0};
+          remote(39, &sync_q);
+          struct unixcall_generic_obj_uint64_ret st2 = {cb2.ret, 0};
+          for (int w = 0; w < 5000 && remote(14, &st2) == 0 && st2.ret < WMTCommandBufferStatusCompleted; w++) usleep(1000);
+          CHECK(st2.ret == WMTCommandBufferStatusCompleted, "colliding cb2 did not complete (%llu)", st2.ret);
+          /* cb1 is still running: status(cb1) must fall back to host and say Committed without hanging */
+          atomic_store(&cb_status_asked, 0);
+          struct unixcall_generic_obj_uint64_ret st1 = {cb1.ret, 0};
+          CHECK(remote(14, &st1) == 0 && st1.ret == MTLCommandBufferStatusCommitted && atomic_load(&cb_status_asked) == 1,
+                "running older colliding cb1: st=%llu asked=%d", st1.ret, atomic_load(&cb_status_asked));
+          /* unblock cb1 so it finishes AFTER cb2: older cb1 must NOT clobber newer cb2 in cb_state,
+             and status(cb1) must fall back to host and return Completed without hanging on Committed */
+          cev.signaledValue = 1;
+          CHECK(remote(13, &cm1) == 0, "wait cb1");
+          atomic_store(&cb_status_asked, 0);
+          CHECK(remote(14, &st2) == 0 && st2.ret == WMTCommandBufferStatusCompleted && atomic_load(&cb_status_asked) == 0,
+                "newer cb2 clobbered by older cb1 (st=%llu asked=%d)", st2.ret, atomic_load(&cb_status_asked));
+          CHECK(remote(14, &st1) == 0 && st1.ret == WMTCommandBufferStatusCompleted && atomic_load(&cb_status_asked) == 1,
+                "late older cb1 status %llu asked %d", st1.ret, atomic_load(&cb_status_asked));
+          /* failed call 11 + commit publishes Error (5) rather than looping on Committed */
+          struct unixcall_generic_obj_obj_ret bad_cb = {0x98, 0};
+          remote(11, &bad_cb);
+          struct unixcall_generic_obj_noret bad_cm = {bad_cb.ret};
+          remote(12, &bad_cm);
+          remote(39, &sync_q);
+          struct unixcall_generic_obj_uint64_ret bad_st = {bad_cb.ret, 0};
+          CHECK(remote(14, &bad_st) == 0 && bad_st.ret == WMTCommandBufferStatusError,
+                "failed cb status %llu (want Error=5)", bad_st.ret);
+          CHECK(remote(13, &bad_cm) == 0, "wait failed cb");
+          [cev release];
+          [q2 release];
+        }
+        /* scratch high-water mark: async call dirtying slack + long non-zero inline request followed by short call */
+        {
+          struct unixcall_generic_obj_obj_noret da = {0, 0};
+          remote(65, &da); /* async call 65 writes 0xbb into its slack region */
+          struct unixcall_generic_obj_ret sp = {0};
+          uint32_t out_sz = 0;
+          CHECK(raw_request(4, sizeof sp, sizeof sp, NULL, 0, NULL, 0, &sp, sizeof sp, &out_sz) == 0,
+                "scratch slack dirty after short async call");
+          uint8_t dirty[8192];
+          memset(dirty, 0xaa, sizeof dirty);
+          struct wmtcmd_render_setbytes db = {0};
+          db.type = WMTRenderCommandSetFragmentBytes; db.bytes.ptr = dirty; db.length = sizeof dirty;
+          struct unixcall_generic_obj_cmd_noret dc = {0x1234, {&db}};
+          remote(38, &dc); /* long inline request dirtying 8 KiB+ */
+          CHECK(raw_request(4, sizeof sp, sizeof sp, NULL, 0, NULL, 0, &sp, sizeof sp, &out_sz) == 0,
+                "scratch slack dirty after long inline request");
+        }
+        [real_cb_queue release];
+        [layer release];
       }
       /* a call that faults (bad handle) fails, the process lives, and the client is refused from then on */
       struct unixcall_generic_obj_uint64_ret fz = {0};

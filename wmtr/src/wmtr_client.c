@@ -33,6 +33,8 @@ static int client_handles = 1;
 /* WMTR_PUBLISHED_STATE=0 turns off the use of the state the host publishes in the ring (wmtr_proto.h: command
  * buffer state, display setting): every question is a request again */
 static int published_on = 1;
+/* WMTR_ASYNC_DRAWABLE=0 turns off client-assigned handles for MetalLayer_nextDrawable / MetalDrawable_texture */
+static int async_drawable = 1;
 /* WMTUpdateDisplaySetting calls sent: the published display setting is only current once the host has executed
  * as many (wmtr_display_state.updates). A host older than that field never counts: after the first update every
  * question goes to it, as without the published state */
@@ -107,6 +109,8 @@ wmtr_init(void) {
   if (ch && *ch) client_handles = env_int(ch) != 0;
   const char *ps = getenv("WMTR_PUBLISHED_STATE");
   if (ps && *ps) published_on = env_int(ps) != 0;
+  const char *ad = getenv("WMTR_ASYNC_DRAWABLE");
+  if (ad && *ad) async_drawable = env_int(ad) != 0;
   const char *tp = getenv("WMTR_TRACE");
   if (tp && *tp) {
     char path[512];
@@ -754,8 +758,12 @@ take_stopped(uint64_t listener) {
 
 static NTSTATUS
 listener_run(uint64_t listener) {
-  static pNtSetEvent set_event;
-  if (!set_event) set_event = (pNtSetEvent)wmtr_find_nt_set_event();
+  static _Atomic(pNtSetEvent) set_event_fn;
+  pNtSetEvent set_event = atomic_load_explicit(&set_event_fn, memory_order_acquire);
+  if (!set_event) {
+    set_event = (pNtSetEvent)wmtr_find_nt_set_event();
+    if (set_event) atomic_store_explicit(&set_event_fn, set_event, memory_order_release);
+  }
   if (!set_event) { LOG(0, "NtSetEvent not found\n"); return STATUS_UNSUCCESSFUL; }
   LOG(2, "listener %llx running\n", (unsigned long long)listener);
   for (;;) {
@@ -899,8 +907,17 @@ texture_format(obj_handle_t tex) {
 /* NSAutoreleasePool_alloc_init, MTLCommandQueue_commandBuffer and the command encoder creations: the client assigns the handle and does not
  * wait (WMTR_F_CLIENT_HANDLE). DXMT only passes these results back to later calls, which the ring orders after
  * the creation; a failed creation is reported by the host and the calls using its handle fail there. */
-static _Atomic uint64_t next_handle;
+static _Atomic uint64_t next_handle, next_cb_handle;
 static __thread uint32_t next_pool;
+static _Atomic uint64_t layer_gen, layer_clean_gen;
+
+static int
+layer_is_ready(uint64_t layer) {
+  if (!layer) return 0;
+  for (uint32_t i = 0; i < WMTR_READY_LAYERS; i++)
+    if (__atomic_load_n(&R->ready_layers[i], __ATOMIC_ACQUIRE) == layer) return 1;
+  return 0;
+}
 
 static NTSTATUS
 send_client_handle(uint16_t call, void *params, uint32_t size) {
@@ -910,9 +927,14 @@ send_client_handle(uint16_t call, void *params, uint32_t size) {
   if (call == 10) {
     handle = WMTR_HANDLE_TAG | WMTR_HANDLE_POOL | (uint64_t)my_slot() << 32 | ++next_pool;
     ret_off = OFF(struct unixcall_generic_obj_ret, ret);
+  } else if (call == 11) {
+    handle = WMTR_HANDLE_TAG | WMTR_HANDLE_CB | ((atomic_fetch_add_explicit(&next_cb_handle, 1, memory_order_relaxed) + 1) & (WMTR_HANDLE_CB - 1));
+    ret_off = OFF(struct unixcall_generic_obj_obj_ret, ret);
   } else {
-    handle = WMTR_HANDLE_TAG | ((atomic_fetch_add_explicit(&next_handle, 1, memory_order_relaxed) + 1) & (WMTR_HANDLE_POOL - 1));
-    ret_off = call == 30 || call == 11 ? OFF(struct unixcall_generic_obj_obj_ret, ret) : OFF(struct unixcall_generic_obj_uint64_obj_ret, ret);
+    handle = WMTR_HANDLE_TAG | ((atomic_fetch_add_explicit(&next_handle, 1, memory_order_relaxed) + 1) & (WMTR_HANDLE_CB - 1));
+    ret_off = (call == 30 || call == 66 || call == 67)
+                  ? OFF(struct unixcall_generic_obj_obj_ret, ret)
+                  : OFF(struct unixcall_generic_obj_uint64_obj_ret, ret);
     if (call == 32)
       b_in(OFF(struct unixcall_generic_obj_uint64_obj_ret, arg),
            (const void *)(uintptr_t)((struct unixcall_generic_obj_uint64_obj_ret *)params)->arg, sizeof(struct WMTRenderPassInfo));
@@ -947,8 +969,11 @@ dispatch(uint16_t call, void *params, uint32_t size, int sync) {
   switch (call) {
   case 12: { /* MTLCommandBuffer_commit */
     uint64_t handle = ((struct unixcall_generic_obj_noret *)params)->handle;
-    if (cb_is_client(handle))
-      atomic_store_explicit(&cb_committed[WMTR_CB_INDEX(handle)], WMTR_CB_NUMBER(handle), memory_order_release);
+    if (cb_is_client(handle)) {
+      uint64_t idx = WMTR_CB_INDEX(handle), num = WMTR_CB_NUMBER(handle);
+      uint64_t cur = atomic_load_explicit(&cb_committed[idx], memory_order_relaxed);
+      while (cur < num && !atomic_compare_exchange_weak_explicit(&cb_committed[idx], &cur, num, memory_order_release, memory_order_relaxed)) {}
+    }
     b_begin(params, size);
     break;
   }
@@ -967,10 +992,13 @@ dispatch(uint16_t call, void *params, uint32_t size, int sync) {
   case 14: { /* MTLCommandBuffer_status */
     struct unixcall_generic_obj_uint64_ret *p = params;
     if (cb_is_client(p->handle)) {
-      uint32_t status = cb_published(p->handle);
-      if (!status && atomic_load_explicit(&cb_committed[WMTR_CB_INDEX(p->handle)], memory_order_acquire) == WMTR_CB_NUMBER(p->handle))
-        status = WMTR_CB_STATUS_COMMITTED;
-      if (status) { p->ret = status; return STATUS_SUCCESS; }
+      uint64_t idx = WMTR_CB_INDEX(p->handle), num = WMTR_CB_NUMBER(p->handle);
+      uint64_t w = __atomic_load_n(&R->cb_state[idx], __ATOMIC_ACQUIRE);
+      if ((w >> 8) == num) { p->ret = (uint32_t)(w & 0xff); return STATUS_SUCCESS; }
+      if ((w >> 8) < num && atomic_load_explicit(&cb_committed[idx], memory_order_acquire) == num) {
+        p->ret = WMTR_CB_STATUS_COMMITTED;
+        return STATUS_SUCCESS;
+      }
     }
     b_begin(params, size);
     break;
@@ -1053,27 +1081,40 @@ dispatch(uint16_t call, void *params, uint32_t size, int sync) {
     if (st == STATUS_SUCCESS) dims_put(p->handle, call == 41, p->ret);
     return st;
   }
-  case 67: { /* MetalLayer_nextDrawable: host piggybacks (drawable, drawable.texture) in slot->aux */
+  case 67: { /* MetalLayer_nextDrawable: async client handle once host confirms layer is ready;
+              * sync path piggybacks (drawable, drawable.texture) in slot->aux */
     struct unixcall_generic_obj_obj_ret *p = params;
+    uint64_t lgen = atomic_load_explicit(&layer_gen, memory_order_acquire);
+    if (client_handles && async_drawable && published_on &&
+        lgen == atomic_load_explicit(&layer_clean_gen, memory_order_acquire) &&
+        layer_is_ready(p->handle)) {
+      return send_client_handle(call, params, size);
+    }
     uint64_t aux[2] = {0, 0};
     b_begin(p, size);
     NTSTATUS st = send_built_aux(call, 1, p, size, aux);
-    if (st == STATUS_SUCCESS && p->ret) {
-      if (aux[0] == p->ret && aux[1]) {
-        cache_forget(aux[1]);
-        drawable_put(p->ret, aux[1]);
-      } else {
-        drawable_put(p->ret, 0);
+    if (st == STATUS_SUCCESS) {
+      if (p->ret) {
+        if (aux[0] == p->ret && aux[1]) {
+          cache_forget(aux[1]);
+          drawable_put(p->ret, aux[1]);
+        } else {
+          drawable_put(p->ret, 0);
+        }
       }
+      uint64_t cur = atomic_load_explicit(&layer_clean_gen, memory_order_relaxed);
+      while (cur < lgen && !atomic_compare_exchange_weak_explicit(&layer_clean_gen, &cur, lgen, memory_order_release, memory_order_relaxed)) {}
     }
     return st;
   }
-  case 66: { /* MetalDrawable_texture: answered from nextDrawable's sideband when published; otherwise ask and forget cached attrs */
+  case 66: { /* MetalDrawable_texture: nil -> 0; sideband cache on sync drawable; client handle when async;
+              * sync fallback forgets cached dims because the layer recycles drawable texture addresses */
     struct unixcall_generic_obj_obj_ret *p = params;
-    uint64_t tex;
     if (published_on) {
       if (!p->handle) { p->ret = 0; return STATUS_SUCCESS; }
+      uint64_t tex;
       if (drawable_get(p->handle, &tex)) { p->ret = tex; return STATUS_SUCCESS; }
+      if (client_handles && async_drawable) return send_client_handle(call, params, size);
     }
     b_begin(p, size);
     NTSTATUS st = send_built(call, 1, p, size);
@@ -1116,7 +1157,21 @@ dispatch(uint16_t call, void *params, uint32_t size, int sync) {
   case 57: b_begin(params, size); b_in(OFF(struct unixcall_mtldevice_newfxspatialscaler, info), ((struct unixcall_mtldevice_newfxspatialscaler *)params)->info.ptr, sizeof(struct WMTFXSpatialScalerInfo)); break;
   case 58: b_begin(params, size); b_in(OFF(struct unixcall_mtlcommandbuffer_temporal_scale, props), ((struct unixcall_mtlcommandbuffer_temporal_scale *)params)->props.ptr, sizeof(struct WMTFXTemporalScalerProps)); break;
   case 60: case 61: b_begin(params, size); b_cstr(OFF(struct unixcall_nsstring_string, buffer_ptr), ((struct unixcall_nsstring_string *)params)->buffer_ptr.ptr); break;
-  case 70: b_begin(params, size); b_in(OFF(struct unixcall_generic_obj_constptr_noret, arg), ((struct unixcall_generic_obj_constptr_noret *)params)->arg.ptr, sizeof(struct WMTLayerProps)); break;
+  case 70: {
+    atomic_fetch_add_explicit(&layer_gen, 1, memory_order_release);
+    b_begin(params, size);
+    b_in(OFF(struct unixcall_generic_obj_constptr_noret, arg), ((struct unixcall_generic_obj_constptr_noret *)params)->arg.ptr, sizeof(struct WMTLayerProps));
+    NTSTATUS st = send_built(call, sync, params, size);
+    atomic_fetch_add_explicit(&layer_gen, 1, memory_order_release);
+    return st;
+  }
+  case 73: {
+    atomic_fetch_add_explicit(&layer_gen, 1, memory_order_release);
+    b_begin(params, size);
+    NTSTATUS st = send_built(call, sync, params, size);
+    atomic_fetch_add_explicit(&layer_gen, 1, memory_order_release);
+    return st;
+  }
   case 71: b_begin(params, size); b_out(OFF(struct unixcall_generic_obj_ptr_noret, arg), ((struct unixcall_generic_obj_ptr_noret *)params)->arg.ptr, sizeof(struct WMTLayerProps), 0); break;
   case 74: { struct sm50_initialize_params *p = params; b_begin(p, size);
     b_in(OFF(struct sm50_initialize_params, bytecode), p->bytecode, p->bytecode_size);
@@ -1173,12 +1228,23 @@ dispatch(uint16_t call, void *params, uint32_t size, int sync) {
     struct unixcall_query_display_setting_for_layer *p = params;
     const struct wmtr_display_state *d = &R->display;
     uint64_t seq = __atomic_load_n(&d->seq, __ATOMIC_SEQ_CST);
-    if (published_on && p->layer && p->hdr_metadata.ptr && !(seq & 1) && d->layer == p->layer) {
+    if (published_on && p->layer && p->hdr_metadata.ptr && !(seq & 1) &&
+        __atomic_load_n(&d->layer, __ATOMIC_RELAXED) == p->layer) {
       struct WMTHDRMetadata hdr;
-      uint64_t version = d->version;
-      uint32_t colorspace = d->colorspace, updates = d->updates;
-      float edr[2] = {d->edr[0], d->edr[1]};
-      memcpy(&hdr, (const void *)d->hdr_metadata, sizeof hdr);
+      uint64_t version = __atomic_load_n(&d->version, __ATOMIC_RELAXED);
+      uint32_t colorspace = __atomic_load_n(&d->colorspace, __ATOMIC_RELAXED);
+      uint32_t updates = __atomic_load_n(&d->updates, __ATOMIC_RELAXED);
+      uint32_t edr_raw[2] = {
+          __atomic_load_n((const volatile uint32_t *)&d->edr[0], __ATOMIC_RELAXED),
+          __atomic_load_n((const volatile uint32_t *)&d->edr[1], __ATOMIC_RELAXED),
+      };
+      float edr[2];
+      memcpy(edr, edr_raw, sizeof edr);
+      _Static_assert(sizeof hdr <= sizeof d->hdr_metadata && sizeof hdr % 4 == 0 &&
+                     offsetof(struct wmtr_display_state, hdr_metadata) % 4 == 0, "hdr_metadata alignment");
+      uint32_t *hm32 = (uint32_t *)&hdr;
+      const volatile uint32_t *src32 = (const volatile uint32_t *)d->hdr_metadata;
+      for (size_t i = 0; i < sizeof hdr / 4; i++) hm32[i] = __atomic_load_n(&src32[i], __ATOMIC_RELAXED);
       if (__atomic_load_n(&d->seq, __ATOMIC_SEQ_CST) == seq && updates == __atomic_load_n(&display_updates, __ATOMIC_SEQ_CST)) {
         p->version = version;
         p->colorspace = (enum WMTColorSpace)colorspace;
@@ -1255,9 +1321,16 @@ static const uint32_t call_size[WMTR_NCALLS] = {
 static NTSTATUS
 entry_untraced(uint16_t call, void *params) {
   if (call == 0 || call == 1) { /* retain / release take the handle itself */
-    if (call == 1) cache_forget(*(obj_handle_t *)params);
+    obj_handle_t h = *(obj_handle_t *)params;
+    int ready = call == 1 && published_on && async_drawable && layer_is_ready(h);
+    if (call == 1) {
+      cache_forget(h);
+      if (ready) atomic_fetch_add_explicit(&layer_gen, 1, memory_order_release);
+    }
     b_begin(params, 8);
-    return send_built(call, 0, params, 8);
+    NTSTATUS st = send_built(call, 0, params, 8);
+    if (ready) atomic_fetch_add_explicit(&layer_gen, 1, memory_order_release);
+    return st;
   }
   return dispatch(call, params, call_size[call], call_sync[call]);
 }

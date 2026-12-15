@@ -69,6 +69,7 @@ test: $(OUT)/wmtr_loopback $(OUT)/wmtr_present_test $(OUT)/wmtr_spin_test $(OUT)
 	WMTR_TEST_TRIGGER=1 ./$(OUT)/wmtr_loopback
 	WMTR_CLIENT_HANDLES=0 ./$(OUT)/wmtr_loopback
 	WMTR_PUBLISHED_STATE=0 ./$(OUT)/wmtr_loopback
+	WMTR_ASYNC_DRAWABLE=0 ./$(OUT)/wmtr_loopback
 	./$(OUT)/wmtr_present_test
 	./$(OUT)/wmtr_spin_test
 	./$(OUT)/wmtr_lifetime_test
