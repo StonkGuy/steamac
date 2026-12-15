@@ -55,7 +55,8 @@ struct wmtr_req {
  * A creation that failed is reported by the host's log, and the calls that use its handle fail there. */
 #define WMTR_HANDLE_TAG 0x5743000000000000ull  /* "WC"; never a host pointer (bits 63..48) */
 #define WMTR_HANDLE_POOL 0x0000800000000000ull /* | slot << 32 | n: autorelease pool of reply slot `slot` */
-#define WMTR_HANDLE_SLOTS 65536                /* encoder handles live in host table entry (handle & mask) */
+#define WMTR_HANDLE_CB 0x0000400000000000ull   /* command buffer handle (own counter off encoder/drawable slots) */
+#define WMTR_HANDLE_SLOTS 65536                /* encoder/drawable/CB handles live in host table */
 
 enum {
   WMTR_CTL_HELLO = 1,    /* params: struct wmtr_hello */
@@ -98,6 +99,7 @@ struct wmtr_event { uint64_t listener, event_handle; };
 #define WMTR_CB_WORD(handle, status) (WMTR_CB_NUMBER(handle) << 8 | ((uint64_t)(status) & 0xff))
 #define WMTR_CB_STATUS_COMMITTED 2u /* MTLCommandBufferStatusCommitted */
 #define WMTR_CB_STATUS_COMPLETED 4u /* MTLCommandBufferStatusCompleted; 5 is MTLCommandBufferStatusError */
+#define WMTR_READY_LAYERS 8u
 
 /* Published display setting: what WMTQueryDisplaySettingForLayer answers for the layer that presented last. DXMT
  * asks before every present; the host's executor stores the answer here each time it has executed a present, so the
@@ -134,6 +136,8 @@ struct wmtr_ring {
   volatile uint64_t cb_state[WMTR_CB_STATES];
   /* host -> client: published display setting */
   struct wmtr_display_state display;
+  /* host -> client: CAMetalLayers whose latest nextDrawable succeeded (gates async call 67) */
+  volatile uint64_t ready_layers[WMTR_READY_LAYERS];
 };
 
 #define WMTR_RING_MAGIC 0x52544d57u /* "WMTR" */

@@ -2,13 +2,14 @@
  * Unlike the marshalling loopback's fake integer handles, provenance checks are enabled here. */
 #define WMTR_TESTING 1
 #include "../src/wmtr_host.m"
-static int alive, dispatched, failures;
+static _Atomic int alive, dispatched;
+static int failures;
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #c); failures++; } } while (0)
 @interface LifetimeProbe : NSObject
 @end
 @implementation LifetimeProbe
-- (instancetype)init { if ((self = [super init])) alive++; return self; }
-- (void)dealloc { alive--; [super dealloc]; }
+- (instancetype)init { if ((self = [super init])) atomic_fetch_add_explicit(&alive, 1, memory_order_relaxed); return self; }
+- (void)dealloc { atomic_fetch_sub_explicit(&alive, 1, memory_order_relaxed); [super dealloc]; }
 @end
 /* Use observable lifetimes for ownership checks, not Metal's private queue retains. */
 static id throwing_queue;
@@ -24,10 +25,10 @@ static id throwing_queue;
 @end
 static NTSTATUS make_probe(void *p) { ((struct unixcall_generic_obj_ret *)p)->ret = (uint64_t)[[[LifetimeProbe alloc] init] autorelease]; return 0; }
 static NTSTATUS make_owned(void *p) { ((struct unixcall_generic_obj_ret *)p)->ret = (uint64_t)[[LifetimeProbe alloc] init]; return 0; }
-static NTSTATUS query(void *p) { dispatched++; ((struct unixcall_generic_obj_uint64_ret *)p)->ret = 42; return 0; }
+static NTSTATUS query(void *p) { atomic_fetch_add_explicit(&dispatched, 1, memory_order_relaxed); ((struct unixcall_generic_obj_uint64_ret *)p)->ret = 42; return 0; }
 static NTSTATUS retain_object(void *p) { [(id)*(uint64_t *)p retain]; return 0; }
 static NTSTATUS release_object(void *p) { [(id)*(uint64_t *)p release]; return 0; }
-static NTSTATUS noop(void *p) { dispatched++; return 0; }
+static NTSTATUS noop(void *p) { atomic_fetch_add_explicit(&dispatched, 1, memory_order_relaxed); return 0; }
 static NTSTATUS command_buffer(void *p) {
   ((struct unixcall_generic_obj_obj_ret *)p)->ret = (uint64_t)[(id<MTLCommandQueue>)((struct unixcall_generic_obj_obj_ret *)p)->handle commandBuffer]; return 0;
 }
@@ -37,13 +38,15 @@ static NTSTATUS new_queue(void *p) {
   a->ret = next_queue ? (uint64_t)next_queue : (uint64_t)[MTLCreateSystemDefaultDevice() newCommandQueueWithMaxCommandBufferCount:a->arg];
   next_queue = nil; return 0;
 }
-static uint64_t last_set_queue, last_set;
+static _Atomic uint64_t last_set_queue, last_set;
 static NTSTATUS add_residency_set(void *p) {
-  last_set_queue = ((struct unixcall_generic_obj_obj_noret *)p)->handle; last_set = ((struct unixcall_generic_obj_obj_noret *)p)->arg; return 0;
+  atomic_store_explicit(&last_set_queue, ((struct unixcall_generic_obj_obj_noret *)p)->handle, memory_order_relaxed);
+  atomic_store_explicit(&last_set, ((struct unixcall_generic_obj_obj_noret *)p)->arg, memory_order_relaxed);
+  return 0;
 }
 static NTSTATUS queue(void *p) { ((struct unixcall_generic_obj_ret *)p)->ret = (uint64_t)[[MTLCreateSystemDefaultDevice() newCommandQueue] autorelease]; return 0; }
 static NTSTATUS blit_encoder(void *p) {
-  dispatched++;
+  atomic_fetch_add_explicit(&dispatched, 1, memory_order_relaxed);
   struct unixcall_generic_obj_obj_ret *args = p;
   args->ret = (uint64_t)[(id<MTLCommandBuffer>)args->handle blitCommandEncoder];
   return 0;
@@ -60,8 +63,28 @@ static NTSTATUS wait_buffer(void *p) { [(id<MTLCommandBuffer>)((struct unixcall_
 - (id)texture { return fakeTexture; }
 @end
 static id next_drawable_probe;
-static NTSTATUS next_drawable(void *p) { ((struct unixcall_generic_obj_obj_ret *)p)->ret = (obj_handle_t)next_drawable_probe; return 0; }
-const void *wmtr_impl_funcs[WMTR_NCALLS] = {[12]=commit_buffer, [13]=wait_buffer, [74]=sm50_init, [75]=sm50_destroy, [0]=retain_object, [1]=release_object, [4]=make_owned, [5]=query, [6]=fault_call, [53]=make_probe, [62]=queue, [67]=next_drawable, [11]=command_buffer, [9]=new_queue, [137]=add_residency_set, [30]=blit_encoder, [38]=noop, [8]=bad_string, [92]=query};
+static dispatch_semaphore_t drawable_hold_enter, drawable_hold_release;
+static _Atomic int drawable_hold_armed, drawable_force_nil;
+static NTSTATUS next_drawable(void *p) {
+  if (atomic_exchange_explicit(&drawable_hold_armed, 0, memory_order_acq_rel)) {
+    dispatch_semaphore_signal(drawable_hold_enter);
+    dispatch_semaphore_wait(drawable_hold_release, DISPATCH_TIME_FOREVER);
+  }
+  if (atomic_load_explicit(&drawable_force_nil, memory_order_acquire)) {
+    ((struct unixcall_generic_obj_obj_ret *)p)->ret = 0;
+    return 0;
+  }
+  id d = next_drawable_probe ? next_drawable_probe : [[[DrawableProbe alloc] init] autorelease];
+  ((struct unixcall_generic_obj_obj_ret *)p)->ret = (obj_handle_t)d;
+  return 0;
+}
+static NTSTATUS drawable_texture(void *p) {
+  struct unixcall_generic_obj_obj_ret *a = p;
+  a->ret = (obj_handle_t)[(id)a->handle texture];
+  return 0;
+}
+static NTSTATUS end_encoder(void *p) { [(id<MTLCommandEncoder>)((struct unixcall_generic_obj_noret *)p)->handle endEncoding]; return 0; }
+const void *wmtr_impl_funcs[WMTR_NCALLS] = {[12]=commit_buffer, [13]=wait_buffer, [74]=sm50_init, [75]=sm50_destroy, [0]=retain_object, [1]=release_object, [4]=make_owned, [5]=query, [6]=fault_call, [47]=noop, [53]=make_probe, [62]=queue, [66]=drawable_texture, [67]=next_drawable, [70]=noop, [73]=noop, [11]=command_buffer, [9]=new_queue, [137]=add_residency_set, [30]=blit_encoder, [33]=end_encoder, [38]=noop, [8]=bad_string, [92]=query};
 uint64_t wmtr_test_present_create_view(void *c, uint64_t hwnd, void *dev, uint64_t *layer) { return 0; }
 void wmtr_test_present_release_view(void *c, uint64_t v) {}
 static void *blob(void *ctx, uint32_t n, uint64_t *size) { *size = WMTR_RING_BLOB_BYTES; return n ? NULL : ctx; }
@@ -82,6 +105,29 @@ static NTSTATUS call_flags(struct wmtr_host *h, uint16_t n, uint16_t flags, void
   memcpy(params, h->slots[0].data, size); return h->slots[0].status;
 }
 static NTSTATUS call(struct wmtr_host *h, uint16_t n, void *params, uint32_t size) { return call_flags(h, n, 0, params, size); }
+static uint64_t ring_push(struct wmtr_host *h, uint32_t slot, uint16_t n, uint16_t flags, const void *params, uint32_t size) {
+  static uint64_t seq = 0;
+  uint64_t s = ++seq;
+  struct wmtr_ring *R = h->ring;
+  uint64_t head = __atomic_load_n(&R->head, __ATOMIC_RELAXED);
+  uint32_t pos = (uint32_t)(head % WMTR_RING_BYTES);
+  struct wmtr_req_ext *r = (void *)(h->data + pos);
+  memset(r, 0, sizeof *r);
+  r->h.call = n; r->h.flags = flags; r->h.slot = (uint16_t)slot;
+  r->h.params_size = size; r->h.seq = s; r->payload_size = size;
+  uint32_t off = wmtr_req_payload_offset(r);
+  r->h.size = off + size;
+  memcpy(h->data + pos + off, params, size);
+  __atomic_store_n(&R->head, head + r->h.size, __ATOMIC_RELEASE);
+  wmtr_host_kick(h);
+  return s;
+}
+static NTSTATUS ring_wait(struct wmtr_host *h, uint32_t slot, uint64_t seq, void *params, uint32_t size) {
+  struct wmtr_slot *sl = &h->slots[slot];
+  while (__atomic_load_n(&sl->done_seq, __ATOMIC_ACQUIRE) < seq) usleep(100);
+  if (params && size) memcpy(params, sl->data, size);
+  return (NTSTATUS)sl->status;
+}
 int main(void) { @autoreleasepool {
   setenv("WMTR_TEST_STRICT_OBJECTS", "1", 1);
   setenv("WMTR_QUEUE_RECOVERY", "1", 1);
@@ -263,31 +309,61 @@ int main(void) { @autoreleasepool {
     id<MTLCommandBuffer> b1 = [(id)c1.ret retain], b2 = [(id)c2.ret retain];
     [b2 encodeWaitForEvent:ev value:1];
     struct unixcall_generic_obj_noret r1 = {h1}, r2 = {h2}, r3 = {h3};
-    CHECK(ring->cb_state[WMTR_CB_INDEX(h1)] == 0);
+    CHECK(__atomic_load_n(&ring->cb_state[WMTR_CB_INDEX(h1)], __ATOMIC_ACQUIRE) == 0);
     CHECK(call(b,12,&r1,sizeof r1)==0 && r1.handle == h1);
-    for (int i = 0; i < 5000 && !ring->cb_state[WMTR_CB_INDEX(h1)]; i++) usleep(1000);
-    CHECK(ring->cb_state[WMTR_CB_INDEX(h1)] == WMTR_CB_WORD(h1, MTLCommandBufferStatusCompleted));
+    for (int i = 0; i < 5000 && !__atomic_load_n(&ring->cb_state[WMTR_CB_INDEX(h1)], __ATOMIC_ACQUIRE); i++) usleep(1000);
+    CHECK(__atomic_load_n(&ring->cb_state[WMTR_CB_INDEX(h1)], __ATOMIC_ACQUIRE) == WMTR_CB_WORD(h1, MTLCommandBufferStatusCompleted));
     /* a buffer that is still running is not reported; waiting for one reports it before the reply */
     CHECK(call(b,12,&r2,sizeof r2)==0);
     usleep(20000);
-    CHECK(ring->cb_state[WMTR_CB_INDEX(h2)] == 0);
+    CHECK(__atomic_load_n(&ring->cb_state[WMTR_CB_INDEX(h2)], __ATOMIC_ACQUIRE) == 0);
     /* another buffer takes the first one's entry: the entry names its handle, the first is no longer told */
     CHECK(call_flags(b,11,WMTR_F_CLIENT_HANDLE,&c3,sizeof c3)==0 && c3.ret);
     CHECK(call(b,12,&r3,sizeof r3)==0 && call(b,13,&r3,sizeof r3)==0);
-    CHECK(ring->cb_state[WMTR_CB_INDEX(h1)] == WMTR_CB_WORD(h3, MTLCommandBufferStatusCompleted));
+    CHECK(__atomic_load_n(&ring->cb_state[WMTR_CB_INDEX(h1)], __ATOMIC_ACQUIRE) == WMTR_CB_WORD(h3, MTLCommandBufferStatusCompleted));
     CHECK(WMTR_CB_WORD(h3, 4) != WMTR_CB_WORD(h1, 4) && WMTR_CB_INDEX(h3) == WMTR_CB_INDEX(h1));
+    /* out-of-order collision: an older CB completing after a newer colliding CB must not overwrite cb_state */
+    id<MTLCommandQueue> q3 = [dev newCommandQueue];
+    id<MTLSharedEvent> ev_ooo = [dev newSharedEvent];
+    uint64_t h_old = WMTR_HANDLE_TAG | 0x2010, h_new = WMTR_HANDLE_TAG | (0x2010 + WMTR_CB_STATES);
+    struct unixcall_generic_obj_obj_ret co = {(uint64_t)q3, h_old}, cn = {(uint64_t)q, h_new};
+    CHECK(call_flags(b,11,WMTR_F_CLIENT_HANDLE,&co,sizeof co)==0 && co.ret);
+    CHECK(call_flags(b,11,WMTR_F_CLIENT_HANDLE,&cn,sizeof cn)==0 && cn.ret);
+    id<MTLCommandBuffer> bo = [(id)co.ret retain];
+    [bo encodeWaitForEvent:ev_ooo value:1];
+    struct unixcall_generic_obj_noret ro = {h_old}, rn = {h_new};
+    CHECK(call(b,12,&ro,sizeof ro)==0 && call(b,12,&rn,sizeof rn)==0 && call(b,13,&rn,sizeof rn)==0);
+    CHECK(__atomic_load_n(&ring->cb_state[WMTR_CB_INDEX(h_old)], __ATOMIC_ACQUIRE) == WMTR_CB_WORD(h_new, MTLCommandBufferStatusCompleted));
+    ev_ooo.signaledValue = 1;
+    [bo waitUntilCompleted];
+    usleep(20000);
+    CHECK(__atomic_load_n(&ring->cb_state[WMTR_CB_INDEX(h_old)], __ATOMIC_ACQUIRE) == WMTR_CB_WORD(h_new, MTLCommandBufferStatusCompleted));
+    [bo release]; [ev_ooo release]; [q3 release];
+    /* failed call 12 on a client-handle CB whose creation returned nil publishes MTLCommandBufferStatusError (5) */
+    QueueProbe *qnil = [[QueueProbe alloc] init];
+    uint64_t h_nil = WMTR_HANDLE_TAG | WMTR_HANDLE_CB | 0x2015;
+    struct unixcall_generic_obj_obj_ret cnil = {(uint64_t)qnil, h_nil};
+    CHECK(call_flags(b,11,WMTR_F_CLIENT_HANDLE,&cnil,sizeof cnil)==0 && cnil.ret == 0);
+    struct unixcall_generic_obj_noret rnil = {h_nil};
+    CHECK(call(b,12,&rnil,sizeof rnil)==STATUS_INVALID_HANDLE);
+    CHECK(__atomic_load_n(&ring->cb_state[WMTR_CB_INDEX(h_nil)], __ATOMIC_ACQUIRE) == WMTR_CB_WORD(h_nil, 5));
+    [qnil release];
     /* a receiver that is not a client handle is not watched */
     struct unixcall_generic_obj_obj_ret c4 = {(uint64_t)q, 0};
     CHECK(call(b,11,&c4,sizeof c4)==0 && c4.ret);
     struct unixcall_generic_obj_noret r4 = {c4.ret};
-    uint64_t before[3] = {ring->cb_state[WMTR_CB_INDEX(h1)], ring->cb_state[WMTR_CB_INDEX(h2)], 0};
+    uint64_t before[3] = {
+      __atomic_load_n(&ring->cb_state[WMTR_CB_INDEX(h1)], __ATOMIC_ACQUIRE),
+      __atomic_load_n(&ring->cb_state[WMTR_CB_INDEX(h2)], __ATOMIC_ACQUIRE), 0};
     CHECK(call(b,12,&r4,sizeof r4)==0 && call(b,13,&r4,sizeof r4)==0);
-    CHECK(ring->cb_state[WMTR_CB_INDEX(h1)] == before[0] && ring->cb_state[WMTR_CB_INDEX(h2)] == before[1]);
+    CHECK(__atomic_load_n(&ring->cb_state[WMTR_CB_INDEX(h1)], __ATOMIC_ACQUIRE) == before[0] &&
+          __atomic_load_n(&ring->cb_state[WMTR_CB_INDEX(h2)], __ATOMIC_ACQUIRE) == before[1]);
     wmtr_host_destroy(b); /* the ring stays mapped here to see that nothing is written */
     ev.signaledValue = 1;
     [b2 waitUntilCompleted];
     usleep(50000);
-    CHECK(b2.status == MTLCommandBufferStatusCompleted && ring->cb_state[WMTR_CB_INDEX(h2)] == 0);
+    CHECK(b2.status == MTLCommandBufferStatusCompleted &&
+          __atomic_load_n(&ring->cb_state[WMTR_CB_INDEX(h2)], __ATOMIC_ACQUIRE) == 0);
     free(ring);
     [b1 release]; [b2 release]; [ev release]; [q release]; [q2 release];
   }
@@ -400,6 +476,175 @@ int main(void) { @autoreleasepool {
           call_has_object_export[32] && call_has_object_export[33] && call_has_object_export[71] &&
           call_has_object_export[73] && call_has_object_export[91] && call_has_object_export[114] &&
           call_has_object_export[116]);
+  }
+  { /* async client-handle nextDrawable + drawable.texture + nil propagation under strict object provenance */
+    a = new_host();
+    CHECK(call(a,10,&pa,sizeof pa)==0);
+    struct unixcall_generic_obj_ret lyr = {0};
+    CHECK(call(a,53,&lyr,sizeof lyr)==0 && alive == 1);
+    DrawableProbe *dp = [[DrawableProbe alloc] init];
+    LifetimeProbe *tp = [[LifetimeProbe alloc] init];
+    dp->fakeTexture = tp;
+    next_drawable_probe = dp;
+    uint64_t dh = WMTR_HANDLE_TAG | 0x4001, th = WMTR_HANDLE_TAG | 0x4002;
+    struct unixcall_generic_obj_obj_ret nd = {lyr.ret, dh};
+    CHECK(call_flags(a,67,WMTR_F_CLIENT_HANDLE,&nd,sizeof nd)==0);
+    next_drawable_probe = nil;
+    [dp release];
+    CHECK(atomic_load_explicit(&a->handles[handle_slot(dh)].obj, memory_order_acquire) == (uint64_t)dp && alive == 3);
+    struct unixcall_generic_obj_obj_ret dt = {dh, th};
+    CHECK(call_flags(a,66,WMTR_F_CLIENT_HANDLE,&dt,sizeof dt)==0);
+    [tp release];
+    CHECK(atomic_load_explicit(&a->handles[handle_slot(th)].obj, memory_order_acquire) == (uint64_t)tp && alive == 3);
+    struct unixcall_generic_obj_ret q47 = {0};
+    CHECK(call(a,62,&q47,sizeof q47)==0 && q47.ret);
+    struct unixcall_generic_obj_obj_ret cb47 = {q47.ret, 0};
+    CHECK(call(a,11,&cb47,sizeof cb47)==0 && cb47.ret);
+    struct unixcall_generic_obj_obj_noret pr = {cb47.ret, dh};
+    CHECK(call(a,47,&pr,sizeof pr)==0 && !a->faulted);
+    /* nil drawable propagation (67 -> 66 -> 47) stores known-nil and skips cleanly */
+    atomic_store(&drawable_force_nil, 1);
+    uint64_t dh_nil = WMTR_HANDLE_TAG | 0x4003, th_nil = WMTR_HANDLE_TAG | 0x4004;
+    struct unixcall_generic_obj_obj_ret nd_nil = {lyr.ret, dh_nil};
+    CHECK(call_flags(a,67,WMTR_F_CLIENT_HANDLE,&nd_nil,sizeof nd_nil)==0);
+    CHECK(atomic_load_explicit(&a->handles[handle_slot(dh_nil)].id, memory_order_acquire) == dh_nil &&
+          atomic_load_explicit(&a->handles[handle_slot(dh_nil)].obj, memory_order_acquire) == 0);
+    struct unixcall_generic_obj_obj_ret dt_nil = {dh_nil, th_nil};
+    CHECK(call_flags(a,66,WMTR_F_CLIENT_HANDLE,&dt_nil,sizeof dt_nil)==0);
+    CHECK(atomic_load_explicit(&a->handles[handle_slot(th_nil)].id, memory_order_acquire) == th_nil &&
+          atomic_load_explicit(&a->handles[handle_slot(th_nil)].obj, memory_order_acquire) == 0);
+    struct unixcall_generic_obj_obj_noret pr_nil = {cb47.ret, dh_nil};
+    CHECK(call(a,47,&pr_nil,sizeof pr_nil)==0 && !a->faulted);
+    atomic_store(&drawable_force_nil, 0);
+    pool = pa.ret; CHECK(call(a,1,&pool,8)==0);
+    CHECK(alive == 0);
+    destroy_host(a);
+  }
+  { /* Real-ring executor() + present_q concurrency: dec_slot=1 cross-slot pool pop ordering + queue_recovery locking */
+    drawable_hold_enter = dispatch_semaphore_create(0);
+    drawable_hold_release = dispatch_semaphore_create(0);
+    a = new_host();
+    struct unixcall_generic_obj_ret p0 = {WMTR_HANDLE_TAG | WMTR_HANDLE_POOL | 1};
+    struct unixcall_generic_obj_ret p1a = {WMTR_HANDLE_TAG | WMTR_HANDLE_POOL | (1ull << 32) | 1};
+    struct unixcall_generic_obj_ret p1b = {WMTR_HANDLE_TAG | WMTR_HANDLE_POOL | (1ull << 32) | 2};
+    uint64_t q1_seq = ring_push(a, 1, 10, WMTR_F_CLIENT_HANDLE, &p1a, sizeof p1a);
+    (void)q1_seq;
+    struct unixcall_generic_obj_ret pr1 = {0};
+    ring_push(a, 1, 53, 0, &pr1, sizeof pr1); /* LifetimeProbe in P1a */
+    ring_push(a, 0, 10, WMTR_F_CLIENT_HANDLE, &p0, sizeof p0);
+    struct unixcall_generic_obj_ret lyr = {0};
+    uint64_t lseq = ring_push(a, 0, 53, WMTR_F_SYNC, &lyr, sizeof lyr);
+    CHECK(ring_wait(a, 0, lseq, &lyr, sizeof lyr) == 0 && lyr.ret);
+    /* Create a client queue on slot 0 before holding present_q so both present_q and executor hit callbacks->lock */
+    struct unixcall_generic_obj_uint64_obj_ret nq0 = {0, 4, 0};
+    uint64_t nq0_seq = ring_push(a, 0, 9, WMTR_F_SYNC, &nq0, sizeof nq0);
+    CHECK(ring_wait(a, 0, nq0_seq, &nq0, sizeof nq0) == 0 && nq0.ret);
+    atomic_store_explicit(&drawable_hold_armed, 1, memory_order_release);
+    struct unixcall_generic_obj_obj_ret nd_async = {lyr.ret, WMTR_HANDLE_TAG | 0x5001};
+    ring_push(a, 0, 67, WMTR_F_CLIENT_HANDLE, &nd_async, sizeof nd_async);
+    CHECK(dispatch_semaphore_wait(drawable_hold_enter, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) == 0);
+    /* While slot 0's async 67 blocks on present_q, slot 1 pops P1a then opens P1b + probe + pops P1b.
+     * dec_slot=1 must defer P1b open/pop behind P1a drain on present_q instead of executing inline out of order. */
+    uint64_t rel_p1a = p1a.ret;
+    ring_push(a, 1, 1, 0, &rel_p1a, 8);
+    ring_push(a, 1, 10, WMTR_F_CLIENT_HANDLE, &p1b, sizeof p1b);
+    ring_push(a, 1, 53, 0, &pr1, sizeof pr1);
+    uint64_t rel_p1b = p1b.ret;
+    uint64_t s1_end = ring_push(a, 1, 1, WMTR_F_SYNC, &rel_p1b, 8);
+    /* While present_q is still stalled, slot 0 queues call 11+137 (deferred via slot_deferred[0]), and slot 2
+     * runs call 9/11/137/qr_failed/1 inline on wmtr-executor concurrently against callbacks->lock once present_q unblocks. */
+    struct unixcall_generic_obj_obj_ret cb0 = {nq0.ret, WMTR_HANDLE_TAG | WMTR_HANDLE_CB | 0x5002};
+    ring_push(a, 0, 11, WMTR_F_CLIENT_HANDLE, &cb0, sizeof cb0);
+    struct unixcall_generic_obj_obj_noret rs0 = {nq0.ret, (uint64_t)nq0.ret};
+    ring_push(a, 0, 137, 0, &rs0, sizeof rs0);
+    struct unixcall_generic_obj_uint64_obj_ret nq2 = {0, 4, 0};
+    uint64_t nq2_seq = ring_push(a, 2, 9, WMTR_F_SYNC, &nq2, sizeof nq2);
+    CHECK(ring_wait(a, 2, nq2_seq, &nq2, sizeof nq2) == 0 && nq2.ret); /* executor stays responsive! */
+    /* Release present_q and race slot 2 executor calls (9/11/137) concurrently with present_q drain */
+    dispatch_semaphore_signal(drawable_hold_release);
+    qr_failed(a->callbacks, (id)nq2.ret, (id)nq2.ret, MTLCommandBufferErrorTimeout);
+    struct unixcall_generic_obj_obj_ret cb2 = {nq2.ret, 0};
+    uint64_t cb2_seq = ring_push(a, 2, 11, WMTR_F_SYNC, &cb2, sizeof cb2);
+    CHECK(ring_wait(a, 2, cb2_seq, &cb2, sizeof cb2) == 0 && cb2.ret);
+    CHECK(ring_wait(a, 1, s1_end, &rel_p1b, 8) == 0 && !a->faulted);
+    uint64_t rel_p0 = p0.ret;
+    uint64_t s0_end = ring_push(a, 0, 1, WMTR_F_SYNC, &rel_p0, 8);
+    CHECK(ring_wait(a, 0, s0_end, &rel_p0, 8) == 0);
+    uint64_t rel_nq0 = nq0.ret, rel_nq2 = nq2.ret;
+    uint64_t rn0 = ring_push(a, 0, 1, WMTR_F_SYNC, &rel_nq0, 8);
+    uint64_t rn2 = ring_push(a, 2, 1, WMTR_F_SYNC, &rel_nq2, 8);
+    CHECK(ring_wait(a, 0, rn0, &rel_nq0, 8) == 0 && ring_wait(a, 2, rn2, &rel_nq2, 8) == 0);
+    uint64_t ping0 = ring_push(a, 0, WMTR_CTL_PING, WMTR_F_CONTROL | WMTR_F_SYNC, NULL, 0);
+    CHECK(ring_wait(a, 0, ping0, NULL, 0) == 0 && !a->faulted);
+    destroy_host(a);
+    CHECK(alive == 0);
+    dispatch_release(drawable_hold_enter);
+    dispatch_release(drawable_hold_release);
+  }
+  { /* Blocker 2: handle_slot() strict disjointness + concurrent present_q/executor handle_store + cross-slot call 0 */
+    uint64_t nh = WMTR_HANDLE_TAG | 0x1234;
+    uint64_t ch = WMTR_HANDLE_TAG | WMTR_HANDLE_CB | 0x1234;
+    uint64_t nh_wrap = WMTR_HANDLE_TAG | (0x1234 + WMTR_HANDLE_SLOTS / 2);
+    CHECK(handle_slot(nh) < WMTR_HANDLE_SLOTS / 2);
+    CHECK(handle_slot(ch) >= WMTR_HANDLE_SLOTS / 2 && handle_slot(ch) < WMTR_HANDLE_SLOTS);
+    CHECK(handle_slot(nh_wrap) == handle_slot(nh));
+    a = new_host();
+    struct unixcall_generic_obj_ret p0 = {WMTR_HANDLE_TAG | WMTR_HANDLE_POOL | 1};
+    struct unixcall_generic_obj_ret p2 = {WMTR_HANDLE_TAG | WMTR_HANDLE_POOL | (2ull << 32) | 1};
+    ring_push(a, 0, 10, WMTR_F_CLIENT_HANDLE, &p0, sizeof p0);
+    ring_push(a, 2, 10, WMTR_F_CLIENT_HANDLE, &p2, sizeof p2);
+    struct unixcall_generic_obj_ret lyr = {0};
+    uint64_t ls = ring_push(a, 0, 53, WMTR_F_SYNC, &lyr, sizeof lyr);
+    CHECK(ring_wait(a, 0, ls, &lyr, sizeof lyr) == 0 && lyr.ret);
+    /* Create a non-CB handle dh_keep and a CB handle sharing raw low bits: cb must not clobber dh_keep */
+    uint64_t dh_keep = WMTR_HANDLE_TAG | 0x2222, cb_sep = WMTR_HANDLE_TAG | WMTR_HANDLE_CB | 0x2222;
+    struct unixcall_generic_obj_obj_ret dk = {lyr.ret, dh_keep};
+    uint64_t dks = ring_push(a, 0, 67, WMTR_F_CLIENT_HANDLE | WMTR_F_SYNC, &dk, sizeof dk);
+    CHECK(ring_wait(a, 0, dks, &dk, sizeof dk) == 0);
+    struct unixcall_generic_obj_uint64_obj_ret nq2 = {0, 8, 0};
+    uint64_t nq2_s = ring_push(a, 2, 9, WMTR_F_SYNC, &nq2, sizeof nq2);
+    CHECK(ring_wait(a, 2, nq2_s, &nq2, sizeof nq2) == 0 && nq2.ret);
+    struct unixcall_generic_obj_obj_ret cb_d = {nq2.ret, cb_sep};
+    uint64_t cbs = ring_push(a, 2, 11, WMTR_F_CLIENT_HANDLE | WMTR_F_SYNC, &cb_d, sizeof cb_d);
+    CHECK(ring_wait(a, 2, cbs, &cb_d, sizeof cb_d) == 0);
+    uint64_t resolved = 0; int knil = 0;
+    CHECK(resolve_client_handle(a, dh_keep, &resolved, &knil) && resolved && !knil);
+    /* Hold present_q while queuing async 67 (present_q) and racing executor async 66 on colliding handle_slot indices
+     * plus cross-slot call 0 retain on dh_keep */
+    drawable_hold_enter = dispatch_semaphore_create(0);
+    drawable_hold_release = dispatch_semaphore_create(0);
+    atomic_store_explicit(&drawable_hold_armed, 1, memory_order_release);
+    struct unixcall_generic_obj_obj_ret nd_hold = {lyr.ret, WMTR_HANDLE_TAG | 0x2223};
+    ring_push(a, 0, 67, WMTR_F_CLIENT_HANDLE, &nd_hold, sizeof nd_hold);
+    CHECK(dispatch_semaphore_wait(drawable_hold_enter, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) == 0);
+    /* Cross-slot call 0 retain while present_inflight > 0 */
+    uint64_t ret_h = dh_keep;
+    uint64_t ret_s = ring_push(a, 1, 0, WMTR_F_SYNC, &ret_h, 8);
+    /* Queue 64 async 67s on slot 0 (present_q) and release present_q while slot 2 executes 64 colliding 66s inline */
+    for (uint32_t i = 0; i < 64; i++) {
+      struct unixcall_generic_obj_obj_ret nd_r = {lyr.ret, WMTR_HANDLE_TAG | (0x100u + i)};
+      ring_push(a, 0, 67, WMTR_F_CLIENT_HANDLE, &nd_r, sizeof nd_r);
+    }
+    dispatch_semaphore_signal(drawable_hold_release);
+    for (uint32_t i = 0; i < 64; i++) {
+      struct unixcall_generic_obj_obj_ret dt_r = {dh_keep, WMTR_HANDLE_TAG | (0x100u + WMTR_HANDLE_SLOTS / 2 + i)};
+      ring_push(a, 2, 66, WMTR_F_CLIENT_HANDLE, &dt_r, sizeof dt_r);
+    }
+    CHECK(ring_wait(a, 1, ret_s, &ret_h, 8) == 0);
+    uint64_t rel_dh = dh_keep;
+    uint64_t rds = ring_push(a, 1, 1, WMTR_F_SYNC, &rel_dh, 8);
+    CHECK(ring_wait(a, 1, rds, &rel_dh, 8) == 0);
+    uint64_t rel_p0 = p0.ret, rel_p2 = p2.ret;
+    uint64_t s0_w = ring_push(a, 0, 1, WMTR_F_SYNC, &rel_p0, 8);
+    uint64_t s2_w = ring_push(a, 2, 1, WMTR_F_SYNC, &rel_p2, 8);
+    CHECK(ring_wait(a, 0, s0_w, &rel_p0, 8) == 0 && ring_wait(a, 2, s2_w, &rel_p2, 8) == 0);
+    uint64_t rel_nq2 = nq2.ret;
+    uint64_t q2_w = ring_push(a, 2, 1, WMTR_F_SYNC, &rel_nq2, 8);
+    CHECK(ring_wait(a, 2, q2_w, &rel_nq2, 8) == 0 && !a->faulted);
+    destroy_host(a);
+    CHECK(alive == 0);
+    dispatch_release(drawable_hold_enter);
+    dispatch_release(drawable_hold_release);
   }
   printf("wmtr_lifetime_test: %s\n", failures ? "FAILED" : "all passed");
   return failures != 0;

@@ -56,8 +56,9 @@ static void object_drop(struct wmtr_host *h, uint64_t obj, int pool) {
 struct object_walk {
   struct wmtr_host *h; uint8_t *base; uint32_t size; int mode; uint16_t call;
   id *leased; uint32_t n_leased, cap_leased; uint64_t last_leased;
+  uint64_t bad_handle; int saw_nil, saw_live;
 };
-enum { OBJECT_VALIDATE, OBJECT_LEASE, OBJECT_UNLEASE, OBJECT_EXPORT, OBJECT_VALIDATE_LEASE };
+enum { OBJECT_VALIDATE, OBJECT_LEASE, OBJECT_UNLEASE, OBJECT_EXPORT, OBJECT_VALIDATE_LEASE, OBJECT_RESOLVE_CLIENT };
 static inline int object_validating(int mode) { return mode == OBJECT_VALIDATE || mode == OBJECT_VALIDATE_LEASE; }
 static int object_lease_push(struct object_walk *w, uint64_t value) {
   if (w->n_leased == w->cap_leased) {
@@ -97,6 +98,25 @@ static int object_unknown_ok(struct object_walk *w, uint64_t value) {
 static int object_field(struct object_walk *w, obj_handle_t *field) {
   uint64_t value = *field;
   if (!value) return 1;
+  if (w->mode == OBJECT_RESOLVE_CLIENT) {
+    if (object_plain_field(w, field)) return 1;
+    if ((value & WMTR_REF_MASK) != WMTR_HANDLE_TAG) {
+      if (field != (obj_handle_t *)w->base) w->saw_live = 1;
+      return 1;
+    }
+    uint64_t obj = 0;
+    int knil = 0;
+    if (!resolve_client_handle(w->h, value, &obj, &knil)) {
+      w->bad_handle = value;
+      return 0;
+    }
+    *field = obj;
+    if (field != (obj_handle_t *)w->base) {
+      if (obj) w->saw_live = 1;
+      else w->saw_nil = 1;
+    }
+    return 1;
+  }
   if (w->mode == OBJECT_VALIDATE_LEASE) {
     if (value == w->last_leased) return 1;
     struct object_entry *e = object_find(w->h, value, 0);
@@ -188,7 +208,7 @@ static int objects_walk(struct object_walk *w, uint8_t *payload, int output) {
     if (output) return 1;
     uint64_t value = *(uint64_t *)payload;
     if (is_vpool(w->h, value))
-      return !object_validating(w->mode) || ((struct vpool *)(uintptr_t)value)->used;
+      return !object_validating(w->mode) || atomic_load_explicit(&((struct vpool *)(uintptr_t)value)->used, memory_order_acquire);
     return object_field(w, (void *)payload);
   }
   if (!output) switch (call) {
@@ -219,16 +239,31 @@ static int objects_walk(struct object_walk *w, uint8_t *payload, int output) {
     struct unixcall_mtlresidencyset_addallocations *p = (void *)payload;
     obj_handle_t *a = (void *)p->allocations.ptr;
     if (!object_range(w, a, p->count, sizeof *a)) return 0;
-    for (uint64_t i = 0; i < p->count; i++) if (!object_field(w, &a[i])) return 0;
+    if (w->mode == OBJECT_RESOLVE_CLIENT) {
+      uint64_t out_n = 0;
+      for (uint64_t i = 0; i < p->count; i++) {
+        int was_nz = a[i] != 0;
+        if (!object_field(w, &a[i])) return 0;
+        if (!was_nz || a[i]) a[out_n++] = a[i];
+      }
+      p->count = out_n;
+      if (!out_n) w->saw_nil = 1;
+    } else {
+      for (uint64_t i = 0; i < p->count; i++) if (!object_field(w, &a[i])) return 0;
+    }
     break;
   }
   case 36: case 37: case 38: {
+    struct wmtcmd_base *prev = NULL;
     struct wmtcmd_base *c = (void *)((struct unixcall_generic_obj_cmd_noret *)payload)->cmd_head.ptr;
-    for (uint32_t n = 0; c; c = c->next.ptr, n++) {
+    for (uint32_t n = 0; c; n++) {
       if (n > w->size / sizeof *c || !object_range(w, c, 1, sizeof *c)) return 0;
+      struct wmtcmd_base *next = c->next.ptr;
       /* Nop (type 0) carries no objects. DXMT heads every blit/compute/render list with one, but
        * winemetal_unix.c names only the render Nop, so the generated table lacks blit/compute */
-      if (c->type == 0) continue;
+      if (c->type == 0) { prev = c; c = next; continue; }
+      int prev_nil = w->saw_nil;
+      if (w->mode == OBJECT_RESOLVE_CLIENT) w->saw_nil = 0;
       switch (call - 36) {
 #define CMDS(K) switch (c->type) {
 #define CMD(kind, value, type) case value: OBJECT_INFO(type, c); break;
@@ -250,6 +285,17 @@ static int objects_walk(struct object_walk *w, uint8_t *payload, int output) {
 #undef CMD
 #undef CMDS
       }
+      if (w->mode == OBJECT_RESOLVE_CLIENT && w->saw_nil &&
+          (call == 36 || (call == 37 && c->type == WMTComputeCommandUseResource) ||
+           (call == 38 && c->type == WMTRenderCommandUseResource))) {
+        if (prev) prev->next.ptr = next;
+        else ((struct unixcall_generic_obj_cmd_noret *)payload)->cmd_head.ptr = next;
+        w->saw_nil = prev_nil | 1;
+      } else {
+        if (w->mode == OBJECT_RESOLVE_CLIENT) w->saw_nil |= prev_nil;
+        prev = c;
+      }
+      c = next;
     }
     break;
   }
