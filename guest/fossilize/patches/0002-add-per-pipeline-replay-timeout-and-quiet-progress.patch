@@ -1,0 +1,380 @@
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Subject: [PATCH] add per-pipeline replay timeout and quiet progress
+
+Add --pipeline-timeout <seconds> to fossilize-replay as a per-pipeline
+diagnostic watchdog for multi-threaded single-process replay. A dedicated
+watchdog thread monitors active vkCreate{Graphics,Compute,RayTracing}Pipelines*
+calls per worker thread and logs any pipeline exceeding the threshold
+along with its hash, index, thread, elapsed time, and completed pipeline
+counts, plus its final completion time if it later finishes.
+
+Also move 0001's static VkApplicationInfo raised variable to
+ThreadedReplayer member state (raised_application_info) so application
+info overrides are scoped cleanly to each ThreadedReplayer instance.
+
+Co-Authored-By: Gemini <noreply@google.com>
+---
+diff --git a/cli/fossilize_replay.cpp b/cli/fossilize_replay.cpp
+index 9898c4b..77e1431 100644
+--- a/cli/fossilize_replay.cpp
++++ b/cli/fossilize_replay.cpp
+@@ -662,6 +662,7 @@ struct ThreadedReplayer : StateCreatorInterface
+ 		void (*on_validation_error_callback)(ThreadedReplayer *) = nullptr;
+ 
+ 		unsigned timeout_seconds = 0;
++		unsigned pipeline_timeout_seconds = 0;
+ 
+ 		bool fail_on_pipeline_compile_required = false;
+ 		bool skip_pipelines_on_compile_required = false;
+@@ -720,6 +721,88 @@ struct ThreadedReplayer : StateCreatorInterface
+ 		bool acknowledge_parsing_work = false;
+ 	};
+ 
++	struct ActivePipelineState
++	{
++		ResourceTag tag = RESOURCE_COUNT;
++		Hash hash = 0;
++		unsigned index = 0;
++		chrono::steady_clock::time_point start_time;
++		bool warned = false;
++	};
++
++	static const char *pipeline_tag_name(ResourceTag tag)
++	{
++		switch (tag)
++		{
++		case RESOURCE_GRAPHICS_PIPELINE:
++			return "graphics";
++		case RESOURCE_COMPUTE_PIPELINE:
++			return "compute";
++		case RESOURCE_RAYTRACING_PIPELINE:
++			return "raytracing";
++		default:
++			return "unknown";
++		}
++	}
++
++	struct ScopedPipelineWatchdog
++	{
++		ThreadedReplayer &replayer;
++		unsigned thread_index;
++		bool active;
++
++		ScopedPipelineWatchdog(ThreadedReplayer &replayer_, unsigned thread_index_,
++		                       ResourceTag tag_, Hash hash_, unsigned index_)
++			: replayer(replayer_),
++			  thread_index(thread_index_),
++			  active(replayer_.opts.pipeline_timeout_seconds != 0 &&
++			         thread_index_ < replayer_.active_pipelines.size())
++		{
++			if (!active)
++				return;
++			lock_guard<mutex> watchdog_lock(replayer.watchdog_mutex);
++			auto &state = replayer.active_pipelines[thread_index];
++			state.tag = tag_;
++			state.hash = hash_;
++			state.index = index_;
++			state.start_time = chrono::steady_clock::now();
++			state.warned = false;
++		}
++
++		~ScopedPipelineWatchdog()
++		{
++			if (!active)
++				return;
++			bool was_warned = false;
++			ResourceTag timed_tag = RESOURCE_COUNT;
++			Hash timed_hash = 0;
++			unsigned timed_index = 0;
++			double elapsed_s = 0.0;
++			{
++				lock_guard<mutex> watchdog_lock(replayer.watchdog_mutex);
++				auto &state = replayer.active_pipelines[thread_index];
++				was_warned = state.warned;
++				if (was_warned)
++				{
++					timed_tag = state.tag;
++					timed_hash = state.hash;
++					timed_index = state.index;
++					auto elapsed = chrono::steady_clock::now() - state.start_time;
++					elapsed_s = chrono::duration_cast<chrono::milliseconds>(elapsed).count() * 1e-3;
++				}
++				state.tag = RESOURCE_COUNT;
++				state.hash = 0;
++				state.index = 0;
++				state.warned = false;
++			}
++			if (was_warned)
++			{
++				LOGW("Slow %s pipeline 0x%016" PRIx64 " (index %u, thread %u) completed after %.2f s.\n",
++				     pipeline_tag_name(timed_tag), timed_hash, timed_index, thread_index, elapsed_s);
++			}
++		}
++	};
++
+ 	ThreadedReplayer(const VulkanDevice::Options &device_opts_, const Options &opts_)
+ 		: opts(opts_),
+ 		  num_worker_threads(opts.num_threads), loop_count(opts.loop_count),
+@@ -748,6 +831,7 @@ struct ThreadedReplayer : StateCreatorInterface
+ 		shader_module_total_compressed_size.store(0);
+ 		shader_module_total_size.store(0);
+ 		per_thread_data.resize(num_worker_threads + 1);
++		active_pipelines.resize(num_worker_threads + 1);
+ 
+ 		// Could potentially overflow on 32-bit.
+ #if ((SIZE_MAX / (1024 * 1024)) < UINT_MAX)
+@@ -896,6 +980,54 @@ struct ThreadedReplayer : StateCreatorInterface
+ 				return thread_initialized_count == num_worker_threads;
+ 			});
+ 		}
++
++		if (opts.pipeline_timeout_seconds != 0)
++		{
++			lock_guard<mutex> watchdog_lock(watchdog_mutex);
++			watchdog_stop = false;
++			watchdog_thread = std::thread(&ThreadedReplayer::pipeline_watchdog_thread, this);
++		}
++	}
++
++	void pipeline_watchdog_thread()
++	{
++		const auto timeout = chrono::seconds(opts.pipeline_timeout_seconds);
++		const auto poll_interval = chrono::milliseconds(500);
++		unique_lock<mutex> watchdog_lock(watchdog_mutex);
++		while (!watchdog_stop)
++		{
++			if (watchdog_condition.wait_for(watchdog_lock, poll_interval,
++			                                [&]() -> bool { return watchdog_stop; }))
++				break;
++
++			const auto now = chrono::steady_clock::now();
++			for (size_t i = 0; i < active_pipelines.size(); i++)
++			{
++				auto &state = active_pipelines[i];
++				if (state.hash == 0 || state.warned)
++					continue;
++				if (now - state.start_time >= timeout)
++				{
++					auto elapsed_s = chrono::duration_cast<chrono::milliseconds>(now - state.start_time).count() * 1e-3;
++					ResourceTag timed_tag = state.tag;
++					Hash timed_hash = state.hash;
++					unsigned timed_index = state.index;
++					state.warned = true;
++					watchdog_lock.unlock();
++					LOGW("Pipeline replay timeout (%u s) exceeded: %s pipeline 0x%016" PRIx64
++					     " (index %u, thread %zu) still running after %.2f s "
++					     "(completed: %u graphics, %u compute, %u raytracing).\n",
++					     opts.pipeline_timeout_seconds, pipeline_tag_name(timed_tag),
++					     timed_hash, timed_index, i, elapsed_s,
++					     graphics_pipeline_count.load(std::memory_order_relaxed),
++					     compute_pipeline_count.load(std::memory_order_relaxed),
++					     raytracing_pipeline_count.load(std::memory_order_relaxed));
++					watchdog_lock.lock();
++					if (watchdog_stop)
++						break;
++				}
++			}
++		}
+ 	}
+ 
+ 	void sync_worker_threads()
+@@ -1516,22 +1648,27 @@ struct ThreadedReplayer : StateCreatorInterface
+ 		if ((disk_pipeline_cache || opts.pipeline_stats) && device->pipeline_feedback_enabled())
+ 			feedback.setup_pnext(work_item);
+ 
+-		VkResult result = vkCreateGraphicsPipelines(device->get_device(), cache, 1,
+-		                                            work_item.create_info.graphics_create_info,
+-		                                            nullptr, work_item.output.pipeline);
+-
+-		if (result == VK_PIPELINE_COMPILE_REQUIRED)
++		VkResult result;
+ 		{
+-			graphics_pipeline_compile_required_count.fetch_add(1, std::memory_order_relaxed);
+-			LOGE("Recompile required for graphics pipeline hash 0x%016" PRIx64 ".\n", work_item.hash);
++			ScopedPipelineWatchdog watchdog(*this, Global::worker_thread_index,
++			                                work_item.tag, work_item.hash, work_item.index);
++			result = vkCreateGraphicsPipelines(device->get_device(), cache, 1,
++			                                   work_item.create_info.graphics_create_info,
++			                                   nullptr, work_item.output.pipeline);
+ 
+-			if (!opts.skip_pipelines_on_compile_required)
++			if (result == VK_PIPELINE_COMPILE_REQUIRED)
+ 			{
+-				remove_pipeline_flag(work_item.create_info.graphics_create_info,
+-				                     VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT);
+-				result = vkCreateGraphicsPipelines(device->get_device(), cache, 1,
+-				                                   work_item.create_info.graphics_create_info,
+-				                                   nullptr, work_item.output.pipeline);
++				graphics_pipeline_compile_required_count.fetch_add(1, std::memory_order_relaxed);
++				LOGE("Recompile required for graphics pipeline hash 0x%016" PRIx64 ".\n", work_item.hash);
++
++				if (!opts.skip_pipelines_on_compile_required)
++				{
++					remove_pipeline_flag(work_item.create_info.graphics_create_info,
++					                     VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT);
++					result = vkCreateGraphicsPipelines(device->get_device(), cache, 1,
++					                                   work_item.create_info.graphics_create_info,
++					                                   nullptr, work_item.output.pipeline);
++				}
+ 			}
+ 		}
+ 
+@@ -1580,22 +1717,27 @@ struct ThreadedReplayer : StateCreatorInterface
+ 		if ((disk_pipeline_cache || opts.pipeline_stats) && device->pipeline_feedback_enabled())
+ 			feedback.setup_pnext(work_item);
+ 
+-		VkResult result = vkCreateComputePipelines(device->get_device(), cache, 1,
+-		                                           work_item.create_info.compute_create_info,
+-		                                           nullptr, work_item.output.pipeline);
+-
+-		if (result == VK_PIPELINE_COMPILE_REQUIRED)
++		VkResult result;
+ 		{
+-			compute_pipeline_compile_required_count.fetch_add(1, std::memory_order_relaxed);
+-			LOGE("Recompile required for compute pipeline hash 0x%016" PRIx64 ".\n", work_item.hash);
++			ScopedPipelineWatchdog watchdog(*this, Global::worker_thread_index,
++			                                work_item.tag, work_item.hash, work_item.index);
++			result = vkCreateComputePipelines(device->get_device(), cache, 1,
++			                                  work_item.create_info.compute_create_info,
++			                                  nullptr, work_item.output.pipeline);
+ 
+-			if (!opts.skip_pipelines_on_compile_required)
++			if (result == VK_PIPELINE_COMPILE_REQUIRED)
+ 			{
+-				remove_pipeline_flag(work_item.create_info.compute_create_info,
+-				                     VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT);
+-				result = vkCreateComputePipelines(device->get_device(), cache, 1,
+-				                                  work_item.create_info.compute_create_info,
+-				                                  nullptr, work_item.output.pipeline);
++				compute_pipeline_compile_required_count.fetch_add(1, std::memory_order_relaxed);
++				LOGE("Recompile required for compute pipeline hash 0x%016" PRIx64 ".\n", work_item.hash);
++
++				if (!opts.skip_pipelines_on_compile_required)
++				{
++					remove_pipeline_flag(work_item.create_info.compute_create_info,
++					                     VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT);
++					result = vkCreateComputePipelines(device->get_device(), cache, 1,
++					                                  work_item.create_info.compute_create_info,
++					                                  nullptr, work_item.output.pipeline);
++				}
+ 			}
+ 		}
+ 
+@@ -1644,22 +1786,27 @@ struct ThreadedReplayer : StateCreatorInterface
+ 		if ((disk_pipeline_cache || opts.pipeline_stats) && device->pipeline_feedback_enabled())
+ 			feedback.setup_pnext(work_item);
+ 
+-		VkResult result = vkCreateRayTracingPipelinesKHR(device->get_device(), VK_NULL_HANDLE, cache, 1,
+-		                                                 work_item.create_info.raytracing_create_info,
+-		                                                 nullptr, work_item.output.pipeline);
+-
+-		if (result == VK_PIPELINE_COMPILE_REQUIRED)
++		VkResult result;
+ 		{
+-			raytracing_pipeline_compile_required_count.fetch_add(1, std::memory_order_relaxed);
+-			LOGE("Recompile required for raytracing pipeline hash 0x%016" PRIx64 ".\n", work_item.hash);
++			ScopedPipelineWatchdog watchdog(*this, Global::worker_thread_index,
++			                                work_item.tag, work_item.hash, work_item.index);
++			result = vkCreateRayTracingPipelinesKHR(device->get_device(), VK_NULL_HANDLE, cache, 1,
++			                                        work_item.create_info.raytracing_create_info,
++			                                        nullptr, work_item.output.pipeline);
+ 
+-			if (!opts.skip_pipelines_on_compile_required)
++			if (result == VK_PIPELINE_COMPILE_REQUIRED)
+ 			{
+-				remove_pipeline_flag(work_item.create_info.raytracing_create_info,
+-				                     VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT);
+-				result = vkCreateRayTracingPipelinesKHR(device->get_device(), VK_NULL_HANDLE, cache, 1,
+-				                                        work_item.create_info.raytracing_create_info,
+-				                                        nullptr, work_item.output.pipeline);
++				raytracing_pipeline_compile_required_count.fetch_add(1, std::memory_order_relaxed);
++				LOGE("Recompile required for raytracing pipeline hash 0x%016" PRIx64 ".\n", work_item.hash);
++
++				if (!opts.skip_pipelines_on_compile_required)
++				{
++					remove_pipeline_flag(work_item.create_info.raytracing_create_info,
++					                     VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT);
++					result = vkCreateRayTracingPipelinesKHR(device->get_device(), VK_NULL_HANDLE, cache, 1,
++					                                        work_item.create_info.raytracing_create_info,
++					                                        nullptr, work_item.output.pipeline);
++				}
+ 			}
+ 		}
+ 
+@@ -1886,6 +2033,15 @@ struct ThreadedReplayer : StateCreatorInterface
+ 
+ 	void tear_down_threads()
+ 	{
++		{
++			lock_guard<mutex> watchdog_lock(watchdog_mutex);
++			watchdog_stop = true;
++			watchdog_condition.notify_all();
++		}
++
++		if (watchdog_thread.joinable())
++			watchdog_thread.join();
++
+ 		// Signal that it's time for threads to die.
+ 		{
+ 			lock_guard<mutex> lock(pipeline_work_queue_mutex);
+@@ -2040,12 +2196,11 @@ struct ThreadedReplayer : StateCreatorInterface
+ 			// steamac: an archive merged from several applications (Steam's per-compat-tool
+ 			// buckets) replays with its first application's info; one asking for Vulkan 1.1
+ 			// rejects every SPIR-V 1.6 module of the others. Replay at 1.3 with every feature.
+-			static VkApplicationInfo raised;
+ 			if (app && app->apiVersion < VK_API_VERSION_1_3)
+ 			{
+-				raised = *app;
+-				raised.apiVersion = VK_API_VERSION_1_3;
+-				app = &raised;
++				raised_application_info = *app;
++				raised_application_info.apiVersion = VK_API_VERSION_1_3;
++				app = &raised_application_info;
+ 				features = nullptr;
+ 			}
+ 			device_opts.application_info = app;
+@@ -3598,9 +3753,16 @@ struct ThreadedReplayer : StateCreatorInterface
+ 
+ 	bool shutting_down = false;
+ 
++	std::mutex watchdog_mutex;
++	std::condition_variable watchdog_condition;
++	std::thread watchdog_thread;
++	bool watchdog_stop = false;
++	std::vector<ActivePipelineState> active_pipelines;
++
+ 	unique_ptr<VulkanDevice> device;
+ 	bool device_was_init = false;
+ 	VulkanDevice::Options device_opts;
++	VkApplicationInfo raised_application_info = {};
+ 
+ 	// Crash recovery.
+ 	bool robustness = false;
+@@ -3676,6 +3838,7 @@ static void print_help()
+ 	     "\t[--log-memory]\n"
+ 	     "\t[--null-device]\n"
+ 	     "\t[--timeout-seconds]\n"
++	     "\t[--pipeline-timeout <seconds>]\n"
+ 	     "\t[--implicit-whitelist <index>]\n"
+ 	     "\t[--replayer-cache <path>]\n"
+ 	     "\t[--fail-on-pipeline-compile-required]\n"
+@@ -4700,6 +4863,7 @@ int main(int argc, char *argv[])
+ 	cbs.add("--log-memory", [&](CLIParser &) { log_memory = true; });
+ 	cbs.add("--null-device", [&](CLIParser &) { opts.null_device = true; });
+ 	cbs.add("--timeout-seconds", [&](CLIParser &parser) { replayer_opts.timeout_seconds = parser.next_uint(); });
++	cbs.add("--pipeline-timeout", [&](CLIParser &parser) { replayer_opts.pipeline_timeout_seconds = parser.next_uint(); });
+ 	cbs.add("--implicit-whitelist", [&](CLIParser &parser) {
+ 		replayer_opts.implicit_whitelist_database_indices.push_back(parser.next_uint());
+ 	});
+@@ -4759,10 +4923,10 @@ int main(int argc, char *argv[])
+ 			LOGE("Cannot use more than one thread per slave process. Forcing 1 thread.\n");
+ 		replayer_opts.num_threads = 1;
+ 	}
++#endif
+ 
+ 	if (replayer_opts.num_threads < 1)
+ 		replayer_opts.num_threads = 1;
+-#endif
+ 
+ 	if (!replayer_opts.pipeline_stats_path.empty())
+ 		replayer_opts.pipeline_stats = true;

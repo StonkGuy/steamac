@@ -18,18 +18,41 @@ are remembered by their archives' names, sizes and mtimes in $STATE/shader-preca
 launcher shows the Mac side as "Compiling shaders…" (its count of KosmicKrisp programs).
 Test overrides: STEAMAC_STEAM_ROOT, STEAMAC_GFX_STATE, STEAMAC_CGROUP_ROOT, STEAMAC_REPLAYER.
 """
+from collections import deque
 import json
 import os
 from pathlib import Path
+import select
 import signal
 import subprocess
 import sys
+import threading
 import time
 
 CHECK_SECONDS = 30
 POLL_SECONDS = 2
+MAX_RETRIES = 2
+PIPELINE_TIMEOUT_SECONDS = 15
 # Steam's own scopes: the client (0) and Steamworks Common Redistributables (769).
 NOT_GAMES = {0, 769}
+
+_stop_requested = False
+_wake_pipe = None
+
+
+def stop_requested():
+    return _stop_requested
+
+
+def request_stop(signum=None, frame=None):
+    global _stop_requested
+    _stop_requested = True
+    pipe = _wake_pipe
+    if pipe is not None:
+        try:
+            os.write(pipe[1], b"\x00")
+        except OSError:
+            pass
 
 
 def log(text):
@@ -131,64 +154,180 @@ def pending(state):
     return out
 
 
+def replay_threads():
+    return max(1, min(6, (os.cpu_count() or 2) // 2))
+
+
+def build_replay_cmd(files, threads=None):
+    if threads is None:
+        threads = replay_threads()
+    return [replayer(), "--num-threads", str(threads),
+            "--pipeline-timeout", str(PIPELINE_TIMEOUT_SECONDS),
+            *map(str, files)]
+
+
+def stop_process_group(proc):
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    try:
+        proc.wait(10)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        proc.wait()
+
+
+def _drain_stderr(stream, appid, tail_lines):
+    try:
+        for raw in stream:
+            line = raw.rstrip("\r\n")
+            if not line:
+                continue
+            tail_lines.append(line)
+            if ("timeout" in line.lower() or "Slow " in line
+                    or "Crashed or hung" in line):
+                log(f"{appid}: {line}")
+    except OSError:
+        pass
+
+
 def replay(appid, files):
-    """True when the replay finished; False when a game started (stopped) or it failed."""
-    threads = max(1, (os.cpu_count() or 2) - 1)
-    cmd = [replayer(), "--num-threads", str(threads), "--master-process", "--quiet-slave",
-           *map(str, files)]
+    """True when the replay finished; False when stopped (game/signal) or failed."""
+    threads = replay_threads()
+    cmd = build_replay_cmd(files, threads)
     started = time.monotonic()
     log(f"{appid}: replaying {len(files)} archive(s) on {threads} thread(s)")
     proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL, start_new_session=True,
-                            preexec_fn=lambda: os.nice(10))
-    while True:
-        try:
-            proc.wait(POLL_SECONDS)
-            break
-        except subprocess.TimeoutExpired:
-            pass
-        if game_running():
-            log(f"{appid}: a game started, replay stopped after {time.monotonic() - started:.0f} s")
-            os.killpg(proc.pid, signal.SIGTERM)
+                            stderr=subprocess.PIPE, text=True, errors="replace",
+                            start_new_session=True, preexec_fn=lambda: os.nice(10))
+    tail_lines = deque(maxlen=20)
+    reader = threading.Thread(target=_drain_stderr, args=(proc.stderr, appid, tail_lines),
+                              daemon=True)
+    reader.start()
+    try:
+        last_game_check = time.monotonic()
+        while True:
+            step = min(POLL_SECONDS, 0.25)
             try:
-                proc.wait(10)
+                proc.wait(step)
+                break
             except subprocess.TimeoutExpired:
-                os.killpg(proc.pid, signal.SIGKILL)
-                proc.wait()
+                pass
+            if stop_requested():
+                log(f"{appid}: stopping replay on signal after {time.monotonic() - started:.0f} s")
+                stop_process_group(proc)
+                return False
+            now = time.monotonic()
+            if now - last_game_check >= POLL_SECONDS:
+                last_game_check = now
+                if game_running():
+                    log(f"{appid}: a game started, replay stopped after {now - started:.0f} s")
+                    stop_process_group(proc)
+                    return False
+        if stop_requested():
+            log(f"{appid}: replay interrupted by signal after {time.monotonic() - started:.0f} s")
             return False
-    if proc.returncode != 0:
-        log(f"{appid}: replay failed (exit {proc.returncode}) after {time.monotonic() - started:.0f} s")
-        return False
-    log(f"{appid}: replayed in {time.monotonic() - started:.0f} s")
-    return True
+        reader.join(0.5)
+        if proc.returncode != 0:
+            log(f"{appid}: replay failed (exit {proc.returncode}) after {time.monotonic() - started:.0f} s")
+            for line in tail_lines:
+                log(f"{appid}: stderr: {line}")
+            return False
+        log(f"{appid}: replayed in {time.monotonic() - started:.0f} s")
+        return True
+    finally:
+        if proc.stderr is not None:
+            try:
+                proc.stderr.close()
+            except OSError:
+                pass
+        reader.join(0.5)
 
 
 def run_once(state):
     """Replays what changed while no game runs; True if it ran to the end."""
     for appid, files, sig in pending(state):
-        if game_running():
+        if stop_requested() or game_running():
             return False
         if replay(appid, files):
             state[appid] = sig
             save_state(state)
-        elif game_running():
+        elif stop_requested() or game_running():
             return False
         else:
-            # Failed for this title's archives: do not retry them until they change.
-            state[appid] = sig
+            entry = state.get(appid)
+            raw_retries = (entry.get("retries", 0)
+                           if isinstance(entry, dict) and entry.get("sig") == sig
+                           else 0)
+            retries = (raw_retries
+                       if isinstance(raw_retries, int) and not isinstance(raw_retries, bool) and raw_retries >= 0
+                       else 0)
+            if retries < MAX_RETRIES:
+                state[appid] = {"sig": sig, "retries": retries + 1}
+            else:
+                # Exhausted retry budget for this title's archives: do not retry until they change.
+                state[appid] = sig
             save_state(state)
     return True
 
 
+def wait_or_stop(seconds):
+    if stop_requested():
+        return False
+    pipe = _wake_pipe
+    if pipe is None:
+        time.sleep(seconds)
+        return not stop_requested()
+    deadline = time.monotonic() + seconds
+    while not stop_requested():
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return True
+        try:
+            readable, _, _ = select.select([pipe[0]], [], [], remaining)
+        except InterruptedError:
+            continue
+        if readable:
+            try:
+                os.read(pipe[0], 64)
+            except OSError:
+                pass
+    return False
+
+
 def main():
+    global _stop_requested, _wake_pipe
     if not os.access(replayer(), os.X_OK):
         log(f"{replayer()} missing: nothing to do")
         return 0
-    state = load_state()
-    while True:
-        if not game_running():
-            run_once(state)
-        time.sleep(CHECK_SECONDS)
+    _stop_requested = False
+    r_fd, w_fd = os.pipe()
+    os.set_blocking(r_fd, False)
+    os.set_blocking(w_fd, False)
+    _wake_pipe = (r_fd, w_fd)
+    old_term = signal.signal(signal.SIGTERM, request_stop)
+    old_int = signal.signal(signal.SIGINT, request_stop)
+    try:
+        state = load_state()
+        while not stop_requested():
+            if not game_running():
+                run_once(state)
+            if not wait_or_stop(CHECK_SECONDS):
+                break
+        return 0
+    finally:
+        signal.signal(signal.SIGTERM, old_term)
+        signal.signal(signal.SIGINT, old_int)
+        _wake_pipe = None
+        for fd in (r_fd, w_fd):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
 
 if __name__ == "__main__":

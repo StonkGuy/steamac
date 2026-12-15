@@ -1,0 +1,917 @@
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Subject: [PATCH] venus: track pipeline dep seqnos and bound relax
+
+Worker threads creating pipelines or reading pipeline cache data outside
+threads that initialized the device or command pools previously called
+vn_ring_wait_all(dev->primary_ring) in vn_get_target_ring(), stalling
+behind concurrent frame submissions on the primary ring.
+
+Track wraparound-safe per-object primary-ring completion seqnos via
+struct vn_primary_ring_sync (with atomic_bool synced fast-path and
+uint32_t seqno) on vn_shader_module, vn_pipeline_layout,
+vn_render_pass, vn_descriptor_set_layout, vn_pipeline, and
+sync_mutex-guarded vn_pipeline_cache (updated on vkMergePipelineCaches).
+Wait via vn_primary_ring_sync_wait() only on the specific dependencies
+referenced by each pipeline creation or cache retrieval call.
+
+Also fix vn_ring_ge_seqno() to load ring->shared.tail atomically with
+memory_order_relaxed instead of unsynchronized reads of ring->cur,
+lower VN_RELAX_REASON_RING_SEQNO busy_wait_order from 8 to 4 (15
+yields) with a shift cap of 3 (1.28 ms max sleep), and drive
+vn_watchdog warn (3.5 s) and abort (895 s) intervals from wall-clock
+os_time_get_nano().
+
+Co-Authored-By: Gemini <noreply@google.com>
+---
+diff --git a/src/virtio/vulkan/vn_common.c b/src/virtio/vulkan/vn_common.c
+index 79be314..ec49753 100644
+--- a/src/virtio/vulkan/vn_common.c
++++ b/src/virtio/vulkan/vn_common.c
+@@ -181,45 +181,24 @@ vn_relax_reason_string(enum vn_relax_reason reason)
+ static struct vn_relax_profile
+ vn_relax_get_profile(enum vn_relax_reason reason)
+ {
+-   /* This is the helper to map a vn_relax_reason to a profile. For new
+-    * profiles added, we MUST also update the pre-calculated "first_warn_time"
+-    * in vn_watchdog_init() if the "first warn" comes sooner.
+-    */
+-
+    /* deliberately avoid default case for -Wswitch to catch upon compile */
+    switch (reason) {
+    case VN_RELAX_REASON_RING_SEQNO:
+-      /* warn every 4096 iters after having already slept ~3.5s:
+-       *   (yielded 255 times)
+-       *   stuck in wait with iter at 4096  (3.5s slept already)
+-       *   stuck in wait with iter at 8192  (14s slept already)
+-       *   stuck in wait with iter at 12288 (35s slept already)
+-       *   ...
+-       *   aborting after 895s
+-       */
++      /* yield 15 times then sleep up to 1.28 ms (160 us << 3) per iter */
+       return (struct vn_relax_profile){
+          .base_sleep_us = 160,
+-         .busy_wait_order = 8,
+-         .warn_order = 12,
+-         .abort_order = 16,
++         .busy_wait_order = 4,
++         .max_shift = 3,
+       };
+    case VN_RELAX_REASON_TLS_RING_SEQNO:
+    case VN_RELAX_REASON_RING_SPACE:
+    case VN_RELAX_REASON_SEMAPHORE:
+    case VN_RELAX_REASON_QUERY:
+-      /* warn every 1024 iters after having already slept ~3.5s:
+-       *   (yielded 15 times)
+-       *   stuck in wait with iter at 1024 (3.5s slept already)
+-       *   stuck in wait with iter at 2048 (14s slept already)
+-       *   stuck in wait with iter at 3072 (35s slept already)
+-       *   ...
+-       *   aborting after 895s
+-       */
++      /* yield 15 times then exponential sleep backoff up to ~163.8 ms */
+       return (struct vn_relax_profile){
+          .base_sleep_us = 160,
+          .busy_wait_order = 4,
+-         .warn_order = 10,
+-         .abort_order = 14,
++         .max_shift = 10,
+       };
+    }
+ 
+@@ -247,27 +226,33 @@ vn_relax(struct vn_relax_state *state)
+ {
+    const uint32_t base_sleep_us = state->profile.base_sleep_us;
+    const uint32_t busy_wait_order = state->profile.busy_wait_order;
+-   const uint32_t warn_order = state->profile.warn_order;
+-   const uint32_t abort_order = state->profile.abort_order;
+ 
+    uint32_t *iter = &state->iter;
+-   (*iter)++;
+-   if (*iter < (1 << busy_wait_order)) {
++   if (likely(*iter < UINT32_MAX))
++      (*iter)++;
++   if (*iter < (1u << busy_wait_order)) {
+       thrd_yield();
+       return;
+    }
+ 
++   const int64_t now = os_time_get_nano();
++   if (unlikely(*iter == (1u << busy_wait_order))) {
++      state->start_ns = now;
++      state->next_warn_ns = now + VN_WATCHDOG_WARN_INTERVAL_NS;
++   }
++
+    state->warn = false;
+-   if (unlikely(*iter % (1 << warn_order) == 0)) {
++   if (unlikely(now >= state->next_warn_ns)) {
+       struct vn_instance *instance = state->instance;
+       state->warn = true;
+-      vn_log(instance, "stuck in %s wait with iter at %d", state->reason_str,
++      state->next_warn_ns = now + VN_WATCHDOG_WARN_INTERVAL_NS;
++      vn_log(instance, "stuck in %s wait with iter at %u", state->reason_str,
+              *iter);
+ 
+       struct vn_ring *ring = instance->ring.ring;
+       const uint32_t status = vn_ring_load_status(ring);
+       if (status & VK_RING_STATUS_FATAL_BIT_MESA) {
+-         vn_log(instance, "aborting on ring fatal error at iter %d", *iter);
++         vn_log(instance, "aborting on ring fatal error at iter %u", *iter);
+          abort();
+       }
+ 
+@@ -277,18 +262,21 @@ vn_relax(struct vn_relax_state *state)
+          vn_ring_unset_status_bits(ring, VK_RING_STATUS_ALIVE_BIT_MESA);
+ 
+       if (vn_watchdog_timeout(watchdog) && !VN_DEBUG(NO_ABORT)) {
+-         vn_log(instance, "aborting on expired ring alive status at iter %d",
++         vn_log(instance, "aborting on expired ring alive status at iter %u",
+                 *iter);
+          abort();
+       }
+ 
+-      if (*iter >= (1 << abort_order) && !VN_DEBUG(NO_ABORT)) {
++      if (now - state->start_ns >= VN_WATCHDOG_ABORT_TIMEOUT_NS &&
++          !VN_DEBUG(NO_ABORT)) {
+          vn_log(instance, "aborting");
+          abort();
+       }
+    }
+ 
+-   const uint32_t shift = util_last_bit(*iter) - busy_wait_order - 1;
++   const uint32_t raw_shift =
++      (uint32_t)util_last_bit(*iter) - busy_wait_order - 1;
++   const uint32_t shift = MIN2(raw_shift, state->profile.max_shift);
+    os_time_sleep(base_sleep_us << shift);
+ }
+ 
+diff --git a/src/virtio/vulkan/vn_common.h b/src/virtio/vulkan/vn_common.h
+index 86235f6..1eac1a3 100644
+--- a/src/virtio/vulkan/vn_common.h
++++ b/src/virtio/vulkan/vn_common.h
+@@ -62,6 +62,8 @@
+ 
+ #define VN_DEFAULT_ALIGN             8
+ #define VN_WATCHDOG_REPORT_PERIOD_US 3000000
++#define VN_WATCHDOG_WARN_INTERVAL_NS (3500ull * 1000 * 1000)
++#define VN_WATCHDOG_ABORT_TIMEOUT_NS (895ull * 1000 * 1000 * 1000)
+ 
+ #define VN_DEBUG(category) (unlikely(vn_env.debug & VN_DEBUG_##category))
+ #define VN_PERF(category)  (unlikely(vn_env.perf & VN_PERF_##category))
+@@ -234,6 +236,11 @@ struct vn_watchdog {
+    atomic_bool alive;
+ };
+ 
++struct vn_primary_ring_sync {
++   atomic_bool synced;
++   uint32_t seqno;
++};
++
+ enum vn_relax_reason {
+    VN_RELAX_REASON_RING_SEQNO,
+    VN_RELAX_REASON_TLS_RING_SEQNO,
+@@ -248,25 +255,15 @@ enum vn_relax_reason {
+  *   - the minimum polling interval after initial busy waits
+  *
+  * - busy_wait_order:
+- *   - initial 2 ^ busy_wait_order times thrd_yield()
+- *
+- * - warn_order:
+- *   - number of polls at order N:
+- *     - fn_cnt(N) = 2 ^ N
+- *   - interval of poll at order N:
+- *     - fn_step(N) = base_sleep_us * (2 ^ (N - busy_wait_order))
+- *   - warn occasionally if we have slept at least:
+- *     - for (i = busy_wait_order; i < warn_order; i++)
+- *          total_sleep += fn_cnt(i) * fn_step(i)
++ *   - initial 2 ^ busy_wait_order - 1 times thrd_yield()
+  *
+- * - abort_order:
+- *   - similar to warn_order, but would abort() instead
++ * - max_shift:
++ *   - cap on exponential backoff shift (base_sleep_us << max_shift)
+  */
+ struct vn_relax_profile {
+    uint32_t base_sleep_us;
+    uint32_t busy_wait_order;
+-   uint32_t warn_order;
+-   uint32_t abort_order;
++   uint32_t max_shift;
+ };
+ 
+ struct vn_relax_state {
+@@ -274,6 +271,8 @@ struct vn_relax_state {
+    uint32_t iter;
+    const struct vn_relax_profile profile;
+    const char *reason_str;
++   int64_t start_ns;
++   int64_t next_warn_ns;
+    bool warn;
+ };
+ 
+@@ -410,11 +409,9 @@ vn_watchdog_init(struct vn_watchdog *watchdog)
+    /* ensure minimum check period is greater than maximum renderer
+     * reporting period (with margin of safety to ensure no false
+     * positives).
+-    *
+-    * first_warn_time is pre-calculated based on parameters in vn_relax
+-    * and must update together.
+     */
+-   static const uint32_t first_warn_time = 3481600;
++   static const uint32_t first_warn_time =
++      VN_WATCHDOG_WARN_INTERVAL_NS / 1000;
+    static const uint32_t safety_margin = 250000;
+    assert(first_warn_time - safety_margin >= VN_WATCHDOG_REPORT_PERIOD_US);
+ #endif
+diff --git a/src/virtio/vulkan/vn_descriptor_set.c b/src/virtio/vulkan/vn_descriptor_set.c
+index 7d0877a..e27c0a8 100644
+--- a/src/virtio/vulkan/vn_descriptor_set.c
++++ b/src/virtio/vulkan/vn_descriptor_set.c
+@@ -17,6 +17,7 @@
+ 
+ #include "vn_device.h"
+ #include "vn_pipeline.h"
++#include "vn_ring.h"
+ 
+ void
+ vn_descriptor_set_layout_destroy(struct vn_device *dev,
+@@ -62,7 +63,7 @@ vn_GetDescriptorSetLayoutSupport(
+                                            pCreateInfo, pSupport);
+ }
+ 
+-static void
++static bool
+ vn_descriptor_set_layout_init(
+    struct vn_device *dev,
+    const VkDescriptorSetLayoutCreateInfo *create_info,
+@@ -149,8 +150,15 @@ vn_descriptor_set_layout_init(
+       }
+    }
+ 
+-   vn_async_vkCreateDescriptorSetLayout(dev->primary_ring, dev_handle,
+-                                        create_info, NULL, &layout_handle);
++   struct vn_ring_submit_command ring_submit;
++   vn_submit_vkCreateDescriptorSetLayout(dev->primary_ring, 0, dev_handle,
++                                         create_info, NULL, &layout_handle,
++                                         &ring_submit);
++   if (!ring_submit.ring_seqno_valid)
++      return false;
++
++   vn_primary_ring_sync_init(&layout->sync, &ring_submit);
++   return true;
+ }
+ 
+ VKAPI_ATTR VkResult VKAPI_CALL
+@@ -208,10 +216,17 @@ vn_CreateDescriptorSetLayout(
+    vn_object_base_init(&layout->base, VK_OBJECT_TYPE_DESCRIPTOR_SET_LAYOUT,
+                        &dev->base);
+ 
+-   vn_descriptor_set_layout_init(dev, pCreateInfo, last_binding, layout);
++   const bool ok =
++      vn_descriptor_set_layout_init(dev, pCreateInfo, last_binding, layout);
+ 
+    STACK_ARRAY_FINISH(bindings);
+ 
++   if (!ok) {
++      vn_object_base_fini(&layout->base);
++      vk_free(alloc, layout);
++      return vn_error(dev->instance, VK_ERROR_OUT_OF_HOST_MEMORY);
++   }
++
+    *pSetLayout = vn_descriptor_set_layout_to_handle(layout);
+ 
+    return VK_SUCCESS;
+diff --git a/src/virtio/vulkan/vn_descriptor_set.h b/src/virtio/vulkan/vn_descriptor_set.h
+index d692473..857f18d 100644
+--- a/src/virtio/vulkan/vn_descriptor_set.h
++++ b/src/virtio/vulkan/vn_descriptor_set.h
+@@ -22,6 +22,7 @@ struct vn_descriptor_set_layout_binding {
+ 
+ struct vn_descriptor_set_layout {
+    struct vn_object_base base;
++   struct vn_primary_ring_sync sync;
+ 
+    struct vn_refcount refcount;
+ 
+diff --git a/src/virtio/vulkan/vn_pipeline.c b/src/virtio/vulkan/vn_pipeline.c
+index 2308ce4..9b8561d 100644
+--- a/src/virtio/vulkan/vn_pipeline.c
++++ b/src/virtio/vulkan/vn_pipeline.c
+@@ -19,6 +19,7 @@
+ #include "vn_device.h"
+ #include "vn_physical_device.h"
+ #include "vn_render_pass.h"
++#include "vn_ring.h"
+ 
+ /**
+  * Fields in the VkGraphicsPipelineCreateInfo pNext chain that we must track
+@@ -263,9 +264,16 @@ vn_CreateShaderModule(VkDevice device,
+    vn_object_base_init(&mod->base, VK_OBJECT_TYPE_SHADER_MODULE, &dev->base);
+ 
+    VkShaderModule mod_handle = vn_shader_module_to_handle(mod);
+-   vn_async_vkCreateShaderModule(dev->primary_ring, device, pCreateInfo, NULL,
+-                                 &mod_handle);
++   struct vn_ring_submit_command ring_submit;
++   vn_submit_vkCreateShaderModule(dev->primary_ring, 0, device, pCreateInfo,
++                                  NULL, &mod_handle, &ring_submit);
++   if (!ring_submit.ring_seqno_valid) {
++      vn_object_base_fini(&mod->base);
++      vk_free(alloc, mod);
++      return vn_error(dev->instance, VK_ERROR_OUT_OF_HOST_MEMORY);
++   }
+ 
++   vn_primary_ring_sync_init(&mod->sync, &ring_submit);
+    *pShaderModule = mod_handle;
+ 
+    return VK_SUCCESS;
+@@ -370,9 +378,20 @@ vn_CreatePipelineLayout(VkDevice device,
+    layout->has_push_constant_ranges = pCreateInfo->pushConstantRangeCount > 0;
+ 
+    VkPipelineLayout layout_handle = vn_pipeline_layout_to_handle(layout);
+-   vn_async_vkCreatePipelineLayout(dev->primary_ring, device, pCreateInfo,
+-                                   NULL, &layout_handle);
++   struct vn_ring_submit_command ring_submit;
++   vn_submit_vkCreatePipelineLayout(dev->primary_ring, 0, device, pCreateInfo,
++                                    NULL, &layout_handle, &ring_submit);
++   if (!ring_submit.ring_seqno_valid) {
++      if (layout->push_descriptor_set_layout) {
++         vn_descriptor_set_layout_unref(dev,
++                                        layout->push_descriptor_set_layout);
++      }
++      vn_object_base_fini(&layout->base);
++      vk_free(alloc, layout);
++      return vn_error(dev->instance, VK_ERROR_OUT_OF_HOST_MEMORY);
++   }
+ 
++   vn_primary_ring_sync_init(&layout->sync, &ring_submit);
+    *pPipelineLayout = layout_handle;
+ 
+    return VK_SUCCESS;
+@@ -413,6 +432,7 @@ vn_CreatePipelineCache(VkDevice device,
+ 
+    vn_object_base_init(&cache->base, VK_OBJECT_TYPE_PIPELINE_CACHE,
+                        &dev->base);
++   simple_mtx_init(&cache->sync_mutex, mtx_plain);
+ 
+    VkPipelineCacheCreateInfo local_create_info;
+    if (pCreateInfo->initialDataSize) {
+@@ -427,9 +447,17 @@ vn_CreatePipelineCache(VkDevice device,
+    }
+ 
+    VkPipelineCache cache_handle = vn_pipeline_cache_to_handle(cache);
+-   vn_async_vkCreatePipelineCache(dev->primary_ring, device, pCreateInfo,
+-                                  NULL, &cache_handle);
++   struct vn_ring_submit_command ring_submit;
++   vn_submit_vkCreatePipelineCache(dev->primary_ring, 0, device, pCreateInfo,
++                                   NULL, &cache_handle, &ring_submit);
++   if (!ring_submit.ring_seqno_valid) {
++      simple_mtx_destroy(&cache->sync_mutex);
++      vn_object_base_fini(&cache->base);
++      vk_free(alloc, cache);
++      return vn_error(dev->instance, VK_ERROR_OUT_OF_HOST_MEMORY);
++   }
+ 
++   vn_primary_ring_sync_init(&cache->sync, &ring_submit);
+    *pPipelineCache = cache_handle;
+ 
+    return VK_SUCCESS;
+@@ -452,6 +480,7 @@ vn_DestroyPipelineCache(VkDevice device,
+    vn_async_vkDestroyPipelineCache(dev->primary_ring, device, pipelineCache,
+                                    NULL);
+ 
++   simple_mtx_destroy(&cache->sync_mutex);
+    vn_object_base_fini(&cache->base);
+    vk_free(alloc, cache);
+ }
+@@ -462,23 +491,32 @@ vn_get_target_ring(struct vn_device *dev)
+    if (vn_tls_get_async_pipeline_create())
+       return dev->primary_ring;
+ 
+-   struct vn_ring *ring = vn_tls_get_ring(dev->instance);
+-   if (!ring)
+-      return NULL;
++   return vn_tls_get_ring(dev->instance);
++}
+ 
+-   if (ring != dev->primary_ring) {
+-      /* Ensure pipeline create and pipeline cache retrieval dependencies are
+-       * ready on the renderer side.
+-       *
+-       * TODO:
+-       * - For pipeline create, track ring seqnos of layout and renderpass
+-       *   objects it depends on, and only wait for those seqnos once.
+-       * - For pipeline cache retrieval, track ring seqno of pipeline cache
+-       *   object it depends on. Treat different sync mode separately.
+-       */
+-      vn_ring_wait_all(dev->primary_ring);
++static void
++vn_pipeline_cache_sync_wait(struct vn_device *dev,
++                            struct vn_pipeline_cache *cache)
++{
++   if (!cache)
++      return;
++
++   simple_mtx_lock(&cache->sync_mutex);
++   if (likely(atomic_load_explicit(&cache->sync.synced,
++                                   memory_order_relaxed))) {
++      simple_mtx_unlock(&cache->sync_mutex);
++      return;
+    }
+-   return ring;
++   const uint32_t seqno = cache->sync.seqno;
++   const uint32_t gen = cache->sync_gen;
++   simple_mtx_unlock(&cache->sync_mutex);
++
++   vn_ring_wait_seqno(dev->primary_ring, seqno);
++
++   simple_mtx_lock(&cache->sync_mutex);
++   if (cache->sync_gen == gen)
++      atomic_store_explicit(&cache->sync.synced, true, memory_order_relaxed);
++   simple_mtx_unlock(&cache->sync_mutex);
+ }
+ 
+ VKAPI_ATTR VkResult VKAPI_CALL
+@@ -490,6 +528,13 @@ vn_GetPipelineCacheData(VkDevice device,
+    struct vn_device *dev = vn_device_from_handle(device);
+    struct vn_physical_device *physical_dev = dev->physical_device;
+    struct vn_ring *target_ring = vn_get_target_ring(dev);
++   if (!target_ring)
++      return vn_error(dev->instance, VK_ERROR_OUT_OF_HOST_MEMORY);
++
++   if (target_ring != dev->primary_ring) {
++      vn_pipeline_cache_sync_wait(
++         dev, vn_pipeline_cache_from_handle(pipelineCache));
++   }
+ 
+    struct vk_pipeline_cache_header *header = pData;
+    VkResult result;
+@@ -534,9 +579,20 @@ vn_MergePipelineCaches(VkDevice device,
+                        const VkPipelineCache *pSrcCaches)
+ {
+    struct vn_device *dev = vn_device_from_handle(device);
+-
+-   vn_async_vkMergePipelineCaches(dev->primary_ring, device, dstCache,
+-                                  srcCacheCount, pSrcCaches);
++   struct vn_pipeline_cache *dst_cache =
++      vn_pipeline_cache_from_handle(dstCache);
++
++   struct vn_ring_submit_command ring_submit;
++   simple_mtx_lock(&dst_cache->sync_mutex);
++   vn_submit_vkMergePipelineCaches(dev->primary_ring, 0, device, dstCache,
++                                   srcCacheCount, pSrcCaches, &ring_submit);
++   if (!ring_submit.ring_seqno_valid) {
++      simple_mtx_unlock(&dst_cache->sync_mutex);
++      return vn_error(dev->instance, VK_ERROR_OUT_OF_HOST_MEMORY);
++   }
++   vn_primary_ring_sync_init(&dst_cache->sync, &ring_submit);
++   dst_cache->sync_gen++;
++   simple_mtx_unlock(&dst_cache->sync_mutex);
+ 
+    return VK_SUCCESS;
+ }
+@@ -1668,6 +1724,176 @@ vn_pipeline_create_flags2(const void *pnext, VkPipelineCreateFlags flags)
+    return flags2 ? flags2->flags : flags;
+ }
+ 
++static inline void
++vn_pipeline_layout_sync_wait(struct vn_device *dev,
++                             struct vn_pipeline_layout *layout)
++{
++   if (!layout)
++      return;
++
++   vn_primary_ring_sync_wait(dev->primary_ring, &layout->sync);
++   if (layout->push_descriptor_set_layout) {
++      vn_primary_ring_sync_wait(dev->primary_ring,
++                                &layout->push_descriptor_set_layout->sync);
++   }
++}
++
++static inline void
++vn_pipeline_sync_stages(struct vn_device *dev,
++                        uint32_t stage_count,
++                        const VkPipelineShaderStageCreateInfo *stages)
++{
++   if (!stages)
++      return;
++
++   for (uint32_t i = 0; i < stage_count; i++) {
++      struct vn_shader_module *mod =
++         vn_shader_module_from_handle(stages[i].module);
++      if (mod)
++         vn_primary_ring_sync_wait(dev->primary_ring, &mod->sync);
++   }
++}
++
++static inline void
++vn_pipeline_sync_libraries(struct vn_device *dev,
++                           const VkPipelineLibraryCreateInfoKHR *lib_info)
++{
++   if (!lib_info)
++      return;
++
++   for (uint32_t i = 0; i < lib_info->libraryCount; i++) {
++      struct vn_pipeline *lib =
++         vn_pipeline_from_handle(lib_info->pLibraries[i]);
++      if (lib)
++         vn_primary_ring_sync_wait(dev->primary_ring, &lib->sync);
++   }
++}
++
++static void
++vn_graphics_pipeline_sync_deps(
++   struct vn_device *dev,
++   VkPipelineCache pipeline_cache,
++   uint32_t info_count,
++   const VkGraphicsPipelineCreateInfo *infos,
++   const struct vn_graphics_pipeline_fix_desc *fix_descs)
++{
++   vn_pipeline_cache_sync_wait(dev,
++                               vn_pipeline_cache_from_handle(pipeline_cache));
++
++   for (uint32_t i = 0; i < info_count; i++) {
++      const VkGraphicsPipelineCreateInfo *info = &infos[i];
++
++      vn_pipeline_layout_sync_wait(
++         dev, vn_pipeline_layout_from_handle(info->layout));
++
++      if (!fix_descs[i].self.render_pass && info->renderPass) {
++         struct vn_render_pass *pass =
++            vn_render_pass_from_handle(info->renderPass);
++         vn_primary_ring_sync_wait(dev->primary_ring, &pass->sync);
++      }
++
++      if (!fix_descs[i].self.shader_stages)
++         vn_pipeline_sync_stages(dev, info->stageCount, info->pStages);
++
++      if (!fix_descs[i].self.base_pipeline_handle &&
++          info->basePipelineHandle) {
++         struct vn_pipeline *base =
++            vn_pipeline_from_handle(info->basePipelineHandle);
++         vn_primary_ring_sync_wait(dev->primary_ring, &base->sync);
++      }
++
++      const VkPipelineLibraryCreateInfoKHR *lib_info =
++         vk_find_struct_const(info->pNext, PIPELINE_LIBRARY_CREATE_INFO_KHR);
++      vn_pipeline_sync_libraries(dev, lib_info);
++   }
++}
++
++static void
++vn_compute_pipeline_sync_deps(struct vn_device *dev,
++                              VkPipelineCache pipeline_cache,
++                              uint32_t info_count,
++                              const VkComputePipelineCreateInfo *infos)
++{
++   vn_pipeline_cache_sync_wait(dev,
++                               vn_pipeline_cache_from_handle(pipeline_cache));
++
++   for (uint32_t i = 0; i < info_count; i++) {
++      const VkComputePipelineCreateInfo *info = &infos[i];
++
++      vn_pipeline_layout_sync_wait(
++         dev, vn_pipeline_layout_from_handle(info->layout));
++
++      vn_pipeline_sync_stages(dev, 1, &info->stage);
++
++      const VkPipelineCreateFlags2 flags2 =
++         vn_pipeline_create_flags2(info->pNext, info->flags);
++      if ((flags2 & VK_PIPELINE_CREATE_2_DERIVATIVE_BIT) &&
++          info->basePipelineIndex == -1 && info->basePipelineHandle) {
++         struct vn_pipeline *base =
++            vn_pipeline_from_handle(info->basePipelineHandle);
++         vn_primary_ring_sync_wait(dev->primary_ring, &base->sync);
++      }
++
++      const VkPipelineLibraryCreateInfoKHR *lib_info =
++         vk_find_struct_const(info->pNext, PIPELINE_LIBRARY_CREATE_INFO_KHR);
++      vn_pipeline_sync_libraries(dev, lib_info);
++   }
++}
++
++static void
++vn_ray_tracing_pipeline_sync_deps(
++   struct vn_device *dev,
++   VkPipelineCache pipeline_cache,
++   uint32_t info_count,
++   const VkRayTracingPipelineCreateInfoKHR *infos)
++{
++   vn_pipeline_cache_sync_wait(dev,
++                               vn_pipeline_cache_from_handle(pipeline_cache));
++
++   for (uint32_t i = 0; i < info_count; i++) {
++      const VkRayTracingPipelineCreateInfoKHR *info = &infos[i];
++
++      vn_pipeline_layout_sync_wait(
++         dev, vn_pipeline_layout_from_handle(info->layout));
++
++      vn_pipeline_sync_stages(dev, info->stageCount, info->pStages);
++
++      if ((vn_pipeline_create_flags2(info->pNext, info->flags) &
++           VK_PIPELINE_CREATE_2_DERIVATIVE_BIT) &&
++          info->basePipelineIndex == -1 && info->basePipelineHandle) {
++         struct vn_pipeline *base =
++            vn_pipeline_from_handle(info->basePipelineHandle);
++         vn_primary_ring_sync_wait(dev->primary_ring, &base->sync);
++      }
++
++      vn_pipeline_sync_libraries(dev, info->pLibraryInfo);
++   }
++}
++
++static void
++vn_pipelines_mark_synced(uint32_t pipeline_count, VkPipeline *pipeline_handles)
++{
++   for (uint32_t i = 0; i < pipeline_count; i++) {
++      struct vn_pipeline *pipeline =
++         vn_pipeline_from_handle(pipeline_handles[i]);
++      if (pipeline)
++         vn_primary_ring_sync_mark_synced(&pipeline->sync);
++   }
++}
++
++static void
++vn_pipelines_init_sync(uint32_t pipeline_count,
++                       VkPipeline *pipeline_handles,
++                       const struct vn_ring_submit_command *submit)
++{
++   for (uint32_t i = 0; i < pipeline_count; i++) {
++      struct vn_pipeline *pipeline =
++         vn_pipeline_from_handle(pipeline_handles[i]);
++      if (pipeline)
++         vn_primary_ring_sync_init(&pipeline->sync, submit);
++   }
++}
++
+ VKAPI_ATTR VkResult VKAPI_CALL
+ vn_CreateGraphicsPipelines(VkDevice device,
+                            VkPipelineCache pipelineCache,
+@@ -1740,6 +1966,9 @@ vn_CreateGraphicsPipelines(VkDevice device,
+    if (want_sync || target_ring != dev->primary_ring) {
+       if (target_ring == dev->primary_ring) {
+          VN_TRACE_SCOPE("want sync");
++      } else {
++         vn_graphics_pipeline_sync_deps(dev, pipelineCache, createInfoCount,
++                                        pCreateInfos, fix_descs);
+       }
+ 
+       result = vn_call_vkCreateGraphicsPipelines(
+@@ -1748,10 +1977,20 @@ vn_CreateGraphicsPipelines(VkDevice device,
+       if (result != VK_SUCCESS)
+          vn_destroy_failed_pipeline_handles(dev, createInfoCount, pPipelines,
+                                             alloc);
++      vn_pipelines_mark_synced(createInfoCount, pPipelines);
+    } else {
+-      vn_async_vkCreateGraphicsPipelines(target_ring, device, pipelineCache,
+-                                         createInfoCount, pCreateInfos, NULL,
+-                                         pPipelines);
++      struct vn_ring_submit_command ring_submit;
++      vn_submit_vkCreateGraphicsPipelines(target_ring, 0, device,
++                                          pipelineCache, createInfoCount,
++                                          pCreateInfos, NULL, pPipelines,
++                                          &ring_submit);
++      if (!ring_submit.ring_seqno_valid) {
++         vn_destroy_pipeline_handles(dev, createInfoCount, pPipelines, alloc);
++         vk_free(alloc, fix_tmp);
++         STACK_ARRAY_FINISH(fix_descs);
++         return vn_error(dev->instance, VK_ERROR_OUT_OF_HOST_MEMORY);
++      }
++      vn_pipelines_init_sync(createInfoCount, pPipelines, &ring_submit);
+       result = VK_SUCCESS;
+    }
+ 
+@@ -1804,16 +2043,28 @@ vn_CreateComputePipelines(VkDevice device,
+    }
+ 
+    if (want_sync || target_ring != dev->primary_ring) {
++      if (target_ring != dev->primary_ring) {
++         vn_compute_pipeline_sync_deps(dev, pipelineCache, createInfoCount,
++                                       pCreateInfos);
++      }
++
+       result = vn_call_vkCreateComputePipelines(
+          target_ring, device, pipelineCache, createInfoCount, pCreateInfos,
+          NULL, pPipelines);
+       if (result != VK_SUCCESS)
+          vn_destroy_failed_pipeline_handles(dev, createInfoCount, pPipelines,
+                                             alloc);
++      vn_pipelines_mark_synced(createInfoCount, pPipelines);
+    } else {
+-      vn_async_vkCreateComputePipelines(target_ring, device, pipelineCache,
+-                                        createInfoCount, pCreateInfos, NULL,
+-                                        pPipelines);
++      struct vn_ring_submit_command ring_submit;
++      vn_submit_vkCreateComputePipelines(target_ring, 0, device, pipelineCache,
++                                         createInfoCount, pCreateInfos, NULL,
++                                         pPipelines, &ring_submit);
++      if (!ring_submit.ring_seqno_valid) {
++         vn_destroy_pipeline_handles(dev, createInfoCount, pPipelines, alloc);
++         return vn_error(dev->instance, VK_ERROR_OUT_OF_HOST_MEMORY);
++      }
++      vn_pipelines_init_sync(createInfoCount, pPipelines, &ring_submit);
+       result = VK_SUCCESS;
+    }
+ 
+@@ -1893,16 +2144,28 @@ vn_CreateRayTracingPipelinesKHR(
+     * validated the create info here. Nothing needs to be done.
+     */
+    if (want_sync || target_ring != dev->primary_ring) {
++      if (target_ring != dev->primary_ring) {
++         vn_ray_tracing_pipeline_sync_deps(dev, pipelineCache, createInfoCount,
++                                           pCreateInfos);
++      }
++
+       result = vn_call_vkCreateRayTracingPipelinesKHR(
+          target_ring, device, VK_NULL_HANDLE, pipelineCache, createInfoCount,
+          pCreateInfos, NULL, pPipelines);
+       if (result != VK_SUCCESS)
+          vn_destroy_failed_pipeline_handles(dev, createInfoCount, pPipelines,
+                                             alloc);
++      vn_pipelines_mark_synced(createInfoCount, pPipelines);
+    } else {
+-      vn_async_vkCreateRayTracingPipelinesKHR(
+-         target_ring, device, VK_NULL_HANDLE, pipelineCache, createInfoCount,
+-         pCreateInfos, NULL, pPipelines);
++      struct vn_ring_submit_command ring_submit;
++      vn_submit_vkCreateRayTracingPipelinesKHR(
++         target_ring, 0, device, VK_NULL_HANDLE, pipelineCache,
++         createInfoCount, pCreateInfos, NULL, pPipelines, &ring_submit);
++      if (!ring_submit.ring_seqno_valid) {
++         vn_destroy_pipeline_handles(dev, createInfoCount, pPipelines, alloc);
++         return vn_error(dev->instance, VK_ERROR_OUT_OF_HOST_MEMORY);
++      }
++      vn_pipelines_init_sync(createInfoCount, pPipelines, &ring_submit);
+       result = VK_SUCCESS;
+    }
+ 
+diff --git a/src/virtio/vulkan/vn_pipeline.h b/src/virtio/vulkan/vn_pipeline.h
+index 3e4ba69..3b319e6 100644
+--- a/src/virtio/vulkan/vn_pipeline.h
++++ b/src/virtio/vulkan/vn_pipeline.h
+@@ -15,6 +15,7 @@
+ 
+ struct vn_shader_module {
+    struct vn_object_base base;
++   struct vn_primary_ring_sync sync;
+ };
+ VK_DEFINE_NONDISP_HANDLE_CASTS(vn_shader_module,
+                                base.vk,
+@@ -23,6 +24,7 @@ VK_DEFINE_NONDISP_HANDLE_CASTS(vn_shader_module,
+ 
+ struct vn_pipeline_layout {
+    struct vn_object_base base;
++   struct vn_primary_ring_sync sync;
+ 
+    struct vn_descriptor_set_layout *push_descriptor_set_layout;
+    bool has_push_constant_ranges;
+@@ -35,6 +37,10 @@ VK_DEFINE_NONDISP_HANDLE_CASTS(vn_pipeline_layout,
+ 
+ struct vn_pipeline_cache {
+    struct vn_object_base base;
++
++   simple_mtx_t sync_mutex;
++   struct vn_primary_ring_sync sync;
++   uint32_t sync_gen;
+ };
+ VK_DEFINE_NONDISP_HANDLE_CASTS(vn_pipeline_cache,
+                                base.vk,
+@@ -49,6 +55,7 @@ enum vn_pipeline_type {
+ 
+ struct vn_pipeline {
+    struct vn_object_base base;
++   struct vn_primary_ring_sync sync;
+    enum vn_pipeline_type type;
+ 
+    /**
+diff --git a/src/virtio/vulkan/vn_render_pass.c b/src/virtio/vulkan/vn_render_pass.c
+index 0c58308..1923423 100644
+--- a/src/virtio/vulkan/vn_render_pass.c
++++ b/src/virtio/vulkan/vn_render_pass.c
+@@ -16,6 +16,7 @@
+ 
+ #include "vn_device.h"
+ #include "vn_image.h"
++#include "vn_ring.h"
+ 
+ #define COUNT_PRESENT_SRC(atts, att_count, initial_count, final_count)       \
+    do {                                                                      \
+@@ -239,11 +240,19 @@ vn_CreateRenderPass(VkDevice device,
+    }
+ 
+    VkRenderPass pass_handle = vn_render_pass_to_handle(pass);
+-   vn_async_vkCreateRenderPass(dev->primary_ring, device, pCreateInfo, NULL,
+-                               &pass_handle);
++   struct vn_ring_submit_command ring_submit;
++   vn_submit_vkCreateRenderPass(dev->primary_ring, 0, device, pCreateInfo,
++                                NULL, &pass_handle, &ring_submit);
+ 
+    STACK_ARRAY_FINISH(attachments);
+ 
++   if (!ring_submit.ring_seqno_valid) {
++      vn_object_base_fini(&pass->base);
++      vk_free(alloc, pass);
++      return vn_error(dev->instance, VK_ERROR_OUT_OF_HOST_MEMORY);
++   }
++
++   vn_primary_ring_sync_init(&pass->sync, &ring_submit);
+    *pRenderPass = pass_handle;
+ 
+    return VK_SUCCESS;
+@@ -289,11 +298,19 @@ vn_CreateRenderPass2(VkDevice device,
+       pass->subpasses[i].view_mask = pCreateInfo->pSubpasses[i].viewMask;
+ 
+    VkRenderPass pass_handle = vn_render_pass_to_handle(pass);
+-   vn_async_vkCreateRenderPass2(dev->primary_ring, device, pCreateInfo, NULL,
+-                                &pass_handle);
++   struct vn_ring_submit_command ring_submit;
++   vn_submit_vkCreateRenderPass2(dev->primary_ring, 0, device, pCreateInfo,
++                                 NULL, &pass_handle, &ring_submit);
+ 
+    STACK_ARRAY_FINISH(attachments);
+ 
++   if (!ring_submit.ring_seqno_valid) {
++      vn_object_base_fini(&pass->base);
++      vk_free(alloc, pass);
++      return vn_error(dev->instance, VK_ERROR_OUT_OF_HOST_MEMORY);
++   }
++
++   vn_primary_ring_sync_init(&pass->sync, &ring_submit);
+    *pRenderPass = pass_handle;
+ 
+    return VK_SUCCESS;
+diff --git a/src/virtio/vulkan/vn_render_pass.h b/src/virtio/vulkan/vn_render_pass.h
+index 582b67c..cf0880b 100644
+--- a/src/virtio/vulkan/vn_render_pass.h
++++ b/src/virtio/vulkan/vn_render_pass.h
+@@ -30,6 +30,7 @@ struct vn_subpass {
+ 
+ struct vn_render_pass {
+    struct vn_object_base base;
++   struct vn_primary_ring_sync sync;
+ 
+    VkExtent2D granularity;
+ 
+diff --git a/src/virtio/vulkan/vn_ring.c b/src/virtio/vulkan/vn_ring.c
+index d53f904..7345971 100644
+--- a/src/virtio/vulkan/vn_ring.c
++++ b/src/virtio/vulkan/vn_ring.c
+@@ -147,16 +147,19 @@ vn_ring_write_buffer(struct vn_ring *ring, const void *data, uint32_t size)
+ static bool
+ vn_ring_ge_seqno(const struct vn_ring *ring, uint32_t a, uint32_t b)
+ {
+-   /* this can return false negative when not called fast enough (e.g., when
+-    * called once every couple hours), but following calls with larger a's
+-    * will correct itself
++   /* Load from shared.tail rather than ring->cur for atomicity when called
++    * without ring->mutex (e.g. vn_ring_get_seqno_status).
+     *
+-    * TODO use real seqnos?
++    * This can return false negative when not called fast enough (e.g., when
++    * called once every couple hours), but following calls with larger a's
++    * will correct itself.
+     */
++   const uint32_t cur =
++      atomic_load_explicit(ring->shared.tail, memory_order_relaxed);
+    if (a >= b)
+-      return ring->cur >= a || ring->cur < b;
++      return cur >= a || cur < b;
+    else
+-      return ring->cur >= a && ring->cur < b;
++      return cur >= a && cur < b;
+ }
+ 
+ static void
+diff --git a/src/virtio/vulkan/vn_ring.h b/src/virtio/vulkan/vn_ring.h
+index 5128fa4..24cb779 100644
+--- a/src/virtio/vulkan/vn_ring.h
++++ b/src/virtio/vulkan/vn_ring.h
+@@ -138,4 +138,30 @@ vn_ring_roundtrip(struct vn_ring *ring)
+       vn_ring_wait_roundtrip(ring, roundtrip_seqno);
+ }
+ 
++static inline void
++vn_primary_ring_sync_init(struct vn_primary_ring_sync *sync,
++                          const struct vn_ring_submit_command *submit)
++{
++   sync->seqno = submit->ring_seqno;
++   atomic_init(&sync->synced, !submit->ring_seqno_valid);
++}
++
++static inline void
++vn_primary_ring_sync_mark_synced(struct vn_primary_ring_sync *sync)
++{
++   sync->seqno = 0;
++   atomic_init(&sync->synced, true);
++}
++
++static inline void
++vn_primary_ring_sync_wait(struct vn_ring *primary_ring,
++                          struct vn_primary_ring_sync *sync)
++{
++   if (likely(atomic_load_explicit(&sync->synced, memory_order_acquire)))
++      return;
++
++   vn_ring_wait_seqno(primary_ring, sync->seqno);
++   atomic_store_explicit(&sync->synced, true, memory_order_release);
++}
++
+ #endif /* VN_RING_H */
