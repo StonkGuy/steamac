@@ -24,14 +24,19 @@ class SocketTransport : public Transport {
   ~SocketTransport() override { close(fd_); }
   int call(const svr_hdr *req, svr_hdr *rep, uint32_t rep_cap) override {
     std::lock_guard<std::mutex> g(m_);
-    if (send(fd_, req, req->size, MSG_NOSIGNAL) != (ssize_t)req->size) return -errno;
-    ssize_t n = recv(fd_, rep, rep_cap, 0);
+    ssize_t sent;
+    while ((sent = send(fd_, req, req->size, MSG_NOSIGNAL)) < 0 && errno == EINTR) {}
+    if (sent != (ssize_t)req->size) return -errno;
+    ssize_t n;
+    while ((n = recv(fd_, rep, rep_cap, 0)) < 0 && errno == EINTR) {}
     if (n < (ssize_t)sizeof(svr_hdr)) return n < 0 ? -errno : -EPROTO;
     if (rep->size != (uint32_t)n) return -EPROTO;
     return 0;
   }
   int submit(const svr_wmtvr_submit &info) override {
-    svr_submit_req req{};
+    static_assert(sizeof(svr_submit_req) == sizeof(svr_hdr) + sizeof(svr_wmtvr_submit),
+                  "svr_submit_req must have no padding");
+    svr_submit_req req;
     req.h = {SVR_SUBMIT, sizeof(req)};
     req.info = info;
     svr_ack ack{};
@@ -55,6 +60,7 @@ class WmtrTransport : public Transport {
  public:
   WmtrTransport(wmtr_vr_call_fn fn, unix_call_fn submit) : fn_(fn), submit_(submit) {}
   int submit(const svr_wmtvr_submit &info) override {
+    if (!submit_) return -ENOSYS;
     svr_wmtvr_submit params = info;  // struct unixcall_wmtvr_submit { struct WMTVRSubmitInfo info; }
     uint32_t st = submit_(&params);
     if (st) SVR_ERR("WMTVRSubmit: status %#x", st);
@@ -73,34 +79,33 @@ class WmtrTransport : public Transport {
   unix_call_fn submit_;
 };
 
-int find_winemetal(struct dl_phdr_info *info, size_t, void *out) {
-  const char *n = info->dlpi_name;
-  size_t len = n ? strlen(n) : 0;
-  if (len >= 13 && !strcmp(n + len - 13, "/winemetal.so")) {
-    *(std::string *)out = n;
-    return 1;
-  }
-  return 0;
-}
+struct PhdrSearch {
+  std::string winemetal;
+  std::string unixlib_dir;
+};
 
-// Wine's own unixlib directory (where Proton keeps winemetal.so): the one holding the loaded ntdll.so
-int find_unixlib_dir(struct dl_phdr_info *info, size_t, void *out) {
+int find_phdr(struct dl_phdr_info *info, size_t, void *out) {
   const char *n = info->dlpi_name;
   size_t len = n ? strlen(n) : 0;
-  if (len >= 9 && !strcmp(n + len - 9, "/ntdll.so")) {
-    *(std::string *)out = std::string(n, len - 8);
+  auto *s = (PhdrSearch *)out;
+  if (len >= 13 && !strcmp(n + len - 13, "/winemetal.so")) {
+    s->winemetal = n;
     return 1;
   }
+  if (s->unixlib_dir.empty() && len >= 9 && !strcmp(n + len - 9, "/ntdll.so")) s->unixlib_dir.assign(n, len - 8);
   return 0;
 }
 }  // namespace
 
 std::unique_ptr<Transport> Transport::open_socket(const char *path) {
+  sockaddr_un a{};
+  if (!path || !*path) return nullptr;
+  size_t len = strlen(path);
+  if (len >= sizeof(a.sun_path)) return nullptr;
   int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
   if (fd < 0) return nullptr;
-  sockaddr_un a{};
   a.sun_family = AF_UNIX;
-  strncpy(a.sun_path, path, sizeof(a.sun_path) - 1);
+  memcpy(a.sun_path, path, len + 1);
   if (connect(fd, (sockaddr *)&a, sizeof(a))) {
     SVR_ERR("cannot connect to %s: %s", path, strerror(errno));
     close(fd);
@@ -110,16 +115,15 @@ std::unique_ptr<Transport> Transport::open_socket(const char *path) {
 }
 
 std::unique_ptr<Transport> Transport::open_wmtr() {
-  std::string path;
-  dl_iterate_phdr(find_winemetal, &path);
+  PhdrSearch s;
+  dl_iterate_phdr(find_phdr, &s);
+  std::string path = s.winemetal;
   void *h = path.empty() ? nullptr : dlopen(path.c_str(), RTLD_NOW | RTLD_NOLOAD);
   if (!h) {
     // DXMT not loaded in this process (Proton's steam.exe runs VR_Init for the registry before any game
     // renders): load Wine's winemetal.so ourselves for its own wmtr context. Only reached on VR init.
-    path.clear();
-    dl_iterate_phdr(find_unixlib_dir, &path);
-    if (path.empty() || path.back() != '/') return nullptr;
-    path += "winemetal.so";
+    if (s.unixlib_dir.empty() || s.unixlib_dir.back() != '/') return nullptr;
+    path = s.unixlib_dir + "winemetal.so";
     if (!(h = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL))) {
       SVR_ERR("cannot load %s: %s", path.c_str(), dlerror());
       return nullptr;
