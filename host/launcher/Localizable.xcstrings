@@ -618,6 +618,22 @@
         }
       }
     },
+    "%lld FPS" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld FPS"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld FPS"
+          }
+        }
+      }
+    },
     "%lld FPS (1%% low %lld)" : {
       "localizations" : {
         "en" : {
@@ -3888,6 +3904,22 @@
         }
       }
     },
+    "Frame rate cap" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ограничение частоты кадров"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "帧率上限"
+          }
+        }
+      }
+    },
     "Frames sent" : {
       "localizations" : {
         "ru" : {
@@ -5596,6 +5628,22 @@
         }
       }
     },
+    "MetalFX %@" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "MetalFX %@"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "MetalFX %@"
+          }
+        }
+      }
+    },
     "MetalFX super resolution" : {
       "localizations" : {
         "ru" : {
@@ -5608,6 +5656,22 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "MetalFX 超分辨率"
+          }
+        }
+      }
+    },
+    "MetalFX upscale" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Масштабирование MetalFX"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "MetalFX 放大"
           }
         }
       }
@@ -7843,6 +7907,22 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Retina 分辨率"
+          }
+        }
+      }
+    },
+    "Retina resolution with 1.0× render scale leaves little room for MetalFX upscaling; lower the game's resolution or turn Retina resolution off." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "При включённом разрешении Retina и масштабе рендеринга 1.0× почти нечего масштабировать через MetalFX: снизьте разрешение в игре или выключите разрешение Retina."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "开启 Retina 分辨率且渲染比例为 1.0× 时，MetalFX 几乎没有放大空间；请降低游戏分辨率或关闭 Retina 分辨率。"
           }
         }
       }

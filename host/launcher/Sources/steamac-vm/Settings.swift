@@ -910,6 +910,8 @@ final class LauncherSettings: ObservableObject {
         guard appid > 0 else { return }
         var value = profile
         value.env = GameProfile.sanitizedEnv(value.env)
+        value.dxmtUpscale = GameProfile.sanitizedDXMTUpscale(value.dxmtUpscale)
+        value.dxmtMaxFps = GameProfile.sanitizedDXMTMaxFps(value.dxmtMaxFps)
         if value.isDefault { defaults.removeObject(forKey: "profile.\(appid)") }
         else if let data = try? JSONEncoder().encode(value) { defaults.set(data, forKey: "profile.\(appid)") }
         reloadGames()

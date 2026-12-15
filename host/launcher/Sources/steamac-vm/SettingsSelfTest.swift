@@ -101,6 +101,50 @@ enum SettingsSelfTest {
         return failures
     }
 
+    private static func profileDXMTSelfCheck() -> [String] {
+        let domain = "es.fxgam.steamac.selftest-dxmt-profile-\(UUID().uuidString)"
+        let previousDomain = getenv("STEAMAC_DEFAULTS_DOMAIN").map { String(cString: $0) }
+        setenv("STEAMAC_DEFAULTS_DOMAIN", domain, 1)
+        let settings = LauncherSettings()
+        defer {
+            settings.defaults.removePersistentDomain(forName: domain)
+            if let previousDomain { setenv("STEAMAC_DEFAULTS_DOMAIN", previousDomain, 1) }
+            else { unsetenv("STEAMAC_DEFAULTS_DOMAIN") }
+        }
+        var failures: [String] = []
+        func check(_ ok: Bool, _ name: String) {
+            if !ok { failures.append("dxmt profile: \(name)") }
+        }
+        let wanted = GameProfile(gfx: "dxmt", driver: LauncherSettings.VulkanDriver.preferred.rawValue,
+                                 env: "PROTON_LOG=1", dxmtUpscale: 1.5, dxmtMaxFps: 60)
+        settings.setProfile(wanted, for: 894020)
+        check(settings.profile(for: 894020) == wanted, "setProfile did not keep dxmtUpscale/dxmtMaxFps")
+        check(LauncherSettings().profile(for: 894020) == wanted, "dxmtUpscale/dxmtMaxFps did not reload from defaults")
+
+        // Out-of-range values are sanitized on setProfile
+        var bad = GameProfile(gfx: "dxmt")
+        bad.dxmtUpscale = 1.0
+        bad.dxmtMaxFps = 241
+        settings.setProfile(bad, for: 894020)
+        check(settings.profile(for: 894020) == GameProfile(gfx: "dxmt"), "out-of-range values were not sanitized")
+
+        // Clearing gfx to nil with only dxmt options drops the profile entry
+        var onlyDxmt = GameProfile(gfx: nil)
+        onlyDxmt.dxmtUpscale = 1.5
+        onlyDxmt.dxmtMaxFps = 60
+        settings.setProfile(onlyDxmt, for: 894020)
+        check(settings.profile(for: 894020) == GameProfile() && settings.defaults.object(forKey: "profile.894020") == nil,
+              "default gfx with dxmt options was not removed")
+
+        // resetAll removes profiles
+        settings.setProfile(wanted, for: 894020)
+        settings.resetAll()
+        check(settings.profile(for: 894020) == GameProfile() && settings.defaults.object(forKey: "profile.894020") == nil,
+              "resetAll did not clear profile")
+        log("selftest-settings: dxmt profile: \(failures.isEmpty ? "ok" : "FAIL: \(failures.joined(separator: "; "))")")
+        return failures
+    }
+
     static func run(_ o: Options, overrides: [LauncherSettings.Key: String]) -> Never {
         let settings = LauncherSettings.shared
         let profileID = 2147483646
@@ -123,14 +167,15 @@ enum SettingsSelfTest {
         let dir = o.selftestOut ?? "."
         try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
         // Crash-report scrubbing: the user, host, computer and Bonjour names never leave the Mac.
-        var failures = CrashReporting.scrubSelfCheck() + CrashReporting.scannerSelfCheck() + CrashReporting.exitSelfCheck()
-            + VMSizing.selfCheck()
-            + UpdateChecker.selfCheck() + MacTime.selfCheck() + Options.shareMountSelfCheck() + KeyboardLayoutSync.selfCheck() + ClipboardSync.selfCheck() + GameProfile.selfCheck()
-            + SteamControllerRouting.selfCheck() + GenericHIDRouting.selfCheck() + PadPort.coalesceSelfCheck()
-            + Ext4Probe.selfCheck() + DiskShrinker.selfCheck() + CreateDiskWindowController.firstRunSelfCheck() + CreateDiskModel.phaseSelfCheck()
-            + sharedLibrarySelfCheck() + experimentalGameSupportCheck()
-            + GameSessionTracker.selfCheck()
-            + MemoryReclaim.selfCheck()
+        var failures: [String] = [
+            CrashReporting.scrubSelfCheck(), CrashReporting.scannerSelfCheck(), CrashReporting.exitSelfCheck(),
+            VMSizing.selfCheck(), UpdateChecker.selfCheck(), MacTime.selfCheck(), Options.shareMountSelfCheck(),
+            KeyboardLayoutSync.selfCheck(), ClipboardSync.selfCheck(), GameProfile.selfCheck(),
+            SteamControllerRouting.selfCheck(), GenericHIDRouting.selfCheck(), PadPort.coalesceSelfCheck(),
+            Ext4Probe.selfCheck(), DiskShrinker.selfCheck(), CreateDiskWindowController.firstRunSelfCheck(),
+            CreateDiskModel.phaseSelfCheck(), sharedLibrarySelfCheck(), profileDXMTSelfCheck(),
+            experimentalGameSupportCheck(), GameSessionTracker.selfCheck(), MemoryReclaim.selfCheck(),
+        ].flatMap { $0 }
         var lowDPI = Options()
         lowDPI.dpi = 50
         lowDPI.displayWidth = 8192
@@ -428,6 +473,40 @@ enum SettingsSelfTest {
             }
         }
 
+        func profileDXMTWarningCheck(then done: @escaping () -> Void) {
+            func labels(_ view: NSView) -> [String] {
+                let own = (view as? NSTextField).map { [$0.stringValue] } ?? []
+                return own + view.subviews.flatMap(labels)
+            }
+            let warningNeedle = String(localized: "Retina resolution with 1.0× render scale leaves little room for MetalFX upscaling; lower the game's resolution or turn Retina resolution off.")
+            let savedRetina = settings.retinaResolution
+            let savedScale = settings.renderScale
+            let originalProfile = settings.profile(for: profileID)
+            var withUpscale = originalProfile
+            withUpscale.dxmtUpscale = 1.5
+            withUpscale.dxmtMaxFps = 60
+            settings.setProfile(withUpscale, for: profileID)
+            settings.retinaResolution = true
+            settings.renderScale = 1.0
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                let shown = sw.window.contentView.map(labels)?.contains { $0.contains(warningNeedle) } ?? false
+                if !shown {
+                    failures.append("profiles: retina upscale warning missing when retina=true, renderScale=1.0")
+                }
+                settings.renderScale = 0.75
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                    let hidden = !(sw.window.contentView.map(labels)?.contains { $0.contains(warningNeedle) } ?? false)
+                    if !hidden {
+                        failures.append("profiles: retina upscale warning shown when renderScale=0.75")
+                    }
+                    settings.retinaResolution = savedRetina
+                    settings.renderScale = savedScale
+                    settings.setProfile(originalProfile, for: profileID)
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { done() }
+                }
+            }
+        }
+
         /// Exercise the real SwiftUI field, including clearing and reopening it: an example
         /// assignment in the empty-field prompt looked like a forced title default (STEAMAC-8X).
         func profileLaunchOptions(then done: @escaping () -> Void) {
@@ -551,11 +630,14 @@ enum SettingsSelfTest {
             // Let the tab switch animation and SwiftUI layout settle.
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
                 capture(tab.name, sw.snapshot())
-                if tab == .games && popups(in: sw.window.contentView).count < 3 {
-                    failures.append("profiles: graphics/driver/rating pickers not rendered")
+                if tab == .games && popups(in: sw.window.contentView).count < 5 {
+                    failures.append("profiles: graphics/driver/dxmt/rating pickers not rendered")
                 }
-                if tab == .games { profileLaunchOptions(then: next) }
-                else { next() }
+                if tab == .games {
+                    profileDXMTWarningCheck { profileLaunchOptions(then: next) }
+                } else {
+                    next()
+                }
             }
         }
         DispatchQueue.main.async { app.activate(); next() }
