@@ -74,24 +74,26 @@ static int64_t now_ns(void) {
 }
 
 static int find_name(const char *const *names, int n, const char *s) {
-  for (int i = 0; i < n; i++)
+  int i;
+  for (i = 0; i < n; i++)
     if (!strcmp(names[i], s)) return i;
   return -1;
 }
 
 static int load_script(const char *path) {
   FILE *f = fopen(path, "r");
-  if (!f) return -1;
   char line[512];
   int ln = 0;
+  size_t i, j;
+  if (!f) return -1;
   while (fgets(line, sizeof(line), f)) {
-    ln++;
     char *p = line;
-    while (*p == ' ' || *p == '\t') p++;
-    if (*p == '#' || *p == '\n' || !*p) continue;
     struct event e = {0};
     char kind[32] = "", a[64] = "", b[64] = "";
     unsigned long long fr;
+    ln++;
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p == '#' || *p == '\n' || !*p) continue;
     if (sscanf(p, "%llu %31s", &fr, kind) != 2) goto bad;
     e.frame = fr;
     if (!strcmp(kind, "in")) {
@@ -126,8 +128,8 @@ static int load_script(const char *path) {
   }
   fclose(f);
   /* insertion sort by frame, stable: lines of one frame keep their order */
-  for (size_t i = 1; i < n_events; i++)
-    for (size_t j = i; j > 0 && events[j - 1].frame > events[j].frame; j--) {
+  for (i = 1; i < n_events; i++)
+    for (j = i; j > 0 && events[j - 1].frame > events[j].frame; j--) {
       struct event t = events[j];
       events[j] = events[j - 1], events[j - 1] = t;
     }
@@ -141,15 +143,16 @@ static void quat_yaw(float yaw, float q[4]) {
 /* synthetic motion at time t (seconds since start): head yaws slowly, hands bob */
 #define HEAD_YAW_RATE 0.5f
 static void synthetic(double t, struct svr_pose pose[SVR_DEV_COUNT]) {
+  int d, h;
   memset(pose, 0, sizeof(struct svr_pose) * SVR_DEV_COUNT);
-  for (int d = 0; d < SVR_DEV_COUNT; d++) {
+  for (d = 0; d < SVR_DEV_COUNT; d++) {
     pose[d].flags = SVR_POSE_VALID | SVR_POSE_TRACKED | SVR_POSE_VEL;
     quat_yaw(0, pose[d].orientation);
   }
   quat_yaw(HEAD_YAW_RATE * (float)t, pose[SVR_DEV_HEAD].orientation);
   pose[SVR_DEV_HEAD].position[1] = 1.7f;
   pose[SVR_DEV_HEAD].ang_vel[1] = HEAD_YAW_RATE;
-  for (int h = 0; h < 2; h++) {
+  for (h = 0; h < 2; h++) {
     float x = h ? 0.2f : -0.2f, bob = 0.05f * sinf((float)t * 2.0f), vel = 0.1f * cosf((float)t * 2.0f);
     struct svr_pose *g = &pose[h ? SVR_DEV_RIGHT_GRIP : SVR_DEV_LEFT_GRIP], *a = &pose[h ? SVR_DEV_RIGHT_AIM : SVR_DEV_LEFT_AIM];
     g->position[0] = x, g->position[1] = 1.2f + bob, g->position[2] = -0.3f, g->lin_vel[1] = vel;
@@ -160,13 +163,15 @@ static void synthetic(double t, struct svr_pose pose[SVR_DEV_COUNT]) {
 
 /* state at frame f: synthetic poses at display time, then script events up to f */
 static void state_at(uint64_t f, double t, struct svr_frame_rep *r) {
+  static struct svr_pose scripted[SVR_DEV_COUNT];
+  static int has_scripted[SVR_DEV_COUNT];
+  size_t i;
+  int d;
   synthetic(t, r->pose);
   memset(r->input, 0, sizeof(r->input));
   r->connected = 1;
-  static struct svr_pose scripted[SVR_DEV_COUNT];
-  static int has_scripted[SVR_DEV_COUNT];
   memset(has_scripted, 0, sizeof(has_scripted));
-  for (size_t i = 0; i < n_events && events[i].frame <= f; i++) {
+  for (i = 0; i < n_events && events[i].frame <= f; i++) {
     struct event *e = &events[i];
     if (e->kind == EV_IN) {
       r->input[e->hand][e->id] = e->v[0];
@@ -186,14 +191,15 @@ static void state_at(uint64_t f, double t, struct svr_frame_rep *r) {
       r->connected = e->v[0] != 0;
     }
   }
-  for (int d = 0; d < SVR_DEV_COUNT; d++)
+  for (d = 0; d < SVR_DEV_COUNT; d++)
     if (has_scripted[d]) r->pose[d] = scripted[d];
   if (!r->connected)
-    for (int d = 0; d < SVR_DEV_COUNT; d++) r->pose[d].flags = 0;
+    for (d = 0; d < SVR_DEV_COUNT; d++) r->pose[d].flags = 0;
 }
 
 static void fill_view(float fov[2][4], float *ipd) {
-  for (int e = 0; e < 2; e++) {
+  int e;
+  for (e = 0; e < 2; e++) {
     /* Quest-3-like asymmetric FOV, mirrored per eye */
     fov[e][0] = e ? -0.785f : -0.942f;
     fov[e][1] = e ? 0.942f : 0.785f;
@@ -210,9 +216,10 @@ static int live_view;
 static int pacer;                         /* --pacer N: release every Nth frame (0: every frame, no flags) */
 #define PACER_LAG_NS 1000000ll            /* a pacer frame reaches the guest this long after its wake-up */
 static void fill_frame_view(float fov[2][4], float *ipd) {
+  int e;
   fill_view(fov, ipd);
   if (!live_view) return;
-  for (int e = 0; e < 2; e++) {
+  for (e = 0; e < 2; e++) {
     fov[e][0] = e ? -0.698f : -0.942f; /* Meta Quest 3 under WiVRn v26.9 */
     fov[e][1] = e ? 0.942f : 0.698f;
     fov[e][2] = 0.768f;
@@ -223,8 +230,9 @@ static void fill_frame_view(float fov[2][4], float *ipd) {
 
 static int handle(int fd, const void *buf, size_t n) {
   const struct svr_hdr *h = buf;
+  int64_t period;
   if (n < sizeof(*h) || h->size != n) return -1;
-  int64_t period = (int64_t)(1e9 / hz);
+  period = (int64_t)(1e9 / hz);
   switch (h->op) {
     case SVR_HELLO: {
       const struct svr_hello_req *q = buf;
@@ -260,9 +268,9 @@ static int handle(int fd, const void *buf, size_t n) {
           r.flags = SVR_FRAME_FROM_PACER | SVR_FRAME_PACER_LIVE;
           r.wake_up = t0 + (int64_t)f * period;
         } else {
+          int64_t due = t0 + (int64_t)(p + pacer) * period;
           f = q->last_frame_id + 1;
           r.flags = SVR_FRAME_PACER_LIVE;
-          int64_t due = t0 + (int64_t)(p + pacer) * period;
           r.wake_up = due > now ? due : now;
         }
         r.frame_id = f;
@@ -282,6 +290,9 @@ static int handle(int fd, const void *buf, size_t n) {
     }
     case SVR_SUBMIT: {
       const struct svr_wmtvr_submit *q = &((const struct svr_submit_req *)buf)->info;
+      const char *why = NULL;
+      uint64_t f = q->frame_id;
+      struct svr_ack a = {{SVR_SUBMIT, sizeof(a)}, 0, 0};
       if (q->flags & SVR_SUBMIT_SIGNAL_ONLY) {
         if (logf_)
           fprintf(logf_,
@@ -289,11 +300,8 @@ static int handle(int fd, const void *buf, size_t n) {
                   (unsigned long long)q->frame_id, (unsigned long long)q->signal_event[0],
                   (unsigned long long)q->signal_value[0], (unsigned long long)q->signal_event[1],
                   (unsigned long long)q->signal_value[1]);
-        struct svr_ack a = {{SVR_SUBMIT, sizeof(a)}, 0, 0};
         return send(fd, &a, sizeof(a), MSG_NOSIGNAL) == sizeof(a) ? 0 : -1;
       }
-      const char *why = NULL;
-      uint64_t f = q->frame_id;
       if (hist[f % HIST].frame != f) why = "unknown frame";
       else if (pacer && f % pacer) why = "not a pacer frame (rendered between the pacer's frames)";
       else if (hist[f % HIST].display != (int64_t)q->display_time) why = "display time differs from the frame's";
@@ -302,20 +310,21 @@ static int handle(int fd, const void *buf, size_t n) {
         /* eye poses: the frame's head orientation; positions straddle the head position by the IPD */
         const struct svr_pose *hp = &hist[f % HIST].head;
         float ipd2 = 0, mid[3];
-        for (int i = 0; i < 3; i++) {
-          mid[i] = (q->pose[0][4 + i] + q->pose[1][4 + i]) / 2;
+        float hello_fov[2][4], hello_ipd;
+        int i, e;
+        for (i = 0; i < 3; i++) {
           float d = q->pose[1][4 + i] - q->pose[0][4 + i];
+          mid[i] = (q->pose[0][4 + i] + q->pose[1][4 + i]) / 2;
           ipd2 += d * d;
         }
-        for (int i = 0; i < 4 && !why; i++)
+        for (i = 0; i < 4 && !why; i++)
           if (q->pose[0][i] != hp->orientation[i] || q->pose[1][i] != hp->orientation[i]) why = "eye orientation differs from the frame's head";
-        for (int i = 0; i < 3 && !why; i++)
+        for (i = 0; i < 3 && !why; i++)
           if (fabsf(mid[i] - hp->position[i]) > 1e-5f) why = "eye positions not centred on the frame's head";
-        float hello_fov[2][4], hello_ipd;
         fill_view(hello_fov, &hello_ipd);
         if (!why && fabsf(sqrtf(ipd2) - hello_ipd) > 1e-5f) why = "eye separation is not the reported IPD";
-        for (int e = 0; e < 2 && !why; e++)
-          for (int i = 0; i < 4; i++)
+        for (e = 0; e < 2 && !why; e++)
+          for (i = 0; i < 4; i++)
             if (q->fov[e][i] != hello_fov[e][i]) why = "eye FOV is not the reported projection";
       }
       stats.submits++;
@@ -330,16 +339,16 @@ static int handle(int fd, const void *buf, size_t n) {
                 q->eye[1].x, q->eye[1].y, q->eye[1].w, q->eye[1].h,
                 (unsigned long long)q->signal_event[0], (unsigned long long)q->signal_event[1],
                 why ? "false" : "true", why ? ",\"why\":\"" : "", why ? why : "", why ? "\"" : "");
-      struct svr_ack a = {{SVR_SUBMIT, sizeof(a)}, why ? -EINVAL : 0, 0};
+      a.status = why ? -EINVAL : 0;
       return send(fd, &a, sizeof(a), MSG_NOSIGNAL) == sizeof(a) ? 0 : -1;
     }
     case SVR_HAPTIC: {
       const struct svr_haptic_req *q = buf;
+      struct svr_ack a = {{SVR_HAPTIC, sizeof(a)}, 0, 0};
       stats.haptics++;
       if (logf_)
         fprintf(logf_, "{\"ev\":\"haptic\",\"hand\":%u,\"duration\":%.4f,\"frequency\":%.1f,\"amplitude\":%.3f}\n", q->hand,
                 q->duration_s, q->frequency, q->amplitude);
-      struct svr_ack a = {{SVR_HAPTIC, sizeof(a)}, 0, 0};
       return send(fd, &a, sizeof(a), MSG_NOSIGNAL) == sizeof(a) ? 0 : -1;
     }
     default:
@@ -359,8 +368,10 @@ static void summary(void) {
 
 int main(int argc, char **argv) {
   const char *sock = NULL, *script = NULL, *log = NULL;
-  int once = 0;
-  for (int i = 1; i < argc; i++) {
+  int once = 0, i, ls;
+  struct sockaddr_un a = {.sun_family = AF_UNIX};
+  struct sigaction sa = {.sa_handler = on_signal};
+  for (i = 1; i < argc; i++) {
     if (!strcmp(argv[i], "--socket") && i + 1 < argc) sock = argv[++i];
     else if (!strcmp(argv[i], "--script") && i + 1 < argc) script = argv[++i];
     else if (!strcmp(argv[i], "--log") && i + 1 < argc) log = argv[++i];
@@ -379,12 +390,10 @@ int main(int argc, char **argv) {
   if (log && !(logf_ = fopen(log, "w"))) return perror(log), 1;
   if (logf_) setvbuf(logf_, NULL, _IOLBF, 0);
 
-  int ls = socket(AF_UNIX, SOCK_SEQPACKET, 0);
-  struct sockaddr_un a = {.sun_family = AF_UNIX};
+  ls = socket(AF_UNIX, SOCK_SEQPACKET, 0);
   strncpy(a.sun_path, sock, sizeof(a.sun_path) - 1);
   unlink(sock);
   if (ls < 0 || bind(ls, (struct sockaddr *)&a, sizeof(a)) || listen(ls, 4)) return perror("vr-fakehost: socket"), 1;
-  struct sigaction sa = {.sa_handler = on_signal};
   sigaction(SIGTERM, &sa, NULL);
   sigaction(SIGINT, &sa, NULL);
   t0 = now_ns();
@@ -392,12 +401,12 @@ int main(int argc, char **argv) {
           profile == SVR_PROFILE_INDEX ? "index" : "touch", n_events);
   while (!stop) {
     int fd = accept(ls, NULL, NULL);
+    char buf[4096];
+    ssize_t n;
     if (fd < 0) {
       if (errno == EINTR) continue;
       break;
     }
-    char buf[4096];
-    ssize_t n;
     while (!stop && (n = recv(fd, buf, sizeof(buf), 0)) > 0)
       if (handle(fd, buf, (size_t)n)) {
         fprintf(stderr, "vr-fakehost: bad request (op %u, %zd bytes)\n", ((struct svr_hdr *)buf)->op, n);

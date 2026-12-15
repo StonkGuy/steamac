@@ -98,11 +98,29 @@ PY
 
 mkdir -p "$tmp/mock_inc"
 : > "$tmp/mock_inc/unknwn.h"
-cc -O2 -Wall -Wextra -Werror -DTEST_VRCOMPOSITOR_DXMT_GLUE=1 -I"$tmp/vrclient_x64" -I"$tmp/mock_inc" "$here/vrclient_copy_ring_test.c" -lpthread -lm -o "$tmp/vrclient_copy_ring_test"
-"$tmp/vrclient_copy_ring_test"
 
-if command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1; then
-    x86_64-w64-mingw32-gcc -O2 -Wall -Wextra -Werror -I"$tmp/vrclient_x64" "$here/vrclient_copy_ring_test.c" -lm -o "$tmp/vrclient_copy_ring_test.exe"
-    x86_64-w64-mingw32-gcc -O2 -Wall -Werror -c "$here/vrclient_dxmt_test.c" -o "$tmp/vrclient_dxmt_test.o"
-    echo "mingw-w64 compile check (vrclient_copy_ring_test.c + vrclient_dxmt_test.c): OK"
-fi
+# Strict Wine/C90 declaration-after-statement checks across host cc, clang, and mingw-w64 (x86_64 + i686)
+for std in gnu90 gnu11; do
+    cc -O2 -std="$std" -Wall -Wextra -Wdeclaration-after-statement -Werror \
+        -DTEST_VRCOMPOSITOR_DXMT_GLUE=1 -I"$tmp/vrclient_x64" -I"$tmp/mock_inc" \
+        "$here/vrclient_copy_ring_test.c" -lpthread -lm -o "$tmp/vrclient_copy_ring_test_$std"
+    "$tmp/vrclient_copy_ring_test_$std"
+    if command -v clang >/dev/null 2>&1; then
+        clang -O2 -std="$std" -Wall -Wextra -Wdeclaration-after-statement -Werror \
+            -DTEST_VRCOMPOSITOR_DXMT_GLUE=1 -I"$tmp/vrclient_x64" -I"$tmp/mock_inc" \
+            -c "$here/vrclient_copy_ring_test.c" -o "$tmp/vrclient_copy_ring_test_clang_$std.o"
+    fi
+done
+
+for mingw in x86_64-w64-mingw32-gcc i686-w64-mingw32-gcc; do
+    if command -v "$mingw" >/dev/null 2>&1; then
+        for std in gnu90 gnu11; do
+            "$mingw" -O2 -std="$std" -Wall -Wextra -Wdeclaration-after-statement -Werror \
+                -DTEST_VRCOMPOSITOR_DXMT_GLUE=1 -I"$tmp/vrclient_x64" \
+                "$here/vrclient_copy_ring_test.c" -lm -o "$tmp/vrclient_copy_ring_test_${mingw}_${std}.exe"
+            "$mingw" -O2 -std="$std" -Wall -Wextra -Wno-unused-parameter -Wdeclaration-after-statement -Werror \
+                -c "$here/vrclient_dxmt_test.c" -o "$tmp/vrclient_dxmt_test_${mingw}_${std}.o"
+        done
+        echo "$mingw compile check (gnu90+gnu11 -Werror=declaration-after-statement, copy_ring+glue+dxmt_test): OK"
+    fi
+done
