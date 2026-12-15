@@ -245,6 +245,26 @@ int main()
 		CHECK(not e2.throttled and e2.throttle_ns == 0);
 	}
 	{
+		// auto, cold-start backoff before min_samples still recovers cleanly to 0 when encode headroom returns
+		FramesInFlight g(FramesInFlight::adaptive);
+		const ns ms = 1'000'000;
+		ns t = now_ns();
+		g.released(1, t);
+		g.ready(1, t + 8 * ms, t + 2 * ms, t + 8 * ms);
+		g.encoded(t + 8 * ms, 28 * ms);
+		g.superseded(t + 8 * ms, 2);
+		CHECK(g.estimate().throttled);
+		ns rec_t = t + 8 * ms;
+		for (uint64_t k = 2; k <= 50 and g.estimate().throttled; k++)
+		{
+			rec_t += 12 * ms;
+			g.released(k, rec_t - 4 * ms);
+			g.ready(k, rec_t, rec_t - 2 * ms, rec_t);
+			g.encoded(rec_t, 5 * ms);
+		}
+		CHECK(not g.estimate().throttled and g.estimate().throttle_ns == 0);
+	}
+	{
 		// auto, stale idle game clears throttle and never holds
 		FramesInFlight g(FramesInFlight::adaptive);
 		const ns ms = 1'000'000;

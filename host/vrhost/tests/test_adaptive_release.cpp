@@ -353,6 +353,72 @@ int main()
 		CHECK(ar.throttle_ns() == 0);
 	}
 	{
+		// Must-Fix #1 regression: active throttle > 0 that suppresses supersedes for > 600 ms (> idle_reset_ns)
+		// with continuous frame arrivals must NOT reset to 0 on the next supersede; probing widens probe_interval.
+		AdaptiveRelease ar;
+		ns t = 0;
+		for (int i = 1; i <= 5; ++i)
+		{
+			t += 20 * ms;
+			ar.released(uint64_t(i), t);
+			ar.frame(uint64_t(i), t + 2 * ms, t + 10 * ms);
+			ar.encoded(t + 10 * ms, 40 * ms);
+		}
+		ar.superseded(t + 10 * ms, 2);
+		REQUIRE(ar.throttled());
+		CHECK(ar.probe_interval() == AdaptiveRelease::base_probe_after);
+
+		// Drive clean frames every 40 ms for > 600 ms (> idle_reset_ns = 500 ms).
+		// Note: after base_probe_after (8) clean frames, ar probes downward once, so throttle dips slightly and
+		// enters `probing` before the supersede arrives at t_sup > 600 ms after the previous supersede.
+		// Drive clean frames paced by throttle (~42 ms) without supersedes for > 600 ms (> idle_reset_ns = 500 ms)
+		// until throttle trims to encode duration (39 ms) and enters downward probing, then hit a supersede > 600 ms.
+		ns first_sup_t = t + 10 * ms;
+		ns last_t = t + 10 * ms;
+		uint64_t fid = 6;
+		for (int k = 0; k < 18; ++k)
+		{
+			last_t += 42 * ms;
+			ar.released(fid, last_t - 10 * ms);
+			ar.frame(fid, last_t - 5 * ms, last_t);
+			ar.encoded(last_t, 38 * ms);
+			++fid;
+		}
+		CHECK(last_t - first_sup_t > 600 * ms); // 756 ms > idle_reset_ns (500 ms)
+		CHECK(ar.throttled());
+		ns before_probe_sup = ar.throttle_ns();
+		last_t += 42 * ms;
+		ar.superseded(last_t, 1);
+		CHECK(ar.throttled());
+		CHECK(ar.throttle_ns() > before_probe_sup);
+		CHECK(ar.probe_interval() == AdaptiveRelease::base_probe_after * 2);
+	}
+	{
+		// Must-Fix #2 regression: backoff triggered on cold start (frames 1-3, in_period.n < min_samples -> no baseline)
+		// must still recover cleanly to throttle == 0 once encode duration drops to 5 ms.
+		AdaptiveRelease ar;
+		ar.released(1, 10 * ms);
+		ar.frame(1, 12 * ms, 20 * ms);
+		ar.encoded(20 * ms, 30 * ms);
+		ar.superseded(20 * ms, 1);
+		ar.released(2, 20 * ms);
+		ar.frame(2, 22 * ms, 30 * ms);
+		ar.encoded(30 * ms, 30 * ms);
+		ar.superseded(30 * ms, 1);
+		REQUIRE(ar.throttled());
+
+		ns cur = 30 * ms;
+		for (uint64_t k = 3; k <= 80 and ar.throttled(); ++k)
+		{
+			cur += 14 * ms;
+			ar.released(k, cur - 4 * ms);
+			ar.frame(k, cur - 2 * ms, cur);
+			ar.encoded(cur, 5 * ms);
+		}
+		CHECK(not ar.throttled());
+		CHECK(ar.throttle_ns() == 0);
+	}
+	{
 		// fast light game (5/8 ms at 72 Hz) against slow encoder (22 ms): sustained superseded throttles wasted composes
 		// without costing encoded FPS (tested both with and without encoded() feedback)
 		auto light = [](int) { return constant(5 * ms, 8 * ms); };

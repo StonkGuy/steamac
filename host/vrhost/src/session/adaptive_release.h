@@ -44,6 +44,7 @@ public:
 	static constexpr ns idle_reset_ns = 500'000'000;   // clear stale encode backoff after >= 500 ms gap
 	static constexpr uint32_t base_probe_after = 8;    // clean frames before probing backoff downward
 	static constexpr uint32_t max_probe_after = 64;    // max probe cooldown when probing hits encode ceiling
+	static constexpr uint32_t probe_confirm_frames = 3; // clean frames after a probe before continuing recovery
 	static constexpr double sup_decay = 0.85;          // leaky-bucket decay per non-superseded frame
 	static constexpr double sup_trigger = 1.45;        // sustained superseded threshold (ignores isolated 1)
 
@@ -95,8 +96,10 @@ public:
 	{
 		if (count == 0)
 			return;
-		if (has_sup_t and t > last_sup_t and t - last_sup_t >= idle_reset_ns)
-			reset_throttle();
+		// Never reset an active throttle > 0 based on time since last supersede: suppressing supersedes
+		// for >= idle_reset_ns means pacing is working. Idle detection belongs on frame arrival gaps.
+		if (throttle == 0 and has_sup_t and t > last_sup_t and t - last_sup_t >= idle_reset_ns)
+			sup_pressure = 0.0;
 		last_sup_t = t;
 		has_sup_t = true;
 
@@ -107,14 +110,14 @@ public:
 		{
 			if (sup_pressure < sup_trigger)
 				return;
-			baseline_in_period = in_period.n >= min_samples ? in_period.median() : 0;
+			ns in_p = in_period.n >= min_samples ? in_period.median() : 0;
 			ns base = 16'000'000;
 			if (enc_dur.n > 0)
 				base = std::max(enc_dur.n >= min_samples ? enc_dur.median() : 0, last_enc_dur);
 			else if (enc_period.n >= min_samples)
 				base = std::max(enc_period.median(), last_enc_period);
-			else if (baseline_in_period > 0)
-				base = baseline_in_period;
+			else if (in_p > 0)
+				base = in_p;
 			else if (cpu.n >= min_samples and gpu.n >= min_samples)
 				base = cpu.median() + gpu.median();
 			ns step = std::max<ns>(base_margin_ns, base / 6);
@@ -122,6 +125,7 @@ public:
 			last_backoff_t = t;
 			has_backoff_t = true;
 			probing = false;
+			probe_clean = 0;
 			sup_pressure = 0.5;
 			return;
 		}
@@ -129,10 +133,12 @@ public:
 		if (probing)
 		{
 			// Probing downward hit the encode limit: step back above it and widen probe cooldown.
-			ns bump = std::max<ns>(1'000'000, throttle / 12);
-			throttle = std::min(max_throttle_ns, throttle + bump);
+			ns enc_target = enc_dur.n >= min_samples ? (enc_dur.median() + 1'000'000) : 0;
+			ns bump = std::max<ns>(1'500'000, throttle / 5);
+			throttle = std::min(max_throttle_ns, std::max(throttle + bump, enc_target));
 			probe_after = std::min<uint32_t>(probe_after * 2, max_probe_after);
 			probing = false;
+			probe_clean = 0;
 			last_backoff_t = t;
 			has_backoff_t = true;
 			sup_pressure = 0.5;
@@ -187,9 +193,9 @@ public:
 	void reset_throttle()
 	{
 		throttle = 0;
-		baseline_in_period = 0;
 		sup_pressure = 0.0;
 		clean_streak = 0;
+		probe_clean = 0;
 		probe_after = base_probe_after;
 		probing = false;
 		has_backoff_t = false;
@@ -233,6 +239,7 @@ public:
 	ns margin() const { return base_margin_ns + (cpu.spread() + gpu.spread()) / 2; }
 	ns throttle_ns() const { return throttle; }
 	bool throttled() const { return throttle > 0; }
+	uint32_t probe_interval() const { return probe_after; }
 	ns encode_ns() const
 	{
 		if (enc_dur.n >= min_samples)
@@ -280,41 +287,61 @@ private:
 			sup_pressure = 0.0;
 		if (throttle == 0)
 			return;
-		if (clean_streak < max_probe_after * 4)
-			++clean_streak;
-		if (clean_streak >= probe_after)
+		if (probing)
 		{
-			// If direct encode duration is known and still above the pre-throttle input rate, keep throttle
-			// safely above encode duration instead of repeatedly probing into the encoder wall.
-			ns enc_floor = 0;
-			if (enc_dur.n >= min_samples)
+			++probe_clean;
+			if (probe_clean >= probe_confirm_frames)
 			{
-				ns e = enc_dur.median();
-				if (baseline_in_period <= 0 or e >= baseline_in_period)
-					enc_floor = e + 1'000'000;
-			}
-			ns step = std::max<ns>(1'000'000, throttle / 8);
-			if (enc_dur.n >= min_samples and enc_dur.median() + base_margin_ns < throttle)
-				step = std::max(step, (throttle - (enc_dur.median() + base_margin_ns)) / 4);
-			ns next = throttle > step ? throttle - step : 0;
-			if (enc_floor > 0)
-				next = std::max(next, enc_floor);
-			else if (next < min_throttle_ns)
-				next = 0;
-			throttle = next;
-			probing = throttle > 0 and enc_floor == 0;
-			if (throttle == 0)
-			{
-				baseline_in_period = 0;
-				probe_after = base_probe_after;
 				probing = false;
-				clean_streak = 0;
-				sup_pressure = 0.0;
+				probe_clean = 0;
+				probe_after = std::max<uint32_t>(probe_confirm_frames, probe_after / 2);
+				clean_streak = probe_after;
 			}
-			else if (clean_streak >= probe_after + 2)
+			else
 			{
-				probe_after = std::max(base_probe_after, probe_after / 2);
+				return;
 			}
+		}
+		else if (clean_streak < max_probe_after * 4)
+		{
+			++clean_streak;
+		}
+		if (clean_streak < probe_after)
+			return;
+
+		ns enc_target = enc_dur.n >= min_samples ? (enc_dur.median() + 1'000'000) : 0;
+		ns next = throttle;
+		if (enc_target > 0 and throttle > enc_target + 1'000'000)
+		{
+			ns step = std::max<ns>(1'500'000, (throttle - enc_target) / 2);
+			next = std::max(enc_target, throttle - step);
+			clean_streak = probe_after;
+			probing = false;
+			probe_clean = 0;
+		}
+		else if (enc_target > 0 and throttle >= enc_target - 500'000 and clean_streak < base_probe_after * 2)
+		{
+			// Live encode duration still matches current throttle: wait longer before probing below enc_dur.
+			return;
+		}
+		else
+		{
+			ns step = enc_target > 0 ? ns(1'000'000) : std::max<ns>(1'500'000, throttle / 6);
+			next = throttle > step ? throttle - step : 0;
+			if (next < min_throttle_ns)
+				next = 0;
+			clean_streak = 0;
+			probing = next > 0;
+			probe_clean = 0;
+		}
+		throttle = next;
+		if (throttle == 0)
+		{
+			probe_after = base_probe_after;
+			probing = false;
+			probe_clean = 0;
+			clean_streak = 0;
+			sup_pressure = 0.0;
 		}
 	}
 
@@ -322,10 +349,10 @@ private:
 	Window cpu, gpu, in_period, enc_period, enc_dur;
 	uint64_t last_id = 0, last_rel_id = 0;
 	ns last_copied = 0, last_rel_t = 0, last_frame_t = 0, last_sup_t = 0, last_backoff_t = 0, last_encoded_t = 0;
-	ns last_enc_period = 0, last_enc_dur = 0, baseline_in_period = 0;
+	ns last_enc_period = 0, last_enc_dur = 0;
 	ns throttle = 0;
 	double sup_pressure = 0.0;
-	uint32_t clean_streak = 0;
+	uint32_t clean_streak = 0, probe_clean = 0;
 	uint32_t probe_after = base_probe_after;
 	bool probing = false;
 	bool has_rel = false, has_frame_t = false, has_sup_t = false, has_backoff_t = false, has_encoded_t = false;
