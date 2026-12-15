@@ -7,8 +7,10 @@
 #pragma once
 
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <mutex>
 #include <string>
 #include <thread>
 
@@ -37,6 +39,7 @@ public:
 
 	static std::string json_string(const std::string &);
 	static constexpr int protocol_version = 1;
+	static constexpr size_t max_request_bytes = 1024;
 
 private:
 	std::string path;
@@ -46,6 +49,7 @@ private:
 	std::atomic<bool> quit{false};
 	std::thread thread;
 	// measured bitrate between two status requests
+	std::mutex rate_mutex;
 	int64_t last_sample_ns = 0;
 	uint64_t last_bytes = 0;
 	double last_mbps = 0;

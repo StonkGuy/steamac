@@ -51,5 +51,97 @@ int main()
 	// WiVRn's shard budget: payload = 1400 - serialized view_info; must leave room for a sensible payload.
 	size_t vi_size = wivrn::serialized_size(s.view_info);
 	CHECK(vi_size < 400);
+
+	// Malformed / boundary deserialization for untrusted headset packets (mirrors fuzz_packets)
+	namespace fh = wivrn::from_headset;
+	auto try_deser = [](const std::vector<uint8_t> & bytes) -> bool {
+		auto b = std::make_shared<uint8_t[]>(bytes.empty() ? 1 : bytes.size());
+		if (not bytes.empty())
+			memcpy(b.get(), bytes.data(), bytes.size());
+		wivrn::deserialization_packet p{b, std::span<uint8_t>(b.get(), bytes.size())};
+		try
+		{
+			(void)p.deserialize<fh::packets>();
+			return true;
+		}
+		catch (const wivrn::deserialization_error &)
+		{
+			return false;
+		}
+	};
+	// empty buffer and out-of-range variant index
+	CHECK(not try_deser({}));
+	CHECK(not try_deser({0xff}));
+	CHECK(not try_deser({uint8_t(std::variant_size_v<fh::packets>)}));
+
+	// serialize a valid packet and verify every truncated prefix fails cleanly with deserialization_error
+	{
+		fh::headset_info_packet hi{};
+		hi.render_eye_width = hi.stream_eye_width = 256;
+		hi.render_eye_height = hi.stream_eye_height = 256;
+		hi.available_refresh_rates = {72, 90};
+		hi.supported_codecs = {wivrn::h265};
+		hi.system_name = "test";
+		fh::packets pkt{hi};
+		wivrn::serialization_packet sp2;
+		sp2.serialize(pkt);
+		std::vector<uint8_t> wire;
+		for (auto span: (std::vector<std::span<uint8_t>> &)sp2)
+			wire.insert(wire.end(), span.begin(), span.end());
+		CHECK(try_deser(wire));
+		for (size_t trunc = 0; trunc < wire.size(); ++trunc)
+			CHECK(not try_deser(std::vector<uint8_t>(wire.begin(), wire.begin() + trunc)));
+	}
+
+	// oversized 31-bit size header (0x7fff'ffff) in string / trivial vector / non-trivial vector must throw without OOM
+	// craft oversized sizes directly via variant index of crypto_handshake (0: u64 protocol_version, string name, string pk)
+	CHECK(not try_deser({0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff}));
+	// audio_data (timestamp + span<uint8_t> payload) crossing the 0x7fff two-word serialized size boundary
+	{
+		wivrn::serialization_packet sp3;
+		wivrn::audio_data ad{};
+		std::vector<uint8_t> big(0x8000, 0x33);
+		ad.payload = big;
+		th::packets v_out{ad};
+		sp3.serialize(v_out);
+		std::vector<uint8_t> wire;
+		for (auto span: (std::vector<std::span<uint8_t>> &)sp3)
+			wire.insert(wire.end(), span.begin(), span.end());
+		auto b = std::make_shared<uint8_t[]>(wire.size());
+		memcpy(b.get(), wire.data(), wire.size());
+		wivrn::deserialization_packet dp3{b, std::span<uint8_t>(b.get(), wire.size())};
+		auto back3 = dp3.deserialize<th::packets>();
+		auto * ad_back = std::get_if<wivrn::audio_data>(&back3);
+		REQUIRE(ad_back);
+		CHECK(ad_back->payload.size() == 0x8000 and ad_back->payload.back() == 0x33);
+	}
+	// from_headset::inputs (vector of non-trivial structs or values) claiming 0x7fff'ffff elements on tiny packet
+	{
+		fh::packets in_pkt{fh::inputs{}};
+		wivrn::serialization_packet sp4;
+		sp4.serialize(in_pkt);
+		std::vector<uint8_t> wire;
+		for (auto span: (std::vector<std::span<uint8_t>> &)sp4)
+			wire.insert(wire.end(), span.begin(), span.end());
+		REQUIRE(wire.size() >= 3);
+		// replace vector size (last 2 bytes = 0x0000) with 0x7fff'ffff (0xff, 0xff, 0xff, 0xff)
+		wire.resize(wire.size() - 2);
+		wire.insert(wire.end(), {0xff, 0xff, 0xff, 0xff});
+		CHECK(not try_deser(wire));
+	}
+	// from_headset::headset_info_packet (variant index 3: 4 x u16 dims = 8 bytes, then available_refresh_rates)
+	// claiming 0x7fff'ffff elements at bytes 9..12
+	{
+		fh::headset_info_packet hi{};
+		fh::packets hi_pkt{hi};
+		wivrn::serialization_packet sp5;
+		sp5.serialize(hi_pkt);
+		std::vector<uint8_t> wire;
+		for (auto span: (std::vector<std::span<uint8_t>> &)sp5)
+			wire.insert(wire.end(), span.begin(), span.end());
+		CHECK(wire[0] == 3 and try_deser(wire));
+		std::vector<uint8_t> huge_rates{wire[0], 0, 1, 0, 1, 0, 1, 0, 1, 0xff, 0xff, 0xff, 0xff};
+		CHECK(not try_deser(huge_rates));
+	}
 	return test_result("protocol");
 }

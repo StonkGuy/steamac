@@ -9,8 +9,10 @@
 #include "fake_headset.h"
 #include "pattern_server.h"
 
+#include <cmath>
 #include <csignal>
 #include <filesystem>
+#include <limits>
 #include <mutex>
 #include <vector>
 #include <string>
@@ -244,6 +246,122 @@ int main()
 		CHECK((got == std::vector<uint32_t>{1, 0, FramesInFlight::adaptive}));
 		linked = false;
 		CHECK(has(ask(sock, "frames-in-flight auto"), "no game link"));
+	}
+	{
+		// Malformed / boundary / oversized control commands and unbounded JSON status escaping
+		struct MockSession final : VrSession
+		{
+			bool is_conn = true;
+			std::optional<HeadsetInfo> hs;
+			void start(SessionListener *) override {}
+			void stop() override {}
+			bool connected() const override { return is_conn; }
+			std::optional<HeadsetInfo> headset() const override { return hs; }
+			FrameTiming next_frame_timing() override { return {}; }
+			bool views_at(ns, std::array<Pose, 2> &, std::array<Fov, 2> &) override { return false; }
+			std::optional<TrackedPose> pose_at(Device, ns) override { return std::nullopt; }
+			void submit(const Frame &) override {}
+			void haptics(Device, float, float, float) override {}
+			void request_idr() override {}
+			void send_audio(std::span<const int16_t>) override {}
+			void set_microphone(bool) override {}
+		};
+		struct MockControl final : SessionControl
+		{
+			MockSession & s;
+			uint32_t bps = 50'000'000;
+			float hz = 90.f;
+			std::vector<uint64_t> apps;
+			std::string codec = "hevc\"\\";
+			std::optional<Battery> bat;
+			explicit MockControl(MockSession & s) : s(s) {}
+			VrSession & session() override { return s; }
+			std::string protocol() const override { return "mock"; }
+			PairingState pairing_state() const override { return PairingState::waiting; }
+			std::vector<Param> params() const override { return {}; }
+			bool set_pairing(bool) override { return false; }
+			std::vector<Peer> paired() const override { return {}; }
+			int unpair(const std::string &) override { return 0; }
+			uint32_t bitrate_bps() const override { return bps; }
+			Counters counters() const override { return {}; }
+			bool set_bitrate(uint32_t b) override { bps = b; return true; }
+			bool request_refresh_rate(float r) override { hz = r; return true; }
+			float refresh_rate() const override { return hz; }
+			std::string codec_name() const override { return codec; }
+			std::optional<Battery> battery() const override { return bat; }
+			bool set_installed_apps(const std::vector<uint64_t> & ids) override { apps = ids; return true; }
+		};
+		MockSession ms;
+		HeadsetInfo hi{};
+		hi.eye_width = 1836;
+		hi.eye_height = 1924;
+		hi.render_eye_width = 1836;
+		hi.render_eye_height = 1924;
+		hi.preferred_refresh_rate = 90.f;
+		// >512 byte headset name and long refresh_rates list + NaN float fields must produce complete, valid JSON
+		hi.name = std::string(600, 'H') + "\"TAIL\"";
+		hi.refresh_rates.assign(120, 90.f);
+		hi.refresh_rates.push_back(std::numeric_limits<float>::quiet_NaN());
+		ms.hs = hi;
+		MockControl mc(ms);
+		mc.bat = SessionControl::Battery{std::numeric_limits<float>::quiet_NaN(), true};
+		std::vector<uint32_t> fif;
+		double lat_val = std::numeric_limits<double>::infinity();
+		ControlServer ctl(sock, mc, {.pipeline_latency_ms = [&] { return lat_val; },
+		                             .set_frames_in_flight = [&](uint32_t n) { fif.push_back(n); return true; }});
+
+		auto st = ctl.handle("status");
+		CHECK(has(st, "\"name\":\"" + std::string(600, 'H') + "\\\"TAIL\\\"\""));
+		CHECK(has(st, "\"codec\":\"hevc\\\"\\\\\""));
+		CHECK(has(st, "\"battery\":{\"charge\":0.00,\"charging\":true}"));
+		CHECK(has(st, "\"pipeline_ms\":0.00"));
+		CHECK(not has(st, "nan") and not has(st, "inf") and st.back() == '}');
+
+		// large finite double (DBL_MAX) must format completely without truncating the closing json
+		lat_val = std::numeric_limits<double>::max();
+		auto st_big = ctl.handle("status");
+		CHECK(has(st_big, "\"idr_requests\":0}") and st_big.back() == '}');
+		lat_val = std::numeric_limits<double>::infinity();
+
+		// strict numeric / argument / NUL validation (all of these must error without mutating state)
+		for (const char * bad_fif: {"frames-in-flight ", "frames-in-flight  1", "frames-in-flight +1",
+		                            "frames-in-flight -0", "frames-in-flight 9999999999999999999999"})
+			CHECK(has(ctl.handle(bad_fif), "\"error\""));
+		CHECK(fif.empty());
+
+		for (const char * bad_br: {"bitrate ", "bitrate  50", "bitrate +50", "bitrate 401", "bitrate -1",
+		                           "bitrate 9999999999999999999999"})
+			CHECK(has(ctl.handle(bad_br), "\"error\""));
+		CHECK(mc.bps == 50'000'000);
+
+		for (const char * bad_hz: {"refresh ", "refresh  90", "refresh +90", "refresh -90", "refresh 0",
+		                           "refresh inf", "refresh infinity", "refresh nan", "refresh 1e999", "refresh 0x1.2p5"})
+			CHECK(has(ctl.handle(bad_hz), "\"error\""));
+		CHECK(mc.hz == 90.f);
+		CHECK(not has(ctl.handle("refresh 72.5"), "\"error\"") and mc.hz == 72.5f);
+
+		for (const char * bad_apps: {"apps \t438100", "apps +438100", "apps 18446744073709551616",
+		                             "apps 999999999999999999999999999"})
+			CHECK(has(ctl.handle(bad_apps), "\"error\""));
+		CHECK(mc.apps.empty());
+		CHECK(not has(ctl.handle("apps 18446744073709551615"), "\"error\"") and
+		      (mc.apps == std::vector<uint64_t>{std::numeric_limits<uint64_t>::max()}));
+
+		// embedded NUL bytes must be rejected rather than silently terminating strto*
+		CHECK(has(ctl.handle(std::string("bitrate 100\0junk", 16)), "\"error\""));
+		CHECK(has(ctl.handle(std::string("frames-in-flight 2\0junk", 23)), "\"error\""));
+		CHECK(has(ctl.handle(std::string("refresh 120\0junk", 16)), "\"error\""));
+		CHECK(has(ctl.handle(std::string("status\0junk", 11)), "\"error\""));
+		CHECK(mc.bps == 50'000'000 and fif.empty() and mc.hz == 72.5f);
+
+		// oversized line over real socket (> 1024 bytes) must return error instead of truncating and executing prefix
+		mc.apps.clear();
+		std::string over = "apps 438100 " + std::string(1020, ' ') + "bogus";
+		CHECK(has(ask(sock, over), "request too long") and mc.apps.empty());
+		// exact 1024-byte request line still succeeds
+		std::string exact = "apps 438100" + std::string(1024 - 11, ' ');
+		REQUIRE(exact.size() == 1024);
+		CHECK(not has(ask(sock, exact), "\"error\"") and (mc.apps == std::vector<uint64_t>{438100}));
 	}
 	std::filesystem::remove_all(dir);
 	return test_result("control");

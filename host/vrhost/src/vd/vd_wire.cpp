@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "vd/vd_wire.h"
 
-#include <cstdlib>
-
 #include <algorithm>
+#include <cstdlib>
+#include <limits>
 
 namespace vrhost::vd
 {
@@ -100,9 +100,12 @@ size_t put_varint(uint8_t * out, uint32_t v)
 
 std::optional<uint32_t> get_varint(std::span<const uint8_t> b, size_t & used)
 {
+	used = 0;
 	uint32_t v = 0;
 	for (size_t i = 0; i < b.size() and i < 5; ++i)
 	{
+		if (i == 4 and (b[i] & 0xf0))
+			return std::nullopt;
 		v |= uint32_t(b[i] & 0x7f) << (7 * i);
 		if (not(b[i] & 0x80))
 		{
@@ -115,9 +118,11 @@ std::optional<uint32_t> get_varint(std::span<const uint8_t> b, size_t & used)
 
 std::vector<uint8_t> control_message(Msg type, std::span<const uint8_t> payload)
 {
+	if (payload.size() > std::numeric_limits<uint32_t>::max())
+		throw std::runtime_error("vd: payload too large");
 	BeWriter w;
 	w.u8(uint8_t(type));
-	w.u32(payload.size());
+	w.u32(uint32_t(payload.size()));
 	w.raw(payload);
 	return w.out;
 }
@@ -330,9 +335,12 @@ std::optional<std::vector<GameEntry>> parse_games(std::span<const uint8_t> b)
 	if (b.size() != 2 + n * games_entry_size)
 		return std::nullopt;
 	std::vector<GameEntry> out;
+	out.reserve(n);
 	for (size_t i = 0; i < n; ++i)
 	{
-		auto e = parse_game_id(b.subspan(2 + i * games_entry_size));
+		auto e = parse_game_id(b.subspan(2 + i * games_entry_size, 9));
+		if (not e)
+			return std::nullopt;
 		e->running = b[2 + i * games_entry_size + 9] != 0;
 		out.push_back(*e);
 	}

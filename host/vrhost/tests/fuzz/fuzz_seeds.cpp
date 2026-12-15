@@ -31,7 +31,17 @@ static void frame(std::vector<uint8_t> & stream, const std::vector<uint8_t> & ms
 static void write(const std::string & path, const std::vector<uint8_t> & b)
 {
 	FILE * f = fopen(path.c_str(), "wb");
-	fwrite(b.data(), 1, b.size(), f);
+	if (not f)
+	{
+		perror(path.c_str());
+		exit(1);
+	}
+	if (not b.empty() and fwrite(b.data(), 1, b.size(), f) != b.size())
+	{
+		perror(path.c_str());
+		fclose(f);
+		exit(1);
+	}
 	fclose(f);
 }
 
