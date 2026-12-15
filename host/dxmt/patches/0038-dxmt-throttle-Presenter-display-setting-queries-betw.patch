@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
 Date: Tue, 15 Dec 2026 00:08:22 +0100
-Subject: [PATCH 38/39] dxmt: throttle Presenter display-setting queries
+Subject: [PATCH 38/40] dxmt: throttle Presenter display-setting queries
  between frames
 
 Presenter::synchronizeLayerProperties previously invoked
@@ -81,7 +81,7 @@ index 0000000000000000000000000000000000000000..04c84cc1db4b7989e9275f371f6caac0
 +
 +} // namespace dxmt
 diff --git a/src/dxmt/dxmt_presenter.cpp b/src/dxmt/dxmt_presenter.cpp
-index 090f63e55a92e8fb28565bf6f4a519b07e492849..86218ca958cd8e3c3b2bb4f27d223e223520a54a 100644
+index 0ed07302447eb0e7682a087b33bd562a7822527b..28d3fdf7484bf211cfa298e5ecf5032b62821619 100644
 --- a/src/dxmt/dxmt_presenter.cpp
 +++ b/src/dxmt/dxmt_presenter.cpp
 @@ -1,6 +1,8 @@
@@ -92,8 +92,8 @@ index 090f63e55a92e8fb28565bf6f4a519b07e492849..86218ca958cd8e3c3b2bb4f27d223e22
 +#include "config/config.hpp"
  #include "dxmt_format.hpp"
  #include "dxmt_presenter.hpp"
- #include "util_likely.hpp"
-@@ -12,7 +14,10 @@ Presenter::Presenter(WMT::Device device, WMT::MetalLayer layer, InternalCommandL
+ #include "dxmt_present_blit.hpp"
+@@ -13,7 +15,10 @@ Presenter::Presenter(WMT::Device device, WMT::MetalLayer layer, InternalCommandL
      device_(device),
      layer_(layer),
      lib_(lib),
@@ -105,7 +105,7 @@ index 090f63e55a92e8fb28565bf6f4a519b07e492849..86218ca958cd8e3c3b2bb4f27d223e22
    layer_.getProps(layer_props_);
    layer_props_.device = device;
    layer_props_.opaque = true;
-@@ -51,6 +56,7 @@ Presenter::changeLayerProperties(
+@@ -52,6 +57,7 @@ Presenter::changeLayerProperties(
      pso_valid.clear(); // defer changes
    else
      layer_.setProps(layer_props_);
@@ -113,7 +113,7 @@ index 090f63e55a92e8fb28565bf6f4a519b07e492849..86218ca958cd8e3c3b2bb4f27d223e22
    return should_invalidated;
  }
  
-@@ -58,8 +64,10 @@ bool
+@@ -59,8 +65,10 @@ bool
  Presenter::changeLayerColorSpace(WMTColorSpace colorspace) {
    bool should_invalidated = colorspace_ != colorspace;
    colorspace_ = colorspace;
@@ -125,7 +125,7 @@ index 090f63e55a92e8fb28565bf6f4a519b07e492849..86218ca958cd8e3c3b2bb4f27d223e22
    return should_invalidated;
  }
  
-@@ -69,10 +77,12 @@ Presenter::changeHDRMetadata(const WMTHDRMetadata *metadata) {
+@@ -70,10 +78,12 @@ Presenter::changeHDRMetadata(const WMTHDRMetadata *metadata) {
      has_hdr_metadata_ = true;
      hdr_metadata_ = *metadata;
      pso_valid.clear();
@@ -138,7 +138,7 @@ index 090f63e55a92e8fb28565bf6f4a519b07e492849..86218ca958cd8e3c3b2bb4f27d223e22
      }
    }
  }
-@@ -103,12 +113,19 @@ Presenter::changeGammaRamp(const DXMTGammaRamp *gamma_ramp) {
+@@ -104,12 +114,19 @@ Presenter::changeGammaRamp(const DXMTGammaRamp *gamma_ramp) {
  
  Presenter::PresentState
  Presenter::synchronizeLayerProperties() {
@@ -183,13 +183,13 @@ index 9d7c1a2407762546bb4e8e9cc68b70424966df64..f1f02489e314bceba07ea40d5931f536
  } // namespace dxmt
 \ No newline at end of file
 diff --git a/tests/regression/meson.build b/tests/regression/meson.build
-index d1f0d31d6727fabc19d1c064229184e2e6d9bbde..2fa1379397016ce7c38637789d2be74eaf3c24bc 100644
+index 63f2698d434f4999e8384235f4cc4fc8aac91a29..641c81d40eac72dcef64d85c4c72ab2cab5c4323 100644
 --- a/tests/regression/meson.build
 +++ b/tests/regression/meson.build
-@@ -29,3 +29,5 @@ test('discard-view-opt', executable('discard-view-opt', 'discard_view_opt.cpp',
+@@ -30,3 +30,5 @@ test('render-pass-store-action', executable('render-pass-store-action', 'render_
       include_directories: inc))
- test('buffer-pool', executable('buffer-pool', 'buffer_pool.cpp',
-      include_directories: [inc, include_directories('../../include')]))
+ test('discard-view-opt', executable('discard-view-opt', 'discard_view_opt.cpp',
+      include_directories: inc))
 +test('presenter-display-cache', executable('presenter-display-cache', 'presenter_display_cache.cpp',
 +     include_directories: inc))
 diff --git a/tests/regression/presenter_display_cache.cpp b/tests/regression/presenter_display_cache.cpp

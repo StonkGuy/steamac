@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
 Date: Mon, 14 Dec 2026 21:38:18 +0100
-Subject: [PATCH 36/39] d3d11,dxmt: implement DiscardView/DiscardResource for
+Subject: [PATCH 37/40] d3d11,dxmt: implement DiscardView/DiscardResource for
  load/store DontCare
 
 DXMT already advertises DiscardAPIsSeenByDriver = TRUE in
@@ -634,10 +634,10 @@ index 0000000000000000000000000000000000000000..a3abefadcc020a651968af78a9585dbe
 +  }
 +}
 diff --git a/tests/regression/meson.build b/tests/regression/meson.build
-index cf3f01dbeddac43a718fb9a92737ce199b25eebc..b0efee30deac91e4e5e9225979f344dcd637e758 100644
+index 2396eefb0a9aa15cd43d1093585bc4f6ecb424f3..63f2698d434f4999e8384235f4cc4fc8aac91a29 100644
 --- a/tests/regression/meson.build
 +++ b/tests/regression/meson.build
-@@ -25,3 +25,5 @@ test('encoder-command-batch', executable('encoder-command-batch', 'encoder_comma
+@@ -28,3 +28,5 @@ test('encoder-command-batch', executable('encoder-command-batch', 'encoder_comma
       include_directories: inc))
  test('render-pass-store-action', executable('render-pass-store-action', 'render_pass_store_action.cpp',
       include_directories: inc))

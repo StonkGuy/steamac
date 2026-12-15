@@ -1,0 +1,333 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 00:17:33 +0100
+Subject: [PATCH 32/40] dxmt: no round trips for the backbuffer size and the
+ linear texture alignment
+
+Two more questions DXMT asked Metal that it can answer itself. With the
+driver remoted (wmtr) each one is a synchronous round trip:
+
+* Presenter::encodeCommands read the backbuffer's width and height from the
+  MTLTexture for every presented frame to choose between the plain and the
+  scaled present pipeline. The size the texture was created with is known
+  where the present is recorded; it is passed along (PresentIsUnscaled).
+
+* GetLinearTextureLayout asked minimumLinearTextureAlignmentForPixelFormat
+  for every staging, dynamic and linear texture it laid out. The answer
+  belongs to the device and the format: LinearTextureAlignmentCache asks
+  once for each pair. VRChat lays out such a texture every frame.
+
+Tests: tests/regression/linear_alignment_cache.cpp (one query per device
+and format), tests/regression/present_blit.cpp (the pipeline choice from the
+recorded size; the presenter no longer asks the texture).
+
+Co-Authored-By: Claude Mythos 5.2 <noreply@anthropic.com>
+---
+ src/d3d11/d3d11_resource_helper.cpp         |  9 +++--
+ src/d3d12/d3d12_command_queue.cpp           |  2 +-
+ src/dxmt/dxmt_context.cpp                   |  4 +-
+ src/dxmt/dxmt_context.hpp                   |  2 +
+ src/dxmt/dxmt_linear_alignment.hpp          | 42 +++++++++++++++++++++
+ src/dxmt/dxmt_present_blit.hpp              | 17 +++++++++
+ src/dxmt/dxmt_presenter.cpp                 |  6 ++-
+ src/dxmt/dxmt_presenter.hpp                 |  3 +-
+ tests/regression/linear_alignment_cache.cpp | 34 +++++++++++++++++
+ tests/regression/meson.build                |  4 ++
+ tests/regression/present_blit.cpp           | 25 ++++++++++++
+ 11 files changed, 140 insertions(+), 8 deletions(-)
+ create mode 100644 src/dxmt/dxmt_linear_alignment.hpp
+ create mode 100644 src/dxmt/dxmt_present_blit.hpp
+ create mode 100644 tests/regression/linear_alignment_cache.cpp
+ create mode 100644 tests/regression/present_blit.cpp
+
+diff --git a/src/d3d11/d3d11_resource_helper.cpp b/src/d3d11/d3d11_resource_helper.cpp
+index 6624ed6c9a0b516f66c9721c6ae623383a2e52a3..a530be274678b953cf894c2f53bb4624e2c7cc73 100644
+--- a/src/d3d11/d3d11_resource_helper.cpp
++++ b/src/d3d11/d3d11_resource_helper.cpp
+@@ -4,9 +4,12 @@
+ #include "d3d11_resource.hpp"
+ #include "d3d11_1.h"
+ #include "util_math.hpp"
++#include "dxmt_linear_alignment.hpp"
+ 
+ namespace dxmt {
+ 
++static LinearTextureAlignmentCache g_linear_texture_alignment;
++
+ template <>
+ HRESULT ExtractEntireResourceViewDescription<D3D11_BUFFER_DESC,
+                                              D3D11_SHADER_RESOURCE_VIEW_DESC1>(
+@@ -582,7 +585,7 @@ GetLinearTextureLayout(
+   auto bytes_per_row_unaligned = metal_format.BytesPerTexel * w;
+   auto alignment = std::max(1u, metal_format.BytesPerTexel);
+   if (Aligned && !(metal_format.Flag & (MTL_DXGI_FORMAT_DEPTH_PLANER | MTL_DXGI_FORMAT_STENCIL_PLANER))) {
+-    alignment = metal.minimumLinearTextureAlignmentForPixelFormat(metal_format.PixelFormat);
++    alignment = g_linear_texture_alignment.get(metal, metal_format.PixelFormat);
+   }
+   auto aligned_bytes_per_row = align(bytes_per_row_unaligned, alignment);
+   BytesPerRow = aligned_bytes_per_row;
+@@ -627,7 +630,7 @@ GetLinearTextureLayout(
+   auto bytes_per_row_unaligned = metal_format.BytesPerTexel * w;
+   auto alignment = std::max(1u, metal_format.BytesPerTexel);
+   if (Aligned && !(metal_format.Flag & (MTL_DXGI_FORMAT_DEPTH_PLANER | MTL_DXGI_FORMAT_STENCIL_PLANER))) {
+-    alignment = metal.minimumLinearTextureAlignmentForPixelFormat(metal_format.PixelFormat);
++    alignment = g_linear_texture_alignment.get(metal, metal_format.PixelFormat);
+   }
+   auto aligned_bytes_per_row = align(bytes_per_row_unaligned, alignment);
+   BytesPerRow = aligned_bytes_per_row;
+@@ -672,7 +675,7 @@ GetLinearTextureLayout(
+   auto bytes_per_row_unaligned = metal_format.BytesPerTexel * w;
+   auto alignment = std::max(1u, metal_format.BytesPerTexel);
+   if (Aligned && !(metal_format.Flag & (MTL_DXGI_FORMAT_DEPTH_PLANER | MTL_DXGI_FORMAT_STENCIL_PLANER))) {
+-    alignment = metal.minimumLinearTextureAlignmentForPixelFormat(metal_format.PixelFormat);
++    alignment = g_linear_texture_alignment.get(metal, metal_format.PixelFormat);
+   }
+   auto aligned_bytes_per_row = align(bytes_per_row_unaligned, alignment);
+   BytesPerRow = aligned_bytes_per_row;
+diff --git a/src/d3d12/d3d12_command_queue.cpp b/src/d3d12/d3d12_command_queue.cpp
+index 744adcbe26ee8826c6d7e18d0a719901736ead30..113ee69ede1faa5d412bbd8ea2680edf9cff589b 100644
+--- a/src/d3d12/d3d12_command_queue.cpp
++++ b/src/d3d12/d3d12_command_queue.cpp
+@@ -470,7 +470,7 @@ public:
+ 
+     auto state = presenter->synchronizeLayerProperties();
+     auto drawable = presenter->encodeCommands(
+-        cmdbuf, view.texture, state.metadata,
++        cmdbuf, view.texture, g->texture->width(), g->texture->height(), state.metadata,
+         [&](auto encoder) { encoder.waitForFence(fence_, WMTRenderStageFragment); },
+         [&](auto encoder) { encoder.updateFence(fence_, WMTRenderStageFragment); }
+     );
+diff --git a/src/dxmt/dxmt_context.cpp b/src/dxmt/dxmt_context.cpp
+index 0cb604e00fe49f7a718b01b0c2627a0d57126ee5..5528569e4edf983edcb821572c82c345bcac6ef6 100644
+--- a/src/dxmt/dxmt_context.cpp
++++ b/src/dxmt/dxmt_context.cpp
+@@ -543,6 +543,8 @@ ArgumentEncodingContext::present(Rc<Texture> &texture, Rc<Presenter> &presenter,
+ 
+   encoder_current = encoder_info;
+   encoder_info->backbuffer = access(texture, texture->fullView, ResourceAccess::Read).texture;
++  encoder_info->backbuffer_width = texture->width();
++  encoder_info->backbuffer_height = texture->height();
+   endPass();
+ }
+ 
+@@ -1099,7 +1101,7 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
+       auto data = static_cast<PresentData *>(current);
+       auto t0 = clock::now();
+       auto drawable = data->presenter->encodeCommands(
+-          cmdbuf, data->backbuffer, data->metadata,
++          cmdbuf, data->backbuffer, data->backbuffer_width, data->backbuffer_height, data->metadata,
+           [&](WMT::RenderCommandEncoder encoder) {
+             data->fence_wait.forEach([&](auto id) { encoder.waitForFence(fence_pool_[id], WMTRenderStageFragment); });
+           },
+diff --git a/src/dxmt/dxmt_context.hpp b/src/dxmt/dxmt_context.hpp
+index 5d2092fe37a76237a83bbcb543537b5a578dce23..ade50d872d4e1bac9e2637ac7477973928bee286 100644
+--- a/src/dxmt/dxmt_context.hpp
++++ b/src/dxmt/dxmt_context.hpp
+@@ -248,6 +248,8 @@ class Presenter;
+ 
+ struct PresentData : EncoderData {
+   WMT::Reference<WMT::Texture> backbuffer;
++  uint32_t backbuffer_width;
++  uint32_t backbuffer_height;
+   Rc<Presenter> presenter;
+   double after;
+   DXMTPresentMetadata metadata;
+diff --git a/src/dxmt/dxmt_linear_alignment.hpp b/src/dxmt/dxmt_linear_alignment.hpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..c0d53c457b97cf0535c9e01720527933f2e2ee5d
+--- /dev/null
++++ b/src/dxmt/dxmt_linear_alignment.hpp
+@@ -0,0 +1,42 @@
++#pragma once
++
++#include "winemetal.h"
++#include <cstdint>
++#include <map>
++#include <mutex>
++#include <utility>
++
++namespace dxmt {
++
++/**
++ * minimumLinearTextureAlignmentForPixelFormat per device and format, asked once.
++ *
++ * The value is a property of the device and the format, but every staging, dynamic and linear
++ * texture asks for it when it is created, and each question is a round trip to Metal when the
++ * driver is remoted (wmtr). Games that create such a texture every frame (VRChat does) pay it
++ * every frame.
++ */
++class LinearTextureAlignmentCache {
++public:
++  template <typename Device>
++  uint64_t
++  get(Device &device, WMTPixelFormat format) {
++    std::pair<uint64_t, uint32_t> key{(uint64_t)device.handle, (uint32_t)format};
++    {
++      std::lock_guard<std::mutex> lock(mutex_);
++      auto found = values_.find(key);
++      if (found != values_.end())
++        return found->second;
++    }
++    auto value = device.minimumLinearTextureAlignmentForPixelFormat(format);
++    std::lock_guard<std::mutex> lock(mutex_);
++    values_.emplace(key, value);
++    return value;
++  }
++
++private:
++  std::mutex mutex_;
++  std::map<std::pair<uint64_t, uint32_t>, uint64_t> values_;
++};
++
++} // namespace dxmt
+diff --git a/src/dxmt/dxmt_present_blit.hpp b/src/dxmt/dxmt_present_blit.hpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..b43cb2a67c8b6fda88912afc6390827c11b4dc43
+--- /dev/null
++++ b/src/dxmt/dxmt_present_blit.hpp
+@@ -0,0 +1,17 @@
++#pragma once
++
++#include <cstdint>
++
++namespace dxmt {
++
++/**
++ * Whether a backbuffer covers the drawable exactly, so that presenting it is a plain copy and not
++ * a scaled one. Takes the size the backbuffer was created with: reading it back from the MTLTexture
++ * is two round trips per presented frame when the driver is remoted (wmtr).
++ */
++constexpr bool
++PresentIsUnscaled(uint32_t backbuffer_width, uint32_t backbuffer_height, double drawable_width, double drawable_height) {
++  return backbuffer_width == (uint64_t)drawable_width && backbuffer_height == (uint64_t)drawable_height;
++}
++
++} // namespace dxmt
+diff --git a/src/dxmt/dxmt_presenter.cpp b/src/dxmt/dxmt_presenter.cpp
+index e5aec04ffaa23412f6287d01102b7212e6f36b8d..08868d270b0153c12572545a7a185a744fc16505 100644
+--- a/src/dxmt/dxmt_presenter.cpp
++++ b/src/dxmt/dxmt_presenter.cpp
+@@ -3,6 +3,7 @@
+ #include "Metal.hpp"
+ #include "dxmt_format.hpp"
+ #include "dxmt_presenter.hpp"
++#include "dxmt_present_blit.hpp"
+ #include "util_likely.hpp"
+ 
+ 
+@@ -152,7 +153,8 @@ Presenter::synchronizeLayerProperties() {
+ 
+ WMT::MetalDrawable
+ Presenter::encodeCommands(
+-    WMT::CommandBuffer cmdbuf, WMT::Texture backbuffer, DXMTPresentMetadata metadata,
++    WMT::CommandBuffer cmdbuf, WMT::Texture backbuffer, uint32_t backbuffer_width, uint32_t backbuffer_height,
++    DXMTPresentMetadata metadata,
+     std::function<void(WMT::RenderCommandEncoder)> &&wait_fences,
+     std::function<void(WMT::RenderCommandEncoder)> &&update_fences
+ ) {
+@@ -172,7 +174,7 @@ Presenter::encodeCommands(
+   double height = layer_props_.drawable_height;
+ 
+   encoder.setFragmentBytes(&metadata, sizeof(metadata), 0);
+-  if (backbuffer.width() == (uint64_t)width && backbuffer.height() == (uint64_t)height) {
++  if (PresentIsUnscaled(backbuffer_width, backbuffer_height, width, height)) {
+     encoder.setRenderPipelineState(present_blit_);
+   } else {
+     encoder.setRenderPipelineState(present_scale_);
+diff --git a/src/dxmt/dxmt_presenter.hpp b/src/dxmt/dxmt_presenter.hpp
+index 77eb35cb88f5426758a90bc63977b7abc685dac9..9d7c1a2407762546bb4e8e9cc68b70424966df64 100644
+--- a/src/dxmt/dxmt_presenter.hpp
++++ b/src/dxmt/dxmt_presenter.hpp
+@@ -66,7 +66,8 @@ public:
+   PresentState synchronizeLayerProperties();
+ 
+   WMT::MetalDrawable encodeCommands(
+-      WMT::CommandBuffer cmdbuf, WMT::Texture backbuffer, DXMTPresentMetadata metadata,
++      WMT::CommandBuffer cmdbuf, WMT::Texture backbuffer, uint32_t backbuffer_width, uint32_t backbuffer_height,
++      DXMTPresentMetadata metadata,
+       std::function<void(WMT::RenderCommandEncoder)> &&wait_fences,
+       std::function<void(WMT::RenderCommandEncoder)> &&update_fences
+   );
+diff --git a/tests/regression/linear_alignment_cache.cpp b/tests/regression/linear_alignment_cache.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..64eeeed6c3034d85fe4a04f5880ee2f4a410ad39
+--- /dev/null
++++ b/tests/regression/linear_alignment_cache.cpp
+@@ -0,0 +1,34 @@
++#include "../../src/dxmt/dxmt_linear_alignment.hpp"
++#include <cassert>
++
++// A device that counts the alignment queries it gets (each one is a wmtr round trip).
++struct FakeDevice {
++  uint64_t handle;
++  uint64_t base;
++  unsigned queries = 0;
++  uint64_t minimumLinearTextureAlignmentForPixelFormat(WMTPixelFormat format) {
++    ++queries;
++    return base + (uint64_t)format;
++  }
++};
++
++int main() {
++  dxmt::LinearTextureAlignmentCache cache;
++  FakeDevice a{1, 16}, b{2, 256};
++  // the first texture of a format asks the device, the following ones do not
++  assert(cache.get(a, WMTPixelFormatRGBA8Unorm) == 16 + WMTPixelFormatRGBA8Unorm);
++  for (int frame = 0; frame < 1000; frame++)
++    assert(cache.get(a, WMTPixelFormatRGBA8Unorm) == 16 + WMTPixelFormatRGBA8Unorm);
++  assert(a.queries == 1);
++  // another format is another question
++  assert(cache.get(a, WMTPixelFormatR8Unorm) == 16 + WMTPixelFormatR8Unorm);
++  assert(cache.get(a, WMTPixelFormatR8Unorm) == 16 + WMTPixelFormatR8Unorm);
++  assert(a.queries == 2);
++  // and so is another device: its answer is not the first device's
++  assert(cache.get(b, WMTPixelFormatRGBA8Unorm) == 256 + WMTPixelFormatRGBA8Unorm);
++  assert(cache.get(b, WMTPixelFormatRGBA8Unorm) == 256 + WMTPixelFormatRGBA8Unorm);
++  assert(b.queries == 1 && a.queries == 2);
++  assert(cache.get(a, WMTPixelFormatRGBA8Unorm) == 16 + WMTPixelFormatRGBA8Unorm);
++  assert(a.queries == 2);
++  return 0;
++}
+diff --git a/tests/regression/meson.build b/tests/regression/meson.build
+index 297a8195c6866816382c0e61a6cf6c46bc97f18e..d0abf074997db8d5f0467353f5e71692f2dcae0d 100644
+--- a/tests/regression/meson.build
++++ b/tests/regression/meson.build
+@@ -17,3 +17,7 @@ test('scheduler-thread-limit', executable('scheduler-thread-limit', 'scheduler_t
+      include_directories: inc, dependencies: threads), timeout: 30)
+ test('event-seq-mirror', executable('event-seq-mirror', 'event_seq_mirror.cpp',
+      include_directories: inc))
++test('linear-alignment-cache', executable('linear-alignment-cache', 'linear_alignment_cache.cpp',
++     include_directories: inc))
++test('present-blit', executable('present-blit', 'present_blit.cpp', include_directories: inc),
++     args: [meson.current_source_dir() / '../../src/dxmt/dxmt_presenter.cpp'])
+diff --git a/tests/regression/present_blit.cpp b/tests/regression/present_blit.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..dccd9ef00bd1745ef398092af8c8051c325c6a90
+--- /dev/null
++++ b/tests/regression/present_blit.cpp
+@@ -0,0 +1,25 @@
++#include "../../src/dxmt/dxmt_present_blit.hpp"
++#include <cassert>
++#include <fstream>
++#include <iterator>
++#include <string>
++
++int main(int argc, char **argv) {
++  // the choice between the plain and the scaled present pipeline, from the recorded backbuffer size
++  static_assert(dxmt::PresentIsUnscaled(1024, 768, 1024.0, 768.0));
++  static_assert(!dxmt::PresentIsUnscaled(1024, 768, 2048.0, 1536.0));
++  static_assert(!dxmt::PresentIsUnscaled(1024, 768, 1024.0, 769.0));
++  static_assert(!dxmt::PresentIsUnscaled(1023, 768, 1024.0, 768.0));
++  // a fractional drawable size compares as the size Metal gives the drawable (truncated)
++  static_assert(dxmt::PresentIsUnscaled(1024, 768, 1024.5, 768.9));
++
++  // the presenter does not ask the backbuffer's MTLTexture for its size (two round trips a frame)
++  assert(argc == 2);
++  std::ifstream in(argv[1]);
++  assert(in.good());
++  std::string source((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
++  assert(source.find("PresentIsUnscaled(backbuffer_width, backbuffer_height") != std::string::npos);
++  assert(source.find("backbuffer.width()") == std::string::npos);
++  assert(source.find("backbuffer.height()") == std::string::npos);
++  return 0;
++}

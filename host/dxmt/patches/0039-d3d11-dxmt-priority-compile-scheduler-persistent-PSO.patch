@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
 Date: Tue, 15 Dec 2026 00:11:19 +0100
-Subject: [PATCH 39/39] d3d11,dxmt: priority compile scheduler, persistent PSO
+Subject: [PATCH 39/40] d3d11,dxmt: priority compile scheduler, persistent PSO
  prewarm catalog, and concurrent CacheReader
 
 Adds a low-priority queue to task_scheduler so urgent on-demand draws always
@@ -1003,11 +1003,11 @@ index f5a36e7c92cd1886c25bf76261646e1350ad87e0..47fa75e53286f90b5292cf4b07a8a732
      sqlite3_finalize(_stmt);
    if (_db)
 diff --git a/tests/regression/meson.build b/tests/regression/meson.build
-index 2fa1379397016ce7c38637789d2be74eaf3c24bc..8528520d3b476c67a54e7a346d76488f3ab36d39 100644
+index 641c81d40eac72dcef64d85c4c72ab2cab5c4323..ff0a6583ac60f653874eba9aee9ab5030d0df032 100644
 --- a/tests/regression/meson.build
 +++ b/tests/regression/meson.build
-@@ -31,3 +31,5 @@ test('buffer-pool', executable('buffer-pool', 'buffer_pool.cpp',
-      include_directories: [inc, include_directories('../../include')]))
+@@ -32,3 +32,5 @@ test('discard-view-opt', executable('discard-view-opt', 'discard_view_opt.cpp',
+      include_directories: inc))
  test('presenter-display-cache', executable('presenter-display-cache', 'presenter_display_cache.cpp',
       include_directories: inc))
 +test('pipeline-prewarm-catalog', executable('pipeline-prewarm-catalog', 'pipeline_prewarm_catalog.cpp',

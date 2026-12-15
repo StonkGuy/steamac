@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
 Date: Mon, 14 Dec 2026 21:06:17 +0100
-Subject: [PATCH 31/39] dxmt: batch residency set adds and defer removal
+Subject: [PATCH 34/40] dxmt: batch residency set adds and defer removal
  commits
 
 ResidencySetTracker::add() previously sent a single-element addAllocations call per resource, and remove() called set_.commit() synchronously on every freed allocation. Under wmtr, freeing a burst of allocations after a command chunk stalled the host executor on dozens of consecutive MTLResidencySet_commit calls (~530 us each).
@@ -18,10 +18,10 @@ Co-Authored-By: Gemini <noreply@google.com>
  create mode 100644 tests/regression/residency_set_batch.cpp
 
 diff --git a/src/dxmt/dxmt_command_queue.cpp b/src/dxmt/dxmt_command_queue.cpp
-index ee84e780ed7c8cb143c8372fe571f446c6104fd8..03bd627a9b429fe690955fe308f215b3bfbb338d 100644
+index ac06dfff2aaca001439fd3b7310a4fd0e30d44e1..65efb9f78b78e17e7f0a952f29eddd18dbded253 100644
 --- a/src/dxmt/dxmt_command_queue.cpp
 +++ b/src/dxmt/dxmt_command_queue.cpp
-@@ -243,8 +243,10 @@ CommandQueue::WaitForFinishThread() {
+@@ -246,8 +246,10 @@ CommandQueue::WaitForFinishThread() {
  
      chunk.reset();
      cpu_coherent.signal(internal_seq);
@@ -119,13 +119,13 @@ index c97d2bc0be48873d662a44e03dc07477bd926e97..f6c36a0fc1d1985641b336abde43c13b
  
  enum DXMT_RESOURCE_RESIDENCY : uint32_t {
 diff --git a/tests/regression/meson.build b/tests/regression/meson.build
-index 077b614e119e7aa086f634fd9992ff962075cf57..1786d4d0f6fe96ef321c3f17f74446781fce9f59 100644
+index 926d0a7150a2bc2260a9f83ab15ac4e981e49cde..b28e1be2aceeec95d412eaa9c1adbe3023780e88 100644
 --- a/tests/regression/meson.build
 +++ b/tests/regression/meson.build
-@@ -15,3 +15,5 @@ test('airconv-cache-version', executable('airconv-cache-version', 'airconv_cache
-      include_directories: [inc, include_directories('../../src/airconv')]))
- test('scheduler-thread-limit', executable('scheduler-thread-limit', 'scheduler_thread_limit.cpp',
-      include_directories: inc, dependencies: threads), timeout: 30)
+@@ -22,3 +22,5 @@ test('linear-alignment-cache', executable('linear-alignment-cache', 'linear_alig
+ test('present-blit', executable('present-blit', 'present_blit.cpp', include_directories: inc),
+      args: [meson.current_source_dir() / '../../src/dxmt/dxmt_presenter.cpp'])
+ test('buffer-pool', executable('buffer-pool', 'buffer_pool.cpp', include_directories: inc))
 +test('residency-set-batch', executable('residency-set-batch', 'residency_set_batch.cpp',
 +     include_directories: [inc, include_directories('../../include')]))
 diff --git a/tests/regression/residency_set_batch.cpp b/tests/regression/residency_set_batch.cpp

@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
 Date: Mon, 14 Dec 2026 21:10:19 +0100
-Subject: [PATCH 34/39] dxmt: batch encoder prologue and epilogue commands into
+Subject: [PATCH 35/40] dxmt: batch encoder prologue and epilogue commands into
  one encodeCommands call
 
 flushCommands() previously called encoder.waitForFence(), setVertexBuffer(), setFragmentBuffer(), setObjectBuffer(), setMeshBuffer(), encodeCommands(&cmd_head), and updateFence() as separate encodeCommands calls: ~15 calls per render pass (~445/frame for ~29 passes in VRChat), plus ~9/pass for compute and ~6/pass for blit. Each call crosses wmtr's request ring, object validation/leasing, and autorelease pool.
@@ -12,10 +12,10 @@ Co-Authored-By: Gemini <noreply@google.com>
 ---
  src/dxmt/dxmt_command_batch.hpp            |  76 ++++++
  src/dxmt/dxmt_context.cpp                  | 269 +++++++++++++--------
- src/dxmt/dxmt_presenter.cpp                |  50 +++-
+ src/dxmt/dxmt_presenter.cpp                |  48 +++-
  tests/regression/encoder_command_batch.cpp | 123 ++++++++++
  tests/regression/meson.build               |   2 +
- 5 files changed, 411 insertions(+), 109 deletions(-)
+ 5 files changed, 410 insertions(+), 108 deletions(-)
  create mode 100644 src/dxmt/dxmt_command_batch.hpp
  create mode 100644 tests/regression/encoder_command_batch.cpp
 
@@ -439,10 +439,10 @@ index 5528569e4edf983edcb821572c82c345bcac6ef6..d95051cca61caea9f2a3bdb376792ec8
        r1->use_geometry = r0->use_geometry || r1->use_geometry;
        r1->use_emulated_so = r0->use_emulated_so || r1->use_emulated_so;
 diff --git a/src/dxmt/dxmt_presenter.cpp b/src/dxmt/dxmt_presenter.cpp
-index 8812caa19bae3eebc09eea823efbed512a537fd8..090f63e55a92e8fb28565bf6f4a519b07e492849 100644
+index 08868d270b0153c12572545a7a185a744fc16505..0ed07302447eb0e7682a087b33bd562a7822527b 100644
 --- a/src/dxmt/dxmt_presenter.cpp
 +++ b/src/dxmt/dxmt_presenter.cpp
-@@ -166,22 +166,50 @@ Presenter::encodeCommands(
+@@ -167,20 +167,48 @@ Presenter::encodeCommands(
    info.colors[0].texture = drawable.texture();
    auto encoder = cmdbuf.renderCommandEncoder(info);
    wait_fences(encoder);
@@ -451,18 +451,15 @@ index 8812caa19bae3eebc09eea823efbed512a537fd8..090f63e55a92e8fb28565bf6f4a519b0
  
    double width = layer_props_.drawable_width;
    double height = layer_props_.drawable_height;
--
+ 
 -  encoder.setFragmentBytes(&metadata, sizeof(metadata), 0);
-   uint64_t bb_w = backbuffer_width ? backbuffer_width : backbuffer.width();
-   uint64_t bb_h = backbuffer_height ? backbuffer_height : backbuffer.height();
--  if (bb_w == (uint64_t)width && bb_h == (uint64_t)height) {
+-  if (PresentIsUnscaled(backbuffer_width, backbuffer_height, width, height)) {
 -    encoder.setRenderPipelineState(present_blit_);
 -  } else {
 -    encoder.setRenderPipelineState(present_scale_);
 -  }
 -  encoder.setViewport({0, 0, width, height, 0, 1});
 -  encoder.drawPrimitives(WMTPrimitiveTypeTriangle, 0, 3);
-+
 +  wmtcmd_render_nop head{};
 +  head.type = WMTRenderCommandNop;
 +  wmtcmd_render_settexture tex0{};
@@ -480,7 +477,7 @@ index 8812caa19bae3eebc09eea823efbed512a537fd8..090f63e55a92e8fb28565bf6f4a519b0
 +  bytes.index = 0;
 +  wmtcmd_render_setpso pso{};
 +  pso.type = WMTRenderCommandSetPSO;
-+  pso.pso = (bb_w == (uint64_t)width && bb_h == (uint64_t)height) ? present_blit_ : present_scale_;
++  pso.pso = PresentIsUnscaled(backbuffer_width, backbuffer_height, width, height) ? present_blit_ : present_scale_;
 +  wmtcmd_render_setviewport vp{};
 +  vp.type = WMTRenderCommandSetViewport;
 +  vp.viewport = {0, 0, width, height, 0, 1};
@@ -634,12 +631,12 @@ index 0000000000000000000000000000000000000000..87b2e396fe33687ab7f9c1951613e73e
 +  }
 +}
 diff --git a/tests/regression/meson.build b/tests/regression/meson.build
-index 335cf9644f89b7f678fffc0af59fe9aff59d6eff..2316a1ead9a0ad1d2b8a2c23ef3305d1e0f8fb95 100644
+index b28e1be2aceeec95d412eaa9c1adbe3023780e88..95f910be602587f5746f3bde0847d586399f444e 100644
 --- a/tests/regression/meson.build
 +++ b/tests/regression/meson.build
-@@ -21,3 +21,5 @@ test('event-query-sync', executable('event-query-sync', 'event_query_sync.cpp',
-      include_directories: inc))
- test('linear-alignment-cache', executable('linear-alignment-cache', 'linear_alignment_cache.cpp',
-      include_directories: inc))
+@@ -24,3 +24,5 @@ test('present-blit', executable('present-blit', 'present_blit.cpp', include_dire
+ test('buffer-pool', executable('buffer-pool', 'buffer_pool.cpp', include_directories: inc))
+ test('residency-set-batch', executable('residency-set-batch', 'residency_set_batch.cpp',
+      include_directories: [inc, include_directories('../../include')]))
 +test('encoder-command-batch', executable('encoder-command-batch', 'encoder_command_batch.cpp',
 +     include_directories: inc))
