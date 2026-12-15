@@ -10,8 +10,10 @@
 
 #include <atomic>
 #include <cmath>
+#include <condition_variable>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 
@@ -633,10 +635,15 @@ class MockTransport : public Transport {
   int64_t next_wake_offset_ns = 0;
   int pacer_pending_replies = 0;
   uint64_t next_frame_id = 1;
-  float trigger_r = 0, a_click_r = 0, stick_x_l = 0, stick_y_l = 0;
+  float trigger_l = 0, trigger_r = 0, a_click_r = 0, b_click_l = 0, b_click_r = 0, stick_x_l = 0, stick_y_l = 0;
   bool submit_checked_runtime = false;
   bool haptic_checked_runtime = false;
   uint64_t last_submit_frame = 0;
+  std::mutex block_m;
+  std::condition_variable block_cv;
+  bool block_next_frame = false;
+  bool in_frame_call = false;
+  bool unblock_frame = false;
 
   int call(const svr_hdr *req, svr_hdr *rep, uint32_t rep_cap) override {
     if (req->op == SVR_HELLO && rep_cap >= sizeof(svr_hello_rep)) {
@@ -661,6 +668,15 @@ class MockTransport : public Transport {
       return 0;
     }
     if (req->op == SVR_FRAME && rep_cap >= sizeof(svr_frame_rep)) {
+      {
+        std::unique_lock<std::mutex> lk(block_m);
+        if (block_next_frame) {
+          block_next_frame = false;
+          in_frame_call = true;
+          block_cv.notify_all();
+          block_cv.wait(lk, [&] { return unblock_frame; });
+        }
+      }
       frame_calls++;
       int64_t now = now_ns();
       svr_frame_rep r{};
@@ -697,8 +713,11 @@ class MockTransport : public Transport {
       r.pose[SVR_DEV_HEAD].ang_vel[1] = 0.5f;
       r.pose[SVR_DEV_LEFT_GRIP].position[0] = -0.2f;
       r.pose[SVR_DEV_RIGHT_GRIP].position[0] = 0.2f;
+      r.input[0][SVR_IN_TRIGGER_VALUE] = trigger_l;
       r.input[1][SVR_IN_TRIGGER_VALUE] = trigger_r;
       r.input[1][SVR_IN_A_CLICK] = a_click_r;
+      r.input[0][SVR_IN_B_CLICK] = b_click_l;
+      r.input[1][SVR_IN_B_CLICK] = b_click_r;
       r.input[0][SVR_IN_THUMBSTICK_X] = stick_x_l;
       r.input[0][SVR_IN_THUMBSTICK_Y] = stick_y_l;
       memcpy(rep, &r, sizeof(r));
@@ -787,7 +806,7 @@ static void test_runtime_and_interfaces(const std::string &dir) {
   CHECK(in->SetActionManifestPath(manifest.c_str()) == vr::VRInputError_None);
   vr::VRActionSetHandle_t global_set = 0, one_hand_set = 0;
   vr::VRActionHandle_t act_jump = 0, act_interact = 0, act_move = 0, act_pose = 0, act_haptic = 0, act_skel_l = 0,
-                       act_use = 0;
+                       act_use = 0, act_head = 0, act_safe = 0;
   vr::VRInputValueHandle_t h_left = 0, h_right = 0, h_foot = 0;
   in->GetActionSetHandle("/actions/global", &global_set);
   in->GetActionSetHandle("/actions/one_hand", &one_hand_set);
@@ -798,6 +817,8 @@ static void test_runtime_and_interfaces(const std::string &dir) {
   in->GetActionHandle("/actions/global/out/haptic", &act_haptic);
   in->GetActionHandle("/actions/global/in/skeletonlefthand", &act_skel_l);
   in->GetActionHandle("/actions/one_hand/in/use", &act_use);
+  in->GetActionHandle("/actions/global/in/headsetonhead", &act_head);
+  in->GetActionHandle("/actions/global/in/safe_mode", &act_safe);
   in->GetInputSourceHandle("/user/hand/left", &h_left);
   in->GetInputSourceHandle("/user/hand/right", &h_right);
   in->GetInputSourceHandle("/user/foot/left", &h_foot);
@@ -856,9 +877,27 @@ static void test_runtime_and_interfaces(const std::string &dir) {
   CHECK(in->GetSkeletalActionData(act_skel_l, &sk, sizeof(sk)) == vr::VRInputError_None && sk.bActive);
   CHECK(in->GetSkeletalSummaryData(act_skel_l, vr::VRSummaryType_FromDevice, &ssum) == vr::VRInputError_None);
 
+  // CompiledHead & CompiledChord paths
+  vr::InputDigitalActionData_t dhead{}, dsafe{};
+  CHECK(in->GetDigitalActionData(act_head, &dhead, sizeof(dhead), 0) == vr::VRInputError_None && dhead.bActive &&
+        dhead.bState);
+  CHECK(in->GetDigitalActionData(act_safe, &dsafe, sizeof(dsafe), 0) == vr::VRInputError_None && dsafe.bActive &&
+        !dsafe.bState);
+  mock->trigger_l = 1.0f;
+  mock->trigger_r = 1.0f;
+  mock->b_click_l = 1.0f;
+  mock->b_click_r = 1.0f;
+  CHECK(rt.poll());
+  CHECK(in->UpdateActionState(as, sizeof(as[0]), 2) == vr::VRInputError_None);
+  CHECK(in->GetDigitalActionData(act_safe, &dsafe, sizeof(dsafe), 0) == vr::VRInputError_None && dsafe.bActive &&
+        dsafe.bState);
+  mock->trigger_l = 0;
+  mock->b_click_l = 0;
+  mock->b_click_r = 0;
+
   // Explicit rt.poll() still forces an immediate SVR_FRAME
   CHECK(rt.poll());
-  CHECK(mock->frame_calls == calls_after_wait + 1);
+  CHECK(mock->frame_calls == calls_after_wait + 2);
 
   // 4. Submit & Haptic release Runtime::m_ before invoking transport IPC
   svr_metal_texture mt[2]{};
@@ -924,6 +963,54 @@ static void test_runtime_and_interfaces(const std::string &dir) {
   float since = 0;
   uint64_t fid = 0;
   CHECK(sys->GetTimeSinceLastVsync(&since, &fid) && fid == rt.frame_id() && std::isfinite(since));
+
+  // Manifest reload: loading a second manifest clears old compiled actions/bindings cleanly
+  std::string manifest2 = dir + "/../actions.json";
+  CHECK(in->SetActionManifestPath(manifest2.c_str()) == vr::VRInputError_None);
+  vr::VRActionSetHandle_t main_set = 0;
+  vr::VRActionHandle_t act_main_jump = 0, act_main_aim = 0;
+  in->GetActionSetHandle("/actions/main", &main_set);
+  in->GetActionHandle("/actions/main/in/jump", &act_main_jump);
+  in->GetActionHandle("/actions/main/in/rightaim", &act_main_aim);
+  vr::VRActiveActionSet_t main_as{};
+  main_as.ulActionSet = main_set;
+  CHECK(in->UpdateActionState(&main_as, sizeof(main_as), 1) == vr::VRInputError_None);
+  CHECK(in->GetDigitalActionData(act_use, &du_r, sizeof(du_r), h_right) == vr::VRInputError_None && !du_r.bActive);
+  CHECK(in->GetDigitalActionData(act_main_jump, &dj, sizeof(dj), 0) == vr::VRInputError_None && dj.bActive &&
+        dj.bState);
+  CHECK(in->GetPoseActionDataForNextFrame(act_main_aim, vr::TrackingUniverseStanding, &pr, sizeof(pr), h_right) ==
+            vr::VRInputError_None &&
+        pr.bActive);
+
+  // Drain any queued events before testing concurrent shutdown() race
+  vr::VREvent_t ev{};
+  while (rt.pop_event(&ev, sizeof(ev))) {}
+
+  // Concurrent shutdown() while WaitGetPoses is blocked in Transport::call must not re-populate state
+  {
+    std::lock_guard<std::mutex> lk(mock->block_m);
+    mock->block_next_frame = true;
+    mock->in_frame_call = false;
+    mock->unblock_frame = false;
+  }
+  std::thread killer([&] {
+    {
+      std::unique_lock<std::mutex> lk(mock->block_m);
+      mock->block_cv.wait(lk, [&] { return mock->in_frame_call; });
+    }
+    rt.shutdown();
+    {
+      std::lock_guard<std::mutex> lk(mock->block_m);
+      mock->unblock_frame = true;
+    }
+    mock->block_cv.notify_all();
+  });
+  CHECK(comp->WaitGetPoses(render, vr::k_unMaxTrackedDeviceCount, nullptr, 0) == vr::VRCompositorError_DoNotHaveFocus);
+  killer.join();
+  CHECK(!rt.ready());
+  CHECK(!rt.device_connected(kHmd));
+  CHECK(!rt.pop_event(&ev, sizeof(ev)));
+  CHECK(!rt.tracker_present(kTrackerBase));
 
   trk_reader.close();
   input_reset();

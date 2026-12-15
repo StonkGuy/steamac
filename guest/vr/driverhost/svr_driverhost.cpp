@@ -557,10 +557,16 @@ class Host : public IVRDriverContext,
     desc.writer_pid = (uint32_t)getpid_();
     desc.updated = now_ns();
     int slot = table.claim(desc);  // same serial: the same slot, strings replaced
+    if (slot < 0) {
+      logf("device %s: tracked-device table full on publish", d->serial.c_str());
+      if (d->slot >= 0 && d->slot < SVR_TRK_MAX && by_slot[d->slot] == d) by_slot[d->slot] = nullptr;
+      d->slot = -1;
+      return;
+    }
     if (slot != d->slot) {
       logf("device %s moved from slot %d to %d", d->serial.c_str(), d->slot, slot);
       if (d->slot >= 0 && d->slot < SVR_TRK_MAX && by_slot[d->slot] == d) by_slot[d->slot] = nullptr;
-      if (slot >= 0 && slot < SVR_TRK_MAX) {
+      if (slot < SVR_TRK_MAX) {
         d->slot = slot;
         d->object_id = 3 + (uint32_t)slot;
         by_slot[slot] = d;

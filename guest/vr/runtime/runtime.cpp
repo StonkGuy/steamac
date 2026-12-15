@@ -238,6 +238,7 @@ bool Runtime::fetch_rep(const std::shared_ptr<Transport> &t, uint64_t last_frame
     svr_hello_rep hr{};
     if (t->call(&hq.h, &hr.h, sizeof(hr)) == 0 && hr.h.op == SVR_HELLO && hr.connected && hr.eye_width) {
       std::lock_guard<std::mutex> g(m_);
+      if (transport_ != t) return false;
       hello_ = hr;
       hello_view_ = true;
       *need_view = false;
@@ -251,21 +252,25 @@ bool Runtime::fetch_rep(const std::shared_ptr<Transport> &t, uint64_t last_frame
 
 // caller holds no lock
 bool Runtime::fetch(svr_frame_rep *out) {
-  if (secondary_) return fetch_mirror(out);
   std::shared_ptr<Transport> t;
   uint64_t last_frame_id = 0;
-  bool need_view = false;
+  bool sec = false, need_view = false;
   {
     std::lock_guard<std::mutex> g(m_);
-    if (!transport_) return false;
-    t = transport_;
-    last_frame_id = frame_.frame_id;
-    need_view = !hello_view_;
+    sec = secondary_;
+    if (!sec) {
+      if (!transport_) return false;
+      t = transport_;
+      last_frame_id = frame_.frame_id;
+      need_view = !hello_view_;
+    }
   }
+  if (sec) return fetch_mirror(out);
   svr_frame_rep rep{};
   int64_t now = 0, offset = 0;
   if (!fetch_rep(t, last_frame_id, &need_view, &rep, &now, &offset)) return false;
   std::lock_guard<std::mutex> g(m_);
+  if (transport_ != t) return false;
   clock_offset_ = offset;
   last_fetch_ns_ = now;
   update_latest_locked(rep);
@@ -278,6 +283,7 @@ bool Runtime::fetch(svr_frame_rep *out) {
 bool Runtime::fetch_mirror(svr_frame_rep *out) {
   int64_t now = now_ns();
   std::lock_guard<std::mutex> g(m_);
+  if (!secondary_) return false;
   svr_trk_mirror m{};
   bool live = trk_view_.mirror_live(trk_, now, &m);
   svr_frame_rep rep{};
@@ -388,6 +394,7 @@ bool Runtime::wait_frame(vr::TrackedDevicePose_t *render, uint32_t nrender, vr::
     sleep_until(now_ns() + (int64_t)(1e9f / sec_hz));  // no host frame clock: pace at refresh
     if (!fetch_mirror(&rep)) return false;
     std::lock_guard<std::mutex> g(m_);
+    if (!secondary_) return false;
     int64_t now = last_fetch_ns_;
     if (frame_.frame_id) last_vsync_ = host_to_guest(frame_.predicted_display);
     frame_ = rep;
@@ -420,6 +427,7 @@ bool Runtime::wait_frame(vr::TrackedDevicePose_t *render, uint32_t nrender, vr::
     }
   }
   std::lock_guard<std::mutex> g(m_);
+  if (transport_ != t) return false;
   clock_offset_ = offset;
   last_fetch_ns_ = now;
   update_latest_locked(rep);

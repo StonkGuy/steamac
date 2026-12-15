@@ -26,7 +26,7 @@ class SocketTransport : public Transport {
     std::lock_guard<std::mutex> g(m_);
     ssize_t sent;
     while ((sent = send(fd_, req, req->size, MSG_NOSIGNAL)) < 0 && errno == EINTR) {}
-    if (sent != (ssize_t)req->size) return -errno;
+    if (sent != (ssize_t)req->size) return sent < 0 ? -errno : -EIO;
     ssize_t n;
     while ((n = recv(fd_, rep, rep_cap, 0)) < 0 && errno == EINTR) {}
     if (n < (ssize_t)sizeof(svr_hdr)) return n < 0 ? -errno : -EPROTO;
