@@ -1,0 +1,291 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 15:58:38 +0100
+Subject: [PATCH 44/44] d3d11,dxmt: pixel-format-view deferral review fixes
+
+- never defer depth targets: R32_TYPELESS/R16_TYPELESS with BIND_DEPTH_STENCIL
+  carry no depth flag in the format table
+- defer only typeless families apps view in their base format (RGBA16Float,
+  RGBA8Unorm, BGRA8Unorm); integer-base families would always be promoted
+- promote before DiscardView of a reinterpreting RTV
+- refuse GetMetalTexture export of a deferring texture (it can be renamed on
+  the encode thread)
+- report a view used before promotion once
+- hooks take the view's raw texture pointer (no refcount traffic); the
+  immediate context drops its promotion list at Commit
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/d3d11/d3d11_context_imm.cpp              |  2 ++
+ src/d3d11/d3d11_context_impl.cpp             | 15 +++++++-------
+ src/d3d11/d3d11_resource.hpp                 |  4 ++++
+ src/d3d11/d3d11_texture_device.cpp           |  5 ++++-
+ src/d3d11/d3d11_view.hpp                     | 16 +++++++++++++++
+ src/dxmt/dxmt_format_view.hpp                | 21 +++++++++++++++++++-
+ src/dxmt/dxmt_texture.cpp                    |  4 ++++
+ tests/regression/pixel_format_view_defer.cpp |  9 +++++++++
+ 8 files changed, 67 insertions(+), 9 deletions(-)
+
+diff --git a/src/d3d11/d3d11_context_imm.cpp b/src/d3d11/d3d11_context_imm.cpp
+index 649cf18f47b41bd75c6bf19809a867b4a49d5a87..e0275900ccb5a959c917cf7cb0432a4147a8c1ca 100644
+--- a/src/d3d11/d3d11_context_imm.cpp
++++ b/src/d3d11/d3d11_context_imm.cpp
+@@ -644,6 +644,8 @@ public:
+   void
+   Commit() override {
+     promote_flush = false;
++    // promotions emitted so far are in the committed chunk; don't keep their textures alive
++    pixel_format_view_promotions_.clear();
+     D3D11_ASSERT(cmdbuf_state == CommandBufferState::Idle);
+     ctx_state.cmd_queue.CommitCurrentChunk();
+     ctx_state.has_dirty_op_since_last_event = false;
+diff --git a/src/d3d11/d3d11_context_impl.cpp b/src/d3d11/d3d11_context_impl.cpp
+index 43fdbb342547b910428ceea5eff5d95541e0efb3..a1134c5ad78fd80227af5bee2f3fb48772716534 100644
+--- a/src/d3d11/d3d11_context_impl.cpp
++++ b/src/d3d11/d3d11_context_impl.cpp
+@@ -854,7 +854,7 @@ public:
+         }
+         return ClearRenderTargetView(rtv, Color);
+       }
+-      PromotePixelFormatView(rtv->texture().ptr());
++      PromotePixelFormatView(rtv->texturePtr());
+       InvalidateCurrentPass(true);
+       EmitST([texture = rtv->texture(), view = rtv->viewId(), plane = rtv->description().DepthPlane](ArgumentEncodingContext &enc) {
+         enc.clear_rt_cmd.begin(texture, view, plane);
+@@ -1333,6 +1333,7 @@ public:
+         return;
+       if (!coversFullArea(rtv->description().Width, rtv->description().Height))
+         return;
++      PromotePixelFormatView(tex.ptr());
+       InvalidateCurrentPass(true);
+       EmitOP([texture = std::move(tex), view = rtv->viewId()](ArgumentEncodingContext &enc) mutable {
+         enc.discardTexture(forward_rc(texture), view, 1, false);
+@@ -2937,7 +2938,7 @@ public:
+           auto rtv = static_cast<D3D11RenderTargetView *>(ppRenderTargetViews[rtv_index]);
+           if (BoundRTVs[rtv_index].ptr() == rtv)
+             continue;
+-          PromotePixelFormatView(rtv->texture().ptr());
++          PromotePixelFormatView(rtv->texturePtr());
+           BoundRTVs[rtv_index] = rtv;
+           should_invalidate_pass = true;
+           OMResolveSRVHazard(rtv);
+@@ -3685,7 +3686,7 @@ public:
+             enc.bindBuffer<Stage>(slot, forward_rc(buffer), viewId, slice);
+           });
+         } else {
+-          PromotePixelFormatView(pView->texture().ptr());
++          PromotePixelFormatView(pView->texturePtr());
+           EmitST([=, texture = pView->texture(), viewId = pView->viewId()](ArgumentEncodingContext &enc) mutable {
+             enc.bindTexture<Stage>(slot, forward_rc(texture), viewId);
+           });
+@@ -4493,7 +4494,7 @@ public:
+ 
+   void
+   ClearRenderTargetView(D3D11RenderTargetView *pRenderTargetView, const FLOAT ColorRGBA[4]) {
+-    PromotePixelFormatView(pRenderTargetView->texture().ptr());
++    PromotePixelFormatView(pRenderTargetView->texturePtr());
+     InvalidateCurrentPass();
+     auto clear_color = WMTClearColor{ColorRGBA[0], ColorRGBA[1], ColorRGBA[2], ColorRGBA[3]};
+     auto &props = pRenderTargetView->description();
+@@ -4579,7 +4580,7 @@ public:
+       uint32_t render_target_array = state_.OutputMerger.ArrayLength;
+       for (unsigned i = 0; i < state_.OutputMerger.NumRTVs; i++) {
+         if (auto &rtv = state_.OutputMerger.RTVs[i])
+-          PromotePixelFormatView(rtv->texture().ptr());
++          PromotePixelFormatView(rtv->texturePtr());
+       }
+       auto rtvs = AllocateCommandData<RENDER_TARGET_STATE>(state_.OutputMerger.NumRTVs);
+       for (unsigned i = 0; i < state_.OutputMerger.NumRTVs; i++) {
+@@ -5178,7 +5179,7 @@ public:
+             enc.bindBuffer<Stage>(slot, forward_rc(buffer), viewId, slice);
+           });
+         } else {
+-          PromotePixelFormatView(pView->texture().ptr());
++          PromotePixelFormatView(pView->texturePtr());
+           EmitST([=, texture = pView->texture(), viewId = pView->viewId()](ArgumentEncodingContext &enc) mutable {
+             enc.bindTexture<Stage>(slot, forward_rc(texture), viewId);
+           });
+@@ -5244,7 +5245,7 @@ public:
+   */
+   void
+   PromotePixelFormatView(Texture *texture) {
+-    if (likely(!texture->pixelFormatViewPending()))
++    if (likely(!texture || !texture->pixelFormatViewPending()))
+       return;
+     std::erase_if(pixel_format_view_promotions_, [](const Rc<Texture> &t) { return !t->pixelFormatViewPending(); });
+     for (auto &t : pixel_format_view_promotions_) {
+diff --git a/src/d3d11/d3d11_resource.hpp b/src/d3d11/d3d11_resource.hpp
+index c647d4c694d6bb60131d3092dbbe3c9c52edceac..e728509735113ca27ae92e72c87caa585aa05c41 100644
+--- a/src/d3d11/d3d11_resource.hpp
++++ b/src/d3d11/d3d11_resource.hpp
+@@ -216,6 +216,10 @@ public:
+     auto &texture = resource_->texture();
+     if (!texture || !texture->current())
+       return E_FAIL;
++    // a texture with deferred pixel-format-view usage can be renamed on the encode thread (multisampled typeless
++    // render targets only; no consumer takes those)
++    if (texture->defersPixelFormatView())
++      return E_INVALIDARG;
+     HRESULT hr = context_->FlushForExport(pSharedEvent, pSignalValue);
+     if (FAILED(hr))
+       return hr;
+diff --git a/src/d3d11/d3d11_texture_device.cpp b/src/d3d11/d3d11_texture_device.cpp
+index d9e54b8a49b8956fc6804fbd3d314740dc1e5f94..7f8179f382f6216ac351bed533708dcb6ba0eb7d 100644
+--- a/src/d3d11/d3d11_texture_device.cpp
++++ b/src/d3d11/d3d11_texture_device.cpp
+@@ -384,9 +384,12 @@ HRESULT CreateDeviceTextureInternal(MTLD3D11Device *pDevice,
+       DeferMultisamplePixelFormatView() &&
+       ShouldDeferPixelFormatView({
+           .sample_count = info.sample_count,
++          .pixel_format = info.pixel_format,
+           .has_pixel_format_view_usage = bool(info.usage & WMTTextureUsagePixelFormatView),
+           .typeless = bool(format_desc.Flag & MTL_DXGI_FORMAT_TYPELESS),
+-          .depth_or_stencil = bool(format_desc.Flag & (MTL_DXGI_FORMAT_DEPTH_PLANER | MTL_DXGI_FORMAT_STENCIL_PLANER)),
++          // R32_TYPELESS / R16_TYPELESS depth targets carry no depth flag in the format table
++          .depth_or_stencil = bool(format_desc.Flag & (MTL_DXGI_FORMAT_DEPTH_PLANER | MTL_DXGI_FORMAT_STENCIL_PLANER)) ||
++                              bool(finalDesc.BindFlags & D3D11_BIND_DEPTH_STENCIL),
+           .default_usage = finalDesc.Usage == D3D11_USAGE_DEFAULT,
+           .cpu_access = finalDesc.CPUAccessFlags != 0,
+           .unordered_access = bool(finalDesc.BindFlags & D3D11_BIND_UNORDERED_ACCESS),
+diff --git a/src/d3d11/d3d11_view.hpp b/src/d3d11/d3d11_view.hpp
+index df2b455758ceddf2759cb6f1366a477ee509d246..28e80329cf7c697776d1ea30ce85c0d64223488e 100644
+--- a/src/d3d11/d3d11_view.hpp
++++ b/src/d3d11/d3d11_view.hpp
+@@ -57,6 +57,10 @@ struct D3D11ShaderResourceView : ID3D11ShaderResourceView1 {
+   texture() const {
+     return texture_;
+   };
++  Texture *
++  texturePtr() const {
++    return texture_;
++  };
+   uint64_t
+   viewId() const {
+     return view_id_;
+@@ -96,6 +100,10 @@ struct D3D11UnorderedAccessView : ID3D11UnorderedAccessView1 {
+   texture() const {
+     return texture_;
+   };
++  Texture *
++  texturePtr() const {
++    return texture_;
++  };
+   uint64_t
+   viewId() const {
+     return view_id_;
+@@ -137,6 +145,10 @@ struct D3D11RenderTargetView : ID3D11RenderTargetView1 {
+   texture() const {
+     return texture_;
+   };
++  Texture *
++  texturePtr() const {
++    return texture_;
++  };
+   uint64_t
+   viewId() const {
+     return view_id_;
+@@ -172,6 +184,10 @@ struct D3D11DepthStencilView : ID3D11DepthStencilView {
+   texture() const {
+     return texture_;
+   };
++  Texture *
++  texturePtr() const {
++    return texture_;
++  };
+   uint64_t
+   viewId() const {
+     return view_id_;
+diff --git a/src/dxmt/dxmt_format_view.hpp b/src/dxmt/dxmt_format_view.hpp
+index 2608e6056d315157939c0e0b428d2ea84d25e7b5..f7859be93d984a176c366554852365bafe159711 100644
+--- a/src/dxmt/dxmt_format_view.hpp
++++ b/src/dxmt/dxmt_format_view.hpp
+@@ -39,6 +39,7 @@ TextureViewNeedsPixelFormatView(WMTPixelFormat base, WMTPixelFormat view) {
+ 
+ struct DeferPixelFormatViewQuery {
+   unsigned sample_count;
++  WMTPixelFormat pixel_format;
+   bool has_pixel_format_view_usage;
+   bool typeless;
+   bool depth_or_stencil;
+@@ -48,13 +49,31 @@ struct DeferPixelFormatViewQuery {
+   bool shared;
+ };
+ 
++/**
++ * Whether apps usually view a typeless texture in its base format (or the sRGB variant), so that deferring the
++ * pixel-format-view usage pays off. Typeless families whose base is an integer format (RGBA32, RGB10A2, RG16, R32,
++ * R8, ...) are viewed as UNORM/FLOAT and would always be promoted.
++ */
++inline bool
++PixelFormatViewedAsBase(WMTPixelFormat format) {
++  switch (format) {
++  case WMTPixelFormatRGBA16Float:
++  case WMTPixelFormatRGBA8Unorm:
++  case WMTPixelFormatBGRA8Unorm:
++    return true;
++  default:
++    return false;
++  }
++}
++
+ /**
+  * Apple GPUs don't losslessly compress textures with pixel-format-view usage. Multisampled typeless colour targets
+  * are created without it and promoted on the first view that needs it (Texture::deferPixelFormatView()).
+  */
+ inline bool
+ ShouldDeferPixelFormatView(const DeferPixelFormatViewQuery &q) {
+-  return q.sample_count > 1 && q.has_pixel_format_view_usage && q.typeless && !q.depth_or_stencil &&
++  return q.sample_count > 1 && PixelFormatViewedAsBase(q.pixel_format) && q.has_pixel_format_view_usage && q.typeless &&
++         !q.depth_or_stencil &&
+          q.default_usage && !q.cpu_access && !q.unordered_access && !q.shared;
+ }
+ 
+diff --git a/src/dxmt/dxmt_texture.cpp b/src/dxmt/dxmt_texture.cpp
+index 7d81da7717b81829c03fef0efc471173f9e109c5..f8755dedbe253ba9f0712d282a9cd1765aea4a4a 100644
+--- a/src/dxmt/dxmt_texture.cpp
++++ b/src/dxmt/dxmt_texture.cpp
+@@ -17,6 +17,7 @@
+  */
+ 
+ #include "dxmt_texture.hpp"
++#include "log/log.hpp"
+ #include "dxmt_residency.hpp"
+ #include "wsi_platform.hpp"
+ #include <atomic>
+@@ -54,6 +55,9 @@ TextureView::TextureView(TextureAllocation *allocation, unsigned index, TextureV
+       )) {
+     // Deferred pixel-format-view texture: this view only becomes valid on the promoted allocation, so don't create
+     // an invalid Metal view on this one. Using it before promotion is a bug.
++    static std::atomic<bool> reported = false;
++    if (!reported.exchange(true))
++      ERR("TextureView: view format ", descriptor.format, " requested before pixel-format-view promotion");
+     return;
+   }
+   auto parent = allocation->texture();
+diff --git a/tests/regression/pixel_format_view_defer.cpp b/tests/regression/pixel_format_view_defer.cpp
+index dda3d6b48170f462c0c4a1ef9f7ea9ba38c08af6..9c0c1301ba22af11833e4df6325ebb33fc17e0d6 100644
+--- a/tests/regression/pixel_format_view_defer.cpp
++++ b/tests/regression/pixel_format_view_defer.cpp
+@@ -24,6 +24,7 @@ int main() {
+   // Deferral: only multisampled typeless colour targets with default usage.
+   DeferPixelFormatViewQuery q{
+       .sample_count = 4,
++      .pixel_format = WMTPixelFormatRGBA16Float,
+       .has_pixel_format_view_usage = true,
+       .typeless = true,
+       .depth_or_stencil = false,
+@@ -39,6 +40,14 @@ int main() {
+     return ShouldDeferPixelFormatView(c);
+   };
+   assert(!with([](auto &c) { c.sample_count = 1; }));
++  assert(with([](auto &c) { c.pixel_format = WMTPixelFormatRGBA8Unorm; }));
++  assert(with([](auto &c) { c.pixel_format = WMTPixelFormatBGRA8Unorm; }));
++  // integer-base typeless families are viewed as UNORM/FLOAT and would always be promoted
++  assert(!with([](auto &c) { c.pixel_format = WMTPixelFormatRGBA32Uint; }));
++  assert(!with([](auto &c) { c.pixel_format = WMTPixelFormatRGB10A2Uint; }));
++  assert(!with([](auto &c) { c.pixel_format = WMTPixelFormatR32Uint; }));
++  // depth formats are never deferred (R32_TYPELESS depth targets carry no depth flag; the caller also checks the bind)
++  assert(!with([](auto &c) { c.pixel_format = WMTPixelFormatDepth32Float; }));
+   assert(!with([](auto &c) { c.has_pixel_format_view_usage = false; }));
+   assert(!with([](auto &c) { c.typeless = false; }));
+   assert(!with([](auto &c) { c.depth_or_stencil = true; }));

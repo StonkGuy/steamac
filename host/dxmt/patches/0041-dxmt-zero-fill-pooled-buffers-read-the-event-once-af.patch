@@ -1,0 +1,334 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 11:05:32 +0100
+Subject: [PATCH 41/44] dxmt: zero-fill pooled buffers; read the event once
+ after a failed chunk
+
+MTLDevice newBuffer hands out zero-filled storage, and callers rely on it:
+buffers created without initial data, staging reads before any write and
+shader-visible descriptor heaps. The buffer pool returned the previous
+owner's bytes instead. Pool only Shared buffers with a CPU mapping and
+zero-fill them on acquire (a local memset, no round trip); Managed and
+Private buffers are released as before.
+
+EventSeqMirror skipped failed chunks, assuming Metal does not signal from
+an errored command buffer. If it does, a query issued in that chunk with
+no later work stayed pending. On the error path only, read the event's
+real value once.
+
+Both regression tests fail without the change.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/dxmt/dxmt_buffer_pool.hpp         | 20 ++++++++-
+ src/dxmt/dxmt_command_queue.cpp       |  2 +-
+ src/dxmt/dxmt_event_seq_mirror.hpp    | 19 +++++----
+ tests/regression/buffer_pool.cpp      | 60 ++++++++++++++++++++-------
+ tests/regression/event_seq_mirror.cpp | 23 ++++++----
+ 5 files changed, 93 insertions(+), 31 deletions(-)
+
+diff --git a/src/dxmt/dxmt_buffer_pool.hpp b/src/dxmt/dxmt_buffer_pool.hpp
+index 5b838b956a662cd76ee0808de3a0035c5d8941a8..77ee7377f9a4d22a75b07220e2caf8b52c74e563 100644
+--- a/src/dxmt/dxmt_buffer_pool.hpp
++++ b/src/dxmt/dxmt_buffer_pool.hpp
+@@ -2,6 +2,7 @@
+ 
+ #include <cstddef>
+ #include <cstdint>
++#include <cstring>
+ #include <mutex>
+ #include <utility>
+ #include <vector>
+@@ -18,6 +19,13 @@ namespace dxmt {
+  * turns steady-state transient allocations into local hits with zero round
+  * trips.
+  *
++ * Contents: MTLDevice newBuffer returns zero-filled storage and callers rely on
++ * that (buffers created without initial data, staging reads before any write,
++ * descriptor heaps), so a reused buffer is zero-filled on acquire. That is a
++ * local memset, which needs CPU-visible memory: only Shared buffers with a
++ * mapping are pooled (Managed would also need didModifyRange, Private has no
++ * mapping), everything else is released as before.
++ *
+  * Lifetime safety: callers release a BufferAllocation only after its GPU work
+  * has finished and Allocation::decRef has removed it from any residency set.
+  * Evicted entries are dropped outside the pool lock.
+@@ -27,6 +35,13 @@ public:
+   static constexpr size_t kMaxEntries = 32;
+   static constexpr size_t kMaxTotalBytes = 32 * 1024 * 1024;
+   static constexpr size_t kMaxEntryBytes = 16 * 1024 * 1024;
++  /* MTLResourceStorageMode bits of MTLResourceOptions (WMTResourceStorageModeShared == 0) */
++  static constexpr uint64_t kStorageModeMask = 0xf0;
++
++  static bool
++  poolable(uint64_t options, const void *mapped) {
++    return mapped != nullptr && (options & kStorageModeMask) == 0;
++  }
+ 
+   explicit BufferPool(
+       bool enabled = true, size_t max_entries = kMaxEntries, size_t max_total_bytes = kMaxTotalBytes,
+@@ -53,6 +68,7 @@ public:
+         out_mapped = e.mapped_memory;
+         total_bytes_ -= static_cast<size_t>(e.length);
+         entries_.erase(entries_.begin() + (i - 1));
++        std::memset(out_mapped, 0, static_cast<size_t>(length));
+         return true;
+       }
+     }
+@@ -63,8 +79,8 @@ public:
+   release(
+       uint64_t device_key, uint64_t length, uint64_t options, BufferRef &&buf, uint64_t gpu_addr, void *mapped
+   ) {
+-    if (!enabled_ || !buf || length == 0 || length > max_entry_bytes_ || max_entries_ == 0 ||
+-        length > max_total_bytes_)
++    if (!enabled_ || !buf || !poolable(options, mapped) || length == 0 || length > max_entry_bytes_ ||
++        max_entries_ == 0 || length > max_total_bytes_)
+       return;
+     std::vector<BufferRef> evicted;
+     {
+diff --git a/src/dxmt/dxmt_command_queue.cpp b/src/dxmt/dxmt_command_queue.cpp
+index 890b2e851c4c1ad3882a5021eb5558ffa0b6777e..4f22e080767803097d428953899805d139128c79 100644
+--- a/src/dxmt/dxmt_command_queue.cpp
++++ b/src/dxmt/dxmt_command_queue.cpp
+@@ -251,7 +251,7 @@ CommandQueue::WaitForFinishThread() {
+           ERR("Device error at frame ", chunk.frame_, ": ", cmdbuf.error().description().getUTF8String());
+         },
+         [&](auto &log) { ERR("Frame ", chunk.frame_, ": ", log.description().getUTF8String()); });
+-    signaled_event_seq.chunkFinished(chunk.chunk_event_id, failed);
++    signaled_event_seq.chunkFinished(chunk.chunk_event_id, failed, event);
+ 
+     if (chunk.signal_frame_latency_fence_ != ~0ull)
+       frame_latency_fence_.signal(chunk.signal_frame_latency_fence_);
+diff --git a/src/dxmt/dxmt_event_seq_mirror.hpp b/src/dxmt/dxmt_event_seq_mirror.hpp
+index f98205c38c1663517655e24795bdc95d770cef77..0fed6707655874bde641e830e3548e9bc93e2f7c 100644
+--- a/src/dxmt/dxmt_event_seq_mirror.hpp
++++ b/src/dxmt/dxmt_event_seq_mirror.hpp
+@@ -15,17 +15,16 @@ namespace dxmt {
+  * of asking Metal, which is a round trip for every GetData when the driver is remoted (wmtr): Unity
+  * polls its frame queries several times a frame.
+  *
+- * The copy never runs ahead of the event: a chunk whose command buffer failed may not have signalled,
+- * so it does not advance the copy; the next chunk that completes does.
++ * The copy never runs ahead of the event: a chunk whose command buffer failed may or may not have
++ * signalled, so for that chunk the event itself is asked once (error path only). Otherwise a query
++ * issued in a failed chunk with no later work would stay pending forever.
+  */
+ class EventSeqMirror {
+ public:
++  template <typename Event>
+   void
+-  chunkFinished(uint64_t chunk_event_id, bool failed) {
+-    if (failed)
+-      return;
+-    if (chunk_event_id > value_.load(std::memory_order_relaxed))
+-      value_.store(chunk_event_id, std::memory_order_release);
++  chunkFinished(uint64_t chunk_event_id, bool failed, Event &event) {
++    advance(failed ? event.signaledValue() : chunk_event_id);
+   }
+ 
+   uint64_t
+@@ -34,6 +33,12 @@ public:
+   }
+ 
+ private:
++  void
++  advance(uint64_t value) {
++    if (value > value_.load(std::memory_order_relaxed))
++      value_.store(value, std::memory_order_release);
++  }
++
+   /* written by the finishing thread only */
+   std::atomic<uint64_t> value_ = 0;
+ };
+diff --git a/tests/regression/buffer_pool.cpp b/tests/regression/buffer_pool.cpp
+index f0526392f0b52b879a404fd42027d15454b3d06e..4fd34f923aef2b5a9090219bca5e65b36383fccf 100644
+--- a/tests/regression/buffer_pool.cpp
++++ b/tests/regression/buffer_pool.cpp
+@@ -1,7 +1,12 @@
+ #include "../../src/dxmt/dxmt_buffer_pool.hpp"
+ #include <cassert>
+ #include <cstdint>
++#include <map>
+ #include <utility>
++#include <vector>
++
++// Option values as MTLResourceOptions encodes them (storage mode in bits 4-7).
++static constexpr uint64_t kShared = 0x00, kSharedWC = 0x01, kManaged = 0x10, kPrivate = 0x20;
+ 
+ struct FakeBuffer {
+   static inline unsigned live = 0;
+@@ -39,19 +44,29 @@ struct FakeBuffer {
+ };
+ 
+ static uint64_t next_id = 1;
++// the CPU mapping of each fake buffer (newBuffer hands out zero-filled storage)
++static std::map<uint64_t, std::vector<uint8_t>> storage;
+ 
+-static void alloc_and_free(dxmt::BufferPool<FakeBuffer> &pool, uint64_t dev, uint64_t len, uint64_t opt) {
++// what BufferAllocation does: take a pooled buffer or create one; the owner then scribbles over it
++static void alloc_and_free(dxmt::BufferPool<FakeBuffer> &pool, uint64_t dev, uint64_t len, uint64_t opt,
++                           bool cpu_visible = true) {
+   FakeBuffer buf;
+   uint64_t gpu = 0;
+   void *mapped = nullptr;
+   if (!pool.acquire(dev, len, opt, buf, gpu, mapped)) {
+     buf = FakeBuffer(next_id++);
+     gpu = buf.id * 0x1000;
+-    mapped = reinterpret_cast<void *>(static_cast<uintptr_t>(buf.id * 0x100));
++    mapped = cpu_visible ? storage[buf.id].assign(len, 0), storage[buf.id].data() : nullptr;
+   }
+   assert(buf);
+   assert(gpu != 0);
+-  assert(mapped != nullptr);
++  if (mapped) {
++    auto *bytes = static_cast<uint8_t *>(mapped);
++    for (uint64_t i = 0; i < len; i++)
++      assert(bytes[i] == 0); // fresh or reused, the caller sees zeros
++    for (uint64_t i = 0; i < len; i++)
++      bytes[i] = 0xa5;
++  }
+   pool.release(dev, len, opt, std::move(buf), gpu, mapped);
+ }
+ 
+@@ -60,9 +75,10 @@ int main() {
+     FakeBuffer::live = FakeBuffer::created = FakeBuffer::released = 0;
+     dxmt::BufferPool<FakeBuffer> pool(true, 4, 4096, 2048);
+ 
+-    // Steady-state alloc/free of the same (device, length, options) hits the pool with 0 extra creations.
++    // Steady-state alloc/free of the same (device, length, options) hits the pool with 0 extra creations,
++    // and every reuse is zero-filled again.
+     for (int frame = 0; frame < 50; ++frame)
+-      alloc_and_free(pool, 1, 1024, 0x10);
++      alloc_and_free(pool, 1, 1024, kShared);
+     assert(FakeBuffer::created == 1);
+     assert(FakeBuffer::released == 0);
+     assert(pool.size() == 1);
+@@ -72,21 +88,21 @@ int main() {
+     FakeBuffer got;
+     uint64_t gpu = 0;
+     void *mapped = nullptr;
+-    assert(pool.acquire(1, 1024, 0x10, got, gpu, mapped));
+-    assert(got.id == 1 && gpu == 0x1000 && mapped == reinterpret_cast<void *>(0x100));
++    assert(pool.acquire(1, 1024, kShared, got, gpu, mapped));
++    assert(got.id == 1 && gpu == 0x1000 && mapped == storage[1].data());
+     assert(pool.size() == 0 && pool.totalBytes() == 0);
+-    pool.release(1, 1024, 0x10, std::move(got), gpu, mapped);
++    pool.release(1, 1024, kShared, std::move(got), gpu, mapped);
+ 
+     // Mismatched length, options, or device must miss and allocate distinct buffers.
+-    alloc_and_free(pool, 1, 512, 0x10);
+-    alloc_and_free(pool, 1, 1024, 0x20);
+-    alloc_and_free(pool, 2, 1024, 0x10);
++    alloc_and_free(pool, 1, 512, kShared);
++    alloc_and_free(pool, 1, 1024, kSharedWC);
++    alloc_and_free(pool, 2, 1024, kShared);
+     assert(FakeBuffer::created == 4);
+     assert(pool.size() == 4);
+     assert(pool.totalBytes() == 1024 + 512 + 1024 + 1024);
+ 
+     // Exceeding max_entries (4) or max_total_bytes (4096) evicts oldest entries.
+-    alloc_and_free(pool, 1, 2048, 0x10);
++    alloc_and_free(pool, 1, 2048, kShared);
+     assert(FakeBuffer::created == 5);
+     assert(FakeBuffer::released >= 2);
+     assert(pool.size() <= 4);
+@@ -94,9 +110,25 @@ int main() {
+ 
+     // Oversized (> max_entry_bytes = 2048) bypasses pool and drops immediately.
+     unsigned rel_before = FakeBuffer::released;
+-    alloc_and_free(pool, 1, 4096, 0x10);
++    alloc_and_free(pool, 1, 4096, kShared);
+     assert(FakeBuffer::created == 6);
+     assert(FakeBuffer::released == rel_before + 1);
++
++    // Buffers whose reuse cannot be zero-filled locally are never pooled: Managed and Private storage,
++    // and anything without a CPU mapping.
++    size_t size_before = pool.size();
++    for (uint64_t opt : {kManaged, kPrivate}) {
++      rel_before = FakeBuffer::released;
++      unsigned created_before = FakeBuffer::created;
++      alloc_and_free(pool, 1, 256, opt);
++      alloc_and_free(pool, 1, 256, opt);
++      assert(FakeBuffer::created == created_before + 2);
++      assert(FakeBuffer::released == rel_before + 2);
++    }
++    rel_before = FakeBuffer::released;
++    alloc_and_free(pool, 1, 256, kShared, false);
++    assert(FakeBuffer::released == rel_before + 1);
++    assert(pool.size() == size_before);
+   }
+   assert(FakeBuffer::live == 0);
+ 
+@@ -105,7 +137,7 @@ int main() {
+     FakeBuffer::live = FakeBuffer::created = FakeBuffer::released = 0;
+     dxmt::BufferPool<FakeBuffer> off(false);
+     for (int i = 0; i < 5; ++i)
+-      alloc_and_free(off, 1, 1024, 0);
++      alloc_and_free(off, 1, 1024, kShared);
+     assert(FakeBuffer::created == 5);
+     assert(FakeBuffer::released == 5);
+     assert(off.size() == 0);
+diff --git a/tests/regression/event_seq_mirror.cpp b/tests/regression/event_seq_mirror.cpp
+index 782ef9aa31aa9ed2f503fb822f47439a1ee1f0b2..d067ecbc8e10f0589d817cd8de824f21568a19dd 100644
+--- a/tests/regression/event_seq_mirror.cpp
++++ b/tests/regression/event_seq_mirror.cpp
+@@ -15,16 +15,18 @@ struct Logs {
+   explicit operator bool() const { return false; }
+   std::vector<int> elements() { return {}; }
+ };
+-// A command buffer that signals the event with its chunk's id when it completes, and not when it fails.
++// A command buffer that signals the event with its chunk's id when it completes; when it fails it signals
++// only if signal_on_error is set (Metal does not document which).
+ struct FakeCommandBuffer {
+   FakeEvent &event;
+   uint64_t chunk_event_id;
+   WMTCommandBufferStatus result;
++  bool signal_on_error = false;
+   bool done = false;
+   WMTCommandBufferStatus status() { return done ? result : WMTCommandBufferStatusScheduled; }
+   void waitUntilCompleted() {
+     done = true;
+-    if (result == WMTCommandBufferStatusCompleted)
++    if (result == WMTCommandBufferStatusCompleted || signal_on_error)
+       event.value = chunk_event_id;
+   }
+   Logs logs() { return {}; }
+@@ -32,11 +34,11 @@ struct FakeCommandBuffer {
+ 
+ // what CommandQueue::WaitForFinishThread does for one chunk
+ static void finishChunk(dxmt::EventSeqMirror &mirror, FakeEvent &event, uint64_t chunk_event_id,
+-                        WMTCommandBufferStatus result) {
+-  FakeCommandBuffer cmdbuf{event, chunk_event_id, result};
++                        WMTCommandBufferStatus result, bool signal_on_error = false) {
++  FakeCommandBuffer cmdbuf{event, chunk_event_id, result, signal_on_error};
+   bool failed = false;
+   dxmt::FinishCommandBuffer(cmdbuf, false, [&](auto &) { failed = true; }, [](auto &) {});
+-  mirror.chunkFinished(chunk_event_id, failed);
++  mirror.chunkFinished(chunk_event_id, failed, event);
+ }
+ 
+ int main() {
+@@ -52,14 +54,21 @@ int main() {
+   }
+   assert(event.queries == 0);
+ 
+-  // a failed command buffer may not have signalled: the copy must not run ahead of the event
++  // a failed command buffer may not have signalled: the copy must not run ahead of the event,
++  // and only the error path asks Metal
+   finishChunk(mirror, event, 6, WMTCommandBufferStatusError);
+   assert(event.value == 5 && mirror.signaledValue() == 5);
++  assert(event.queries == 1);
++  // a failed command buffer that did signal: a query issued in it must not stay pending
++  // when no later chunk follows
++  finishChunk(mirror, event, 7, WMTCommandBufferStatusError, true);
++  assert(event.value == 7 && mirror.signaledValue() == 7);
++  assert(event.queries == 2);
+   // the next chunk that completes brings both forward
+   finishChunk(mirror, event, 8, WMTCommandBufferStatusCompleted);
+   assert(event.value == 8 && mirror.signaledValue() == 8);
+ 
+   // never backwards
+-  mirror.chunkFinished(3, false);
++  mirror.chunkFinished(3, false, event);
+   assert(mirror.signaledValue() == 8);
+ }
