@@ -189,5 +189,74 @@ int main()
 		double waited = ms_since(base);
 		CHECK(waited >= 99 and waited < 300);
 	}
+	{
+		// auto, isolated single superseded frame does not throttle; sustained superseded frames hold wait()
+		// and clean recovery unthrottles when encode headroom returns
+		FramesInFlight g(FramesInFlight::adaptive);
+		const ns ms = 1'000'000, fast_period = 10 * ms;
+		ns base = now_ns();
+		for (uint64_t i = 1; i <= 4; i++)
+		{
+			ns t = base - ns(4 - i) * 10 * ms;
+			g.released(i, t - 4 * ms);
+			g.ready(i, t, t - 2 * ms, t);
+			g.encoded(t, 8 * ms);
+		}
+		g.report_superseded(1, base);
+		auto e0 = g.estimate();
+		CHECK(not e0.throttled and not e0.holding);
+		ns t0 = now_ns();
+		CHECK(g.wait(4, fast_period, t0));
+		CHECK(ms_since(t0) < 15);
+
+		// encode slows to 30 ms and supersedes frames 5 and 6
+		for (uint64_t i = 5; i <= 6; i++)
+		{
+			ns t = base + ns(i - 4) * 10 * ms;
+			g.released(i, t - 4 * ms);
+			g.ready(i, t, t - 2 * ms, t);
+			g.encoded(t, 30 * ms);
+			g.report_superseded(i - 3, t); // cumulative 2, 3
+		}
+		auto e1 = g.estimate();
+		CHECK(e1.throttled and e1.throttle_ns >= 30 * ms);
+
+		ns rel_t = now_ns();
+		g.released(7, rel_t);
+		g.ready(7, rel_t);
+		CHECK(g.wait(7, fast_period, rel_t));
+		double waited = ms_since(rel_t);
+		CHECK(waited >= (e1.throttle_ns / 1e6) - 3.0 and waited < 99);
+
+		// sink rebuild drops cumulative superseded counter back to 0 without spurious underflow delta
+		g.report_superseded(0, now_ns());
+		CHECK(g.estimate().throttled);
+
+		// headroom returns (encode duration drops to 5 ms) and clean frames arrive -> throttle recovers to 0
+		ns rec_t = now_ns();
+		for (uint64_t k = 8; k <= 40 and g.estimate().throttled; k++)
+		{
+			rec_t += 10 * ms;
+			g.released(k, rec_t - 4 * ms);
+			g.ready(k, rec_t, rec_t - 2 * ms, rec_t);
+			g.encoded(rec_t, 5 * ms);
+		}
+		auto e2 = g.estimate();
+		CHECK(not e2.throttled and e2.throttle_ns == 0);
+	}
+	{
+		// auto, stale idle game clears throttle and never holds
+		FramesInFlight g(FramesInFlight::adaptive);
+		const ns ms = 1'000'000;
+		ns base = now_ns();
+		g.ready(1, base - 500 * ms);
+		g.superseded(base - 500 * ms, 3);
+		CHECK(g.estimate().throttled);
+		g.released(2, base);
+		ns t0 = now_ns();
+		CHECK(g.wait(2, period, base));
+		CHECK(ms_since(t0) < 20);
+		CHECK(not g.estimate().throttled);
+	}
 	return test_result("frames_in_flight");
 }
