@@ -903,14 +903,24 @@ final class HIDPassthrough {
         return String(format: "IOReturn 0x%08x", UInt32(bitPattern: r))
     }
 
-    static func hex(_ bytes: UnsafeBufferPointer<UInt8>) -> String {
-        let digits = Array("0123456789abcdef".utf8)
-        var out = [UInt8](repeating: 0, count: bytes.count * 2)
-        for (i, b) in bytes.enumerated() {
-            out[2 * i] = digits[Int(b >> 4)]
-            out[2 * i + 1] = digits[Int(b & 15)]
+    private static let hexDigits: StaticString = "0123456789abcdef"
+
+    /// Write lowercase ASCII hex for `bytes` into `dst` (which must hold `bytes.count * 2` bytes).
+    static func writeHex(_ bytes: UnsafeBufferPointer<UInt8>, into dst: UnsafeMutablePointer<UInt8>) {
+        let lut = hexDigits.utf8Start
+        for i in 0..<bytes.count {
+            let b = bytes[i]
+            dst[i &* 2] = lut[Int(b >> 4)]
+            dst[i &* 2 &+ 1] = lut[Int(b & 0x0f)]
         }
-        return String(decoding: out, as: UTF8.self)
+    }
+
+    static func hex(_ bytes: UnsafeBufferPointer<UInt8>) -> String {
+        guard !bytes.isEmpty else { return "" }
+        return String(unsafeUninitializedCapacity: bytes.count * 2) { buf in
+            writeHex(bytes, into: buf.baseAddress!)
+            return bytes.count * 2
+        }
     }
 
     static func hex(_ bytes: [UInt8]) -> String {
@@ -938,5 +948,33 @@ final class HIDPassthrough {
             i += 2
         }
         return out
+    }
+
+    static func selfCheck() -> [String] {
+        var failures: [String] = []
+        var checks = 0
+        func check(_ ok: Bool, _ name: String) {
+            checks += 1
+            if !ok { failures.append("HIDPassthrough: \(name)") }
+        }
+        check(hex([]) == "", "empty hex")
+        let allBytes = (0...255).map(UInt8.init)
+        let expected = allBytes.map { String(format: "%02x", $0) }.joined()
+        let actual = hex(allBytes)
+        check(actual == expected, "all 256 bytes hex LUT parity")
+        check(unhex(actual[...]) == allBytes, "hex/unhex round-trip")
+
+        let sample: [UInt8] = [0x01, 0x42, 0x9f, 0x00, 0xff, 0x7a]
+        var buf = [UInt8](repeating: 0xaa, count: 2 + sample.count * 2 + 2)
+        sample.withUnsafeBufferPointer { src in
+            buf.withUnsafeMutableBufferPointer { dst in
+                writeHex(src, into: dst.baseAddress! + 2)
+            }
+        }
+        check(buf.prefix(2) == [0xaa, 0xaa] && buf.suffix(2) == [0xaa, 0xaa], "writeHex respects bounds")
+        check(String(decoding: buf[2..<(2 + sample.count * 2)], as: UTF8.self) == "01429f00ff7a",
+              "writeHex exact ASCII output")
+        log("input selftest: HIDPassthrough: \(checks) checks, \(failures.isEmpty ? "PASS" : failures.joined(separator: "; "))")
+        return failures
     }
 }

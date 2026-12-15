@@ -30,9 +30,11 @@ final class InputDevice {
     private let readFd: Int32
     private let writeFd: Int32
     static let capacity = 4096
+    private static let mask = capacity - 1
 
     init(name: String, serial: String, ids: krun_input_device_ids, properties: [UInt16] = [],
          capabilities: [UInt16: [UInt16]], absInfo: [UInt16: AbsAxis] = [:]) {
+        precondition(InputDevice.capacity > 0 && (InputDevice.capacity & InputDevice.mask) == 0)
         self.name = name
         self.serial = serial
         self.ids = ids
@@ -48,6 +50,11 @@ final class InputDevice {
             _ = fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK)
             _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
         }
+    }
+
+    deinit {
+        Darwin.close(readFd)
+        Darwin.close(writeFd)
     }
 
     // MARK: producer side
@@ -69,7 +76,9 @@ final class InputDevice {
             evictForRoom(needed)
             // The protected eviction stopped at a queued release and the batch still does not fit:
             // evict freely rather than drop a batch that may itself carry a release.
-            while count + needed > InputDevice.capacity { dropOldestGroup() }
+            if count + needed > InputDevice.capacity {
+                evictGroups(forRoom: needed, protectReleases: false)
+            }
         }
         guard count + needed <= InputDevice.capacity else { return }
         let wasEmpty = count == 0
@@ -83,54 +92,42 @@ final class InputDevice {
         }
     }
 
-    /// Free `need` slots by dropping the oldest whole SYN groups that hold no key/button release
-    /// (relative motion and key/button presses are expendable; a release is not).
+    /// Free `need` slots in a single pass by dropping the oldest whole SYN groups that hold no
+    /// key/button release (relative motion and key/button presses are expendable; a release is not).
     private func evictForRoom(_ need: Int) {
-        while count + need > InputDevice.capacity, let groupSize = olderGroupEnd(from: head) {
-            count -= groupSize
-            head = (head + groupSize) % InputDevice.capacity
-        }
+        evictGroups(forRoom: need, protectReleases: true)
     }
 
-    /// Drop the oldest SYN group unconditionally (a release in it goes too): the last resort that
-    /// keeps an incoming batch instead of dropping it whole.
-    private func dropOldestGroup() {
-        guard count > 0 else { return }
-        guard let end = oldestGroupEnd(from: head) else {
+    /// Single-pass eviction of oldest whole SYN groups across the ring buffer.
+    /// When `protectReleases` is true, stops before any group containing an EV_KEY release
+    /// (`value == 0`) or an incomplete trailing group. When false, drops whole groups
+    /// unconditionally (clearing any incomplete tail) so an incoming batch can fit.
+    private func evictGroups(forRoom need: Int, protectReleases: Bool) {
+        let targetRemaining = InputDevice.capacity - need
+        guard count > targetRemaining else { return }
+        var scanned = 0
+        var groupStart = 0
+        while scanned < count && (count - groupStart) > targetRemaining {
+            let e = queue[(head &+ scanned) & InputDevice.mask]
+            scanned += 1
+            if protectReleases && e.type == EV.KEY && e.value == 0 {
+                break
+            }
+            if e.type == EV.SYN && e.code == SYN.REPORT && e.value == 0 {
+                groupStart = scanned
+            }
+        }
+        if !protectReleases && (count - groupStart) > targetRemaining {
             count = 0
             head = 0
-            return
+        } else if groupStart > 0 {
+            count -= groupStart
+            head = (head &+ groupStart) & InputDevice.mask
         }
-        count -= end
-        head = (head + end) % InputDevice.capacity
-    }
-
-    /// Ring distance from `head` to the end of the oldest SYN group made only of non-release
-    /// events, or nil if the group runs off the end (no SYN_REPORT yet) or contains a release.
-    private func olderGroupEnd(from head: Int) -> Int? {
-        guard let end = oldestGroupEnd(from: head) else { return nil }
-        for n in 0..<end {
-            let e = queue[(head + n) % InputDevice.capacity]
-            // A key/button release (keys and buttons are EV_KEY) must never be evicted.
-            if e.type == EV.KEY && e.value == 0 { return nil }
-        }
-        return end
-    }
-
-    /// Ring distance from `head` to the SYN_REPORT that ends the oldest group (nil if it has none
-    /// yet: a batch is pushed whole, so this only happens for the group being built).
-    private func oldestGroupEnd(from head: Int) -> Int? {
-        var n = 0
-        while n < count {
-            let e = queue[(head + n) % InputDevice.capacity]
-            if e.type == EV.SYN && e.code == SYN.REPORT && e.value == 0 { return n + 1 }
-            n += 1
-        }
-        return nil
     }
 
     private func push(_ e: krun_input_event) {
-        queue[(head + count) % InputDevice.capacity] = e
+        queue[(head &+ count) & InputDevice.mask] = e
         count += 1
     }
 
@@ -153,15 +150,119 @@ final class InputDevice {
             return 0
         }
         out.pointee = queue[head]
-        head = (head + 1) % InputDevice.capacity
+        head = (head &+ 1) & InputDevice.mask
         count -= 1
         if count == 0 { drainPipe() }
         return 1
     }
 
     private func drainPipe() {
-        var buf = [UInt8](repeating: 0, count: 64)
-        while Darwin.read(readFd, &buf, buf.count) > 0 {}
+        var buf: (
+            UInt64, UInt64, UInt64, UInt64,
+            UInt64, UInt64, UInt64, UInt64
+        ) = (0, 0, 0, 0, 0, 0, 0, 0)
+        withUnsafeMutableBytes(of: &buf) { raw in
+            while true {
+                let n = Darwin.read(readFd, raw.baseAddress, raw.count)
+                if n > 0 { continue }
+                if n < 0 && errno == EINTR { continue }
+                break
+            }
+        }
+    }
+
+    /// Stream/unit self-check: power-of-2 ring wraparound, single-pass eviction, release protection,
+    /// unconditional fallback, and stack pipe drain.
+    static func selfCheck() -> [String] {
+        var failures: [String] = []
+        var checks = 0
+        func check(_ ok: Bool, _ name: String) {
+            checks += 1
+            if !ok { failures.append("InputDevice: \(name)") }
+        }
+        check(capacity > 0 && (capacity & mask) == 0, "power-of-2 capacity")
+
+        func drainAll(_ dev: InputDevice) -> [(UInt16, UInt16, Int32)] {
+            var out: [(UInt16, UInt16, Int32)] = []
+            var e = krun_input_event()
+            while dev.nextEvent(&e) == 1 {
+                out.append((e.type, e.code, Int32(bitPattern: e.value)))
+            }
+            return out
+        }
+
+        // 1. Advance `head` near capacity end so queued batches wrap across `capacity` via `& mask`.
+        let wrapDev = InputDevices.mouse()
+        wrapDev.activate()
+        for i in 0..<1900 {
+            wrapDev.send([(EV.REL, REL.X, Int32(i))]) // 1900 * 2 = 3800 events
+        }
+        var tmp = krun_input_event()
+        for _ in 0..<3500 {
+            _ = wrapDev.nextEvent(&tmp)
+        }
+        // Now head == 3500, count == 300. Fill past capacity 4096 across wraparound.
+        for i in 0..<1900 {
+            wrapDev.send([(EV.REL, REL.Y, Int32(i))]) // +3800 -> crosses 4096 & evicts oldest
+        }
+        let wrapped = drainAll(wrapDev)
+        check(wrapped.count <= capacity && wrapped.count >= 3800, "ring wraparound retains newest groups")
+        check(wrapped.last.map { $0 == (EV.SYN, SYN.REPORT, 0) } == true, "wrapped tail ends on SYN_REPORT")
+        // Verify pipe was drained on last nextEvent (readFd must yield EAGAIN).
+        var probe: UInt8 = 0
+        let pr = Darwin.read(wrapDev.readFd, &probe, 1)
+        check(pr < 0 && (errno == EAGAIN || errno == EWOULDBLOCK), "drainPipe empties ready fd")
+
+        // 2. Protected single-pass eviction stops before a group containing a release (value == 0).
+        let protDev = InputDevices.keyboard()
+        protDev.activate()
+        // Advance head so this also tests non-zero head wrap.
+        for _ in 0..<2500 { protDev.send([(EV.KEY, KEY.A, 1)]) }
+        for _ in 0..<5000 { _ = protDev.nextEvent(&tmp) }
+        // Group 0..9: 10 release-free groups (20 events total).
+        for i in 0..<10 { protDev.send([(EV.KEY, KEY.B, Int32(i + 1))]) }
+        // Group 10: a key release (must be preserved by protected eviction).
+        protDev.send([(EV.KEY, KEY.B, 0)])
+        // Fill remaining capacity exactly: 4096 - 22 = 4074 slots = 2037 groups of 2.
+        for i in 0..<2037 { protDev.send([(EV.KEY, KEY.C, Int32(i + 1))]) }
+        check(protDev.count == capacity, "filled to exact capacity")
+        // Send a batch needing 11 slots: evicts Groups 0..5 (12 slots), stops well before Group 10.
+        protDev.send([(EV.KEY, KEY.D, 1), (EV.KEY, KEY.D, 2), (EV.KEY, KEY.D, 3),
+                      (EV.KEY, KEY.D, 4), (EV.KEY, KEY.D, 5), (EV.KEY, KEY.D, 6),
+                      (EV.KEY, KEY.D, 7), (EV.KEY, KEY.D, 8), (EV.KEY, KEY.D, 9),
+                      (EV.KEY, KEY.D, 10)])
+        let protEvents = drainAll(protDev)
+        check(protEvents.contains { $0 == (EV.KEY, KEY.B, 0) }, "protected eviction preserves queued release")
+        check(protEvents.suffix(11).first.map { $0 == (EV.KEY, KEY.D, 1) } == true, "incoming batch appended intact")
+        // Every group in protEvents must be aligned: last event is SYN_REPORT and no orphans.
+        let synCount = protEvents.filter { $0 == (EV.SYN, SYN.REPORT, 0) }.count
+        check(synCount == 4 + 1 + 2037 + 1, "no SYN group split during protected eviction")
+
+        // 3. Unconditional fallback when release sits at head and batch needs room.
+        let fbDev = InputDevices.keyboard()
+        fbDev.activate()
+        fbDev.send([(EV.KEY, KEY.E, 0)]) // release right at head (2 events)
+        for i in 0..<2047 { fbDev.send([(EV.KEY, KEY.F, Int32(i + 1))]) } // +4094 = 4096
+        fbDev.send([(EV.KEY, KEY.G, 1), (EV.KEY, KEY.G, 0)]) // needs 3 slots -> drops head release + next group (4 slots)
+        let fbEvents = drainAll(fbDev)
+        check(fbEvents.count == 4095, "unconditional fallback drops whole groups cleanly")
+        let expectedFbHead: [(UInt16, UInt16, Int32)] = [(EV.KEY, KEY.F, 2), (EV.SYN, SYN.REPORT, 0)]
+        let expectedFbTail: [(UInt16, UInt16, Int32)] = [(EV.KEY, KEY.G, 1), (EV.KEY, KEY.G, 0), (EV.SYN, SYN.REPORT, 0)]
+        check(!fbEvents.contains { $0 == (EV.KEY, KEY.E, 0) }
+              && fbEvents.prefix(2).elementsEqual(expectedFbHead, by: ==),
+              "fallback drops oldest whole SYN groups in order")
+        check(fbEvents.suffix(3).elementsEqual(expectedFbTail, by: ==),
+              "incoming release batch admitted")
+
+        // 4. Oversized batch (> capacity) is dropped without corrupting queue.
+        let bigDev = InputDevices.keyboard()
+        bigDev.activate()
+        let oversized = [(UInt16, UInt16, Int32)](repeating: (EV.KEY, KEY.A, 1), count: capacity)
+        bigDev.send(oversized) // needed = capacity + 1 > capacity
+        check(bigDev.count == 0 && drainAll(bigDev).isEmpty, "oversized batch dropped cleanly")
+
+        log("input selftest: InputDevice: \(checks) checks, \(failures.isEmpty ? "PASS" : failures.joined(separator: "; "))")
+        return failures
     }
 
     // MARK: config queries (libkrun device thread). Never fail: libkrun before 1.19.7 loses the
