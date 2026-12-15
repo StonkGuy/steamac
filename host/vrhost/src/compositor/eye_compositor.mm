@@ -16,19 +16,27 @@ namespace vrhost
 namespace
 {
 // MSL port of WiVRn foveation.comp (one eye per dispatch):
-// - 2x2 output block per thread (eliminates threadgroup memory + barrier)
-// - fp16 (half) color math
+// - 2x2 chroma-quad per thread in both foveate and foveate_identity (zero threadgroup memory or barrier)
+// - fp16 (half) color math + quad-averaged chroma (Cb/Cr computed once per 2x2 quad)
 // - hardware _sRGB texture unit decodes sRGB -> linear for free when averaging/sharpening
-// - raw non-sRGB view bypasses sRGB <-> linear roundtrip on 1:1 unsharpened pixels (zero pow())
+// - raw non-sRGB view bypasses sRGB <-> linear roundtrip on 1:1 unsharpened pixels (zero OETF math)
+// - branch-free minimax Estrin sRGB OETF in v^(1/4) (<= 0.0008 error in fp16, zero powr())
 // - specialized foveate_identity fast path when 1:1 and unsharpened
 const char * kShader = R"MSL(
 #include <metal_stdlib>
 using namespace metal;
 
+constant bool kSharpen [[function_constant(0)]];
+constant bool kInputIsSrgb [[function_constant(1)]];
+
 constant half3x3 color_space = half3x3(
 	half3(0.2126h, -0.1146h, 0.5h),
 	half3(0.7152h, -0.3854h, -0.4542h),
 	half3(0.0722h, 0.5h, -0.0458h)); // columns = R, G, B weights for (Y, Cb, Cr)
+
+constant half3 y_w  = half3(0.2126h, 0.7152h, 0.0722h);
+constant half3 cb_w = half3(-0.1146h, -0.3854h, 0.5h);
+constant half3 cr_w = half3(0.5h, -0.4542h, -0.0458h);
 
 #define MAX_SAMPLES 4
 
@@ -37,27 +45,68 @@ struct FoveateArgs {
 	uint src_x;
 	uint src_y;
 	uint src_h;
-	uint input_is_srgb; // 1 = source_raw holds 8-bit sRGB directly
 	uint flip_y;
 };
 
+// Branch-free minimax Estrin polynomial in v^(1/4) matching sRGB OETF to <= 0.0008 (0.20 / 255) in fp16.
 static inline half3 to_srgb3(half3 v) {
-	half3 lin = 12.92h * v;
-	half3 gam = fma(1.055h, powr(max(v, half3(0.0h)), half3(1.0h / 2.4h)), half3(-0.055h));
-	return select(lin, gam, v >= half3(0.0031308h));
+	half3 vc = clamp(v, half3(0.0h), half3(1.0h));
+	half3 s2 = sqrt(vc);
+	half3 s1 = sqrt(s2);
+	half3 lin = 12.92h * vc;
+	half3 lo = fma(half3(0.25830078h), s1, half3(-0.07196045h));
+	half3 hi = fma(half3(-0.13439941h), s1, half3(0.94775391h));
+	half3 gam = fma(hi, s2, lo);
+	return select(lin, gam, vc >= half3(0.0031308h));
 }
 
-static inline half3 eval_pixel(texture2d<half, access::read> source,
-                               uint xmin, uint xmax, uint ymin, uint ymax,
-                               float sharpness) {
+constexpr sampler box_sampler(coord::pixel, address::clamp_to_edge, filter::linear);
+
+static inline half3 eval_pixel(texture2d<half, access::sample> source,
+                               texture2d<half, access::read> source_raw,
+                               uint b0, uint b1, uint b2, uint b3,
+                               int2 lim, float sharpness) {
+	uint xmin = min(b0, b1), xmax = max(b0, b1);
+	uint ymin = min(b2, b3), ymax = max(b2, b3);
 	uint dx = xmax - xmin;
 	uint dy = ymax - ymin;
+	if (!kSharpen && kInputIsSrgb && dx == 1u && dy == 1u)
+		return source_raw.read(uint2(xmin, ymin)).rgb;
+
 	half3 colour = half3(0.0h);
 	if (dx == 1u && dy == 1u) {
 		colour = source.read(uint2(xmin, ymin)).rgb;
+	} else if (dx <= MAX_SAMPLES && dy <= MAX_SAMPLES) {
+		// Hardware _sRGB bilinear filter averages 2x2 linear texel blocks in a single fetch.
+		float x0 = float(xmin) + 0.5f * float(min(dx, 2u));
+		float y0 = float(ymin) + 0.5f * float(min(dy, 2u));
+		if (dx <= 2u && dy <= 2u) {
+			colour = source.sample(box_sampler, float2(x0, y0)).rgb;
+		} else if (dy <= 2u) {
+			float x1 = float(xmin) + 2.0f + 0.5f * float(dx - 2u);
+			half3 s0 = source.sample(box_sampler, float2(x0, y0)).rgb;
+			half3 s1 = source.sample(box_sampler, float2(x1, y0)).rgb;
+			colour = (dx == 4u) ? (s0 + s1) * 0.5h : fma(half3(2.0h), s0, s1) * half3(1.0h / 3.0h);
+		} else if (dx <= 2u) {
+			float y1 = float(ymin) + 2.0f + 0.5f * float(dy - 2u);
+			half3 s0 = source.sample(box_sampler, float2(x0, y0)).rgb;
+			half3 s1 = source.sample(box_sampler, float2(x0, y1)).rgb;
+			colour = (dy == 4u) ? (s0 + s1) * 0.5h : fma(half3(2.0h), s0, s1) * half3(1.0h / 3.0h);
+		} else {
+			float x1 = float(xmin) + 2.0f + 0.5f * float(dx - 2u);
+			float y1 = float(ymin) + 2.0f + 0.5f * float(dy - 2u);
+			half3 s00 = source.sample(box_sampler, float2(x0, y0)).rgb;
+			half3 s10 = source.sample(box_sampler, float2(x1, y0)).rgb;
+			half3 s01 = source.sample(box_sampler, float2(x0, y1)).rgb;
+			half3 s11 = source.sample(box_sampler, float2(x1, y1)).rgb;
+			half wx1 = half(dx - 2u), wy1 = half(dy - 2u);
+			half3 r0 = fma(half3(2.0h), s00, wx1 * s10);
+			half3 r1 = fma(half3(2.0h), s01, wx1 * s11);
+			colour = fma(half3(2.0h), r0, wy1 * r1) * (1.0h / half(dx * dy));
+		}
 	} else {
-		uint xstep = dx <= MAX_SAMPLES ? 1u : (dx + MAX_SAMPLES - 1u) / MAX_SAMPLES;
-		uint ystep = dy <= MAX_SAMPLES ? 1u : (dy + MAX_SAMPLES - 1u) / MAX_SAMPLES;
+		uint xstep = max((dx + (MAX_SAMPLES - 1u)) >> 2, 1u);
+		uint ystep = max((dy + (MAX_SAMPLES - 1u)) >> 2, 1u);
 		uint count = 0u;
 		for (uint y = ymin; y < ymax; y += ystep) {
 			for (uint x = xmin; x < xmax; x += xstep) {
@@ -65,51 +114,93 @@ static inline half3 eval_pixel(texture2d<half, access::read> source,
 				++count;
 			}
 		}
-		colour /= half(max(count, 1u));
+		colour *= (1.0h / half(max(count, 1u)));
 	}
-
-	if (sharpness > 0.0f) {
-		int2 lim = int2(int(source.get_width()) - 1, int(source.get_height()) - 1);
+	if (kSharpen) {
 		int xm = int(xmin + xmax) >> 1;
 		int ym = int(ymin + ymax) >> 1;
 		half3 n = source.read(uint2(clamp(int2(int(xmin) - 1, ym), int2(0), lim))).rgb
 		        + source.read(uint2(clamp(int2(int(xmax), ym), int2(0), lim))).rgb
 		        + source.read(uint2(clamp(int2(xm, int(ymin) - 1), int2(0), lim))).rgb
 		        + source.read(uint2(clamp(int2(xm, int(ymax)), int2(0), lim))).rgb;
-		colour = clamp(colour + half(sharpness) * (colour - n * 0.25h), half3(0.0h), half3(1.0h));
+		colour = fma(half(sharpness), fma(n, half3(-0.25h), colour), colour);
 	}
 	return to_srgb3(colour);
 }
 
-kernel void foveate(texture2d<half, access::read> source [[texture(0)]],
+static inline void write_chroma(texture2d<half, access::write> chroma, uint2 gid, half3 rgb_sum) {
+	if (gid.x < chroma.get_width() && gid.y < chroma.get_height()) {
+		half2 cbcr = fma(half2(dot(cb_w, rgb_sum), dot(cr_w, rgb_sum)), half2(0.25h), half2(0.5h));
+		chroma.write(half4(cbcr, 0.0h, 0.0h), gid);
+	}
+}
+
+kernel void foveate(texture2d<half, access::sample> source [[texture(0)]],
                     texture2d<half, access::write> luma [[texture(1)]],
                     texture2d<half, access::write> chroma [[texture(2)]],
+                    texture2d<half, access::read> source_raw [[texture(3)]],
                     device const uint *bx [[buffer(0)]],
                     device const uint *by [[buffer(1)]],
                     constant FoveateArgs &args [[buffer(2)]],
-                    uint2 gid [[thread_position_in_grid]],
-                    uint2 lid [[thread_position_in_threadgroup]])
+                    uint2 gid [[thread_position_in_grid]])
 {
-	threadgroup half2 cbcr[8][8];
-	uint ix = gid.x, iy = gid.y;
-	bool inside = ix < luma.get_width() && iy < luma.get_height();
-	half3 ycc = half3(0.0h, 0.5h, 0.5h);
-	if (inside) {
-		uint bx0 = bx[ix], bx1 = bx[ix + 1u];
-		uint by0 = by[iy], by1 = by[iy + 1u];
-		uint xmin = min(bx0, bx1), xmax = max(bx0, bx1);
-		uint ymin = min(by0, by1), ymax = max(by0, by1);
-		half3 rgb = eval_pixel(source, xmin, xmax, ymin, ymax, args.sharpness);
-		ycc = color_space * rgb + half3(0.0h, 0.5h, 0.5h);
-		luma.write(half4(ycc.x, 0.0h, 0.0h, 0.0h), uint2(ix, iy));
+	uint lw = luma.get_width(), lh = luma.get_height();
+	uint ix0 = gid.x * 2u, iy0 = gid.y * 2u;
+	if (ix0 >= lw || iy0 >= lh)
+		return;
+
+	bool has_x1 = (ix0 + 1u) < lw;
+	bool has_y1 = (iy0 + 1u) < lh;
+	uint bx0 = bx[ix0], bx1 = bx[ix0 + 1u];
+	uint bx2 = has_x1 ? bx[ix0 + 2u] : bx1;
+	uint by0 = by[iy0], by1 = by[iy0 + 1u];
+	uint by2 = has_y1 ? by[iy0 + 2u] : by1;
+	if (!kSharpen && has_x1 && has_y1 &&
+	    max(bx0, bx1) - min(bx0, bx1) == 1u && max(bx1, bx2) - min(bx1, bx2) == 1u &&
+	    max(by0, by1) - min(by0, by1) == 1u && max(by1, by2) - min(by1, by2) == 1u) {
+		uint x0 = min(bx0, bx1), x1 = min(bx1, bx2);
+		uint y0 = min(by0, by1), y1 = min(by1, by2);
+		half3 rgb00, rgb10, rgb01, rgb11;
+		if (kInputIsSrgb) {
+			rgb00 = source_raw.read(uint2(x0, y0)).rgb;
+			rgb10 = source_raw.read(uint2(x1, y0)).rgb;
+			rgb01 = source_raw.read(uint2(x0, y1)).rgb;
+			rgb11 = source_raw.read(uint2(x1, y1)).rgb;
+		} else {
+			rgb00 = to_srgb3(source.read(uint2(x0, y0)).rgb);
+			rgb10 = to_srgb3(source.read(uint2(x1, y0)).rgb);
+			rgb01 = to_srgb3(source.read(uint2(x0, y1)).rgb);
+			rgb11 = to_srgb3(source.read(uint2(x1, y1)).rgb);
+		}
+		luma.write(half4(dot(y_w, rgb00), 0.0h, 0.0h, 0.0h), uint2(ix0, iy0));
+		luma.write(half4(dot(y_w, rgb10), 0.0h, 0.0h, 0.0h), uint2(ix0 + 1u, iy0));
+		luma.write(half4(dot(y_w, rgb01), 0.0h, 0.0h, 0.0h), uint2(ix0, iy0 + 1u));
+		luma.write(half4(dot(y_w, rgb11), 0.0h, 0.0h, 0.0h), uint2(ix0 + 1u, iy0 + 1u));
+		write_chroma(chroma, gid, (rgb00 + rgb10) + (rgb01 + rgb11));
+		return;
 	}
-	cbcr[lid.y][lid.x] = ycc.yz;
-	threadgroup_barrier(mem_flags::mem_threadgroup);
-	if (inside && (lid.x & 1u) == 0u && (lid.y & 1u) == 0u &&
-	    (ix >> 1) < chroma.get_width() && (iy >> 1) < chroma.get_height()) {
-		half2 s = cbcr[lid.y][lid.x] + cbcr[lid.y][lid.x + 1u] + cbcr[lid.y + 1u][lid.x] + cbcr[lid.y + 1u][lid.x + 1u];
-		chroma.write(half4(s * 0.25h, 0.0h, 0.0h), uint2(ix >> 1, iy >> 1));
+	int2 lim = kSharpen ? int2(int(source.get_width()) - 1, int(source.get_height()) - 1) : int2(0);
+
+	half3 rgb_sum = eval_pixel(source, source_raw, bx0, bx1, by0, by1, lim, args.sharpness);
+	luma.write(half4(dot(y_w, rgb_sum), 0.0h, 0.0h, 0.0h), uint2(ix0, iy0));
+
+	if (has_x1) {
+		half3 rgb = eval_pixel(source, source_raw, bx1, bx2, by0, by1, lim, args.sharpness);
+		luma.write(half4(dot(y_w, rgb), 0.0h, 0.0h, 0.0h), uint2(ix0 + 1u, iy0));
+		rgb_sum += rgb;
 	}
+	if (has_y1) {
+		half3 rgb = eval_pixel(source, source_raw, bx0, bx1, by1, by2, lim, args.sharpness);
+		luma.write(half4(dot(y_w, rgb), 0.0h, 0.0h, 0.0h), uint2(ix0, iy0 + 1u));
+		rgb_sum += rgb;
+	}
+	if (has_x1 && has_y1) {
+		half3 rgb = eval_pixel(source, source_raw, bx1, bx2, by1, by2, lim, args.sharpness);
+		luma.write(half4(dot(y_w, rgb), 0.0h, 0.0h, 0.0h), uint2(ix0 + 1u, iy0 + 1u));
+		rgb_sum += rgb;
+	}
+
+	write_chroma(chroma, gid, rgb_sum);
 }
 
 kernel void foveate_identity(texture2d<half, access::read> source [[texture(0)]],
@@ -128,19 +219,18 @@ kernel void foveate_identity(texture2d<half, access::read> source [[texture(0)]]
 	uint sx0 = args.src_x + ix0;
 	uint sy0 = args.flip_y ? (args.src_y + args.src_h - 1u - iy0) : (args.src_y + iy0);
 	uint sy1 = args.flip_y ? (sy0 - 1u) : (sy0 + 1u);
-	bool is_srgb = args.input_is_srgb != 0u;
 
 	half2 cbcr_sum = half2(0.0h);
 	{
 		half3 rgb = source.read(uint2(sx0, sy0)).rgb;
-		if (!is_srgb) rgb = to_srgb3(rgb);
+		if (!kInputIsSrgb) rgb = to_srgb3(rgb);
 		half3 ycc = color_space * rgb + half3(0.0h, 0.5h, 0.5h);
 		luma.write(half4(ycc.x, 0.0h, 0.0h, 0.0h), uint2(ix0, iy0));
 		cbcr_sum += ycc.yz;
 	}
 	if (has_x1) {
 		half3 rgb = source.read(uint2(sx0 + 1u, sy0)).rgb;
-		if (!is_srgb) rgb = to_srgb3(rgb);
+		if (!kInputIsSrgb) rgb = to_srgb3(rgb);
 		half3 ycc = color_space * rgb + half3(0.0h, 0.5h, 0.5h);
 		luma.write(half4(ycc.x, 0.0h, 0.0h, 0.0h), uint2(ix0 + 1u, iy0));
 		cbcr_sum += ycc.yz;
@@ -149,7 +239,7 @@ kernel void foveate_identity(texture2d<half, access::read> source [[texture(0)]]
 	}
 	if (has_y1) {
 		half3 rgb = source.read(uint2(sx0, sy1)).rgb;
-		if (!is_srgb) rgb = to_srgb3(rgb);
+		if (!kInputIsSrgb) rgb = to_srgb3(rgb);
 		half3 ycc = color_space * rgb + half3(0.0h, 0.5h, 0.5h);
 		luma.write(half4(ycc.x, 0.0h, 0.0h, 0.0h), uint2(ix0, iy0 + 1u));
 		cbcr_sum += ycc.yz;
@@ -158,7 +248,7 @@ kernel void foveate_identity(texture2d<half, access::read> source [[texture(0)]]
 	}
 	if (has_x1 && has_y1) {
 		half3 rgb = source.read(uint2(sx0 + 1u, sy1)).rgb;
-		if (!is_srgb) rgb = to_srgb3(rgb);
+		if (!kInputIsSrgb) rgb = to_srgb3(rgb);
 		half3 ycc = color_space * rgb + half3(0.0h, 0.5h, 0.5h);
 		luma.write(half4(ycc.x, 0.0h, 0.0h, 0.0h), uint2(ix0 + 1u, iy0 + 1u));
 		cbcr_sum += ycc.yz;
@@ -177,7 +267,6 @@ struct FoveateArgs
 	uint32_t src_x;
 	uint32_t src_y;
 	uint32_t src_h;
-	uint32_t input_is_srgb;
 	uint32_t flip_y;
 };
 
@@ -232,7 +321,7 @@ struct EyeCompositor::impl
 	uint32_t out_w, out_h;
 	id<MTLDevice> dev;
 	id<MTLCommandQueue> queue;
-	id<MTLComputePipelineState> pso, pso_identity;
+	id<MTLComputePipelineState> pso[2], pso_identity[2]; // indexed by input_is_srgb (0/1)
 	CVMetalTextureCacheRef cache = nullptr;
 	id<MTLBuffer> bounds[2][2]; // [eye][x|y], out_dim + 1 uint32 each
 	// parameter cache, like WiVRn update_ubo: recompute only when the inputs change
@@ -464,10 +553,23 @@ EyeCompositor::EyeCompositor(uint32_t out_w, uint32_t out_h, CompositorOptions o
 	id<MTLLibrary> lib = [p->dev newLibraryWithSource:@(kShader) options:nil error:&err];
 	if (!lib)
 		throw std::runtime_error(std::string("foveation shader: ") + err.localizedDescription.UTF8String);
-	p->pso = [p->dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"foveate"] error:&err];
-	p->pso_identity = [p->dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"foveate_identity"] error:&err];
-	if (!p->pso || !p->pso_identity)
-		throw std::runtime_error("foveation pipeline");
+	bool sharpen = opt.sharpness > 0.0f;
+	for (int srgb_const = 0; srgb_const < 2; srgb_const++)
+	{
+		bool is_srgb = srgb_const != 0;
+		MTLFunctionConstantValues * fcv = [MTLFunctionConstantValues new];
+		[fcv setConstantValue:&sharpen type:MTLDataTypeBool atIndex:0];
+		[fcv setConstantValue:&is_srgb type:MTLDataTypeBool atIndex:1];
+		id<MTLFunction> fn_fov = [lib newFunctionWithName:@"foveate" constantValues:fcv error:&err];
+		id<MTLFunction> fn_id = [lib newFunctionWithName:@"foveate_identity" constantValues:fcv error:&err];
+		if (!fn_fov || !fn_id)
+			throw std::runtime_error(std::string("foveation function: ") +
+			                         (err ? err.localizedDescription.UTF8String : "unknown"));
+		p->pso[srgb_const] = [p->dev newComputePipelineStateWithFunction:fn_fov error:&err];
+		p->pso_identity[srgb_const] = [p->dev newComputePipelineStateWithFunction:fn_id error:&err];
+		if (!p->pso[srgb_const] || !p->pso_identity[srgb_const])
+			throw std::runtime_error("foveation pipeline");
+	}
 	if (CVMetalTextureCacheCreate(nullptr, nullptr, p->dev, nullptr, &p->cache) != kCVReturnSuccess)
 		throw std::runtime_error("CVMetalTextureCache");
 	for (auto & eye: p->bounds)
@@ -583,8 +685,7 @@ bool EyeCompositor::compose(const EyeSource src_in[2], const EyeFov fov[2], cons
 		id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
 		float sharp = p->opt.sharpness;
 		MTLSize tg = MTLSizeMake(8, 8, 1);
-		MTLSize grid_id = MTLSizeMake(((p->out_w + 1u) / 2u + 7u) / 8u, ((p->out_h + 1u) / 2u + 7u) / 8u, 1);
-		MTLSize grid_fov = MTLSizeMake((p->out_w + 7u) / 8u, (p->out_h + 7u) / 8u, 1);
+		MTLSize grid_quad = MTLSizeMake(((p->out_w + 1u) / 2u + 7u) / 8u, ((p->out_h + 1u) / 2u + 7u) / 8u, 1);
 		id<MTLComputePipelineState> bound_pso = nil;
 		for (int e = 0; e < 2 && ok; e++)
 		{
@@ -621,23 +722,25 @@ bool EyeCompositor::compose(const EyeSource src_in[2], const EyeFov fov[2], cons
 
 			bool identity = sharp <= 0.0f && !p->opt.vd_foveation && src[e].w == p->out_w && src[e].h == p->out_h &&
 			                params[e].x.size() == 1 && params[e].y.size() == 1;
-			id<MTLComputePipelineState> want_pso = identity ? p->pso_identity : p->pso;
+			int srgb_idx = input_is_srgb[e] ? 1 : 0;
+			id<MTLComputePipelineState> want_pso = identity ? p->pso_identity[srgb_idx] : p->pso[srgb_idx];
 			if (bound_pso != want_pso)
 			{
 				[ce setComputePipelineState:want_pso];
 				bound_pso = want_pso;
 			}
-			FoveateArgs args{sharp, src[e].x, src[e].y, src[e].h, uint32_t(input_is_srgb[e]), uint32_t(src[e].flip_y)};
+			FoveateArgs args{sharp, src[e].x, src[e].y, src[e].h, uint32_t(src[e].flip_y)};
 			[ce setTexture:identity ? in_raw[e] : in[e] atIndex:0];
 			[ce setTexture:luma atIndex:1];
 			[ce setTexture:chroma atIndex:2];
 			if (!identity)
 			{
+				[ce setTexture:in_raw[e] atIndex:3];
 				[ce setBuffer:p->bounds[e][0] offset:0 atIndex:0];
 				[ce setBuffer:p->bounds[e][1] offset:0 atIndex:1];
 			}
 			[ce setBytes:&args length:sizeof args atIndex:2];
-			[ce dispatchThreadgroups:(identity ? grid_id : grid_fov) threadsPerThreadgroup:tg];
+			[ce dispatchThreadgroups:grid_quad threadsPerThreadgroup:tg];
 		}
 		[ce endEncoding];
 		if (ok)
