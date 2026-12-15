@@ -1,0 +1,361 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 01:01:30 +0100
+Subject: [PATCH 33/40] dxmt: pool recently freed Metal buffers by (device,
+ length, options)
+
+VRChat creates and destroys a transient staging buffer every frame (~1.08
+synchronous MTLDevice_newBuffer round trips/frame under wmtr). Add a
+bounded BufferPool (up to 32 buffers / 32 MiB total, <= 16 MiB per entry,
+LIFO match) used by non-CpuPlaced, non-heap BufferAllocation instances.
+Evictions drop Metal buffer references outside the pool lock, and the
+global pool is an immortal singleton so teardown never releases Metal
+objects after winemetal shuts down. DXMT_BUFFER_POOL=0 disables pooling.
+
+Tests: tests/regression/buffer_pool.cpp (10/10 regression tests pass).
+
+Co-Authored-By: Gemini <noreply@google.com>
+---
+ src/dxmt/dxmt_buffer.cpp         |  35 +++++++++-
+ src/dxmt/dxmt_buffer.hpp         |   1 +
+ src/dxmt/dxmt_buffer_pool.hpp    | 113 ++++++++++++++++++++++++++++++
+ tests/regression/buffer_pool.cpp | 115 +++++++++++++++++++++++++++++++
+ tests/regression/meson.build     |   1 +
+ 5 files changed, 262 insertions(+), 3 deletions(-)
+ create mode 100644 src/dxmt/dxmt_buffer_pool.hpp
+ create mode 100644 tests/regression/buffer_pool.cpp
+
+diff --git a/src/dxmt/dxmt_buffer.cpp b/src/dxmt/dxmt_buffer.cpp
+index 9a4139d719e8768761a44f1609eac2610198c879..d577aee2173fb77b566422d12c559dcf8beb23ed 100644
+--- a/src/dxmt/dxmt_buffer.cpp
++++ b/src/dxmt/dxmt_buffer.cpp
+@@ -17,19 +17,41 @@
+  */
+ 
+ #include "dxmt_buffer.hpp"
++#include "dxmt_buffer_pool.hpp"
+ #include "dxmt_format.hpp"
+ #include "thread.hpp"
+ #include "util_likely.hpp"
+ #include "util_math.hpp"
+ #include "wsi_platform.hpp"
+ #include <cassert>
++#include <cstdlib>
++#include <cstring>
+ #include <mutex>
+ 
+ namespace dxmt {
+ 
++namespace {
++
++bool
++BufferPoolEnabled() {
++  const char *env = std::getenv("DXMT_BUFFER_POOL");
++  return !env || std::strcmp(env, "0") != 0;
++}
++
++/* Immortal singleton: BufferAllocation::free() can run during process teardown
++ * after winemetal has shut down, so never destroy pooled Metal buffers at exit. */
++BufferPool<WMT::Reference<WMT::Buffer>, dxmt::mutex> &
++GlobalBufferPool() {
++  static auto *pool = new BufferPool<WMT::Reference<WMT::Buffer>, dxmt::mutex>(BufferPoolEnabled());
++  return *pool;
++}
++
++} // namespace
++
+ std::atomic_uint64_t global_buffer_seq = {0};
+ 
+ BufferAllocation::BufferAllocation(WMT::Device device, const WMTBufferInfo &info, Flags<BufferAllocationFlag> flags) :
++    device_(device),
+     info_(info),
+     flags_(flags) {
+   // (sub)allocate a minimum of 256B buffer so that texture can be created
+@@ -45,9 +67,12 @@ BufferAllocation::BufferAllocation(WMT::Device device, const WMTBufferInfo &info
+     placed_buffer = wsi::aligned_malloc(info_.length, DXMT_PAGE_SIZE);
+     info_.memory.set(placed_buffer);
+   }
+-  obj_ = device.newBuffer(info_);
+-  gpuAddress_ = info_.gpu_address;
+-  mappedMemory_ = info_.memory.get_accessible_or_null();
++  if (flags_.test(BufferAllocationFlag::CpuPlaced) ||
++      !GlobalBufferPool().acquire(device_.handle, info_.length, info_.options, obj_, gpuAddress_, mappedMemory_)) {
++    obj_ = device.newBuffer(info_);
++    gpuAddress_ = info_.gpu_address;
++    mappedMemory_ = info_.memory.get_accessible_or_null();
++  }
+ };
+ 
+ BufferAllocation::BufferAllocation(
+@@ -72,6 +97,10 @@ BufferAllocation::BufferAllocation(
+ 
+ void
+ BufferAllocation::free() {
++  if (obj_ && device_ && !placed_buffer && !flags_.test(BufferAllocationFlag::AllocatedOnHeap)) {
++    cached_view_.clear();
++    GlobalBufferPool().release(device_.handle, info_.length, info_.options, std::move(obj_), gpuAddress_, mappedMemory_);
++  }
+   if (placed_buffer) {
+     wsi::aligned_free(placed_buffer);
+     placed_buffer = nullptr;
+diff --git a/src/dxmt/dxmt_buffer.hpp b/src/dxmt/dxmt_buffer.hpp
+index 057e767919fdd6d7ae6d1a3da70785654f72417c..6271bd0aa1826c8c08d844522cbe6fbbbefd1b4f 100644
+--- a/src/dxmt/dxmt_buffer.hpp
++++ b/src/dxmt/dxmt_buffer.hpp
+@@ -158,6 +158,7 @@ private:
+   BufferAllocation(BufferAllocation &&) = delete;
+ 
+   WMT::Reference<WMT::Buffer> obj_;
++  WMT::Device device_;
+   WMTBufferInfo info_;
+   uint32_t version_ = 0;
+   Flags<BufferAllocationFlag> flags_;
+diff --git a/src/dxmt/dxmt_buffer_pool.hpp b/src/dxmt/dxmt_buffer_pool.hpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..5b838b956a662cd76ee0808de3a0035c5d8941a8
+--- /dev/null
++++ b/src/dxmt/dxmt_buffer_pool.hpp
+@@ -0,0 +1,113 @@
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++#include <mutex>
++#include <utility>
++#include <vector>
++
++namespace dxmt {
++
++/**
++ * Bounded pool of reusable Metal buffers keyed by (device, length, options).
++ *
++ * When the Metal driver is remoted (wmtr), MTLDevice_newBuffer is a synchronous
++ * round trip. Workloads that create and destroy transient staging buffers
++ * every frame (VRChat creates one per frame) pay both a round trip and a Metal
++ * buffer allocation/deallocation each frame. Reusing recently freed buffers
++ * turns steady-state transient allocations into local hits with zero round
++ * trips.
++ *
++ * Lifetime safety: callers release a BufferAllocation only after its GPU work
++ * has finished and Allocation::decRef has removed it from any residency set.
++ * Evicted entries are dropped outside the pool lock.
++ */
++template <typename BufferRef, typename Mutex = std::mutex> class BufferPool {
++public:
++  static constexpr size_t kMaxEntries = 32;
++  static constexpr size_t kMaxTotalBytes = 32 * 1024 * 1024;
++  static constexpr size_t kMaxEntryBytes = 16 * 1024 * 1024;
++
++  explicit BufferPool(
++      bool enabled = true, size_t max_entries = kMaxEntries, size_t max_total_bytes = kMaxTotalBytes,
++      size_t max_entry_bytes = kMaxEntryBytes
++  ) :
++      enabled_(enabled),
++      max_entries_(max_entries),
++      max_total_bytes_(max_total_bytes),
++      max_entry_bytes_(max_entry_bytes) {}
++
++  bool
++  acquire(
++      uint64_t device_key, uint64_t length, uint64_t options, BufferRef &out_buf, uint64_t &out_gpu_addr,
++      void *&out_mapped
++  ) {
++    if (!enabled_ || length == 0 || length > max_entry_bytes_)
++      return false;
++    std::lock_guard<Mutex> lock(mutex_);
++    for (size_t i = entries_.size(); i > 0; --i) {
++      auto &e = entries_[i - 1];
++      if (e.device_key == device_key && e.length == length && e.options == options) {
++        out_buf = std::move(e.buffer);
++        out_gpu_addr = e.gpu_address;
++        out_mapped = e.mapped_memory;
++        total_bytes_ -= static_cast<size_t>(e.length);
++        entries_.erase(entries_.begin() + (i - 1));
++        return true;
++      }
++    }
++    return false;
++  }
++
++  void
++  release(
++      uint64_t device_key, uint64_t length, uint64_t options, BufferRef &&buf, uint64_t gpu_addr, void *mapped
++  ) {
++    if (!enabled_ || !buf || length == 0 || length > max_entry_bytes_ || max_entries_ == 0 ||
++        length > max_total_bytes_)
++      return;
++    std::vector<BufferRef> evicted;
++    {
++      std::lock_guard<Mutex> lock(mutex_);
++      while (!entries_.empty() && (entries_.size() >= max_entries_ || total_bytes_ + length > max_total_bytes_)) {
++        total_bytes_ -= static_cast<size_t>(entries_.front().length);
++        evicted.push_back(std::move(entries_.front().buffer));
++        entries_.erase(entries_.begin());
++      }
++      entries_.push_back(Entry{device_key, length, options, std::move(buf), gpu_addr, mapped});
++      total_bytes_ += static_cast<size_t>(length);
++    }
++  }
++
++  size_t
++  size() const {
++    std::lock_guard<Mutex> lock(mutex_);
++    return entries_.size();
++  }
++
++  size_t
++  totalBytes() const {
++    std::lock_guard<Mutex> lock(mutex_);
++    return total_bytes_;
++  }
++
++private:
++  struct Entry {
++    uint64_t device_key;
++    uint64_t length;
++    uint64_t options;
++    BufferRef buffer;
++    uint64_t gpu_address;
++    void *mapped_memory;
++  };
++
++  bool enabled_;
++  size_t max_entries_;
++  size_t max_total_bytes_;
++  size_t max_entry_bytes_;
++  mutable Mutex mutex_;
++  std::vector<Entry> entries_;
++  size_t total_bytes_ = 0;
++};
++
++} // namespace dxmt
+diff --git a/tests/regression/buffer_pool.cpp b/tests/regression/buffer_pool.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..f0526392f0b52b879a404fd42027d15454b3d06e
+--- /dev/null
++++ b/tests/regression/buffer_pool.cpp
+@@ -0,0 +1,115 @@
++#include "../../src/dxmt/dxmt_buffer_pool.hpp"
++#include <cassert>
++#include <cstdint>
++#include <utility>
++
++struct FakeBuffer {
++  static inline unsigned live = 0;
++  static inline unsigned created = 0;
++  static inline unsigned released = 0;
++
++  uint64_t id = 0;
++
++  FakeBuffer() = default;
++  explicit FakeBuffer(uint64_t id) : id(id) {
++    ++live;
++    ++created;
++  }
++  FakeBuffer(const FakeBuffer &) = delete;
++  FakeBuffer &operator=(const FakeBuffer &) = delete;
++  FakeBuffer(FakeBuffer &&other) noexcept : id(other.id) { other.id = 0; }
++  FakeBuffer &operator=(FakeBuffer &&other) noexcept {
++    if (this != &other) {
++      reset();
++      id = other.id;
++      other.id = 0;
++    }
++    return *this;
++  }
++  ~FakeBuffer() { reset(); }
++
++  void reset() {
++    if (id) {
++      id = 0;
++      --live;
++      ++released;
++    }
++  }
++  explicit operator bool() const { return id != 0; }
++};
++
++static uint64_t next_id = 1;
++
++static void alloc_and_free(dxmt::BufferPool<FakeBuffer> &pool, uint64_t dev, uint64_t len, uint64_t opt) {
++  FakeBuffer buf;
++  uint64_t gpu = 0;
++  void *mapped = nullptr;
++  if (!pool.acquire(dev, len, opt, buf, gpu, mapped)) {
++    buf = FakeBuffer(next_id++);
++    gpu = buf.id * 0x1000;
++    mapped = reinterpret_cast<void *>(static_cast<uintptr_t>(buf.id * 0x100));
++  }
++  assert(buf);
++  assert(gpu != 0);
++  assert(mapped != nullptr);
++  pool.release(dev, len, opt, std::move(buf), gpu, mapped);
++}
++
++int main() {
++  {
++    FakeBuffer::live = FakeBuffer::created = FakeBuffer::released = 0;
++    dxmt::BufferPool<FakeBuffer> pool(true, 4, 4096, 2048);
++
++    // Steady-state alloc/free of the same (device, length, options) hits the pool with 0 extra creations.
++    for (int frame = 0; frame < 50; ++frame)
++      alloc_and_free(pool, 1, 1024, 0x10);
++    assert(FakeBuffer::created == 1);
++    assert(FakeBuffer::released == 0);
++    assert(pool.size() == 1);
++    assert(pool.totalBytes() == 1024);
++
++    // Returned metadata (gpu_address, mapped_memory) matches the pooled buffer.
++    FakeBuffer got;
++    uint64_t gpu = 0;
++    void *mapped = nullptr;
++    assert(pool.acquire(1, 1024, 0x10, got, gpu, mapped));
++    assert(got.id == 1 && gpu == 0x1000 && mapped == reinterpret_cast<void *>(0x100));
++    assert(pool.size() == 0 && pool.totalBytes() == 0);
++    pool.release(1, 1024, 0x10, std::move(got), gpu, mapped);
++
++    // Mismatched length, options, or device must miss and allocate distinct buffers.
++    alloc_and_free(pool, 1, 512, 0x10);
++    alloc_and_free(pool, 1, 1024, 0x20);
++    alloc_and_free(pool, 2, 1024, 0x10);
++    assert(FakeBuffer::created == 4);
++    assert(pool.size() == 4);
++    assert(pool.totalBytes() == 1024 + 512 + 1024 + 1024);
++
++    // Exceeding max_entries (4) or max_total_bytes (4096) evicts oldest entries.
++    alloc_and_free(pool, 1, 2048, 0x10);
++    assert(FakeBuffer::created == 5);
++    assert(FakeBuffer::released >= 2);
++    assert(pool.size() <= 4);
++    assert(pool.totalBytes() <= 4096);
++
++    // Oversized (> max_entry_bytes = 2048) bypasses pool and drops immediately.
++    unsigned rel_before = FakeBuffer::released;
++    alloc_and_free(pool, 1, 4096, 0x10);
++    assert(FakeBuffer::created == 6);
++    assert(FakeBuffer::released == rel_before + 1);
++  }
++  assert(FakeBuffer::live == 0);
++
++  // Disabled pool always misses and releases immediately.
++  {
++    FakeBuffer::live = FakeBuffer::created = FakeBuffer::released = 0;
++    dxmt::BufferPool<FakeBuffer> off(false);
++    for (int i = 0; i < 5; ++i)
++      alloc_and_free(off, 1, 1024, 0);
++    assert(FakeBuffer::created == 5);
++    assert(FakeBuffer::released == 5);
++    assert(off.size() == 0);
++  }
++  assert(FakeBuffer::live == 0);
++  return 0;
++}
+diff --git a/tests/regression/meson.build b/tests/regression/meson.build
+index d0abf074997db8d5f0467353f5e71692f2dcae0d..926d0a7150a2bc2260a9f83ab15ac4e981e49cde 100644
+--- a/tests/regression/meson.build
++++ b/tests/regression/meson.build
+@@ -21,3 +21,4 @@ test('linear-alignment-cache', executable('linear-alignment-cache', 'linear_alig
+      include_directories: inc))
+ test('present-blit', executable('present-blit', 'present_blit.cpp', include_directories: inc),
+      args: [meson.current_source_dir() / '../../src/dxmt/dxmt_presenter.cpp'])
++test('buffer-pool', executable('buffer-pool', 'buffer_pool.cpp', include_directories: inc))

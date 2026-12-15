@@ -1,0 +1,232 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 00:08:22 +0100
+Subject: [PATCH 38/40] dxmt: throttle Presenter display-setting queries
+ between frames
+
+Presenter::synchronizeLayerProperties previously invoked
+WMTQueryDisplaySettingForLayer synchronously on every Present(), costing
+one full round trip per frame over wmtr. Cache the last queried display
+settings and refresh on a configurable interval (dxgi.displaySettingRefreshMs,
+default 1000 ms, 0 for per-frame) as well as immediately on layer,
+colorspace, or HDR metadata updates.
+
+Co-Authored-By: Gemini <noreply@google.com>
+---
+ src/dxmt/dxmt_display_setting_cache.hpp      | 52 ++++++++++++++++++++
+ src/dxmt/dxmt_presenter.cpp                  | 29 ++++++++---
+ src/dxmt/dxmt_presenter.hpp                  |  2 +
+ tests/regression/meson.build                 |  2 +
+ tests/regression/presenter_display_cache.cpp | 32 ++++++++++++
+ 5 files changed, 111 insertions(+), 6 deletions(-)
+ create mode 100644 src/dxmt/dxmt_display_setting_cache.hpp
+ create mode 100644 tests/regression/presenter_display_cache.cpp
+
+diff --git a/src/dxmt/dxmt_display_setting_cache.hpp b/src/dxmt/dxmt_display_setting_cache.hpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..04c84cc1db4b7989e9275f371f6caac054d296ee
+--- /dev/null
++++ b/src/dxmt/dxmt_display_setting_cache.hpp
+@@ -0,0 +1,52 @@
++#pragma once
++
++#include <cstdint>
++
++namespace dxmt {
++
++/**
++ * Throttles per-frame WMTQueryDisplaySettingForLayer polling in Presenter.
++ *
++ * Display HDR/EDR metadata changes only on display reconfiguration, window
++ * moves across screens, or explicit layer/colorspace updates. Polling once per
++ * refresh interval (default 1000 ms, immediate on first frame or layer change)
++ * removes ~98%+ of per-frame sync round trips on WMTQueryDisplaySettingForLayer
++ * while still reflecting macOS EDR/brightness updates within a second.
++ * Setting interval_ms to 0 restores querying on every frame.
++ */
++class DisplaySettingPollThrottle {
++public:
++  explicit DisplaySettingPollThrottle(uint64_t interval_ms = 1000) noexcept : interval_ms_(interval_ms) {}
++
++  bool
++  shouldQuery(uint64_t now_ms) const noexcept {
++    if (!queried_ || dirty_ || interval_ms_ == 0)
++      return true;
++    return now_ms >= last_query_ms_ && (now_ms - last_query_ms_) >= interval_ms_;
++  }
++
++  void
++  markQueried(uint64_t now_ms) noexcept {
++    queried_ = true;
++    dirty_ = false;
++    last_query_ms_ = now_ms;
++  }
++
++  void
++  invalidate() noexcept {
++    dirty_ = true;
++  }
++
++  uint64_t
++  intervalMs() const noexcept {
++    return interval_ms_;
++  }
++
++private:
++  uint64_t interval_ms_;
++  uint64_t last_query_ms_ = 0;
++  bool queried_ = false;
++  bool dirty_ = false;
++};
++
++} // namespace dxmt
+diff --git a/src/dxmt/dxmt_presenter.cpp b/src/dxmt/dxmt_presenter.cpp
+index 0ed07302447eb0e7682a087b33bd562a7822527b..28d3fdf7484bf211cfa298e5ecf5032b62821619 100644
+--- a/src/dxmt/dxmt_presenter.cpp
++++ b/src/dxmt/dxmt_presenter.cpp
+@@ -1,6 +1,8 @@
+ 
+ #include <algorithm>
++#include <chrono>
+ #include "Metal.hpp"
++#include "config/config.hpp"
+ #include "dxmt_format.hpp"
+ #include "dxmt_presenter.hpp"
+ #include "dxmt_present_blit.hpp"
+@@ -13,7 +15,10 @@ Presenter::Presenter(WMT::Device device, WMT::MetalLayer layer, InternalCommandL
+     device_(device),
+     layer_(layer),
+     lib_(lib),
+-    sample_count_(sample_count) {
++    sample_count_(sample_count),
++    display_setting_throttle_(
++        static_cast<uint64_t>(std::max(0, Config::getInstance().getOption<int>("dxgi.displaySettingRefreshMs", 1000)))
++    ) {
+   layer_.getProps(layer_props_);
+   layer_props_.device = device;
+   layer_props_.opaque = true;
+@@ -52,6 +57,7 @@ Presenter::changeLayerProperties(
+     pso_valid.clear(); // defer changes
+   else
+     layer_.setProps(layer_props_);
++  display_setting_throttle_.invalidate();
+   return should_invalidated;
+ }
+ 
+@@ -59,8 +65,10 @@ bool
+ Presenter::changeLayerColorSpace(WMTColorSpace colorspace) {
+   bool should_invalidated = colorspace_ != colorspace;
+   colorspace_ = colorspace;
+-  if (should_invalidated)
++  if (should_invalidated) {
+     pso_valid.clear();
++    display_setting_throttle_.invalidate();
++  }
+   return should_invalidated;
+ }
+ 
+@@ -70,10 +78,12 @@ Presenter::changeHDRMetadata(const WMTHDRMetadata *metadata) {
+     has_hdr_metadata_ = true;
+     hdr_metadata_ = *metadata;
+     pso_valid.clear();
++    display_setting_throttle_.invalidate();
+   } else {
+     if (has_hdr_metadata_) {
+       has_hdr_metadata_ = false;
+       pso_valid.clear();
++      display_setting_throttle_.invalidate();
+     }
+   }
+ }
+@@ -104,12 +114,19 @@ Presenter::changeGammaRamp(const DXMTGammaRamp *gamma_ramp) {
+ 
+ Presenter::PresentState
+ Presenter::synchronizeLayerProperties() {
+-  uint64_t display_setting_version = 0;
+-
+-  WMTQueryDisplaySettingForLayer(
+-      layer_.handle, &display_setting_version, &display_colorspace_, &display_hdr_metadata_, &display_edr_value_
++  uint64_t display_setting_version = display_setting_version_;
++  uint64_t now_ms = static_cast<uint64_t>(
++      std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count()
+   );
+ 
++  if (display_setting_throttle_.shouldQuery(now_ms)) {
++    display_setting_version = 0;
++    WMTQueryDisplaySettingForLayer(
++        layer_.handle, &display_setting_version, &display_colorspace_, &display_hdr_metadata_, &display_edr_value_
++    );
++    display_setting_throttle_.markQueried(now_ms);
++  }
++
+   if (display_setting_version != display_setting_version_) {
+     display_setting_version_ = display_setting_version;
+     pso_valid.clear();
+diff --git a/src/dxmt/dxmt_presenter.hpp b/src/dxmt/dxmt_presenter.hpp
+index 9d7c1a2407762546bb4e8e9cc68b70424966df64..f1f02489e314bceba07ea40d5931f5366ad22bd1 100644
+--- a/src/dxmt/dxmt_presenter.hpp
++++ b/src/dxmt/dxmt_presenter.hpp
+@@ -1,6 +1,7 @@
+ #pragma once
+ #include "Metal.hpp"
+ #include "dxmt_command.hpp"
++#include "dxmt_display_setting_cache.hpp"
+ #include "rc/util_rc.hpp"
+ #include "util_cpu_fence.hpp"
+ #include "winemetal.h"
+@@ -96,5 +97,6 @@ private:
+   std::atomic_flag pso_valid = 0;
+   uint64_t frame_requested_ = 0;
+   CpuFence frame_presented_ = 0;
++  DisplaySettingPollThrottle display_setting_throttle_;
+ };
+ } // namespace dxmt
+\ No newline at end of file
+diff --git a/tests/regression/meson.build b/tests/regression/meson.build
+index 63f2698d434f4999e8384235f4cc4fc8aac91a29..641c81d40eac72dcef64d85c4c72ab2cab5c4323 100644
+--- a/tests/regression/meson.build
++++ b/tests/regression/meson.build
+@@ -30,3 +30,5 @@ test('render-pass-store-action', executable('render-pass-store-action', 'render_
+      include_directories: inc))
+ test('discard-view-opt', executable('discard-view-opt', 'discard_view_opt.cpp',
+      include_directories: inc))
++test('presenter-display-cache', executable('presenter-display-cache', 'presenter_display_cache.cpp',
++     include_directories: inc))
+diff --git a/tests/regression/presenter_display_cache.cpp b/tests/regression/presenter_display_cache.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..54a0a0610647054d3dfe31f9f7ebb169019f9b40
+--- /dev/null
++++ b/tests/regression/presenter_display_cache.cpp
+@@ -0,0 +1,32 @@
++#include "../../src/dxmt/dxmt_display_setting_cache.hpp"
++#include <cassert>
++
++int main() {
++  // Default 1000 ms interval: first frame queries, 60 fps steady frames reuse cache.
++  dxmt::DisplaySettingPollThrottle throttle(1000);
++  unsigned queries = 0;
++  for (uint64_t frame = 0; frame < 600; ++frame) {
++    uint64_t now_ms = frame * 16; // ~62.5 fps over 9.6 s
++    if (throttle.shouldQuery(now_ms)) {
++      ++queries;
++      throttle.markQueried(now_ms);
++    }
++  }
++  // Expected: t=0, 1008, 2016, ..., 9072 => 10 queries across 600 frames (~60x reduction).
++  assert(queries == 10);
++
++  // Layer/HDR property invalidation forces an immediate query on the next frame.
++  uint64_t last_ms = 599 * 16;
++  assert(!throttle.shouldQuery(last_ms + 16));
++  throttle.invalidate();
++  assert(throttle.shouldQuery(last_ms + 16));
++  throttle.markQueried(last_ms + 16);
++  assert(!throttle.shouldQuery(last_ms + 32));
++
++  // Interval 0 disables throttling (queries every frame).
++  dxmt::DisplaySettingPollThrottle unthrottled(0);
++  for (uint64_t t = 0; t < 10; ++t) {
++    assert(unthrottled.shouldQuery(t));
++    unthrottled.markQueried(t);
++  }
++}

@@ -1,0 +1,489 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 02:06:37 +0100
+Subject: [PATCH 40/40] dxmt: pool visibility readback buffers, retain warm
+ command blocks, and defer idle residency commits
+
+Pools VisibilityResultReadback buffers in CommandQueue (zeroing used entries after GPU readback), retains one warm staging/command block across MTLD3D11CommandList::Recycle(), and avoids committing single residency removals on every idle frame drain.
+
+Co-Authored-By: Gemini <noreply@google.com>
+---
+ src/d3d11/d3d11_context_impl.cpp         |  15 +-
+ src/dxmt/dxmt_command_queue.cpp          |  16 +-
+ src/dxmt/dxmt_command_queue.hpp          |   6 +
+ src/dxmt/dxmt_context.cpp                |   2 +-
+ src/dxmt/dxmt_occlusion_query.hpp        | 182 ++++++++++++++++++++++-
+ src/dxmt/dxmt_residency.hpp              |  28 ++++
+ src/dxmt/dxmt_ring_bump_allocator.hpp    |  21 +++
+ tests/regression/residency_set_batch.cpp |  14 ++
+ 8 files changed, 268 insertions(+), 16 deletions(-)
+
+diff --git a/src/d3d11/d3d11_context_impl.cpp b/src/d3d11/d3d11_context_impl.cpp
+index 9bfcdd2acd00dc6deace4223c10afe5e02f63d90..84e80de68bf06ba07d55919f4658385c9889ccb3 100644
+--- a/src/d3d11/d3d11_context_impl.cpp
++++ b/src/d3d11/d3d11_context_impl.cpp
+@@ -5541,16 +5541,16 @@ public:
+       cpu_command_allocator({}) {};
+ 
+   ~MTLD3D11CommandList() {
+-    Reset();
++    Reset(false);
+   }
+ 
+   void Recycle() final {
+-    Reset();
++    Reset(true);
+     cmdlist_pool->RecycleCommandList(this);
+   }
+ 
+   void
+-  Reset() {
++  Reset(bool keep_warm_blocks = false) {
+     auto current_seq_id = m_parent->GetDXMTDevice().queue().CurrentSeqId();
+ 
+     while (!used_dynamic_buffers.empty()) {
+@@ -5570,8 +5570,13 @@ public:
+     issued_event_query.clear();
+     issued_timestamp_query.clear();
+     list.reset();
+-    staging_allocator.free_blocks(~0uLL);
+-    cpu_command_allocator.free_blocks(~0uLL);
++    if (keep_warm_blocks) {
++      staging_allocator.reset_for_reuse();
++      cpu_command_allocator.reset_for_reuse();
++    } else {
++      staging_allocator.free_blocks(~0uLL);
++      cpu_command_allocator.free_blocks(~0uLL);
++    }
+ 
+     promote_flush = false;
+   };
+diff --git a/src/dxmt/dxmt_command_queue.cpp b/src/dxmt/dxmt_command_queue.cpp
+index 65efb9f78b78e17e7f0a952f29eddd18dbded253..890b2e851c4c1ad3882a5021eb5558ffa0b6777e 100644
+--- a/src/dxmt/dxmt_command_queue.cpp
++++ b/src/dxmt/dxmt_command_queue.cpp
+@@ -70,6 +70,14 @@ CommandQueue::CommandQueue(WMT::Device device) :
+     }
+   }
+ 
++  visibility_pool_ = new VisibilityBufferPool(
++#ifdef __i386__
++      [](void *p) { wsi::aligned_free(p); }
++#else
++      nullptr
++#endif
++  );
++
+   for (unsigned i = 0; i < kCommandChunkCount; i++) {
+     auto &chunk = chunks[i];
+     chunk.queue = this;
+@@ -109,6 +117,10 @@ CommandQueue::~CommandQueue() {
+     auto &chunk = chunks[i];
+     chunk.reset();
+   };
++  if (visibility_pool_.ptr())
++    visibility_pool_->shutdown();
++  if (residency_set.ptr())
++    residency_set->commit();
+   event_listener_thread.join();
+   TRACE("Destructed command queue");
+ }
+@@ -193,7 +205,7 @@ CommandQueue::CommitChunkInternal(CommandChunk &chunk, uint64_t seq) {
+   }
+   chunk.encode(chunk.attached_cmdbuf, this->argument_encoding_ctx);
+   if (residency_set.ptr())
+-    residency_set->commit();
++    residency_set->commitBeforeCommandBuffer();
+   cmdbuf.commit();
+ 
+   ready_for_commit.fetch_add(1, std::memory_order_release);
+@@ -249,7 +261,7 @@ CommandQueue::WaitForFinishThread() {
+     auto remaining = chunk_ongoing.fetch_sub(1, std::memory_order_release) - 1;
+     chunk_ongoing.notify_one();
+     if (remaining == 0 && residency_set.ptr())
+-      residency_set->commit();
++      residency_set->commitOnIdle();
+ 
+     staging_allocator.free_blocks(internal_seq);
+     copy_temp_allocator.free_blocks(internal_seq);
+diff --git a/src/dxmt/dxmt_command_queue.hpp b/src/dxmt/dxmt_command_queue.hpp
+index 18aba2886be6b95d4706cd8637d18a4d3d730458..229de90db2613bc172c0562adc21ef3199234d7f 100644
+--- a/src/dxmt/dxmt_command_queue.hpp
++++ b/src/dxmt/dxmt_command_queue.hpp
+@@ -184,6 +184,7 @@ private:
+   WMT::Device device;
+   WMT::Reference<WMT::CommandQueue> commandQueue;
+   Rc<ResidencySetTracker> residency_set;
++  Rc<VisibilityBufferPool> visibility_pool_;
+ 
+   obj_handle_t shared_event_listener;
+   dxmt::thread event_listener_thread;
+@@ -327,6 +328,11 @@ public:
+     return ptr_add(block.ptr, offset);
+   }
+ 
++  Rc<VisibilityBufferPool>
++  visibilityBufferPool() const {
++    return visibility_pool_;
++  }
++
+   void Retain(uint64_t seq, Allocation *allocation);
+ };
+ 
+diff --git a/src/dxmt/dxmt_context.cpp b/src/dxmt/dxmt_context.cpp
+index 27b4eadefd6cc58d3a00e1cd55846c365c403b38..2817bf9b41bf9de60f339d58b669496d0712f74d 100644
+--- a/src/dxmt/dxmt_context.cpp
++++ b/src/dxmt/dxmt_context.cpp
+@@ -974,7 +974,7 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
+ 
+   if (visibility_count || has_ending_visibility_query) {
+     readbacks.visibility = std::make_unique<VisibilityResultReadback>(
+-        device_, seqId, visibility_count, pending_queries_
++        device_, seqId, visibility_count, pending_queries_, queue_.visibilityBufferPool()
+     );
+   }
+ 
+diff --git a/src/dxmt/dxmt_occlusion_query.hpp b/src/dxmt/dxmt_occlusion_query.hpp
+index a7ba78af8a79ecc52d3e6abab1d5796ee22a76c5..30c029be7a0dc77c399669a33ccf0edfa5ced269 100644
+--- a/src/dxmt/dxmt_occlusion_query.hpp
++++ b/src/dxmt/dxmt_occlusion_query.hpp
+@@ -2,11 +2,15 @@
+ 
+ #include "Metal.hpp"
+ #include "rc/util_rc_ptr.hpp"
++#include "thread.hpp"
++#include "util_math.hpp"
+ #include "wsi_platform.hpp"
+ #include <atomic>
+ #include <cassert>
+ #include <cstdint>
++#include <cstring>
+ #include <memory>
++#include <mutex>
+ #include <vector>
+ 
+ namespace dxmt {
+@@ -167,31 +171,188 @@ private:
+   std::atomic<uint32_t> refcount_ = {0u};
+ };
+ 
++/**
++ * Pool of zero-initialized shared visibility-result buffers for occlusion
++ * query readbacks. Reusing buffers across command chunks eliminates one
++ * synchronous MTLDevice_newBuffer round trip per chunk with occlusion queries.
++ */
++template <typename BufferRef>
++class VisibilityBufferPoolT {
++public:
++  static constexpr uint64_t kPageSize = 16384;
++  static constexpr uint64_t kMaxPooledBytes = 4ull << 20;
++  static constexpr size_t kMaxPooledCount = 32;
++
++  struct Entry {
++    BufferRef buffer{};
++    void *mapped_memory = nullptr;
++    void *placed_memory = nullptr;
++    uint64_t capacity = 0;
++  };
++
++  explicit VisibilityBufferPoolT(void (*free_placed)(void *) = nullptr) : free_placed_(free_placed) {}
++
++  ~VisibilityBufferPoolT() {
++    shutdown();
++  }
++
++  VisibilityBufferPoolT(const VisibilityBufferPoolT &) = delete;
++  VisibilityBufferPoolT &operator=(const VisibilityBufferPoolT &) = delete;
++
++  void
++  incRef() {
++    refcount_.fetch_add(1u, std::memory_order_acquire);
++  }
++
++  void
++  decRef() {
++    if (refcount_.fetch_sub(1u, std::memory_order_release) == 1u)
++      delete this;
++  }
++
++  static uint64_t
++  bucketSize(uint64_t min_bytes) noexcept {
++    if (min_bytes <= kPageSize)
++      return kPageSize;
++    uint64_t b = kPageSize;
++    while (b < min_bytes && b < kMaxPooledBytes)
++      b <<= 1;
++    return b >= min_bytes ? b : align(min_bytes, kPageSize);
++  }
++
++  bool
++  acquire(uint64_t min_bytes, Entry &out) {
++    std::lock_guard<dxmt::mutex> lock(mutex_);
++    if (!open_)
++      return false;
++    // Prefer the smallest cached buffer that fits min_bytes.
++    size_t best = entries_.size();
++    for (size_t i = 0; i < entries_.size(); i++) {
++      if (entries_[i].capacity >= min_bytes) {
++        if (best == entries_.size() || entries_[i].capacity < entries_[best].capacity)
++          best = i;
++      }
++    }
++    if (best == entries_.size())
++      return false;
++    out = std::move(entries_[best]);
++    if (best + 1 < entries_.size())
++      entries_[best] = std::move(entries_.back());
++    entries_.pop_back();
++    total_bytes_ -= out.capacity;
++    return true;
++  }
++
++  void
++  recycle(Entry &&entry, uint64_t used_bytes) {
++    if (entry.mapped_memory && used_bytes > 0) {
++      std::memset(entry.mapped_memory, 0, used_bytes < entry.capacity ? used_bytes : entry.capacity);
++    }
++    std::vector<Entry> dropped;
++    {
++      std::lock_guard<dxmt::mutex> lock(mutex_);
++      if (!open_ || entry.capacity == 0 || entry.capacity > kMaxPooledBytes) {
++        dropped.push_back(std::move(entry));
++      } else {
++        total_bytes_ += entry.capacity;
++        entries_.push_back(std::move(entry));
++        while (entries_.size() > kMaxPooledCount || total_bytes_ > kMaxPooledBytes) {
++          total_bytes_ -= entries_.front().capacity;
++          dropped.push_back(std::move(entries_.front()));
++          entries_.erase(entries_.begin());
++        }
++      }
++    }
++    for (auto &e : dropped)
++      destroyEntry(e);
++  }
++
++  void
++  shutdown() {
++    std::vector<Entry> drained;
++    {
++      std::lock_guard<dxmt::mutex> lock(mutex_);
++      open_ = false;
++      drained.swap(entries_);
++      total_bytes_ = 0;
++    }
++    for (auto &e : drained)
++      destroyEntry(e);
++  }
++
++private:
++  void
++  destroyEntry(Entry &e) {
++    e.buffer = nullptr;
++    if (e.placed_memory && free_placed_) {
++      free_placed_(e.placed_memory);
++      e.placed_memory = nullptr;
++    }
++    e.mapped_memory = nullptr;
++  }
++
++  std::atomic<uint32_t> refcount_ = {0u};
++  dxmt::mutex mutex_;
++  bool open_ = true;
++  uint64_t total_bytes_ = 0;
++  std::vector<Entry> entries_;
++  void (*free_placed_)(void *);
++};
++
++using VisibilityBufferPool = VisibilityBufferPoolT<WMT::Reference<WMT::Buffer>>;
++
+ class VisibilityResultReadback {
+ public:
+   VisibilityResultReadback(
+-      WMT::Device device, uint64_t seq_id, uint64_t num_results, std::vector<Rc<VisibilityResultQuery>> &queries
++      WMT::Device device, uint64_t seq_id, uint64_t num_results, std::vector<Rc<VisibilityResultQuery>> &queries,
++      Rc<VisibilityBufferPool> pool = {}
+   ) :
+       seq_id(seq_id),
+       num_results(num_results),
+-      queries(queries) {
++      queries(queries),
++      pool_(std::move(pool)) {
+         visibility_result_heap_info.options = WMTResourceHazardTrackingModeUntracked;
+         visibility_result_heap_info.memory.set(nullptr);
++        uint64_t needed = num_results * sizeof(uint64_t);
++        visibility_result_heap_info.length = needed;
++        if (num_results) {
++          VisibilityBufferPool::Entry recycled;
++          if (pool_.ptr() && pool_->acquire(needed, recycled)) {
++            visibility_result_heap = std::move(recycled.buffer);
++            visibility_result_heap_info.memory.set(recycled.mapped_memory);
++            placed_memory_ = recycled.placed_memory;
++            pooled_capacity_ = recycled.capacity;
++          } else {
++            uint64_t alloc_len = pool_.ptr() ? VisibilityBufferPool::bucketSize(needed) : needed;
++            visibility_result_heap_info.length = alloc_len;
+ #ifdef __i386__
+-        if (num_results)
+-          visibility_result_heap_info.memory.set(wsi::aligned_malloc(num_results * sizeof(uint64_t), DXMT_PAGE_SIZE));
++            placed_memory_ = wsi::aligned_malloc(alloc_len, DXMT_PAGE_SIZE);
++            visibility_result_heap_info.memory.set(placed_memory_);
+ #endif
+-        visibility_result_heap_info.length = num_results * sizeof(uint64_t);
+-        if (num_results)
+-          visibility_result_heap = device.newBuffer(visibility_result_heap_info);
++            visibility_result_heap = device.newBuffer(visibility_result_heap_info);
++            pooled_capacity_ = alloc_len;
++          }
++        }
+       }
+   ~VisibilityResultReadback() {
+     for (auto query : queries) {
+       query->issue(seq_id, (uint64_t *)visibility_result_heap_info.memory.get(), num_results);
+     }
++    if (pool_.ptr() && visibility_result_heap) {
++      VisibilityBufferPool::Entry entry;
++      entry.buffer = std::move(visibility_result_heap);
++      entry.mapped_memory = visibility_result_heap_info.memory.get();
++      entry.placed_memory = placed_memory_;
++      entry.capacity = pooled_capacity_;
++      placed_memory_ = nullptr;
++      pool_->recycle(std::move(entry), num_results * sizeof(uint64_t));
++    } else {
++      visibility_result_heap = nullptr;
+ #ifdef __i386__
+-    wsi::aligned_free(visibility_result_heap_info.memory.get());
++      if (placed_memory_)
++        wsi::aligned_free(placed_memory_);
+ #endif
++    }
+   }
+ 
+   VisibilityResultReadback(const VisibilityResultReadback &) = delete;
+@@ -202,6 +363,11 @@ public:
+   std::vector<Rc<VisibilityResultQuery>> queries;
+   WMTBufferInfo visibility_result_heap_info;
+   WMT::Reference<WMT::Buffer> visibility_result_heap;
++
++private:
++  Rc<VisibilityBufferPool> pool_;
++  void *placed_memory_ = nullptr;
++  uint64_t pooled_capacity_ = 0;
+ };
+ 
+ /**
+diff --git a/src/dxmt/dxmt_residency.hpp b/src/dxmt/dxmt_residency.hpp
+index f6c36a0fc1d1985641b336abde43c13bac2a8960..aa7307d1ba5ceddcebe46727c5e84ea8d7eeb9de 100644
+--- a/src/dxmt/dxmt_residency.hpp
++++ b/src/dxmt/dxmt_residency.hpp
+@@ -19,6 +19,7 @@ and defer `commit()` until the next command buffer or batch threshold.
+ class ResidencySetTracker {
+ public:
+   static constexpr uint32_t kMaxDeferredRemovals = 64;
++  static constexpr uint32_t kIdleFlushInterval = 64;
+ 
+   ResidencySetTracker(WMT::Reference<WMT::ResidencySet> &&set) : set_(std::move(set)) {}
+ 
+@@ -60,6 +61,31 @@ public:
+     commitLocked();
+   }
+ 
++  // Commit before command buffer submission: always commits if any new allocations
++  // are pending (required for GPU visibility) or removals reached the batch threshold.
++  void
++  commitBeforeCommandBuffer() {
++    std::lock_guard<dxmt::mutex> lock(mutex_);
++    if (pending_add_.empty() && pending_removals_ < kMaxDeferredRemovals)
++      return;
++    commitLocked();
++  }
++
++  // Called when the command queue drains to idle: avoid committing on every single
++  // frame after a lone removal, while still reclaiming periodically.
++  void
++  commitOnIdle() {
++    std::lock_guard<dxmt::mutex> lock(mutex_);
++    if (pending_add_.empty() && pending_removals_ == 0) {
++      idle_ticks_ = 0;
++      return;
++    }
++    if (!pending_add_.empty() || pending_removals_ >= kMaxDeferredRemovals ||
++        ++idle_ticks_ >= kIdleFlushInterval) {
++      commitLocked();
++    }
++  }
++
+ private:
+   void
+   commitLocked() {
+@@ -71,6 +97,7 @@ private:
+     }
+     set_.commit();
+     pending_removals_ = 0;
++    idle_ticks_ = 0;
+   }
+ 
+   std::atomic<uint32_t> refcount_ = {0u};
+@@ -78,6 +105,7 @@ private:
+   WMT::Reference<WMT::ResidencySet> set_;
+   std::vector<WMT::Allocation> pending_add_;
+   uint32_t pending_removals_ = 0;
++  uint32_t idle_ticks_ = 0;
+ };
+ 
+ enum DXMT_RESOURCE_RESIDENCY : uint32_t {
+diff --git a/src/dxmt/dxmt_ring_bump_allocator.hpp b/src/dxmt/dxmt_ring_bump_allocator.hpp
+index 15a1e4da54b5cd39956802697725ffa658e50aef..610d52fe7fa40da2ea45d40870cfc4fc6d41d387 100644
+--- a/src/dxmt/dxmt_ring_bump_allocator.hpp
++++ b/src/dxmt/dxmt_ring_bump_allocator.hpp
+@@ -26,6 +26,27 @@ public:
+ 
+   void free_blocks(uint64_t coherent_id);
+ 
++  // Retain one standard-sized warm block (resetting its bump cursor) and release
++  // any extra or ad-hoc blocks. Used when recycling a GPU-finished command list.
++  void
++  reset_for_reuse() {
++    std::lock_guard<mutex> lock(mutex_);
++    bool kept = false;
++    std::queue<Allocation> next;
++    while (!fifo.empty()) {
++      auto entry = std::move(fifo.front());
++      fifo.pop();
++      if (!kept && entry.total_size == BlockSize) {
++        entry.allocated_size = 0;
++        entry.last_used_seq_id = 0;
++        entry.inc_time_to_live = 0;
++        next.push(std::move(entry));
++        kept = true;
++      }
++    }
++    fifo = std::move(next);
++  }
++
+ private:
+   struct Allocation {
+     size_t allocated_size;
+diff --git a/tests/regression/residency_set_batch.cpp b/tests/regression/residency_set_batch.cpp
+index a1c0d34c027e2056d2af79a6c44d01694f40863b..0967fb82e6f8c31ff9b38b467373e1b22d627770 100644
+--- a/tests/regression/residency_set_batch.cpp
++++ b/tests/regression/residency_set_batch.cpp
+@@ -83,4 +83,18 @@ int main() {
+   assert(commit_calls >= 4 && commit_calls <= 5);
+   tracker.commit();
+   assert(committed_set.size() == 2);
++
++  // Single removals on idle must not force a commit on every frame; commitBeforeCommandBuffer
++  // skips removal-only commits below threshold, while commitOnIdle flushes periodically.
++  unsigned c_before = commit_calls;
++  tracker.remove(WMT::Allocation(18));
++  tracker.commitBeforeCommandBuffer();
++  assert(commit_calls == c_before);
++  for (unsigned i = 0; i < dxmt::ResidencySetTracker::kIdleFlushInterval - 1; ++i) {
++    tracker.commitOnIdle();
++    assert(commit_calls == c_before);
++  }
++  tracker.commitOnIdle();
++  assert(commit_calls == c_before + 1);
++  assert(committed_set.size() == 1 && committed_set.contains(19));
+ }
