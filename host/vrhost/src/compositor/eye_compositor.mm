@@ -5,6 +5,7 @@
 #import <Metal/Metal.h>
 #import <MetalFX/MetalFX.h>
 #import <MetalPerformanceShaders/MetalPerformanceShaders.h>
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstring>
@@ -263,9 +264,16 @@ struct EyeCompositor::impl
 		MTLPixelFormat fmt = MTLPixelFormatInvalid;
 		uint32_t w = 0, h = 0;
 		uint64_t stamp = 0;
+		uint64_t frame = 0; // compose() that last used it
 		id<MTLTexture> tex;
 	};
 	std::array<InEntry, 24> in_cache{};
+	// A live swapchain hands over each of its images (VRL_MAX_IMAGES = 4 at most) every few frames. A mapping unused for
+	// longer belongs to a replaced set of surfaces (game restart, new swapchain) and would keep that surface's memory
+	// until LRU reuse, which never comes when the new set fits in the free slots: drop it.
+	static constexpr uint64_t kInputIdleFrames = 16;
+	uint64_t frames = 0;
+	void drop_idle_inputs();
 
 	struct OutEntry
 	{
@@ -299,6 +307,7 @@ id<MTLTexture> EyeCompositor::impl::acquire_input_texture(IOSurfaceRef surface, 
 			if (e.sid == sid && e.fmt == fmt && e.w == sw && e.h == sh && e.tex)
 			{
 				e.stamp = stamp;
+				e.frame = frames;
 				return e.tex;
 			}
 			if (!e.tex || e.stamp < in_cache[lru].stamp)
@@ -308,12 +317,20 @@ id<MTLTexture> EyeCompositor::impl::acquire_input_texture(IOSurfaceRef surface, 
 		d.usage = MTLTextureUsageShaderRead;
 		id<MTLTexture> tex = [dev newTextureWithDescriptor:d iosurface:surface plane:0];
 		if (tex)
-			in_cache[lru] = InEntry{sid, fmt, sw, sh, stamp, tex};
+			in_cache[lru] = InEntry{sid, fmt, sw, sh, stamp, frames, tex};
 		return tex;
 	}
 	MTLTextureDescriptor * d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt width:sw height:sh mipmapped:NO];
 	d.usage = MTLTextureUsageShaderRead;
 	return [dev newTextureWithDescriptor:d iosurface:surface plane:0];
+}
+
+void EyeCompositor::impl::drop_idle_inputs()
+{
+	// the previous compose() waited for its command buffer: no GPU work references these textures
+	for (auto & e: in_cache)
+		if (e.tex && frames - e.frame > kInputIdleFrames)
+			e = InEntry{};
 }
 
 bool EyeCompositor::impl::acquire_output_textures(CVPixelBufferRef out, id<MTLTexture> __strong & luma,
@@ -476,11 +493,18 @@ const char * EyeCompositor::last_upscaler() const
 	return p->used;
 }
 
+size_t EyeCompositor::cached_inputs() const
+{
+	return size_t(std::count_if(p->in_cache.begin(), p->in_cache.end(), [](const auto & e) { return e.tex != nil; }));
+}
+
 bool EyeCompositor::compose(const EyeSource src_in[2], const EyeFov fov[2], const float eye_x[2], CVPixelBufferRef out[2],
                             FoveationParams params[2])
 {
 	@autoreleasepool
 	{
+		p->frames++;
+		p->drop_idle_inputs();
 		// Unretained references only without the upscale path: prepare_upscale() may replace crop/up/fx between the
 		// eyes (different rects or formats), and MetalFX/MPS keep their own resources.
 		bool upscaling = false;

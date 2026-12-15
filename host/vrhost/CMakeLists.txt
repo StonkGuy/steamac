@@ -172,6 +172,12 @@ set_source_files_properties(tests/test_encoder_sink.mm PROPERTIES COMPILE_FLAGS 
 target_link_libraries(test_encoder_sink PRIVATE vrhost-core vrhost-compositor "-framework Metal" "-framework IOSurface" "-framework Foundation")
 add_test(NAME encoder_sink COMMAND test_encoder_sink)
 set_tests_properties(encoder_sink PROPERTIES TIMEOUT 30)
+# the compositor's eye-image texture cache drops a replaced swapchain's surfaces and stays bounded
+add_executable(test_compositor_cache tests/test_compositor_cache.mm)
+set_source_files_properties(tests/test_compositor_cache.mm PROPERTIES COMPILE_FLAGS -fobjc-arc)
+target_link_libraries(test_compositor_cache PRIVATE vrhost-core vrhost-compositor "-framework Metal" "-framework IOSurface" "-framework Foundation")
+add_test(NAME compositor_cache COMMAND test_compositor_cache)
+set_tests_properties(compositor_cache PROPERTIES TIMEOUT 30)
 # synthetic Virtual Desktop headset (real-headset conditions) for a running steamac-vrhost --adapter vd
 add_executable(vrhost-test-vd tests/test_vd_tool.mm tests/fake_vd_client.cpp tests/vt_decode.mm)
 set_source_files_properties(tests/test_vd_tool.mm PROPERTIES COMPILE_FLAGS -fobjc-arc)
