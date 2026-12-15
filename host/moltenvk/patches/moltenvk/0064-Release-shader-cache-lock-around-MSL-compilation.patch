@@ -1,0 +1,222 @@
+From 148c29a0196bb9fa5c3d593421a39e5f53c8c02e Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 23:05:39 +0100
+Subject: [PATCH] Release shader cache lock around MSL compilation
+
+Split MVKPipelineCache::_shaderCacheLock via a per-shader-module
+_inFlightShaders single-flight table so SPIR-V->MSL conversion and Metal
+library compilation run concurrently across distinct shader keys instead
+of serializing all threads behind one cache mutex.
+
+Duplicate concurrent keys wait on the in-flight entry's condition
+variable and reuse the cached library once ready; an RAII guard cleans
+up _inFlightShaders and notifies waiters on both error and exception
+paths without deadlocking. Also guard MVKShaderLibrary::_specializationVariants
+with _variantLock for concurrent lookups.
+---
+ MoltenVK/MoltenVK/GPUObjects/MVKPipeline.h    |  9 +++
+ MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm   | 81 ++++++++++++++++++-
+ .../MoltenVK/GPUObjects/MVKShaderModule.h     |  3 +
+ .../MoltenVK/GPUObjects/MVKShaderModule.mm    | 21 +++--
+ 4 files changed, 106 insertions(+), 8 deletions(-)
+
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.h b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.h
+index 31623a9..b2f4792 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.h
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.h
+@@ -29,6 +29,9 @@
+ #include "MVKInlineArray.h"
+ #include <MoltenVKShaderConverter/SPIRVReflection.h>
+ #include <MoltenVKShaderConverter/SPIRVToMSLConverter.h>
++#include <condition_variable>
++#include <memory>
++#include <mutex>
+ #include <unordered_map>
+ #include <unordered_set>
+ #include <ostream>
+@@ -582,7 +585,13 @@ protected:
+ 	VkResult mergePipelineCachesImpl(uint32_t srcCacheCount, const VkPipelineCache* pSrcCaches);
+ 	void markDirty();
+ 
++	struct MVKInFlightShader {
++		std::condition_variable cv;
++		bool done = false;
++	};
++
+ 	std::unordered_map<MVKShaderModuleKey, MVKShaderLibraryCache*> _shaderCache;
++	std::unordered_map<MVKShaderModuleKey, std::shared_ptr<MVKInFlightShader>> _inFlightShaders;
+ 	size_t _dataSize = 0;
+ 	std::mutex _shaderCacheLock;
+ 	bool _isExternallySynchronized = false;
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
+index 6b761f1..3b18a02 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
+@@ -3459,6 +3459,8 @@ static MTLBlendFactor blendFactorWithSecondaryOutput(VkBlendFactor factor, bool
+ #pragma mark MVKPipelineCache
+ 
+ // Return a shader library from the specified shader conversion configuration sourced from the specified shader module.
++// Release _shaderCacheLock across SPIR-V->MSL conversion and Metal compilation while using
++// _inFlightShaders so duplicate concurrent keys wait once and distinct keys compile in parallel.
+ MVKShaderLibrary* MVKPipelineCache::getShaderLibrary(SPIRVToMSLConversionConfiguration* pContext,
+ 													 MVKShaderModule* shaderModule,
+ 													 MVKPipeline* pipeline,
+@@ -3466,9 +3468,82 @@ static MTLBlendFactor blendFactorWithSecondaryOutput(VkBlendFactor factor, bool
+ 													 uint64_t startTime) {
+ 	if (_isExternallySynchronized) {
+ 		return getShaderLibraryImpl(pContext, shaderModule, pipeline, pShaderFeedback, startTime);
+-	} else {
+-		lock_guard<mutex> lock(_shaderCacheLock);
+-		return getShaderLibraryImpl(pContext, shaderModule, pipeline, pShaderFeedback, startTime);
++	}
++
++	MVKShaderModuleKey smKey = shaderModule->getKey();
++	unique_lock<mutex> lock(_shaderCacheLock);
++	while (true) {
++		MVKShaderLibraryCache* slCache = getShaderLibraryCache(smKey);
++		if (MVKShaderLibrary* shLib = slCache->findShaderLibrary(pContext, pShaderFeedback, startTime)) {
++			if (pShaderFeedback) { mvkEnableFlags(pShaderFeedback->flags, VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT); }
++			return shLib;
++		}
++		if (pipeline && pipeline->shouldFailOnPipelineCompileRequired()) { return nullptr; }
++
++		auto it = _inFlightShaders.find(smKey);
++		if (it != _inFlightShaders.end()) {
++			shared_ptr<MVKInFlightShader> inFlight = it->second;
++			inFlight->cv.wait(lock, [&]() { return inFlight->done; });
++			continue;
++		}
++
++		auto inFlight = make_shared<MVKInFlightShader>();
++		_inFlightShaders[smKey] = inFlight;
++
++		struct InFlightGuard {
++			MVKPipelineCache* cache;
++			MVKShaderModuleKey key;
++			shared_ptr<MVKInFlightShader> inFlight;
++			unique_lock<mutex>& lock;
++			MVKShaderLibrary* pendingLib = nullptr;
++			bool completed = false;
++
++			void complete() {
++				if (completed) { return; }
++				completed = true;
++				if (pendingLib) {
++					pendingLib->destroy();
++					pendingLib = nullptr;
++				}
++				if (!lock.owns_lock()) { lock.lock(); }
++				auto it = cache->_inFlightShaders.find(key);
++				if (it != cache->_inFlightShaders.end() && it->second == inFlight) {
++					cache->_inFlightShaders.erase(it);
++				}
++				inFlight->done = true;
++				inFlight->cv.notify_all();
++			}
++
++			~InFlightGuard() { complete(); }
++		} guard{this, smKey, inFlight, lock};
++
++		lock.unlock();
++
++		SPIRVToMSLConversionResult conversionResult;
++		if (shaderModule->convert(pContext, conversionResult)) {
++			guard.pendingLib = new MVKShaderLibrary(this, conversionResult);
++		}
++
++		lock.lock();
++
++		MVKShaderLibrary* shLib = nullptr;
++		if (guard.pendingLib) {
++			slCache = getShaderLibraryCache(smKey);
++			if (MVKShaderLibrary* existing = slCache->findShaderLibrary(pContext, pShaderFeedback, startTime)) {
++				if (pShaderFeedback) { mvkEnableFlags(pShaderFeedback->flags, VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT); }
++				shLib = existing;
++			} else {
++				shLib = slCache->addShaderLibrary(pContext, guard.pendingLib);
++				guard.pendingLib = nullptr;
++				if (pShaderFeedback) {
++					pShaderFeedback->duration += mvkGetElapsedNanoseconds(startTime);
++				}
++				markDirty();
++			}
++		}
++
++		guard.complete();
++		return shLib;
+ 	}
+ }
+ 
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKShaderModule.h b/MoltenVK/MoltenVK/GPUObjects/MVKShaderModule.h
+index db07c37..9d032a7 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKShaderModule.h
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKShaderModule.h
+@@ -162,6 +162,7 @@ protected:
+ 	bool _maySpecializeWithMacro;
+ 	/** Can only be populated when _maySpecializeWithMacro is true */
+ 	std::map<std::vector<std::pair<uint32_t, MVKShaderMacroValue>>, MVKShaderLibrary *> _specializationVariants;
++	std::mutex _variantLock;
+ };
+ 
+ 
+@@ -202,6 +203,8 @@ protected:
+ 	MVKShaderLibrary* findShaderLibrary(mvk::SPIRVToMSLConversionConfiguration* pShaderConfig,
+ 										VkPipelineCreationFeedback* pShaderFeedback = nullptr,
+ 										uint64_t startTime = 0);
++	MVKShaderLibrary* addShaderLibrary(const mvk::SPIRVToMSLConversionConfiguration* pShaderConfig,
++									   MVKShaderLibrary* shLib);
+ 	MVKShaderLibrary* addShaderLibrary(const mvk::SPIRVToMSLConversionConfiguration* pShaderConfig,
+ 									   const mvk::SPIRVToMSLConversionResult& conversionResult);
+ 	MVKShaderLibrary* addShaderLibrary(const mvk::SPIRVToMSLConversionConfiguration* pShaderConfig,
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKShaderModule.mm b/MoltenVK/MoltenVK/GPUObjects/MVKShaderModule.mm
+index 4f80d79..4decf85 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKShaderModule.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKShaderModule.mm
+@@ -99,13 +99,19 @@ static uint32_t getWorkgroupDimensionSize(const SPIRVWorkgroupSizeDimension& wgD
+ 		if (!spec_list.empty()) {
+ 			// Sort the specialization list before it is used as a key to index the variants
+ 			std::sort(spec_list.begin(), spec_list.end());
++			std::unique_lock<std::mutex> vLock(_variantLock);
+ 			auto entry = _specializationVariants.find(spec_list);
+ 			if (entry != _specializationVariants.end()) {
+ 				lib = entry->second->_mtlLibrary;
+ 			} else {
++				vLock.unlock();
+ 				MVKShaderLibrary *new_mvklib = new MVKShaderLibrary(_owner, _shaderConversionResultInfo, _compressedMSL, &spec_list);
+-				_specializationVariants[spec_list] = new_mvklib;
+-				lib = new_mvklib->_mtlLibrary;
++				vLock.lock();
++				auto ins = _specializationVariants.emplace(spec_list, new_mvklib);
++				if (!ins.second) {
++					new_mvklib->destroy();
++				}
++				lib = ins.first->second->_mtlLibrary;
+ 			}
+ 		}
+ 	}
+@@ -406,14 +412,19 @@ static uint32_t getWorkgroupDimensionSize(const SPIRVWorkgroupSizeDimension& wgD
+ 	return nullptr;
+ }
+ 
+-// Adds and returns a new shader library configured from the specified conversion configuration.
++// Adds and returns an already-constructed shader library configured from the specified conversion configuration.
+ MVKShaderLibrary* MVKShaderLibraryCache::addShaderLibrary(const SPIRVToMSLConversionConfiguration* pShaderConfig,
+-														  const SPIRVToMSLConversionResult& conversionResult) {
+-	MVKShaderLibrary* shLib = new MVKShaderLibrary(_owner, conversionResult);
++														  MVKShaderLibrary* shLib) {
+ 	_shaderLibraries.emplace_back(*pShaderConfig, shLib);
+ 	return shLib;
+ }
+ 
++// Adds and returns a new shader library configured from the specified conversion configuration.
++MVKShaderLibrary* MVKShaderLibraryCache::addShaderLibrary(const SPIRVToMSLConversionConfiguration* pShaderConfig,
++														  const SPIRVToMSLConversionResult& conversionResult) {
++	return addShaderLibrary(pShaderConfig, new MVKShaderLibrary(_owner, conversionResult));
++}
++
+ // Adds and returns a new shader library configured from contents read from a pipeline cache.
+ MVKShaderLibrary* MVKShaderLibraryCache::addShaderLibrary(const SPIRVToMSLConversionConfiguration* pShaderConfig,
+ 														  const SPIRVToMSLConversionResultInfo& resultInfo,
+-- 
+2.54.0 (Apple Git-157)
+
