@@ -6,12 +6,74 @@
 #include "audio/audio_bridge.h"
 #include "check.h"
 
+#include <algorithm>
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
 #include <fcntl.h>
 #include <memory>
+#include <new>
+#include <random>
 #include <thread>
 #include <sys/mman.h>
 #include <unistd.h>
+
+namespace
+{
+thread_local bool g_count_allocs = false;
+thread_local size_t g_alloc_count = 0;
+} // namespace
+
+void * operator new(std::size_t n)
+{
+	if (g_count_allocs)
+		++g_alloc_count;
+	void * p = std::malloc(n ? n : 1);
+	if (not p)
+		throw std::bad_alloc();
+	return p;
+}
+void * operator new(std::size_t n, const std::nothrow_t &) noexcept
+{
+	if (g_count_allocs)
+		++g_alloc_count;
+	return std::malloc(n ? n : 1);
+}
+void * operator new(std::size_t n, std::align_val_t al)
+{
+	if (g_count_allocs)
+		++g_alloc_count;
+	void * p = nullptr;
+	if (posix_memalign(&p, std::max(size_t(al), sizeof(void *)), n ? n : 1) != 0)
+		throw std::bad_alloc();
+	return p;
+}
+void * operator new(std::size_t n, std::align_val_t al, const std::nothrow_t &) noexcept
+{
+	if (g_count_allocs)
+		++g_alloc_count;
+	void * p = nullptr;
+	return posix_memalign(&p, std::max(size_t(al), sizeof(void *)), n ? n : 1) == 0 ? p : nullptr;
+}
+void operator delete(void * p) noexcept { std::free(p); }
+void operator delete(void * p, std::size_t) noexcept { std::free(p); }
+void operator delete(void * p, const std::nothrow_t &) noexcept { std::free(p); }
+void operator delete(void * p, std::align_val_t) noexcept { std::free(p); }
+void operator delete(void * p, std::size_t, std::align_val_t) noexcept { std::free(p); }
+void operator delete(void * p, std::align_val_t, const std::nothrow_t &) noexcept { std::free(p); }
+void * operator new[](std::size_t n) { return ::operator new(n); }
+void * operator new[](std::size_t n, const std::nothrow_t & nt) noexcept { return ::operator new(n, nt); }
+void * operator new[](std::size_t n, std::align_val_t al) { return ::operator new(n, al); }
+void * operator new[](std::size_t n, std::align_val_t al, const std::nothrow_t & nt) noexcept
+{
+	return ::operator new(n, al, nt);
+}
+void operator delete[](void * p) noexcept { std::free(p); }
+void operator delete[](void * p, std::size_t) noexcept { std::free(p); }
+void operator delete[](void * p, const std::nothrow_t &) noexcept { std::free(p); }
+void operator delete[](void * p, std::align_val_t) noexcept { std::free(p); }
+void operator delete[](void * p, std::size_t, std::align_val_t) noexcept { std::free(p); }
+void operator delete[](void * p, std::align_val_t, const std::nothrow_t &) noexcept { std::free(p); }
 
 using namespace vrhost;
 
@@ -298,9 +360,20 @@ static void test_bridge_microphone()
 	CHECK(r->mic.overruns == 9000 - VRA_MIC_FRAMES);
 
 	// reconnect: state announced again
+	pcm::ring_skip(r->mic, VRA_MIC_FRAMES);
+	h.microphone = AudioFormat{1, 48000};
 	bridge.on_connected(h);
 	bridge.poll_microphone_state();
 	CHECK((s.mic == std::vector<bool>{false, true, true}));
+
+	// 1 -> 1 mono mic direct-write path
+	int16_t mono_pcm[] = {1234, -5678, 32767, -32768};
+	bridge.on_microphone(mono_pcm, 0);
+	CHECK(r->mic.rate == 48000);
+	CHECK(pcm::ring_available(r->mic) == 4);
+	int16_t got_mono[4];
+	pcm::ring_read(r->mic, r->mic_data, got_mono, 4);
+	CHECK(std::equal(std::begin(mono_pcm), std::end(mono_pcm), std::begin(got_mono)));
 }
 
 // vra_region.headset follows the connected headset and beat moves on every tick; gone at once on disconnect and
@@ -343,6 +416,275 @@ static void test_bridge_headset_state()
 	CHECK(r->headset == 0);
 }
 
+namespace
+{
+void remix_reference(const int16_t * in, uint32_t in_ch, int16_t * out, uint32_t out_ch, size_t frames)
+{
+	if (in_ch == out_ch)
+	{
+		memmove(out, in, frames * in_ch * sizeof(int16_t));
+		return;
+	}
+	for (size_t f = 0; f < frames; ++f)
+	{
+		const int16_t * i = in + f * in_ch;
+		int16_t * o = out + f * out_ch;
+		if (in_ch == 1)
+			std::fill(o, o + out_ch, i[0]);
+		else if (out_ch == 1)
+			o[0] = int16_t((int32_t(i[0]) + int32_t(i[1])) / 2);
+		else
+			for (uint32_t c = 0; c < out_ch; ++c)
+				o[c] = c < in_ch ? i[c] : 0;
+	}
+}
+
+class ResamplerReference
+{
+public:
+	void configure(uint32_t in, uint32_t out, uint32_t ch)
+	{
+		if (in == in_rate and out == out_rate and ch == channels)
+			return;
+		in_rate = in ? in : 48000;
+		out_rate = out ? out : 48000;
+		channels = ch;
+		reset();
+	}
+	void reset()
+	{
+		pos = 0;
+		prev.assign(channels, 0);
+	}
+	void process(std::span<const int16_t> in, std::vector<int16_t> & out)
+	{
+		const size_t n = in.size() / channels;
+		if (n == 0)
+			return;
+		if (in_rate == out_rate)
+		{
+			out.insert(out.end(), in.begin(), in.begin() + n * channels);
+			return;
+		}
+		auto x = [&](ptrdiff_t i, uint32_t c) -> double { return i < 0 ? prev[c] : in[i * channels + c]; };
+		const double step = double(in_rate) / out_rate;
+		while (pos <= double(n - 1))
+		{
+			ptrdiff_t i = ptrdiff_t(std::floor(pos));
+			double f = pos - double(i);
+			for (uint32_t c = 0; c < channels; ++c)
+			{
+				double a = x(i, c), b = f > 0 ? x(i + 1, c) : a;
+				out.push_back(int16_t(std::lround(std::clamp(std::fma(b - a, f, a), -32768.0, 32767.0))));
+			}
+			pos += step;
+		}
+		pos -= double(n);
+		std::copy(in.begin() + (n - 1) * channels, in.begin() + n * channels, prev.begin());
+	}
+
+private:
+	uint32_t in_rate = 48000, out_rate = 48000, channels = 2;
+	double pos = 0;
+	std::vector<int16_t> prev = std::vector<int16_t>(2);
+};
+} // namespace
+
+static void test_remix_bitexact()
+{
+	// Boundary values for int16_t truncation-toward-zero averaging (including -32768 + -32768, -1 + -2, etc.).
+	const int16_t edges[] = {-32768, -32767, -3, -2, -1, 0, 1, 2, 3, 32766, 32767};
+	std::vector<int16_t> edge_stereo;
+	for (int16_t a: edges)
+		for (int16_t b: edges)
+		{
+			edge_stereo.push_back(a);
+			edge_stereo.push_back(b);
+		}
+	const size_t edge_frames = edge_stereo.size() / 2;
+	std::vector<int16_t> ref_edge(edge_frames), got_edge(edge_frames);
+	remix_reference(edge_stereo.data(), 2, ref_edge.data(), 1, edge_frames);
+	pcm::remix(edge_stereo.data(), 2, got_edge.data(), 1, edge_frames);
+	CHECK(got_edge == ref_edge);
+
+	// In-place 2 -> 1 downmix must also match reference.
+	std::vector<int16_t> inplace = edge_stereo;
+	pcm::remix(inplace.data(), 2, inplace.data(), 1, edge_frames);
+	inplace.resize(edge_frames);
+	CHECK(inplace == ref_edge);
+
+	std::mt19937 rng(0x13572468u);
+	const std::pair<uint32_t, uint32_t> cfgs[] = {{1, 1}, {1, 2}, {1, 3}, {1, 4}, {2, 1},
+	                                              {2, 2}, {2, 4}, {4, 1}, {4, 2}, {6, 2}};
+	const size_t frame_counts[] = {0, 1, 2, 7, 8, 9, 15, 16, 17, 63, 64, 65, 240, 1025};
+	for (auto [in_ch, out_ch]: cfgs)
+	{
+		for (size_t frames: frame_counts)
+		{
+			std::vector<int16_t> src(frames * in_ch);
+			for (auto & s: src)
+				s = int16_t(rng());
+			std::vector<int16_t> ref(frames * out_ch, int16_t(0x5a5a));
+			std::vector<int16_t> got(frames * out_ch, int16_t(0x5a5a));
+			remix_reference(src.data(), in_ch, ref.data(), out_ch, frames);
+			pcm::remix(src.data(), in_ch, got.data(), out_ch, frames);
+			CHECK(got == ref);
+		}
+	}
+}
+
+static void test_resampler_bitexact()
+{
+	struct Case
+	{
+		uint32_t in_rate, out_rate, ch;
+	};
+	const Case cases[] = {
+	        {48000, 44100, 2},
+	        {44100, 48000, 2},
+	        {48000, 44100, 1},
+	        {44100, 48000, 1},
+	        {8000, 48000, 2},
+	        {8000, 48000, 1},
+	        {16000, 48000, 2},
+	        {96000, 48000, 2},
+	        {48000, 44100, 4},
+	        {48000, 48000, 2},
+	};
+	// Targeted FMA half-tie midpoint regression (8000 -> 48000, f = 1/6, a = -5000, b = 25003).
+	for (uint32_t ch: {1u, 2u})
+	{
+		std::vector<int16_t> edge;
+		for (int k = 0; k < 12; ++k)
+		{
+			const int16_t v = (k & 1) ? 25003 : -5000;
+			for (uint32_t c = 0; c < ch; ++c)
+				edge.push_back(v);
+		}
+		ResamplerReference ref_rs;
+		pcm::Resampler got_rs;
+		ref_rs.configure(8000, 48000, ch);
+		got_rs.configure(8000, 48000, ch);
+		std::vector<int16_t> ref_out, got_out;
+		ref_rs.process(edge, ref_out);
+		got_rs.process(edge, got_out);
+		CHECK(got_out == ref_out);
+	}
+	std::mt19937 rng(0x2468ace0u);
+	for (auto c: cases)
+	{
+		const size_t total_frames = 4096;
+		std::vector<int16_t> src(total_frames * c.ch);
+		for (size_t f = 0; f < total_frames; ++f)
+		{
+			for (uint32_t ch = 0; ch < c.ch; ++ch)
+			{
+				if (f < 128)
+					src[f * c.ch + ch] = (f & 1) ? 32767 : -32768; // full-scale clamping stress
+				else
+					src[f * c.ch + ch] = int16_t(rng());
+			}
+		}
+
+		// Pre-populate output with sentinel to verify append semantics.
+		std::vector<int16_t> ref_out = {123, -456, 789};
+		std::vector<int16_t> got_out = {123, -456, 789};
+		ResamplerReference ref_rs;
+		pcm::Resampler got_rs;
+		ref_rs.configure(c.in_rate, c.out_rate, c.ch);
+		got_rs.configure(c.in_rate, c.out_rate, c.ch);
+
+		// Stream in varied chunk sizes (1, 2, 3, 7, 17, 37, 240, 960) to cover prev-frame boundaries and tails.
+		const size_t chunks[] = {1, 2, 3, 7, 17, 37, 240, 960};
+		size_t off = 0, ci = 0;
+		while (off < total_frames)
+		{
+			size_t n = std::min(total_frames - off, chunks[ci++ % std::size(chunks)]);
+			auto blk = std::span<const int16_t>(src.data() + off * c.ch, n * c.ch);
+			ref_rs.process(blk, ref_out);
+			got_rs.process(blk, got_out);
+			off += n;
+		}
+		CHECK(got_out == ref_out);
+	}
+}
+
+static void test_bridge_zero_allocs()
+{
+	struct NullSession final : VrSession
+	{
+		size_t samples = 0;
+		void start(SessionListener *) override {}
+		void stop() override {}
+		bool connected() const override { return true; }
+		std::optional<HeadsetInfo> headset() const override { return {}; }
+		FrameTiming next_frame_timing() override { return {}; }
+		bool views_at(ns, std::array<Pose, 2> &, std::array<Fov, 2> &) override { return false; }
+		std::optional<TrackedPose> pose_at(Device, ns) override { return {}; }
+		void submit(const Frame &) override {}
+		void haptics(Device, float, float, float) override {}
+		void request_idr() override {}
+		void send_audio(std::span<const int16_t> pcm) override { samples += pcm.size(); }
+		void set_microphone(bool) override {}
+	};
+
+	auto r = new_region();
+	NullSession s;
+	AudioBridge bridge(r.get(), s, nullptr, false);
+	HeadsetInfo h;
+	h.speaker = AudioFormat{2, 48000};
+	h.microphone = AudioFormat{1, 48000};
+	bridge.on_connected(h);
+	r->play.rate = 48000;
+
+	std::vector<int16_t> blk(480 * 2, 1234);
+	std::vector<int16_t> mic_mono(240, -321);
+	std::vector<int16_t> mic_stereo(240 * 2, 654);
+
+	// Warm one packet so any first-time state is settled, then prove steady state makes zero heap allocations.
+	pcm::ring_write(r->play, r->play_data, blk.data(), 240);
+	bridge.pump_speaker();
+	bridge.on_microphone(mic_mono, 0);
+	pcm::ring_skip(r->mic, 240);
+
+	// Sanity-check that our global operator new hook observes std::vector heap allocations.
+	g_alloc_count = 0;
+	g_count_allocs = true;
+	{
+		std::vector<int16_t> probe;
+		probe.reserve(64);
+		int16_t * volatile sink = probe.data();
+		(void)sink;
+	}
+	g_count_allocs = false;
+	CHECK(g_alloc_count >= 1);
+
+	g_alloc_count = 0;
+	g_count_allocs = true;
+	for (int i = 0; i < 100; ++i)
+	{
+		pcm::ring_write(r->play, r->play_data, blk.data(), 240);
+		bridge.pump_speaker();
+		bridge.on_microphone(mic_mono, i);
+		pcm::ring_skip(r->mic, 240);
+	}
+	// Also test resampled + remixed speaker (44.1 kHz -> 48 kHz mono) and stereo mic downmix without allocations.
+	h.speaker = AudioFormat{1, 48000};
+	h.microphone = AudioFormat{2, 48000};
+	bridge.on_connected(h);
+	r->play.rate = 44100;
+	for (int i = 0; i < 100; ++i)
+	{
+		pcm::ring_write(r->play, r->play_data, blk.data(), 441);
+		bridge.pump_speaker();
+		bridge.on_microphone(mic_stereo, i);
+		pcm::ring_skip(r->mic, 240);
+	}
+	g_count_allocs = false;
+	CHECK(g_alloc_count == 0);
+	CHECK(s.samples > 0);
+}
+
 int main()
 {
 	test_map();
@@ -352,5 +694,8 @@ int main()
 	test_bridge_speaker();
 	test_bridge_microphone();
 	test_bridge_headset_state();
+	test_remix_bitexact();
+	test_resampler_bitexact();
+	test_bridge_zero_allocs();
 	return test_result("audio");
 }
