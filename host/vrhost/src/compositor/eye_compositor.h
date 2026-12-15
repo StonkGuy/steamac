@@ -27,7 +27,7 @@ struct CompositorOptions
 {
 	enum class Upscaler
 	{
-		metalfx,  // MetalFX spatial scaler (MTLFXSpatialScaler)
+		metalfx,  // MetalFX spatial scaler (MTLFXSpatialScaler); bilinear where the device does not support it
 		bilinear, // MPSImageBilinearScale
 	} upscaler = Upscaler::metalfx;
 	uint32_t upscale_w = 0, upscale_h = 0; // 0 = never upscale (eyes larger than this are not touched)
@@ -58,6 +58,9 @@ public:
 
 	// GPU time of the last compose() in ns (MTLCommandBuffer GPUEndTime - GPUStartTime)
 	int64_t last_gpu_ns() const;
+
+	// Test seam: compositors made from now on act as if the device had no MetalFX spatial scaler (bilinear fallback).
+	static void test_force_metalfx_unsupported(bool);
 
 private:
 	struct impl;

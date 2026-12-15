@@ -259,17 +259,28 @@ void check_sharpness_and_srgb()
 
 // Upscale with eyes of different sizes: prepare_upscale() rebuilds the crop/upscale textures between the eyes, so the
 // first eye's commands must keep theirs alive (a retained command buffer on this path). Each eye's flat colour must
-// come out on its own output, frame after frame.
+// come out on its own output, frame after frame. MetalFX on a device without it (forced through the test seam) falls
+// back to the bilinear path, with the same result.
 void check_upscale_mixed_eyes()
 {
 	const uint32_t n = 64;
 	IOSurfaceRef bright = flat_surface(200, 40), dark = flat_surface(60, 48);
-	for (auto up: {CompositorOptions::Upscaler::metalfx, CompositorOptions::Upscaler::bilinear})
+	struct
 	{
+		CompositorOptions::Upscaler up;
+		bool unsupported;
+		const char * used;
+	} cases[] = {{CompositorOptions::Upscaler::metalfx, false, "metalfx"},
+	             {CompositorOptions::Upscaler::bilinear, false, "bilinear"},
+	             {CompositorOptions::Upscaler::metalfx, true, "bilinear"}};
+	for (auto c: cases)
+	{
+		EyeCompositor::test_force_metalfx_unsupported(c.unsupported);
 		CompositorOptions opt;
-		opt.upscaler = up;
+		opt.upscaler = c.up;
 		opt.upscale_w = opt.upscale_h = 96;
 		EyeCompositor comp(n, n, opt);
+		EyeCompositor::test_force_metalfx_unsupported(false);
 		CVPixelBufferPoolRef pool = nv12_pool(n, n);
 		EyeSource src[2] = {{bright, uint32_t(MTLPixelFormatBGRA8Unorm), true, 0, 0, 40, 40, false},
 		                    {dark, uint32_t(MTLPixelFormatBGRA8Unorm), true, 0, 0, 48, 48, false}};
@@ -294,8 +305,10 @@ void check_upscale_mixed_eyes()
 				CVPixelBufferRelease(out[e]);
 			}
 		}
-		printf("upscale with eyes %ux%u and %ux%u (%s): %d bad of 40\n", 40, 40, 48, 48, comp.last_upscaler(), bad);
+		printf("upscale with eyes %ux%u and %ux%u (%s%s): %d bad of 40\n", 40, 40, 48, 48, comp.last_upscaler(),
+		       c.unsupported ? ", MetalFX unsupported" : "", bad);
 		CHECK(bad == 0);
+		CHECK(std::string(comp.last_upscaler()) == c.used);
 		CVPixelBufferPoolRelease(pool);
 	}
 	CFRelease(bright);
