@@ -1,0 +1,217 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 23:03:42 +0100
+Subject: [PATCH 31/40] dxmt: answer event queries from a CPU-side copy of the
+ queue's event value
+
+ID3D11DeviceContext::GetData on an EVENT or TIMESTAMP_DISJOINT query read
+the command queue's MTLSharedEvent each time. With the driver remoted
+(wmtr) that is a synchronous round trip per poll, and Unity polls its
+frame queries several times a frame (VRChat: 3.2 of the 21 round trips of
+a frame).
+
+Each chunk's command buffer signals the event with the chunk's id as its
+last command, and the finishing thread sees every buffer complete in
+order, so the value is known on the CPU: EventSeqMirror takes the id of
+each chunk that finished without a device error and GetData compares
+against that. The copy can only be behind the event (by the time the
+finishing thread needs to run), never ahead: a failed buffer may not have
+signalled and does not advance it. A query therefore reports S_OK no
+earlier than before; one that would have been answered in the instant
+between the GPU's signal and the finishing thread stays pending for one
+more poll, and the stall path still flushes.
+
+Test: tests/regression/event_seq_mirror.cpp (the copy follows the event
+without asking it, stays behind a failed buffer, never goes back).
+
+Co-Authored-By: Claude Mythos 5.2 <noreply@anthropic.com>
+---
+ src/dxmt/dxmt_command_queue.cpp       |  3 ++
+ src/dxmt/dxmt_command_queue.hpp       |  5 ++-
+ src/dxmt/dxmt_event_seq_mirror.hpp    | 41 +++++++++++++++++
+ tests/regression/event_seq_mirror.cpp | 65 +++++++++++++++++++++++++++
+ tests/regression/meson.build          |  2 +
+ 5 files changed, 115 insertions(+), 1 deletion(-)
+ create mode 100644 src/dxmt/dxmt_event_seq_mirror.hpp
+ create mode 100644 tests/regression/event_seq_mirror.cpp
+
+diff --git a/src/dxmt/dxmt_command_queue.cpp b/src/dxmt/dxmt_command_queue.cpp
+index ee84e780ed7c8cb143c8372fe571f446c6104fd8..ac06dfff2aaca001439fd3b7310a4fd0e30d44e1 100644
+--- a/src/dxmt/dxmt_command_queue.cpp
++++ b/src/dxmt/dxmt_command_queue.cpp
+@@ -231,12 +231,15 @@ CommandQueue::WaitForFinishThread() {
+     if (stopped.load())
+       break;
+     auto &chunk = chunks[internal_seq % kCommandChunkCount];
++    bool failed = false;
+     FinishCommandBuffer(
+         chunk.attached_cmdbuf, Logger::logLevel() <= LogLevel::Debug,
+         [&](auto &cmdbuf) {
++          failed = true;
+           ERR("Device error at frame ", chunk.frame_, ": ", cmdbuf.error().description().getUTF8String());
+         },
+         [&](auto &log) { ERR("Frame ", chunk.frame_, ": ", log.description().getUTF8String()); });
++    signaled_event_seq.chunkFinished(chunk.chunk_event_id, failed);
+ 
+     if (chunk.signal_frame_latency_fence_ != ~0ull)
+       frame_latency_fence_.signal(chunk.signal_frame_latency_fence_);
+diff --git a/src/dxmt/dxmt_command_queue.hpp b/src/dxmt/dxmt_command_queue.hpp
+index 9fbf4bc7b5c36df91392199578296654917115c9..18aba2886be6b95d4706cd8637d18a4d3d730458 100644
+--- a/src/dxmt/dxmt_command_queue.hpp
++++ b/src/dxmt/dxmt_command_queue.hpp
+@@ -26,6 +26,7 @@
+ #include "dxmt_command_list.hpp"
+ #include "dxmt_context.hpp"
+ #include "dxmt_counter.hpp"
++#include "dxmt_event_seq_mirror.hpp"
+ #include "dxmt_occlusion_query.hpp"
+ #include "dxmt_resource_initializer.hpp"
+ #include "dxmt_ring_bump_allocator.hpp"
+@@ -165,6 +166,7 @@ private:
+   std::atomic_uint64_t ready_for_commit = 1;
+   std::atomic_uint64_t chunk_ongoing = 0;
+   CpuFence cpu_coherent;
++  EventSeqMirror signaled_event_seq;
+   CpuFence frame_latency_fence_;
+   std::atomic_bool stopped;
+   /* The threads left their loops (~CommandQueue wakes them until then) */
+@@ -239,9 +241,10 @@ public:
+   };
+ 
+ 
++  /* what `event` has reached, as far as finished chunks show (never ahead of it, see EventSeqMirror) */
+   uint64_t
+   SignaledEventSeqId() {
+-    return event.signaledValue();
++    return signaled_event_seq.signaledValue();
+   };
+ 
+   obj_handle_t GetSharedEventListener() {
+diff --git a/src/dxmt/dxmt_event_seq_mirror.hpp b/src/dxmt/dxmt_event_seq_mirror.hpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..f98205c38c1663517655e24795bdc95d770cef77
+--- /dev/null
++++ b/src/dxmt/dxmt_event_seq_mirror.hpp
+@@ -0,0 +1,41 @@
++#pragma once
++
++#include <atomic>
++#include <cstdint>
++
++namespace dxmt {
++
++/**
++ * CPU-side copy of the value a command queue's shared event has reached.
++ *
++ * Every command chunk signals the queue's event with its own id as the last thing its command buffer
++ * does (event queries signal smaller ids earlier in the same buffer), and the finishing thread sees
++ * each buffer complete, in order. So once a chunk has finished without a device error the event is
++ * known to be at least at that chunk's id, and D3D11 event queries can be answered from here instead
++ * of asking Metal, which is a round trip for every GetData when the driver is remoted (wmtr): Unity
++ * polls its frame queries several times a frame.
++ *
++ * The copy never runs ahead of the event: a chunk whose command buffer failed may not have signalled,
++ * so it does not advance the copy; the next chunk that completes does.
++ */
++class EventSeqMirror {
++public:
++  void
++  chunkFinished(uint64_t chunk_event_id, bool failed) {
++    if (failed)
++      return;
++    if (chunk_event_id > value_.load(std::memory_order_relaxed))
++      value_.store(chunk_event_id, std::memory_order_release);
++  }
++
++  uint64_t
++  signaledValue() const {
++    return value_.load(std::memory_order_acquire);
++  }
++
++private:
++  /* written by the finishing thread only */
++  std::atomic<uint64_t> value_ = 0;
++};
++
++} // namespace dxmt
+diff --git a/tests/regression/event_seq_mirror.cpp b/tests/regression/event_seq_mirror.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..782ef9aa31aa9ed2f503fb822f47439a1ee1f0b2
+--- /dev/null
++++ b/tests/regression/event_seq_mirror.cpp
+@@ -0,0 +1,65 @@
++#include "../../src/dxmt/dxmt_event_seq_mirror.hpp"
++#include "../../src/dxmt/dxmt_command_buffer_finish.hpp"
++#include <cassert>
++#include <cstdint>
++#include <vector>
++
++// The queue's shared event as Metal has it, counting how often it is asked (each one is a wmtr round trip).
++struct FakeEvent {
++  uint64_t value = 0;
++  unsigned queries = 0;
++  uint64_t signaledValue() { ++queries; return value; }
++};
++
++struct Logs {
++  explicit operator bool() const { return false; }
++  std::vector<int> elements() { return {}; }
++};
++// A command buffer that signals the event with its chunk's id when it completes, and not when it fails.
++struct FakeCommandBuffer {
++  FakeEvent &event;
++  uint64_t chunk_event_id;
++  WMTCommandBufferStatus result;
++  bool done = false;
++  WMTCommandBufferStatus status() { return done ? result : WMTCommandBufferStatusScheduled; }
++  void waitUntilCompleted() {
++    done = true;
++    if (result == WMTCommandBufferStatusCompleted)
++      event.value = chunk_event_id;
++  }
++  Logs logs() { return {}; }
++};
++
++// what CommandQueue::WaitForFinishThread does for one chunk
++static void finishChunk(dxmt::EventSeqMirror &mirror, FakeEvent &event, uint64_t chunk_event_id,
++                        WMTCommandBufferStatus result) {
++  FakeCommandBuffer cmdbuf{event, chunk_event_id, result};
++  bool failed = false;
++  dxmt::FinishCommandBuffer(cmdbuf, false, [&](auto &) { failed = true; }, [](auto &) {});
++  mirror.chunkFinished(chunk_event_id, failed);
++}
++
++int main() {
++  dxmt::EventSeqMirror mirror;
++  FakeEvent event;
++  assert(mirror.signaledValue() == 0);
++
++  // chunks finishing in order: the copy follows the event, and reading it asks Metal nothing
++  for (uint64_t id : {1, 2, 5}) {
++    finishChunk(mirror, event, id, WMTCommandBufferStatusCompleted);
++    for (int poll = 0; poll < 4; poll++)
++      assert(mirror.signaledValue() == event.value);
++  }
++  assert(event.queries == 0);
++
++  // a failed command buffer may not have signalled: the copy must not run ahead of the event
++  finishChunk(mirror, event, 6, WMTCommandBufferStatusError);
++  assert(event.value == 5 && mirror.signaledValue() == 5);
++  // the next chunk that completes brings both forward
++  finishChunk(mirror, event, 8, WMTCommandBufferStatusCompleted);
++  assert(event.value == 8 && mirror.signaledValue() == 8);
++
++  // never backwards
++  mirror.chunkFinished(3, false);
++  assert(mirror.signaledValue() == 8);
++}
+diff --git a/tests/regression/meson.build b/tests/regression/meson.build
+index 077b614e119e7aa086f634fd9992ff962075cf57..297a8195c6866816382c0e61a6cf6c46bc97f18e 100644
+--- a/tests/regression/meson.build
++++ b/tests/regression/meson.build
+@@ -15,3 +15,5 @@ test('airconv-cache-version', executable('airconv-cache-version', 'airconv_cache
+      include_directories: [inc, include_directories('../../src/airconv')]))
+ test('scheduler-thread-limit', executable('scheduler-thread-limit', 'scheduler_thread_limit.cpp',
+      include_directories: inc, dependencies: threads), timeout: 30)
++test('event-seq-mirror', executable('event-seq-mirror', 'event_seq_mirror.cpp',
++     include_directories: inc))

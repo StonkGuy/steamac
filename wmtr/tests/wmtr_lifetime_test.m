@@ -49,6 +49,7 @@ static NTSTATUS blit_encoder(void *p) {
   return 0;
 }
 static NTSTATUS bad_string(void *p) { char buffer[8]; [(id)((struct unixcall_nsstring_getcstring *)p)->str getCString:buffer maxLength:sizeof buffer encoding:NSUTF8StringEncoding]; return 0; }
+static NTSTATUS fault_call(void *p) { (void)p; return *(volatile int *)(uintptr_t)0x10; }
 static uintptr_t sm50_next; static int sm50_destroyed[4];
 static NTSTATUS sm50_init(void *p) { *((struct sm50_initialize_params *)p)->shader = (sm50_shader_t)++sm50_next; return 0; }
 static NTSTATUS sm50_destroy(void *p) { sm50_destroyed[(uintptr_t)((struct sm50_destroy_params *)p)->shader]++; return 0; }
@@ -60,7 +61,7 @@ static NTSTATUS wait_buffer(void *p) { [(id<MTLCommandBuffer>)((struct unixcall_
 @end
 static id next_drawable_probe;
 static NTSTATUS next_drawable(void *p) { ((struct unixcall_generic_obj_obj_ret *)p)->ret = (obj_handle_t)next_drawable_probe; return 0; }
-const void *wmtr_impl_funcs[WMTR_NCALLS] = {[12]=commit_buffer, [13]=wait_buffer, [74]=sm50_init, [75]=sm50_destroy, [0]=retain_object, [1]=release_object, [4]=make_owned, [5]=query, [53]=make_probe, [62]=queue, [67]=next_drawable, [11]=command_buffer, [9]=new_queue, [137]=add_residency_set, [30]=blit_encoder, [38]=noop, [8]=bad_string, [92]=query};
+const void *wmtr_impl_funcs[WMTR_NCALLS] = {[12]=commit_buffer, [13]=wait_buffer, [74]=sm50_init, [75]=sm50_destroy, [0]=retain_object, [1]=release_object, [4]=make_owned, [5]=query, [6]=fault_call, [53]=make_probe, [62]=queue, [67]=next_drawable, [11]=command_buffer, [9]=new_queue, [137]=add_residency_set, [30]=blit_encoder, [38]=noop, [8]=bad_string, [92]=query};
 uint64_t wmtr_test_present_create_view(void *c, uint64_t hwnd, void *dev, uint64_t *layer) { return 0; }
 void wmtr_test_present_release_view(void *c, uint64_t v) {}
 static void *blob(void *ctx, uint32_t n, uint64_t *size) { *size = WMTR_RING_BLOB_BYTES; return n ? NULL : ctx; }
@@ -312,6 +313,93 @@ int main(void) { @autoreleasepool {
     pool = pa.ret; CHECK(call(a,1,&pool,8)==0);
     CHECK(alive == 0);
     destroy_host(a);
+  }
+  /* Consecutive hardware faults on the same thread (even with an active sigaltstack) must all be caught,
+   * leave SIGSEGV unblocked, and leave SS_ONSTACK cleared (via sigreturn -> fault_trampoline). */
+  {
+    void *altmem = malloc(SIGSTKSZ);
+    stack_t alt = { .ss_sp = altmem, .ss_size = SIGSTKSZ, .ss_flags = 0 }, prev_alt = {0};
+    int installed_alt = (sigaltstack(NULL, &prev_alt) == 0 && (prev_alt.ss_flags & SS_DISABLE) &&
+                         sigaltstack(&alt, NULL) == 0);
+    for (int i = 0; i < 2; i++) {
+      a = new_host();
+      struct unixcall_generic_obj_uint64_ret f = {0, 0};
+      CHECK(call(a, 6, &f, sizeof f) == STATUS_ACCESS_VIOLATION && a->faulted);
+      CHECK(call(a, 6, &f, sizeof f) == STATUS_ACCESS_VIOLATION);
+      stack_t cur_alt = {0};
+      CHECK(sigaltstack(NULL, &cur_alt) == 0 && (cur_alt.ss_flags & SS_ONSTACK) == 0);
+      sigset_t mask;
+      CHECK(sigprocmask(SIG_SETMASK, NULL, &mask) == 0 && !sigismember(&mask, SIGSEGV));
+      destroy_host(a);
+    }
+    if (installed_alt) {
+      stack_t dis = { .ss_sp = altmem, .ss_size = SIGSTKSZ, .ss_flags = SS_DISABLE };
+      CHECK(sigaltstack(&dis, NULL) == 0);
+    }
+    free(altmem);
+  }
+  /* Single-pass OBJECT_VALIDATE_LEASE: partial validation failure must unlease earlier handles (no leak),
+   * and lists exceeding OBJECT_LEASE_INLINE (64) + heap realloc (128) with duplicates must balance retains. */
+  {
+    a = new_host();
+    enum { NOBJ = 140 };
+    uint64_t objs[NOBJ];
+    for (int i = 0; i < NOBJ; i++) {
+      owned = (struct unixcall_generic_obj_ret){0};
+      CHECK(call(a, 4, &owned, sizeof owned) == 0 && owned.ret);
+      objs[i] = owned.ret;
+    }
+    CHECK(alive == NOBJ);
+    /* Build a valid render command list with 140 unique textures + consecutive duplicates via execute(). */
+    struct {
+      struct wmtr_req_ext r;
+      uint32_t relocs[NOBJ * 2 + 1];
+      struct unixcall_generic_obj_cmd_noret p;
+      struct wmtcmd_render_settexture cmds[NOBJ * 2];
+    } *big = calloc(1, sizeof *big + WMTR_COPY_SLACK);
+    big->r.h.call = 38; big->r.h.flags = WMTR_F_SYNC; big->r.h.slot = 0;
+    big->r.h.params_size = sizeof big->p;
+    big->r.n_reloc = NOBJ * 2;
+    uint32_t poff = wmtr_req_payload_offset(&big->r);
+    uint8_t *base = (uint8_t *)big + poff;
+    struct unixcall_generic_obj_cmd_noret *bp = (void *)base;
+    struct wmtcmd_render_settexture *bc = (void *)(base + WMTR_ALIGN8(sizeof *bp));
+    uint32_t *brel = (void *)((uint8_t *)big + sizeof big->r);
+    bp->encoder = objs[0];
+    uint32_t ri = 0;
+    uint64_t ref0 = WMTR_REF_EXTRA | (uint32_t)((uint8_t *)&bc[0] - base);
+    memcpy(&bp->cmd_head, &ref0, 8);
+    brel[ri++] = (uint32_t)((uint8_t *)&bp->cmd_head - base);
+    for (int i = 0; i < NOBJ * 2; i++) {
+      bc[i].type = WMTRenderCommandSetFragmentTexture;
+      bc[i].texture = objs[i / 2]; /* consecutive duplicates test last_leased + >128 unique tests heap growth */
+      if (i + 1 < NOBJ * 2) {
+        uint64_t ref = WMTR_REF_EXTRA | (uint32_t)((uint8_t *)&bc[i + 1] - base);
+        memcpy(&bc[i].next, &ref, 8);
+        brel[ri++] = (uint32_t)((uint8_t *)&bc[i].next - base);
+      }
+    }
+    big->r.payload_size = (uint32_t)((uint8_t *)&bc[NOBJ * 2] - base);
+    big->r.h.size = WMTR_ALIGN8(poff + big->r.payload_size);
+    uint8_t *copy = calloc(1, big->r.h.size + WMTR_COPY_SLACK);
+    memcpy(copy, big, big->r.h.size);
+    execute(a, copy, big->r.h.size);
+    CHECK(a->slots[0].status == STATUS_SUCCESS);
+    /* Now corrupt the final command to a garbage handle: earlier 140 leases must be rolled back cleanly. */
+    bc[NOBJ * 2 - 1].texture = 0xdeadbeefull;
+    memcpy(copy, big, big->r.h.size);
+    execute(a, copy, big->r.h.size);
+    CHECK(a->slots[0].status == STATUS_INVALID_HANDLE);
+    free(copy); free(big);
+    for (int i = 0; i < NOBJ; i++) CHECK(call(a, 1, &objs[i], 8) == 0);
+    CHECK(alive == 0);
+    destroy_host(a);
+    CHECK(!call_has_object_export[12] && !call_has_object_export[16] && !call_has_object_export[36] &&
+          !call_has_object_export[37] && !call_has_object_export[38] && !call_has_object_export[47]);
+    CHECK(call_has_object_export[0] && call_has_object_export[1] && call_has_object_export[4] &&
+          call_has_object_export[32] && call_has_object_export[33] && call_has_object_export[71] &&
+          call_has_object_export[73] && call_has_object_export[91] && call_has_object_export[114] &&
+          call_has_object_export[116]);
   }
   printf("wmtr_lifetime_test: %s\n", failures ? "FAILED" : "all passed");
   return failures != 0;

@@ -13,6 +13,7 @@
 #include <time.h>
 #include <setjmp.h>
 #include <signal.h>
+#include <sys/ucontext.h>
 #include <stdatomic.h>
 #include <unistd.h>
 #include <stdlib.h>
@@ -151,6 +152,9 @@ struct wmtr_host {
    * client, so one that exits without SM50Destroy does not leave their IR behind */
   pthread_mutex_t sm50_lock;
   CFMutableSetRef sm50_live;
+  /* serializes DXMT's fallback sqlite3 CacheReader (unix/cache.c, SQLITE_OPEN_NOMUTEX) when the
+   * launcher's concurrent shader store is absent and call 116 runs on compile_q */
+  pthread_mutex_t cache_lock;
   _Atomic uint64_t n_req, n_sync, n_bytes, n_worker, n_sleep;
   /* WMTR_FRAMES attribution: compile jobs (class C) started / running; the rest is read at each present by the
    * executor, which also times the synchronous requests it runs (only while frames are exported) */
@@ -194,12 +198,46 @@ static int log_level = 1;
 #define STATUS_ACCESS_VIOLATION ((NTSTATUS)0xC0000005)
 #endif
 static __thread sigjmp_buf *fault_jmp;
+static __thread sigjmp_buf *fault_resume_jmp;
+static __thread int fault_resume_sig;
 static __thread void *fault_addr;
+static __thread pthread_mutex_t *fault_unlock;
 static struct sigaction prev_segv, prev_bus;
+
+static void __attribute__((noreturn))
+fault_trampoline(void) {
+  sigjmp_buf *jb = fault_resume_jmp;
+  int sig = fault_resume_sig;
+  fault_resume_jmp = NULL;
+  siglongjmp(*jb, sig);
+}
 
 static void
 fault_handler(int sig, siginfo_t *si, void *uc) {
-  if (fault_jmp) { fault_addr = si ? si->si_addr : NULL; siglongjmp(*fault_jmp, sig); }
+  if (fault_jmp) {
+    sigjmp_buf *jb = fault_jmp;
+    fault_jmp = NULL;
+    fault_addr = si ? si->si_addr : NULL;
+#if defined(__APPLE__) && defined(__aarch64__)
+    if (uc) {
+      ucontext_t *uctx = (ucontext_t *)uc;
+      fault_resume_jmp = jb;
+      fault_resume_sig = sig;
+      __darwin_arm_thread_state64_set_pc_fptr(uctx->uc_mcontext->__ss, (void *)fault_trampoline);
+      return; /* let kernel sigreturn restore signal mask and clear SS_ONSTACK */
+    }
+#elif defined(__APPLE__) && defined(__x86_64__)
+    if (uc) {
+      ucontext_t *uctx = (ucontext_t *)uc;
+      fault_resume_jmp = jb;
+      fault_resume_sig = sig;
+      uctx->uc_mcontext->__ss.__rsp = (uctx->uc_mcontext->__ss.__rsp & ~15ULL) - 8;
+      uctx->uc_mcontext->__ss.__rip = (uint64_t)(uintptr_t)fault_trampoline;
+      return;
+    }
+#endif
+    siglongjmp(*jb, sig);
+  }
   struct sigaction *prev = sig == SIGBUS ? &prev_bus : &prev_segv;
   if (prev->sa_flags & SA_SIGINFO) { prev->sa_sigaction(sig, si, uc); return; }
   if (prev->sa_handler != SIG_DFL && prev->sa_handler != SIG_IGN) { prev->sa_handler(sig); return; }
@@ -210,6 +248,9 @@ static void
 fault_install(void) {
   struct sigaction sa = {0};
   sa.sa_sigaction = fault_handler;
+  /* execute() uses sigsetjmp(jb, 0) to avoid sigprocmask + sigaltstack syscalls (~50k/s). On the rare
+   * fault path, fault_handler redirects the signal return PC to fault_trampoline so the kernel's
+   * sigreturn cleanly restores the signal mask and clears SS_ONSTACK before siglongjmp runs. */
   sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
   sigemptyset(&sa.sa_mask);
   sigaction(SIGSEGV, &sa, &prev_segv);
@@ -1281,7 +1322,16 @@ host_call(struct wmtr_host *h, uint16_t call, uint8_t *params, const struct wmtr
     return wmtr_vr_submit(atomic_load(&h->vr), &((struct unixcall_wmtvr_submit *)params)->info);
   case 115: case 116: case 117: case 118: /* DXMT's shader cache: the launcher's shader store, when open */
     if (wmtr_store_cache_call(call, params)) return STATUS_SUCCESS;
-    if (call == 116 || call == 118) break;
+    if (call == 116) {
+      impl_fn f = (impl_fn)wmtr_impl_funcs[116];
+      if (!f) return STATUS_UNSUCCESSFUL;
+      pthread_mutex_lock(&h->cache_lock);
+      fault_unlock = &h->cache_lock;
+      NTSTATUS st = STATUS_UNSUCCESSFUL;
+      @try { st = f(params); } @finally { fault_unlock = NULL; pthread_mutex_unlock(&h->cache_lock); }
+      return st;
+    }
+    if (call == 118) break;
     /* fallthrough: without the store, CacheReader/CacheWriter_alloc_init take a guest path */
   case 112: case 113: case 119: if (h->ops->map_path) {
     /* the path is the first relocated field of these calls */
@@ -1516,17 +1566,17 @@ execute(struct wmtr_host *h, uint8_t *rec, uint32_t len) {
       } else if (!handles_in(h, r, payload, &w0, &cid)) {
         st = STATUS_INVALID_HANDLE; /* a client handle whose creation failed (logged) */
       } else {
-        struct object_walk walk = {h, payload, r->payload_size, OBJECT_VALIDATE, r->h.call};
-        int leased = 0;
+        id leased_inline[OBJECT_LEASE_INLINE];
+        struct object_walk walk = {h, payload, r->payload_size, OBJECT_VALIDATE_LEASE, r->h.call,
+                                   leased_inline, 0, OBJECT_LEASE_INLINE, 0};
         if (object_checks(h)) {
           pthread_mutex_lock(&h->object_lock);
           int valid = objects_walk(&walk, payload, 0);
-          if (valid) { walk.mode = OBJECT_LEASE; valid = objects_walk(&walk, payload, 0); leased = valid; }
           pthread_mutex_unlock(&h->object_lock);
-          if (!valid) { st = STATUS_INVALID_HANDLE; goto call_done; }
+          if (!valid) { object_unlease_all(&walk, leased_inline); st = STATUS_INVALID_HANDLE; goto call_done; }
         }
         sigjmp_buf jb;
-        if (sigsetjmp(jb, 1) == 0) {
+        if (sigsetjmp(jb, 0) == 0) {
           fault_jmp = &jb;
           int cs = callstats_on();
           uint64_t t0 = cs ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
@@ -1539,7 +1589,7 @@ execute(struct wmtr_host *h, uint8_t *rec, uint32_t len) {
               if ((r->h.call == 47 || r->h.call == 48) && st == STATUS_SUCCESS)
                 display_publish(h, (id)(uintptr_t)((struct unixcall_generic_obj_obj_noret *)payload)->arg);
               if (st == STATUS_SUCCESS && r->h.call == 74) track_sm50(h, 74, payload);
-              if (object_checks(h) && st == STATUS_SUCCESS) {
+              if (object_checks(h) && st == STATUS_SUCCESS && call_has_object_export[r->h.call]) {
                 walk.mode = OBJECT_EXPORT;
                 pthread_mutex_lock(&h->object_lock);
                 if (r->h.call == 0 && !is_vpool(h, *(uint64_t *)payload))
@@ -1582,6 +1632,7 @@ execute(struct wmtr_host *h, uint8_t *rec, uint32_t len) {
           for (int k = 0; k < 4; k++) h->trace[ti].q[k] = r->h.params_size >= 8u * (k + 1) ? ((const uint64_t *)payload)[k] : 0;
         } else {
           fault_jmp = NULL;
+          if (fault_unlock) { pthread_mutex_t *m = fault_unlock; fault_unlock = NULL; pthread_mutex_unlock(m); }
           __atomic_store_n(&h->faulted, 1, __ATOMIC_RELEASE);
           const uint64_t *q = (const uint64_t *)payload;
           LOG(0, "call %u faulted at %p (bad handle from the client?); params %llx %llx %llx %llx; failing this "
@@ -1603,7 +1654,7 @@ execute(struct wmtr_host *h, uint8_t *rec, uint32_t len) {
           }
           st = STATUS_ACCESS_VIOLATION;
         }
-        if (leased) { walk.mode = OBJECT_UNLEASE; objects_walk(&walk, payload, 0); }
+        if (walk.n_leased) object_unlease_all(&walk, leased_inline);
 call_done:;
       }
     } else st = STATUS_INVALID_PARAMETER;
@@ -1628,6 +1679,7 @@ executor(void *arg) {
   struct wmtr_ring *R = h->ring;
   uint32_t scratch_cap = 1 << 20;
   uint8_t *scratch = calloc(1, scratch_cap + WMTR_COPY_SLACK);
+  uint32_t scratch_dirty = 0; /* invariant: scratch[scratch_dirty .. scratch_cap + WMTR_COPY_SLACK) is zero */
   pthread_setname_np("wmtr-executor");
   for (;;) {
     uint64_t tail = R->tail;
@@ -1667,9 +1719,20 @@ executor(void *arg) {
       LOG(0, "ring corrupt at %llu (size %u); stopping\n", (unsigned long long)tail, hdr.size);
       break;
     }
-    if (hdr.size > scratch_cap) { scratch_cap = hdr.size; scratch = realloc(scratch, scratch_cap + WMTR_COPY_SLACK); }
+    if (hdr.size > scratch_cap) {
+      uint32_t old_cap = scratch_cap;
+      scratch_cap = hdr.size;
+      scratch = realloc(scratch, scratch_cap + WMTR_COPY_SLACK);
+      memset(scratch + old_cap + WMTR_COPY_SLACK, 0, scratch_cap - old_cap);
+    }
     memcpy(scratch, h->data + pos, hdr.size);
-    memset(scratch + hdr.size, 0, WMTR_COPY_SLACK);
+    if (scratch_dirty > hdr.size) {
+      uint32_t end = scratch_dirty < hdr.size + WMTR_COPY_SLACK ? scratch_dirty : hdr.size + WMTR_COPY_SLACK;
+      memset(scratch + hdr.size, 0, end - hdr.size);
+      if (end == scratch_dirty) scratch_dirty = hdr.size;
+    } else {
+      scratch_dirty = hdr.size;
+    }
     __atomic_store_n(&R->tail, tail + hdr.size, __ATOMIC_RELEASE);
     atomic_fetch_add(&h->n_req, 1);
     atomic_fetch_add(&h->n_bytes, hdr.size);
@@ -1684,6 +1747,9 @@ executor(void *arg) {
       dispatch_async_f(cls == WMTR_CLASS_B ? h->block_q : h->compile_q, j, job_run);
       continue;
     }
+    /* any inline call may write through relocated output pointers into the slack region on a short request */
+    if (hdr.size + WMTR_COPY_SLACK > scratch_dirty)
+      scratch_dirty = hdr.size + WMTR_COPY_SLACK;
     if (h->frames_on && (hdr.flags & WMTR_F_SYNC)) {
       uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
       execute(h, scratch, hdr.size);
@@ -1781,6 +1847,7 @@ wmtr_host_create(void *ring, const struct wmtr_host_ops *ops, void *ctx) {
   if (!(qr && qr[0] == '0')) h->queues = CFDictionaryCreateMutable(NULL, 0, NULL, NULL);
   pthread_mutex_init(&h->view_lock, NULL);
   pthread_mutex_init(&h->sm50_lock, NULL);
+  pthread_mutex_init(&h->cache_lock, NULL);
   h->sm50_live = CFSetCreateMutable(NULL, 0, NULL);
   h->compile_q = dispatch_queue_create("wmtr.compile", DISPATCH_QUEUE_CONCURRENT);
   h->block_q = dispatch_queue_create("wmtr.block", DISPATCH_QUEUE_CONCURRENT);
@@ -1869,6 +1936,7 @@ wmtr_host_destroy(struct wmtr_host *h) {
   free(sm50);
   CFRelease(h->sm50_live);
   pthread_mutex_destroy(&h->sm50_lock);
+  pthread_mutex_destroy(&h->cache_lock);
   shared_release(h);
   if (h->owns_vr) {
     struct wmtr_vr *vr = atomic_exchange(&h->vr, NULL);

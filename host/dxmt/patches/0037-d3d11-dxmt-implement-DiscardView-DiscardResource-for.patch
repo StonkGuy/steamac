@@ -1,0 +1,645 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 21:38:18 +0100
+Subject: [PATCH 37/40] d3d11,dxmt: implement DiscardView/DiscardResource for
+ load/store DontCare
+
+DXMT already advertises DiscardAPIsSeenByDriver = TRUE in
+D3D11_FEATURE_DATA_D3D11_OPTIONS, yet DiscardResource/DiscardView/DiscardView1
+were stubs. Engines such as Unity call DiscardView before fullscreen passes
+(LoadActionDontCare) and after MSAA resolves or depth-only passes
+(StoreActionMultisampleResolve / StoreActionDontCare).
+
+Implement DiscardResource, DiscardView, and full-area DiscardView1 for
+GPU-private non-3D RTV/DSV/UAV textures:
+- Track per-subresource color/depth and stencil discard bits in the existing
+  bitfield padding of GenericAccessTracker (zero memory overhead), cleared on
+  any ArgumentEncodingContext::access(), so the next Render pass promotes
+  WMTLoadActionLoad to WMTLoadActionDontCare even across command buffers.
+- Record a fence-free DiscardEncoderData in the encoder list so preceding
+  Render encoders downgrade Store -> DontCare and StoreAndMultisampleResolve
+  -> MultisampleResolve when no intervening encoder depends on their outputs.
+- Guard read-only DSV store-action downgrades in clear/render/discard
+  optimizers since concurrent read-only DSV passes do not fence-depend on
+  each other.
+
+Co-Authored-By: Gemini <noreply@google.com>
+---
+ src/d3d11/d3d11_context_impl.cpp      |  96 ++++++++++++++---
+ src/dxmt/dxmt_context.cpp             |  77 +++++++++++++
+ src/dxmt/dxmt_context.hpp             |  12 +++
+ src/dxmt/dxmt_deptrack.hpp            |  17 +++
+ src/dxmt/dxmt_render_pass_opt.hpp     |  65 ++++++++++-
+ tests/regression/discard_view_opt.cpp | 149 ++++++++++++++++++++++++++
+ tests/regression/meson.build          |   2 +
+ 7 files changed, 401 insertions(+), 17 deletions(-)
+ create mode 100644 tests/regression/discard_view_opt.cpp
+
+diff --git a/src/d3d11/d3d11_context_impl.cpp b/src/d3d11/d3d11_context_impl.cpp
+index a0a302b5dd209c423d7b5b3bc802e90e2bd6b2b3..9bfcdd2acd00dc6deace4223c10afe5e02f63d90 100644
+--- a/src/d3d11/d3d11_context_impl.cpp
++++ b/src/d3d11/d3d11_context_impl.cpp
+@@ -1280,25 +1280,91 @@ public:
+   void
+   STDMETHODCALLTYPE
+   DiscardResource(ID3D11Resource *pResource) override {
+-    /*
+-    All the Discard* API is not implemented and that's probably fine (as it's
+-    more like a hint of optimization, and Metal manages resources on its own)
+-    FIXME: for render targets we can use this information: LoadActionDontCare
+-    FIXME: A Map with D3D11_MAP_WRITE type could become D3D11_MAP_WRITE_DISCARD?
+-    */
+-    ERR_ONCE("Not implemented");
++    if (!pResource)
++      return;
++    std::lock_guard<mutex_t> lock(mutex);
++
++    auto common = GetResourceCommon(pResource);
++    if ((common->bindFlags() &
++         (D3D11_BIND_RENDER_TARGET | D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_UNORDERED_ACCESS)) == 0)
++      return;
++    if (auto tex = common->texture()) {
++      if (tex->textureType() == WMTTextureType3D)
++        return;
++      InvalidateCurrentPass(true);
++      EmitOP([texture = std::move(tex)](ArgumentEncodingContext &enc) mutable {
++        auto full_view = texture->fullView;
++        enc.discardTexture(forward_rc(texture), full_view, 3, true);
++      });
++    }
+   }
+ 
+   void
+   STDMETHODCALLTYPE
+   DiscardView(ID3D11View *pResourceView) override {
+-    DiscardView1(pResourceView, 0, 0);
++    DiscardView1(pResourceView, nullptr, 0);
+   }
+ 
+   void
+   STDMETHODCALLTYPE
+   DiscardView1(ID3D11View *pResourceView, const D3D11_RECT *pRects, UINT NumRects) override {
+-    ERR_ONCE("Not implemented");
++    if (!pResourceView || (NumRects && !pRects))
++      return;
++    std::lock_guard<mutex_t> lock(mutex);
++
++    auto coversFullArea = [&](uint32_t width, uint32_t height) {
++      if (NumRects == 0)
++        return true;
++      if (NumRects > 1)
++        return false;
++      return pRects[0].left <= 0 && pRects[0].top <= 0 && pRects[0].right >= 0 && pRects[0].bottom >= 0 &&
++             uint32_t(pRects[0].right) >= width && uint32_t(pRects[0].bottom) >= height;
++    };
++
++    if (auto expected = com_cast<ID3D11RenderTargetView>(pResourceView)) {
++      auto rtv = static_cast<D3D11RenderTargetView *>(expected.ptr());
++      auto tex = rtv->texture();
++      if (!tex || tex->textureType(rtv->viewId()) == WMTTextureType3D)
++        return;
++      if (!coversFullArea(rtv->description().Width, rtv->description().Height))
++        return;
++      InvalidateCurrentPass(true);
++      EmitOP([texture = std::move(tex), view = rtv->viewId()](ArgumentEncodingContext &enc) mutable {
++        enc.discardTexture(forward_rc(texture), view, 1, false);
++      });
++      return;
++    }
++
++    if (auto expected = com_cast<ID3D11DepthStencilView>(pResourceView)) {
++      auto dsv = static_cast<D3D11DepthStencilView *>(expected.ptr());
++      auto tex = dsv->texture();
++      if (!tex || tex->textureType(dsv->viewId()) == WMTTextureType3D)
++        return;
++      if (!coversFullArea(dsv->description().Width, dsv->description().Height))
++        return;
++      unsigned planes = DepthStencilPlanarFlags(dsv->pixelFormat());
++      if (!planes)
++        return;
++      InvalidateCurrentPass(true);
++      EmitOP([texture = std::move(tex), view = dsv->viewId(), planes](ArgumentEncodingContext &enc) mutable {
++        enc.discardTexture(forward_rc(texture), view, planes, false);
++      });
++      return;
++    }
++
++    if (auto expected = com_cast<ID3D11UnorderedAccessView>(pResourceView)) {
++      auto uav = static_cast<D3D11UnorderedAccessView *>(expected.ptr());
++      auto tex = uav->texture();
++      if (!tex || tex->textureType(uav->viewId()) == WMTTextureType3D)
++        return;
++      if (!coversFullArea(tex->width(uav->viewId()), tex->height(uav->viewId())))
++        return;
++      InvalidateCurrentPass(true);
++      EmitOP([texture = std::move(tex), view = uav->viewId()](ArgumentEncodingContext &enc) mutable {
++        enc.discardTexture(forward_rc(texture), view, 1, false);
++      });
++      return;
++    }
+   }
+ #pragma endregion
+ 
+@@ -4565,27 +4631,31 @@ public:
+             continue;
+           }
+           auto &color = info.colors[rtv.RenderTargetIndex];
++          bool discarded = ctx.isTextureDiscarded(rtv.Texture, rtv.viewId, 1);
+           color.attachment = ctx.access<PipelineStage::Pixel>(rtv.Texture, rtv.viewId, ResourceAccess::ReadWrite);
+           color.depth_plane = rtv.DepthPlane;
+-          color.load_action = WMTLoadActionLoad;
++          color.load_action = discarded ? WMTLoadActionDontCare : WMTLoadActionLoad;
+           color.store_action = WMTStoreActionStore;
+           info.tile_barrier_pso_key.color_formats[rtv.RenderTargetIndex] = rtv.PixelFormat;
+         };
+ 
+         if (dsv.Texture.ptr()) {
+           auto access_flag = ResourceAccess::Read;
+-          // TODO: ...should know more about store behavior (e.g. DiscardView)
++          bool depth_discarded = (dsv_planar_flags & 1) && !(dsv.ReadOnlyFlags & 1) &&
++                                 ctx.isTextureDiscarded(dsv.Texture, dsv.viewId, 1);
++          bool stencil_discarded = (dsv_planar_flags & 2) && !(dsv.ReadOnlyFlags & 2) &&
++                                   ctx.isTextureDiscarded(dsv.Texture, dsv.viewId, 2);
+           if (dsv_planar_flags & 1) {
+             auto &depth = info.depth;
+             depth.attachment = ctx.access<PipelineStage::Pixel>(dsv.Texture, dsv.viewId, access_flag);
+-            depth.load_action = WMTLoadActionLoad;
++            depth.load_action = depth_discarded ? WMTLoadActionDontCare : WMTLoadActionLoad;
+             depth.store_action = WMTStoreActionStore;
+           }
+ 
+           if (dsv_planar_flags & 2) {
+             auto &stencil = info.stencil;
+             stencil.attachment = ctx.access<PipelineStage::Pixel>(dsv.Texture, dsv.viewId, access_flag);
+-            stencil.load_action = WMTLoadActionLoad;
++            stencil.load_action = stencil_discarded ? WMTLoadActionDontCare : WMTLoadActionLoad;
+             stencil.store_action = WMTStoreActionStore;
+           }
+         }
+diff --git a/src/dxmt/dxmt_context.cpp b/src/dxmt/dxmt_context.cpp
+index d7709f7c9b5e7a6e5a73c4d293cd089c2b07f337..27b4eadefd6cc58d3a00e1cd55846c365c403b38 100644
+--- a/src/dxmt/dxmt_context.cpp
++++ b/src/dxmt/dxmt_context.cpp
+@@ -531,6 +531,68 @@ ArgumentEncodingContext::resolveTexture(
+   endPass();
+ };
+ 
++void
++ArgumentEncodingContext::discardTexture(
++    Rc<Texture> &&texture, uint64_t viewId, unsigned planeMask, bool fullResource
++) {
++  assert(!encoder_current);
++  if (!texture || !viewId || !planeMask)
++    return;
++  if (texture->textureType() == WMTTextureType3D)
++    return;
++  auto allocation = texture->current();
++  if (!allocation || allocation->mappedMemory != nullptr)
++    return;
++  if (allocation->flags().test(TextureAllocationFlag::GpuReadonly) ||
++      allocation->flags().test(TextureAllocationFlag::ShaderReadonly))
++    return;
++
++  TextureViewKey view = viewId;
++  for (unsigned slice = view.array_start; slice < view.array_end; slice++) {
++    for (unsigned level = view.mip_start; level < view.mip_end; level++) {
++      allocation->fenceTrackers[slice * view.mip_count + level].markDiscarded(planeMask);
++    }
++  }
++
++  retainAllocation(allocation);
++  auto encoder_info = allocate<DiscardEncoderData>();
++  encoder_info->type = EncoderType::Discard;
++  encoder_info->id = ~0ull;
++  encoder_info->fence_wait = {};
++  encoder_info->fence_update = {};
++  encoder_info->attachment = texture->view(viewId, allocation);
++  encoder_info->discard_planes = planeMask;
++  encoder_info->full_resource = fullResource;
++  encoder_current = encoder_info;
++  endPass();
++}
++
++bool
++ArgumentEncodingContext::isTextureDiscarded(
++    Rc<Texture> const &texture, uint64_t viewId, unsigned planeBit
++) const {
++  if (!texture || !viewId || !planeBit)
++    return false;
++  if (texture->textureType() == WMTTextureType3D)
++    return false;
++  auto allocation = texture->current();
++  if (!allocation || allocation->mappedMemory != nullptr)
++    return false;
++  if (allocation->flags().test(TextureAllocationFlag::GpuReadonly) ||
++      allocation->flags().test(TextureAllocationFlag::ShaderReadonly))
++    return false;
++  TextureViewKey view = viewId;
++  if (view.array_start >= view.array_end || view.mip_start >= view.mip_end)
++    return false;
++  for (unsigned slice = view.array_start; slice < view.array_end; slice++) {
++    for (unsigned level = view.mip_start; level < view.mip_end; level++) {
++      if (!allocation->fenceTrackers[slice * view.mip_count + level].isDiscarded(planeBit))
++        return false;
++    }
++  }
++  return true;
++}
++
+ void
+ ArgumentEncodingContext::present(Rc<Texture> &texture, Rc<Presenter> &presenter, double after, DXMTPresentMetadata metadata) {
+   assert(!encoder_current);
+@@ -1344,6 +1406,11 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
+       data->~SampleTimestampData();
+       break;
+     }
++    case EncoderType::Discard: {
++      auto data = static_cast<DiscardEncoderData *>(current);
++      data->~DiscardEncoderData();
++      break;
++    }
+     default:
+       break;
+     }
+@@ -1383,6 +1450,16 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
+     return DXMT_ENCODER_LIST_OP_SYNCHRONIZE;
+   if (latter->type == EncoderType::SampleTimestamp)
+     return DXMT_ENCODER_LIST_OP_SYNCHRONIZE;
++  if (former->type == EncoderType::Discard)
++    return DXMT_ENCODER_LIST_OP_SWAP;
++  if (latter->type == EncoderType::Discard) {
++    if (former->type == EncoderType::Render) {
++      auto render = reinterpret_cast<RenderEncoderData *>(former);
++      auto discard = reinterpret_cast<DiscardEncoderData *>(latter);
++      OptimizeRenderToDiscardStoreActions(render, discard);
++    }
++    return DXMT_ENCODER_LIST_OP_SWAP;
++  }
+ 
+   while (former->type != latter->type) {
+     if (former->type == EncoderType::Clear && latter->type == EncoderType::Render) {
+diff --git a/src/dxmt/dxmt_context.hpp b/src/dxmt/dxmt_context.hpp
+index ade50d872d4e1bac9e2637ac7477973928bee286..ebe5e0051434d309c1c8d6844c18a2ccbd4563bf 100644
+--- a/src/dxmt/dxmt_context.hpp
++++ b/src/dxmt/dxmt_context.hpp
+@@ -119,6 +119,7 @@ enum class EncoderType {
+   TemporalUpscale,
+   WaitForEvent,
+   SampleTimestamp,
++  Discard,
+ };
+ 
+ struct EncoderData {
+@@ -244,6 +245,12 @@ struct ResolveEncoderData : EncoderData {
+   TextureViewRef dst;
+ };
+ 
++struct DiscardEncoderData : EncoderData {
++  TextureViewRef attachment;
++  unsigned discard_planes;
++  bool full_resource;
++};
++
+ class Presenter;
+ 
+ struct PresentData : EncoderData {
+@@ -720,6 +727,8 @@ public:
+       Rc<Texture> &&texture, uint64_t viewId, unsigned arrayLength, unsigned flag, float depth, uint8_t stencil
+   );
+   void resolveTexture(Rc<Texture> &&src, TextureViewKey src_view, Rc<Texture> &&dst, TextureViewKey dst_view);
++  void discardTexture(Rc<Texture> &&texture, uint64_t viewId, unsigned planeMask, bool fullResource);
++  bool isTextureDiscarded(Rc<Texture> const &texture, uint64_t viewId, unsigned planeBit) const;
+ 
+   RenderEncoderData *startRenderPass(
+       uint8_t dsv_planar_flags, uint8_t dsv_readonly_flags, uint8_t render_target_count, uint64_t argument_buffer_size
+@@ -1012,6 +1021,7 @@ ArgumentEncodingContext::bindOutputTexture<PipelineStage::Pixel>(
+ template <PipelineStage stage>
+ inline void
+ ArgumentEncodingContext::track(GenericAccessTracker &tracker, int flags) {
++  tracker.clearDiscarded();
+   auto current_encoder = currentRenderEncoder();
+   auto id = current_encoder->encoder_id_vertex;
+   EncoderBarrierState &barrier_state = current_encoder->barrier_state;
+@@ -1026,6 +1036,7 @@ ArgumentEncodingContext::track(GenericAccessTracker &tracker, int flags) {
+ template <>
+ inline void
+ ArgumentEncodingContext::track<PipelineStage::Compute>(GenericAccessTracker &tracker, int flags) {
++  tracker.clearDiscarded();
+   auto current_encoder = currentEncoder();
+   EncoderBarrierState &barrier_state = current_encoder->barrier_state;
+   if (flags & ResourceAccess::Write)
+@@ -1039,6 +1050,7 @@ ArgumentEncodingContext::track<PipelineStage::Compute>(GenericAccessTracker &tra
+ template <>
+ inline void
+ ArgumentEncodingContext::track<PipelineStage::Pixel>(GenericAccessTracker &tracker, int flags) {
++  tracker.clearDiscarded();
+   auto current_encoder = currentRenderEncoder();
+   EncoderBarrierState &barrier_state = current_encoder->barrier_state;
+   if (flags & ResourceAccess::Write)
+diff --git a/src/dxmt/dxmt_deptrack.hpp b/src/dxmt/dxmt_deptrack.hpp
+index de3e0b17c76e73c360c5819250d5055d7f234d0d..63c8bc87dd1ccab97b47a8a2e59614ca1fcdb450 100644
+--- a/src/dxmt/dxmt_deptrack.hpp
++++ b/src/dxmt/dxmt_deptrack.hpp
+@@ -275,6 +275,22 @@ public:
+   void accessSharedFragment(EncoderId id, FenceSet &wait_fences, EncoderBarrierState &barrier_state);
+   void accessExclusiveFragment(EncoderId id, FenceSet &wait_fences, EncoderBarrierState &barrier_state, bool uav);
+ 
++  void
++  markDiscarded(uint32_t planes) {
++    discardedMask |= planes & 3u;
++  }
++
++  bool
++  isDiscarded(uint32_t planes) const {
++    uint32_t mask = planes & 3u;
++    return mask != 0 && (discardedMask & mask) == mask;
++  }
++
++  void
++  clearDiscarded() {
++    discardedMask = 0;
++  }
++
+ private:
+   /**
+    * Previous shared access
+@@ -287,6 +303,7 @@ private:
+   uint64_t isShared               : 1 = 0;
+   uint64_t isSharedPreRaster      : 1 = 0;
+   uint64_t lastWriteFromPreRaster : 1 = 0;
++  uint64_t discardedMask          : 2 = 0;
+ };
+ 
+ class FenceLocalityCheck {
+diff --git a/src/dxmt/dxmt_render_pass_opt.hpp b/src/dxmt/dxmt_render_pass_opt.hpp
+index 322f1b41a01280f0b3742b7aa28ba5d23461da83..a39bcb3c6229675e1a5c4712e0e2442d227d8b4b 100644
+--- a/src/dxmt/dxmt_render_pass_opt.hpp
++++ b/src/dxmt/dxmt_render_pass_opt.hpp
+@@ -28,11 +28,28 @@ IsSameAttachmentSubresource(const ViewRef &a, const ViewRef &b) {
+          a->key.array_end == b->key.array_end;
+ }
+ 
++template <typename ViewRef>
++inline bool
++IsAttachmentContainedInView(const ViewRef &att, const ViewRef &container) {
++  if (!att || !container)
++    return false;
++  if (att == container)
++    return true;
++  return att->allocation == container->allocation &&
++         container->key.mip_start <= att->key.mip_start &&
++         container->key.mip_end >= att->key.mip_end &&
++         container->key.array_start <= att->key.array_start &&
++         container->key.array_end >= att->key.array_end;
++}
++
+ /**
+  * When a Clear encoder immediately follows a Render encoder (with no intervening
+  * encoder depending on the Render encoder's outputs), downgrade the store action
+  * of any matching color/depth/stencil attachment to avoid writing dead tile data
+  * (or storing MSAA samples in addition to resolving them).
++ *
++ * Read-only depth/stencil attachments are excluded because two consecutive
++ * read-only passes do not fence-depend on each other.
+  */
+ template <typename RenderData, typename ClearData>
+ inline void
+@@ -40,10 +57,12 @@ OptimizeRenderToClearStoreActions(RenderData *render, const ClearData *clear) {
+   if (render->render_target_array_length != clear->array_length)
+     return;
+   if (clear->clear_dsv) {
+-    if ((clear->clear_dsv & 1) && render->depth.depth_plane == 0 && render->depth.level == 0 &&
++    if ((clear->clear_dsv & 1) && !(render->dsv_readonly_flags & 1) &&
++        render->depth.depth_plane == 0 && render->depth.level == 0 &&
+         render->depth.slice == 0 && IsSameAttachmentSubresource(render->depth.attachment, clear->attachment))
+       render->depth.store_action = DowngradeStoreActionOnClear(render->depth.store_action);
+-    if ((clear->clear_dsv & 2) && render->stencil.depth_plane == 0 && render->stencil.level == 0 &&
++    if ((clear->clear_dsv & 2) && !(render->dsv_readonly_flags & 2) &&
++        render->stencil.depth_plane == 0 && render->stencil.level == 0 &&
+         render->stencil.slice == 0 && IsSameAttachmentSubresource(render->stencil.attachment, clear->attachment))
+       render->stencil.store_action = DowngradeStoreActionOnClear(render->stencil.store_action);
+   } else {
+@@ -68,13 +87,13 @@ OptimizeRenderToRenderStoreActions(RenderData *r0, const RenderData *r1) {
+     return;
+   if (r1->render_target_width < r0->render_target_width || r1->render_target_height < r0->render_target_height)
+     return;
+-  if (r1->depth.load_action == WMTLoadActionClear && !(r1->dsv_readonly_flags & 1) &&
++  if (r1->depth.load_action == WMTLoadActionClear && !(r0->dsv_readonly_flags & 1) && !(r1->dsv_readonly_flags & 1) &&
+       r0->depth.depth_plane == r1->depth.depth_plane && r0->depth.level == r1->depth.level &&
+       r0->depth.slice == r1->depth.slice &&
+       IsSameAttachmentSubresource(r0->depth.attachment, r1->depth.attachment)) {
+     r0->depth.store_action = DowngradeStoreActionOnClear(r0->depth.store_action);
+   }
+-  if (r1->stencil.load_action == WMTLoadActionClear && !(r1->dsv_readonly_flags & 2) &&
++  if (r1->stencil.load_action == WMTLoadActionClear && !(r0->dsv_readonly_flags & 2) && !(r1->dsv_readonly_flags & 2) &&
+       r0->stencil.depth_plane == r1->stencil.depth_plane && r0->stencil.level == r1->stencil.level &&
+       r0->stencil.slice == r1->stencil.slice &&
+       IsSameAttachmentSubresource(r0->stencil.attachment, r1->stencil.attachment)) {
+@@ -95,4 +114,42 @@ OptimizeRenderToRenderStoreActions(RenderData *r0, const RenderData *r1) {
+   }
+ }
+ 
++/**
++ * When a DiscardView/DiscardResource follows a Render encoder (with no intervening
++ * encoder depending on the Render encoder's outputs), downgrade the store action of
++ * any attachment whose subresource range is covered by the discard.
++ *
++ * Read-only depth/stencil attachments are excluded because two consecutive
++ * read-only passes do not fence-depend on each other.
++ */
++template <typename RenderData, typename DiscardData>
++inline void
++OptimizeRenderToDiscardStoreActions(RenderData *render, const DiscardData *discard) {
++  if (!discard->attachment || !discard->discard_planes)
++    return;
++  if ((discard->discard_planes & 1) && !(render->dsv_readonly_flags & 1) &&
++      (discard->full_resource ||
++       (render->depth.depth_plane == 0 && render->depth.level == 0 && render->depth.slice == 0)) &&
++      IsAttachmentContainedInView(render->depth.attachment, discard->attachment)) {
++    render->depth.store_action = DowngradeStoreActionOnClear(render->depth.store_action);
++  }
++  if ((discard->discard_planes & 2) && !(render->dsv_readonly_flags & 2) &&
++      (discard->full_resource ||
++       (render->stencil.depth_plane == 0 && render->stencil.level == 0 && render->stencil.slice == 0)) &&
++      IsAttachmentContainedInView(render->stencil.attachment, discard->attachment)) {
++    render->stencil.store_action = DowngradeStoreActionOnClear(render->stencil.store_action);
++  }
++  if (discard->discard_planes & 1) {
++    for (unsigned i = 0; i < render->render_target_count; i++) {
++      auto &color = render->colors[i];
++      if (!color.attachment)
++        continue;
++      if ((discard->full_resource || (color.depth_plane == 0 && color.level == 0 && color.slice == 0)) &&
++          IsAttachmentContainedInView(color.attachment, discard->attachment)) {
++        color.store_action = DowngradeStoreActionOnClear(color.store_action);
++      }
++    }
++  }
++}
++
+ } // namespace dxmt
+diff --git a/tests/regression/discard_view_opt.cpp b/tests/regression/discard_view_opt.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..a3abefadcc020a651968af78a9585dbec7cbe2d8
+--- /dev/null
++++ b/tests/regression/discard_view_opt.cpp
+@@ -0,0 +1,149 @@
++#include "../../src/dxmt/dxmt_deptrack.hpp"
++#include "../../src/dxmt/dxmt_render_pass_opt.hpp"
++#include <array>
++#include <cassert>
++#include <cstdint>
++
++struct FakeKey {
++  uint32_t mip_start = 0, mip_end = 1, array_start = 0, array_end = 1;
++};
++
++struct FakeView {
++  void *allocation = nullptr;
++  FakeKey key{};
++};
++
++struct FakeAttachment {
++  FakeView *attachment = nullptr;
++  WMTLoadAction load_action = WMTLoadActionLoad;
++  WMTStoreAction store_action = WMTStoreActionStore;
++  uint16_t level = 0;
++  uint16_t slice = 0;
++  uint32_t depth_plane = 0;
++};
++
++struct FakeRender {
++  std::array<FakeAttachment, 8> colors{};
++  FakeAttachment depth{};
++  FakeAttachment stencil{};
++  uint16_t render_target_array_length = 1;
++  uint32_t render_target_width = 1024;
++  uint32_t render_target_height = 768;
++  uint8_t dsv_readonly_flags = 0;
++  uint8_t render_target_count = 1;
++};
++
++struct FakeClear {
++  FakeView *attachment = nullptr;
++  unsigned clear_dsv = 0;
++  unsigned array_length = 1;
++};
++
++struct FakeDiscard {
++  FakeView *attachment = nullptr;
++  unsigned discard_planes = 0;
++  bool full_resource = false;
++};
++
++int main() {
++  // 1. GenericAccessTracker discard plane bits (forward LoadActionDontCare tracking).
++  {
++    dxmt::GenericAccessTracker tracker{};
++    assert(!tracker.isDiscarded(1));
++    assert(!tracker.isDiscarded(2));
++    assert(!tracker.isDiscarded(3));
++
++    tracker.markDiscarded(1);
++    assert(tracker.isDiscarded(1));
++    assert(!tracker.isDiscarded(2));
++    assert(!tracker.isDiscarded(3));
++
++    tracker.markDiscarded(2);
++    assert(tracker.isDiscarded(1));
++    assert(tracker.isDiscarded(2));
++    assert(tracker.isDiscarded(3));
++
++    tracker.clearDiscarded();
++    assert(!tracker.isDiscarded(1));
++    assert(!tracker.isDiscarded(2));
++  }
++
++  int alloc_c0 = 0, alloc_d0 = 0, alloc_other = 0;
++  FakeView c0_slice0{&alloc_c0, {0, 1, 0, 1}};
++  FakeView c0_full{&alloc_c0, {0, 4, 0, 6}};
++  FakeView c0_array4{&alloc_c0, {0, 1, 0, 4}};
++  FakeView d0{&alloc_d0, {0, 1, 0, 1}};
++  FakeView other{&alloc_other, {0, 1, 0, 1}};
++
++  // 2. Render (MSAA resolve) -> DiscardView(color) downgrades StoreAndMultisampleResolve -> MultisampleResolve,
++  //    leaving other color targets and depth untouched.
++  {
++    FakeRender r0{};
++    r0.render_target_count = 2;
++    r0.colors[0] = {&c0_slice0, WMTLoadActionLoad, WMTStoreActionStoreAndMultisampleResolve};
++    r0.colors[1] = {&other, WMTLoadActionLoad, WMTStoreActionStore};
++    r0.depth = {&d0, WMTLoadActionLoad, WMTStoreActionStore};
++    FakeDiscard d{&c0_slice0, 1, false};
++    dxmt::OptimizeRenderToDiscardStoreActions(&r0, &d);
++    assert(r0.colors[0].store_action == WMTStoreActionMultisampleResolve);
++    assert(r0.colors[1].store_action == WMTStoreActionStore);
++    assert(r0.depth.store_action == WMTStoreActionStore);
++  }
++
++  // 3. Render -> DiscardView(dsv) downgrades only discarded depth/stencil planes.
++  {
++    FakeRender r0{};
++    r0.depth = {&d0, WMTLoadActionLoad, WMTStoreActionStore};
++    r0.stencil = {&d0, WMTLoadActionLoad, WMTStoreActionStore};
++    FakeDiscard d_depth{&d0, 1, false};
++    dxmt::OptimizeRenderToDiscardStoreActions(&r0, &d_depth);
++    assert(r0.depth.store_action == WMTStoreActionDontCare);
++    assert(r0.stencil.store_action == WMTStoreActionStore);
++
++    FakeDiscard d_stencil{&d0, 2, false};
++    dxmt::OptimizeRenderToDiscardStoreActions(&r0, &d_stencil);
++    assert(r0.stencil.store_action == WMTStoreActionDontCare);
++  }
++
++  // 4. DiscardResource (full mip/array view) downgrades narrow subresource attachment.
++  {
++    FakeRender r0{};
++    r0.colors[0] = {&c0_slice0, WMTLoadActionLoad, WMTStoreActionStore};
++    FakeDiscard d_full{&c0_full, 3, true};
++    dxmt::OptimizeRenderToDiscardStoreActions(&r0, &d_full);
++    assert(r0.colors[0].store_action == WMTStoreActionDontCare);
++  }
++
++  // 5. Narrow single-slice DiscardView must NOT downgrade a wider multi-slice attachment.
++  {
++    FakeRender r0{};
++    r0.render_target_array_length = 4;
++    r0.colors[0] = {&c0_array4, WMTLoadActionLoad, WMTStoreActionStore};
++    FakeDiscard d_narrow{&c0_slice0, 1, false};
++    dxmt::OptimizeRenderToDiscardStoreActions(&r0, &d_narrow);
++    assert(r0.colors[0].store_action == WMTStoreActionStore);
++  }
++
++  // 6. Read-only DSV on r0 must NOT be downgraded (concurrent read-only passes do not fence-depend).
++  {
++    FakeRender r0{};
++    r0.depth = {&d0, WMTLoadActionLoad, WMTStoreActionStore};
++    r0.stencil = {&d0, WMTLoadActionLoad, WMTStoreActionStore};
++    r0.dsv_readonly_flags = 1; // depth read-only, stencil writable
++    FakeDiscard d_both{&d0, 3, false};
++    dxmt::OptimizeRenderToDiscardStoreActions(&r0, &d_both);
++    assert(r0.depth.store_action == WMTStoreActionStore);
++    assert(r0.stencil.store_action == WMTStoreActionDontCare);
++
++    FakeRender r1{};
++    r1.depth = {&d0, WMTLoadActionClear, WMTStoreActionStore};
++    r0.stencil.store_action = WMTStoreActionStore;
++    dxmt::OptimizeRenderToRenderStoreActions(&r0, &r1);
++    assert(r0.depth.store_action == WMTStoreActionStore);
++
++    FakeClear c{&d0, 3, 1};
++    dxmt::OptimizeRenderToClearStoreActions(&r0, &c);
++    assert(r0.depth.store_action == WMTStoreActionStore);
++    assert(r0.stencil.store_action == WMTStoreActionDontCare);
++  }
++}
+diff --git a/tests/regression/meson.build b/tests/regression/meson.build
+index 2396eefb0a9aa15cd43d1093585bc4f6ecb424f3..63f2698d434f4999e8384235f4cc4fc8aac91a29 100644
+--- a/tests/regression/meson.build
++++ b/tests/regression/meson.build
+@@ -28,3 +28,5 @@ test('encoder-command-batch', executable('encoder-command-batch', 'encoder_comma
+      include_directories: inc))
+ test('render-pass-store-action', executable('render-pass-store-action', 'render_pass_store_action.cpp',
+      include_directories: inc))
++test('discard-view-opt', executable('discard-view-opt', 'discard_view_opt.cpp',
++     include_directories: inc))

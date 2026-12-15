@@ -1,0 +1,311 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 21:11:51 +0100
+Subject: [PATCH 36/40] dxmt: downgrade render-pass store actions when a later
+ pass clears the attachment
+
+flushCommands() optimizes encoders back-to-front, so a Clear before a Render pass is absorbed into the latter pass's WMTLoadActionClear and turned into EncoderType::Null before earlier render passes are visited. checkEncoderRelation(Render, Render) never checked whether the latter pass cleared an attachment of the former, and Render->Clear only checked depth/stencil (not color or MSAA resolve).
+
+Downgrade WMTStoreActionStore -> WMTStoreActionDontCare and WMTStoreActionStoreAndMultisampleResolve -> WMTStoreActionMultisampleResolve in both Render->Clear (including color) and Render->Render when the adjacent later pass overwrites the same attachment subresource with WMTLoadActionClear. Also preserve r1's depth/stencil store_action when merging r0 into r1, matching color attachments.
+
+Co-Authored-By: Gemini <noreply@google.com>
+---
+ src/dxmt/dxmt_context.cpp                     |  13 +-
+ src/dxmt/dxmt_render_pass_opt.hpp             |  98 ++++++++++++++
+ tests/regression/meson.build                  |   2 +
+ tests/regression/render_pass_store_action.cpp | 124 ++++++++++++++++++
+ 4 files changed, 229 insertions(+), 8 deletions(-)
+ create mode 100644 src/dxmt/dxmt_render_pass_opt.hpp
+ create mode 100644 tests/regression/render_pass_store_action.cpp
+
+diff --git a/src/dxmt/dxmt_context.cpp b/src/dxmt/dxmt_context.cpp
+index d95051cca61caea9f2a3bdb376792ec84327687f..d7709f7c9b5e7a6e5a73c4d293cd089c2b07f337 100644
+--- a/src/dxmt/dxmt_context.cpp
++++ b/src/dxmt/dxmt_context.cpp
+@@ -24,6 +24,7 @@
+ #include "dxmt_format.hpp"
+ #include "dxmt_occlusion_query.hpp"
+ #include "dxmt_presenter.hpp"
++#include "dxmt_render_pass_opt.hpp"
+ #include "wsi_platform.hpp"
+ #include <cstdint>
+ #include <cfloat>
+@@ -1438,12 +1439,9 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
+       auto render = reinterpret_cast<RenderEncoderData *>(former);
+       auto clear = reinterpret_cast<ClearEncoderData *>(latter);
+ 
+-      // DontCare can be used because it's going to be cleared anyway
+-      // just keep in mind DontCare != DontStore
+-      if (clear->clear_dsv & 1 && render->depth.attachment == clear->attachment)
+-        render->depth.store_action = WMTStoreActionDontCare;
+-      if (clear->clear_dsv & 2 && render->stencil.attachment == clear->attachment)
+-        render->stencil.store_action = WMTStoreActionDontCare;
++      // DontCare (or MultisampleResolve without Store) can be used because the attachment
++      // is going to be cleared before any subsequent read.
++      OptimizeRenderToClearStoreActions(render, clear);
+     }
+     if (former->type == EncoderType::Render && latter->type == EncoderType::Resolve) {
+       auto render = reinterpret_cast<RenderEncoderData *>(former);
+@@ -1482,10 +1480,8 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
+ 
+       r1->depth.load_action = r0->depth.load_action;
+       r1->depth.clear_depth = r0->depth.clear_depth;
+-      r1->depth.store_action = r0->depth.store_action;
+       r1->stencil.load_action = r0->stencil.load_action;
+       r1->stencil.clear_stencil = r0->stencil.clear_stencil;
+-      r1->stencil.store_action = r0->stencil.store_action;
+ 
+       PrependCommandList(r0->cmd_head, r0->cmd_tail, r1->cmd_head, r1->cmd_tail);
+       r1->use_tessellation = r0->use_tessellation || r1->use_tessellation;
+@@ -1526,6 +1522,7 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
+ 
+       return DXMT_ENCODER_LIST_OP_SYNCHRONIZE;
+     }
++    OptimizeRenderToRenderStoreActions(r0, r1);
+   }
+ 
+   return hasDataDependency(latter, former) ? DXMT_ENCODER_LIST_OP_SYNCHRONIZE : DXMT_ENCODER_LIST_OP_SWAP;
+diff --git a/src/dxmt/dxmt_render_pass_opt.hpp b/src/dxmt/dxmt_render_pass_opt.hpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..322f1b41a01280f0b3742b7aa28ba5d23461da83
+--- /dev/null
++++ b/src/dxmt/dxmt_render_pass_opt.hpp
+@@ -0,0 +1,98 @@
++#pragma once
++
++#include "winemetal.h"
++
++namespace dxmt {
++
++inline WMTStoreAction
++DowngradeStoreActionOnClear(WMTStoreAction action) {
++  switch (action) {
++  case WMTStoreActionStore:
++    return WMTStoreActionDontCare;
++  case WMTStoreActionStoreAndMultisampleResolve:
++    return WMTStoreActionMultisampleResolve;
++  default:
++    return action;
++  }
++}
++
++template <typename ViewRef>
++inline bool
++IsSameAttachmentSubresource(const ViewRef &a, const ViewRef &b) {
++  if (!a || !b)
++    return false;
++  if (a == b)
++    return true;
++  return a->allocation == b->allocation && a->key.mip_start == b->key.mip_start &&
++         a->key.mip_end == b->key.mip_end && a->key.array_start == b->key.array_start &&
++         a->key.array_end == b->key.array_end;
++}
++
++/**
++ * When a Clear encoder immediately follows a Render encoder (with no intervening
++ * encoder depending on the Render encoder's outputs), downgrade the store action
++ * of any matching color/depth/stencil attachment to avoid writing dead tile data
++ * (or storing MSAA samples in addition to resolving them).
++ */
++template <typename RenderData, typename ClearData>
++inline void
++OptimizeRenderToClearStoreActions(RenderData *render, const ClearData *clear) {
++  if (render->render_target_array_length != clear->array_length)
++    return;
++  if (clear->clear_dsv) {
++    if ((clear->clear_dsv & 1) && render->depth.depth_plane == 0 && render->depth.level == 0 &&
++        render->depth.slice == 0 && IsSameAttachmentSubresource(render->depth.attachment, clear->attachment))
++      render->depth.store_action = DowngradeStoreActionOnClear(render->depth.store_action);
++    if ((clear->clear_dsv & 2) && render->stencil.depth_plane == 0 && render->stencil.level == 0 &&
++        render->stencil.slice == 0 && IsSameAttachmentSubresource(render->stencil.attachment, clear->attachment))
++      render->stencil.store_action = DowngradeStoreActionOnClear(render->stencil.store_action);
++  } else {
++    for (unsigned i = 0; i < render->render_target_count; i++) {
++      auto &color = render->colors[i];
++      if (color.depth_plane == 0 && color.level == 0 && color.slice == 0 &&
++          IsSameAttachmentSubresource(color.attachment, clear->attachment))
++        color.store_action = DowngradeStoreActionOnClear(color.store_action);
++    }
++  }
++}
++
++/**
++ * When an earlier Clear was absorbed into r1's WMTLoadActionClear before r0 was
++ * visited, r0 sees r1 directly instead of the Clear. Downgrade r0's store action
++ * for any attachment that r1 overwrites with a full-area WMTLoadActionClear.
++ */
++template <typename RenderData>
++inline void
++OptimizeRenderToRenderStoreActions(RenderData *r0, const RenderData *r1) {
++  if (r0->render_target_array_length != r1->render_target_array_length)
++    return;
++  if (r1->render_target_width < r0->render_target_width || r1->render_target_height < r0->render_target_height)
++    return;
++  if (r1->depth.load_action == WMTLoadActionClear && !(r1->dsv_readonly_flags & 1) &&
++      r0->depth.depth_plane == r1->depth.depth_plane && r0->depth.level == r1->depth.level &&
++      r0->depth.slice == r1->depth.slice &&
++      IsSameAttachmentSubresource(r0->depth.attachment, r1->depth.attachment)) {
++    r0->depth.store_action = DowngradeStoreActionOnClear(r0->depth.store_action);
++  }
++  if (r1->stencil.load_action == WMTLoadActionClear && !(r1->dsv_readonly_flags & 2) &&
++      r0->stencil.depth_plane == r1->stencil.depth_plane && r0->stencil.level == r1->stencil.level &&
++      r0->stencil.slice == r1->stencil.slice &&
++      IsSameAttachmentSubresource(r0->stencil.attachment, r1->stencil.attachment)) {
++    r0->stencil.store_action = DowngradeStoreActionOnClear(r0->stencil.store_action);
++  }
++  for (unsigned i = 0; i < r0->render_target_count; i++) {
++    auto &c0 = r0->colors[i];
++    if (!c0.attachment)
++      continue;
++    for (unsigned k = 0; k < r1->render_target_count; k++) {
++      const auto &c1 = r1->colors[k];
++      if (c1.load_action == WMTLoadActionClear && c0.depth_plane == c1.depth_plane && c0.level == c1.level &&
++          c0.slice == c1.slice && IsSameAttachmentSubresource(c0.attachment, c1.attachment)) {
++        c0.store_action = DowngradeStoreActionOnClear(c0.store_action);
++        break;
++      }
++    }
++  }
++}
++
++} // namespace dxmt
+diff --git a/tests/regression/meson.build b/tests/regression/meson.build
+index 95f910be602587f5746f3bde0847d586399f444e..2396eefb0a9aa15cd43d1093585bc4f6ecb424f3 100644
+--- a/tests/regression/meson.build
++++ b/tests/regression/meson.build
+@@ -26,3 +26,5 @@ test('residency-set-batch', executable('residency-set-batch', 'residency_set_bat
+      include_directories: [inc, include_directories('../../include')]))
+ test('encoder-command-batch', executable('encoder-command-batch', 'encoder_command_batch.cpp',
+      include_directories: inc))
++test('render-pass-store-action', executable('render-pass-store-action', 'render_pass_store_action.cpp',
++     include_directories: inc))
+diff --git a/tests/regression/render_pass_store_action.cpp b/tests/regression/render_pass_store_action.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..b57596fa1293071c4cd1ad33e26f1fa42550a202
+--- /dev/null
++++ b/tests/regression/render_pass_store_action.cpp
+@@ -0,0 +1,124 @@
++#include "../../src/dxmt/dxmt_render_pass_opt.hpp"
++#include <array>
++#include <cassert>
++#include <cstdint>
++
++struct FakeKey {
++  uint32_t mip_start = 0, mip_end = 1, array_start = 0, array_end = 1;
++};
++
++struct FakeView {
++  void *allocation = nullptr;
++  FakeKey key{};
++};
++
++struct FakeAttachment {
++  FakeView *attachment = nullptr;
++  WMTLoadAction load_action = WMTLoadActionLoad;
++  WMTStoreAction store_action = WMTStoreActionStore;
++  uint16_t level = 0;
++  uint16_t slice = 0;
++  uint32_t depth_plane = 0;
++};
++
++struct FakeRender {
++  std::array<FakeAttachment, 8> colors{};
++  FakeAttachment depth{};
++  FakeAttachment stencil{};
++  uint16_t render_target_array_length = 1;
++  uint32_t render_target_width = 1024;
++  uint32_t render_target_height = 768;
++  uint8_t dsv_readonly_flags = 0;
++  uint8_t render_target_count = 1;
++};
++
++struct FakeClear {
++  FakeView *attachment = nullptr;
++  unsigned clear_dsv = 0;
++  unsigned array_length = 1;
++};
++
++int main() {
++  int alloc_c0 = 0, alloc_d0 = 0, alloc_other = 0;
++  FakeView c0_unorm{&alloc_c0, {0, 1, 0, 1}};
++  FakeView c0_srgb{&alloc_c0, {0, 1, 0, 1}};
++  FakeView c0_mip1{&alloc_c0, {1, 2, 0, 1}};
++  FakeView d0{&alloc_d0, {0, 1, 0, 1}};
++  FakeView other{&alloc_other, {0, 1, 0, 1}};
++
++  // 1. Render -> Render where r1 absorbed a depth clear (VRChat R41 -> R17, R11 -> R25):
++  //    r0's depth store becomes DontCare; color (loaded by r1) stays Store.
++  {
++    FakeRender r0{}, r1{};
++    r0.colors[0] = {&c0_unorm, WMTLoadActionLoad, WMTStoreActionStore};
++    r0.depth = {&d0, WMTLoadActionLoad, WMTStoreActionStore};
++    r1.colors[0] = {&c0_unorm, WMTLoadActionLoad, WMTStoreActionStore};
++    r1.depth = {&d0, WMTLoadActionClear, WMTStoreActionStore};
++    dxmt::OptimizeRenderToRenderStoreActions(&r0, &r1);
++    assert(r0.depth.store_action == WMTStoreActionDontCare);
++    assert(r0.colors[0].store_action == WMTStoreActionStore);
++  }
++
++  // 2. MSAA color StoreAndMultisampleResolve downgraded to MultisampleResolve when r1 clears color
++  //    (even via a format-reinterpreted sRGB view of the same subresource).
++  {
++    FakeRender r0{}, r1{};
++    r0.colors[0] = {&c0_unorm, WMTLoadActionLoad, WMTStoreActionStoreAndMultisampleResolve};
++    r1.colors[0] = {&c0_srgb, WMTLoadActionClear, WMTStoreActionStore};
++    dxmt::OptimizeRenderToRenderStoreActions(&r0, &r1);
++    assert(r0.colors[0].store_action == WMTStoreActionMultisampleResolve);
++  }
++
++  // 3. Different mip level must NOT downgrade store action.
++  {
++    FakeRender r0{}, r1{};
++    r0.colors[0] = {&c0_unorm, WMTLoadActionLoad, WMTStoreActionStore};
++    r1.colors[0] = {&c0_mip1, WMTLoadActionClear, WMTStoreActionStore};
++    dxmt::OptimizeRenderToRenderStoreActions(&r0, &r1);
++    assert(r0.colors[0].store_action == WMTStoreActionStore);
++  }
++
++  // 4. Smaller render area on r1 must NOT downgrade r0's store action.
++  {
++    FakeRender r0{}, r1{};
++    r0.depth = {&d0, WMTLoadActionLoad, WMTStoreActionStore};
++    r1.depth = {&d0, WMTLoadActionClear, WMTStoreActionStore};
++    r1.render_target_width = 512;
++    dxmt::OptimizeRenderToRenderStoreActions(&r0, &r1);
++    assert(r0.depth.store_action == WMTStoreActionStore);
++  }
++
++  // 5. Read-only DSV on r1 must NOT downgrade r0's depth store.
++  {
++    FakeRender r0{}, r1{};
++    r0.depth = {&d0, WMTLoadActionLoad, WMTStoreActionStore};
++    r1.depth = {&d0, WMTLoadActionClear, WMTStoreActionStore};
++    r1.dsv_readonly_flags = 1;
++    dxmt::OptimizeRenderToRenderStoreActions(&r0, &r1);
++    assert(r0.depth.store_action == WMTStoreActionStore);
++  }
++
++  // 6. Render -> Clear downgrades color StoreAndMultisampleResolve -> MultisampleResolve,
++  //    and leaves non-matching attachments untouched.
++  {
++    FakeRender r0{};
++    r0.render_target_count = 2;
++    r0.colors[0] = {&c0_unorm, WMTLoadActionLoad, WMTStoreActionStoreAndMultisampleResolve};
++    r0.colors[1] = {&other, WMTLoadActionLoad, WMTStoreActionStore};
++    FakeClear clear{&c0_unorm, 0, 1};
++    dxmt::OptimizeRenderToClearStoreActions(&r0, &clear);
++    assert(r0.colors[0].store_action == WMTStoreActionMultisampleResolve);
++    assert(r0.colors[1].store_action == WMTStoreActionStore);
++  }
++
++  // 7. Render -> Clear for depth/stencil downgrades only the cleared plane.
++  {
++    FakeRender r0{};
++    r0.depth = {&d0, WMTLoadActionLoad, WMTStoreActionStore};
++    r0.stencil = {&d0, WMTLoadActionLoad, WMTStoreActionStore};
++    FakeClear clear{&d0, 1, 1};
++    dxmt::OptimizeRenderToClearStoreActions(&r0, &clear);
++    assert(r0.depth.store_action == WMTStoreActionDontCare);
++    assert(r0.stencil.store_action == WMTStoreActionStore);
++  }
++}
