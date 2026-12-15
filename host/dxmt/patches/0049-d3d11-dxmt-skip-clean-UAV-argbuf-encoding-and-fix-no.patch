@@ -1,0 +1,1392 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 23:02:29 +0100
+Subject: [PATCH 49/54] d3d11,dxmt: skip clean UAV argbuf encoding and fix
+ non-replaced counter rebind
+
+- Skip PreAllocateArgumentBuffer/encodeShaderResources/makeResident/Set*BufferOffset when SRVs, samplers, and referenced UAV slots are clean (under d3d11.optimizeStateUpdates), emitting ArgumentEncodingContext::trackShaderUAVs<stage> instead so GenericAccessTracker intrapass barriers and BeginUAVOverlap/EndUAVOverlap stay intact.
+
+- Scope SetShader UAV dirtying to Compute and Pixel stages (with per-stage dirty masks for non-PS graphics stages whose reflection has UAVSlotMask != 0, plus pipeline-kind switch dirtying in Finalize*RenderPipeline).
+
+- Fix masked counter rebind bug in CSSetUnorderedAccessViews, OMSetRenderTargetsAndUnorderedAccessViews, and UpdateUAVCounter when !replaced && InitialCount != ~0u && pUAV->hasCounter().
+
+- Add standalone regression test tests/regression/uav_binding_dirty.cpp.
+
+Co-Authored-By: Gemini <noreply@google.com>
+---
+ src/d3d11/d3d11_context_impl.cpp       | 142 +++-
+ src/dxmt/dxmt_context.cpp              | 159 +++--
+ src/dxmt/dxmt_context.hpp              |   7 +
+ tests/regression/meson.build           |  13 +
+ tests/regression/uav_binding_dirty.cpp | 890 +++++++++++++++++++++++++
+ 5 files changed, 1131 insertions(+), 80 deletions(-)
+ create mode 100644 tests/regression/uav_binding_dirty.cpp
+
+diff --git a/src/d3d11/d3d11_context_impl.cpp b/src/d3d11/d3d11_context_impl.cpp
+index 163b330d8abb032422fd1420d027b467f4002102..9b6829e7d3cc97285567810f46508080be4175b2 100644
+--- a/src/d3d11/d3d11_context_impl.cpp
++++ b/src/d3d11/d3d11_context_impl.cpp
+@@ -2621,19 +2621,15 @@ public:
+         if (InitialCount != ~0u) {
+           UpdateUAVCounter(pUAV, InitialCount);
+         }
+-        if (!replaced)
++        if (!replaced) {
++          if (InitialCount != ~0u && pUAV->hasCounter()) {
++            UAVs.set_dirty(Slot);
++            EmitBindUnorderedAccessView<PipelineStage::Compute>(Slot, pUAV);
++          }
+           continue;
+-        entry.View = pUAV;
+-        if (auto buffer = pUAV->buffer()) {
+-          EmitST([=, buffer = std::move(buffer), viewId = pUAV->viewId(), counter = pUAV->counter(),
+-                  slice = pUAV->bufferSlice()](ArgumentEncodingContext &enc) mutable {
+-            enc.bindOutputBuffer<PipelineStage::Compute>(Slot, forward_rc(buffer), viewId, forward_rc(counter), slice);
+-          });
+-        } else {
+-          EmitST([=, texture = pUAV->texture(), viewId = pUAV->viewId()](ArgumentEncodingContext &enc) mutable {
+-            enc.bindOutputTexture<PipelineStage::Compute>(Slot, forward_rc(texture), viewId);
+-          });
+         }
++        entry.View = pUAV;
++        EmitBindUnorderedAccessView<PipelineStage::Compute>(Slot, pUAV);
+         ResolveSRVHazard<PipelineStage::Compute>(pUAV);
+       } else {
+         if (UAVs.unbind(Slot)) {
+@@ -2993,24 +2989,22 @@ public:
+           if (InitialCount != ~0u) {
+             UpdateUAVCounter(pUAV, InitialCount);
+           }
+-          if (!replaced)
++          if (!replaced) {
++            if (InitialCount != ~0u && pUAV->hasCounter()) {
++              MarkOutputMergerUAVSlotDirty(Slot);
++              EmitBindUnorderedAccessView<PipelineStage::Pixel>(Slot, pUAV);
++            }
+             continue;
+-          entry.View = pUAV;
+-          if (auto buffer = pUAV->buffer()) {
+-            EmitST([=, buffer = std::move(buffer), viewId = pUAV->viewId(), counter = pUAV->counter(),
+-                    slice = pUAV->bufferSlice()](ArgumentEncodingContext &enc) mutable {
+-              enc.bindOutputBuffer<PipelineStage::Pixel>(Slot, forward_rc(buffer), viewId, forward_rc(counter), slice);
+-            });
+-          } else {
+-            EmitST([=, texture = pUAV->texture(), viewId = pUAV->viewId()](ArgumentEncodingContext &enc) mutable {
+-              enc.bindOutputTexture<PipelineStage::Pixel>(Slot, forward_rc(texture), viewId);
+-            });
+           }
++          entry.View = pUAV;
++          MarkNonPixelUAVSlotDirty(Slot);
++          EmitBindUnorderedAccessView<PipelineStage::Pixel>(Slot, pUAV);
+ 
+           OMResolveSRVHazard(pUAV);
+           ResolveIAHazard(pUAV);
+         } else {
+           if (UAVs.unbind(Slot)) {
++            MarkNonPixelUAVSlotDirty(Slot);
+             EmitST([=](ArgumentEncodingContext &enc) {
+               enc.bindOutputBuffer<PipelineStage::Pixel>(Slot, {}, 0, {}, {});
+             });
+@@ -3400,13 +3394,25 @@ public:
+     auto &UAVBindingSet = stage == PipelineStage::Compute ? state_.ComputeStageUAV.UAVs : state_.OutputMerger.UAVs;
+ 
+     auto managed_shader = ShaderStage.Shader->GetManagedShader();
++    if (!managed_shader) {
++      return;
++    }
+     const MTL_SHADER_REFLECTION *reflection = &managed_shader->reflection();
+ 
+     bool dirty_cbuffer = ShaderStage.ConstantBuffers.any_dirty_masked(reflection->ConstantBufferSlotMask);
+     bool dirty_sampler = ShaderStage.Samplers.any_dirty_masked(reflection->SamplerSlotMask);
+     bool dirty_srv = ShaderStage.SRVs.any_dirty_masked(reflection->SRVSlotMaskHi, reflection->SRVSlotMaskLo);
+     bool uav_bound = UAVBindingSet.any_bound_masked(reflection->UAVSlotMask);
+-    if (!dirty_cbuffer && !dirty_sampler && !dirty_srv && !uav_bound)
++    bool dirty_uav = false;
++    if constexpr (stage == PipelineStage::Pixel || stage == PipelineStage::Compute) {
++      dirty_uav = UAVBindingSet.any_dirty_masked(reflection->UAVSlotMask);
++    } else {
++      dirty_uav = (non_pixel_uav_dirty_mask_[unsigned(stage)] & reflection->UAVSlotMask) != 0;
++    }
++    if (!optimize_state_updates_ && !dirty_uav) {
++      dirty_uav = uav_bound;
++    }
++    if (!dirty_cbuffer && !dirty_sampler && !dirty_srv && !dirty_uav && !uav_bound)
+       return;
+ 
+     if (reflection->NumConstantBuffers && dirty_cbuffer) {
+@@ -3418,16 +3424,24 @@ public:
+       ShaderStage.ConstantBuffers.clear_dirty_mask(reflection->ConstantBufferSlotMask);
+     }
+ 
+-    if (reflection->NumArguments && (dirty_sampler || dirty_srv || uav_bound)) {
+-      auto ArgumentTableQwords = reflection->ArgumentTableQwords;
+-      auto offset = PreAllocateArgumentBuffer(ArgumentTableQwords << 3, 32);
+-      EmitST([=, arg = managed_shader->arguments_info()](ArgumentEncodingContext &enc) {
+-        enc.encodeShaderResources<stage, kind>(reflection, arg, offset);
+-      });
+-      ShaderStage.Samplers.clear_dirty_mask(reflection->SamplerSlotMask);
+-      ShaderStage.SRVs.clear_dirty_mask(reflection->SRVSlotMaskHi, reflection->SRVSlotMaskLo);
+-      if (stage == PipelineStage::Pixel || stage == PipelineStage::Compute) {
+-        UAVBindingSet.clear_dirty_mask(reflection->UAVSlotMask);
++    if (reflection->NumArguments) {
++      if (dirty_sampler || dirty_srv || dirty_uav) {
++        auto ArgumentTableQwords = reflection->ArgumentTableQwords;
++        auto offset = PreAllocateArgumentBuffer(ArgumentTableQwords << 3, 32);
++        EmitST([=, arg = managed_shader->arguments_info()](ArgumentEncodingContext &enc) {
++          enc.encodeShaderResources<stage, kind>(reflection, arg, offset);
++        });
++        ShaderStage.Samplers.clear_dirty_mask(reflection->SamplerSlotMask);
++        ShaderStage.SRVs.clear_dirty_mask(reflection->SRVSlotMaskHi, reflection->SRVSlotMaskLo);
++        if constexpr (stage == PipelineStage::Pixel || stage == PipelineStage::Compute) {
++          UAVBindingSet.clear_dirty_mask(reflection->UAVSlotMask);
++        } else {
++          non_pixel_uav_dirty_mask_[unsigned(stage)] &= ~reflection->UAVSlotMask;
++        }
++      } else if (uav_bound) {
++        EmitST([reflection, arg = managed_shader->arguments_info()](ArgumentEncodingContext &enc) {
++          enc.trackShaderUAVs<stage>(reflection, arg);
++        });
+       }
+     }
+   }
+@@ -3506,8 +3520,11 @@ public:
+         }
+         if constexpr (stage == PipelineStage::Compute) {
+           state_.ComputeStageUAV.UAVs.set_dirty();
+-        } else {
++        } else if constexpr (stage == PipelineStage::Pixel) {
+           state_.OutputMerger.UAVs.set_dirty();
++        } else if (auto managed = ShaderStage.Shader->GetManagedShader();
++                   managed && managed->reflection().UAVSlotMask) {
++          non_pixel_uav_dirty_mask_[unsigned(stage)] = ~0ull;
+         }
+       } else {
+         D3D11_ASSERT(0 && "unexpected shader object");
+@@ -3777,6 +3794,47 @@ public:
+     }
+   }
+ 
++  /**
++   * Emits a state command binding a UAV buffer (with counter) or texture to the encoding context.
++   */
++  template <PipelineStage Stage>
++  void
++  EmitBindUnorderedAccessView(unsigned Slot, D3D11UnorderedAccessView *pUAV) {
++    if (auto buffer = pUAV->buffer()) {
++      EmitST([Slot, buffer = std::move(buffer), viewId = pUAV->viewId(), counter = pUAV->counter(),
++              slice = pUAV->bufferSlice()](ArgumentEncodingContext &enc) mutable {
++        enc.bindOutputBuffer<Stage>(Slot, forward_rc(buffer), viewId, forward_rc(counter), slice);
++      });
++    } else {
++      EmitST([Slot, texture = pUAV->texture(), viewId = pUAV->viewId()](ArgumentEncodingContext &enc) mutable {
++        enc.bindOutputTexture<Stage>(Slot, forward_rc(texture), viewId);
++      });
++    }
++  }
++
++  /**
++   * Marks an OM UAV slot dirty for pre-raster graphics stages independently of Pixel's clear_dirty_mask.
++   */
++  void
++  MarkNonPixelUAVSlotDirty(unsigned slot) {
++    if (slot >= D3D11_1_UAV_SLOT_COUNT)
++      return;
++    uint64_t bit = 1ull << slot;
++    non_pixel_uav_dirty_mask_[unsigned(PipelineStage::Vertex)] |= bit;
++    non_pixel_uav_dirty_mask_[unsigned(PipelineStage::Geometry)] |= bit;
++    non_pixel_uav_dirty_mask_[unsigned(PipelineStage::Hull)] |= bit;
++    non_pixel_uav_dirty_mask_[unsigned(PipelineStage::Domain)] |= bit;
++  }
++
++  /**
++   * Marks an OM UAV slot dirty for both Pixel and pre-raster graphics stages.
++   */
++  void
++  MarkOutputMergerUAVSlotDirty(unsigned slot) {
++    state_.OutputMerger.UAVs.set_dirty(slot);
++    MarkNonPixelUAVSlotDirty(slot);
++  }
++
+   void
+   UpdateUAVCounter(D3D11UnorderedAccessView *uav, uint32_t value) {
+     if (!uav->hasCounter())
+@@ -3786,6 +3844,14 @@ public:
+         return;
+       enc.queue().counter_pool.updateCounter(counter, value);
+     });
++    for (const auto &[slot, bound] : state_.ComputeStageUAV.UAVs) {
++      if (bound.RawPointer == uav)
++        state_.ComputeStageUAV.UAVs.set_dirty(slot);
++    }
++    for (const auto &[slot, bound] : state_.OutputMerger.UAVs) {
++      if (bound.RawPointer == uav)
++        MarkOutputMergerUAVSlotDirty(slot);
++    }
+   }
+ 
+ #pragma endregion
+@@ -4567,6 +4633,7 @@ public:
+         state_.StreamOutput.Targets.set_dirty();
+     }
+     state_.OutputMerger.UAVs.set_dirty();
++    non_pixel_uav_dirty_mask_.fill(~0ull);
+     dirty_state.set(
+         DirtyState::BlendFactorAndStencilRef, DirtyState::RasterizerState, DirtyState::DepthStencilState,
+         DirtyState::Viewport, DirtyState::Scissors
+@@ -4891,6 +4958,9 @@ public:
+       state_.ShaderStages[PipelineStage::Domain].ConstantBuffers.set_dirty();
+       state_.ShaderStages[PipelineStage::Domain].SRVs.set_dirty();
+       state_.ShaderStages[PipelineStage::Domain].Samplers.set_dirty();
++      non_pixel_uav_dirty_mask_[unsigned(PipelineStage::Vertex)] = ~0ull;
++      non_pixel_uav_dirty_mask_[unsigned(PipelineStage::Hull)] = ~0ull;
++      non_pixel_uav_dirty_mask_[unsigned(PipelineStage::Domain)] = ~0ull;
+       previous_render_pipeline_state = CommandBufferState::TessellationRenderPipelineReady;
+     }
+ 
+@@ -4932,6 +5002,8 @@ public:
+       state_.ShaderStages[PipelineStage::Geometry].ConstantBuffers.set_dirty();
+       state_.ShaderStages[PipelineStage::Geometry].SRVs.set_dirty();
+       state_.ShaderStages[PipelineStage::Geometry].Samplers.set_dirty();
++      non_pixel_uav_dirty_mask_[unsigned(PipelineStage::Vertex)] = ~0ull;
++      non_pixel_uav_dirty_mask_[unsigned(PipelineStage::Geometry)] = ~0ull;
+       previous_render_pipeline_state = CommandBufferState::GeometryRenderPipelineReady;
+     }
+ 
+@@ -4983,6 +5055,7 @@ public:
+       state_.ShaderStages[PipelineStage::Vertex].ConstantBuffers.set_dirty();
+       state_.ShaderStages[PipelineStage::Vertex].SRVs.set_dirty();
+       state_.ShaderStages[PipelineStage::Vertex].Samplers.set_dirty();
++      non_pixel_uav_dirty_mask_[unsigned(PipelineStage::Vertex)] = ~0ull;
+       previous_render_pipeline_state = CommandBufferState::RenderPipelineReady;
+     }
+ 
+@@ -5327,6 +5400,7 @@ protected:
+   uint64_t max_object_threadgroups_;
+   bool optimize_state_updates_;
+   bool skip_copy_on_clear_deferred_pfv_;
++  std::array<uint64_t, 5> non_pixel_uav_dirty_mask_ = {};
+ 
+ public:
+   MTLD3D11DeviceContextImplBase(MTLD3D11Device *pDevice, ContextInternalState &ctx_state, ContextInternalState::device_mutex_t &mutex) :
+diff --git a/src/dxmt/dxmt_context.cpp b/src/dxmt/dxmt_context.cpp
+index 5b57d51aeaf920c40a6f36c5aa02ac61a3a646bf..476dd1e63a0a33528409722ecb06e65f4e0357f4 100644
+--- a/src/dxmt/dxmt_context.cpp
++++ b/src/dxmt/dxmt_context.cpp
+@@ -302,6 +302,81 @@ TextureMetadata(uint32_t array_length, float min_lod) {
+   return ((uint64_t)array_length << 32) | (uint64_t)std::bit_cast<uint32_t>(min_lod);
+ }
+ 
++template <PipelineStage stage, PipelineKind kind, bool encode>
++static void
++processShaderUAVArgument(
++    ArgumentEncodingContext &ctx, const MTL_SM50_SHADER_ARGUMENT &arg,
++    const UnorderedAccessViewBinding &uav, uint64_t *encoded_buffer
++) {
++  int access_flags = ((arg.Flags >> 10) & 3) | ResourceAccess::UAV;
++
++  if (arg.Flags & MTL_SM50_SHADER_ARGUMENT_BUFFER) {
++    if (uav.buffer.ptr()) {
++      auto [uav_alloc, offset] = ctx.access<stage>(uav.buffer, uav.slice.byteOffset, uav.slice.byteLength, access_flags);
++      if constexpr (encode) {
++        bool read = (arg.Flags >> 10) & 1, write = (arg.Flags >> 10) & 2;
++        encoded_buffer[arg.StructurePtrOffset] = uav_alloc->gpuAddress() + offset + uav.slice.byteOffset;
++        encoded_buffer[arg.StructurePtrOffset + 1] = uav.slice.byteLength;
++        ctx.makeResident<stage, kind>(uav.buffer.ptr(), read, write);
++      } else {
++        (void)uav_alloc;
++        (void)offset;
++      }
++    } else if constexpr (encode) {
++      encoded_buffer[arg.StructurePtrOffset] = 0;
++      encoded_buffer[arg.StructurePtrOffset + 1] = 0;
++    }
++  } else if (arg.Flags & MTL_SM50_SHADER_ARGUMENT_TEXTURE) {
++    if (uav.buffer.ptr()) {
++      assert(arg.Flags & MTL_SM50_SHADER_ARGUMENT_TBUFFER_OFFSET);
++      auto [view, offset] = ctx.access<stage>(uav.buffer, uav.viewId, access_flags);
++      if constexpr (encode) {
++        bool read = (arg.Flags >> 10) & 1, write = (arg.Flags >> 10) & 2;
++        encoded_buffer[arg.StructurePtrOffset] = view.gpu_resource_id;
++        encoded_buffer[arg.StructurePtrOffset + 1] =
++            ((uint64_t)uav.slice.elementCount << 32) | (uint64_t)(uav.slice.firstElement + offset);
++        ctx.makeResident<stage, kind>(uav.buffer.ptr(), uav.viewId, read, write);
++      } else {
++        (void)view;
++        (void)offset;
++      }
++    } else if (uav.texture.ptr()) {
++      assert(arg.Flags & MTL_SM50_SHADER_ARGUMENT_TEXTURE_MINLOD_CLAMP);
++      auto viewIdChecked = uav.texture->checkViewUseArray(uav.viewId, arg.Flags & MTL_SM50_SHADER_ARGUMENT_TEXTURE_ARRAY);
++      auto &view = ctx.access<stage>(uav.texture, viewIdChecked, access_flags);
++      if constexpr (encode) {
++        bool read = (arg.Flags >> 10) & 1, write = (arg.Flags >> 10) & 2;
++        encoded_buffer[arg.StructurePtrOffset] = view.gpuResourceID;
++        encoded_buffer[arg.StructurePtrOffset + 1] = TextureMetadata(uav.texture->arrayLength(viewIdChecked), 0);
++        ctx.makeResident<stage, kind>(uav.texture.ptr(), viewIdChecked, read, write);
++      } else {
++        (void)view;
++      }
++    } else if constexpr (encode) {
++      encoded_buffer[arg.StructurePtrOffset] = 0;
++      encoded_buffer[arg.StructurePtrOffset + 1] = 0;
++    }
++  }
++  if (arg.Flags & MTL_SM50_SHADER_ARGUMENT_UAV_COUNTER) {
++    if (uav.counter) {
++      auto [counter_alloc, offset] = ctx.access<stage>(uav.counter);
++      if constexpr (encode) {
++        encoded_buffer[arg.StructurePtrOffset + 2] = counter_alloc->gpuAddress() + offset;
++        ctx.makeResident<stage, kind>(uav.counter.ptr());
++      } else {
++        (void)counter_alloc;
++        (void)offset;
++      }
++    } else if constexpr (encode) {
++      /*
++       * potentially cause gpu pagefault, even providing a dummy buffer doesn't improve since the returned
++       * counter value is likely to be used as an index to another read/write operation.
++       */
++      encoded_buffer[arg.StructurePtrOffset + 2] = 0;
++    }
++  }
++}
++
+ template <PipelineStage stage, PipelineKind kind>
+ void
+ ArgumentEncodingContext::encodeShaderResources(
+@@ -372,52 +447,7 @@ ArgumentEncodingContext::encodeShaderResources(
+       break;
+     }
+     case SM50BindingType::UAV: {
+-      auto &uav = UAVBindingSet[arg.SM50BindingSlot];
+-      bool read = (arg.Flags >> 10) & 1, write = (arg.Flags >> 10) & 2;
+-      int access_flags =  ((arg.Flags >> 10) & 3) | ResourceAccess::UAV;
+-
+-      if (arg.Flags & MTL_SM50_SHADER_ARGUMENT_BUFFER) {
+-        if (uav.buffer.ptr()) {
+-          auto [uav_alloc, offset] = access<stage>(uav.buffer, uav.slice.byteOffset, uav.slice.byteLength, access_flags);
+-          encoded_buffer[arg.StructurePtrOffset] = uav_alloc->gpuAddress() + offset + uav.slice.byteOffset;
+-          encoded_buffer[arg.StructurePtrOffset + 1] = uav.slice.byteLength;
+-          makeResident<stage, kind>(uav.buffer.ptr(), read, write);
+-        } else {
+-          encoded_buffer[arg.StructurePtrOffset] = 0;
+-          encoded_buffer[arg.StructurePtrOffset + 1] = 0;
+-        }
+-      } else if (arg.Flags & MTL_SM50_SHADER_ARGUMENT_TEXTURE) {
+-        if (uav.buffer.ptr()) {
+-          assert(arg.Flags & MTL_SM50_SHADER_ARGUMENT_TBUFFER_OFFSET);
+-          auto [view, offset] = access<stage>(uav.buffer, uav.viewId, access_flags);
+-          encoded_buffer[arg.StructurePtrOffset] = view.gpu_resource_id;
+-          encoded_buffer[arg.StructurePtrOffset + 1] =
+-              ((uint64_t)uav.slice.elementCount << 32) | (uint64_t)(uav.slice.firstElement + offset);
+-          makeResident<stage, kind>(uav.buffer.ptr(), uav.viewId, read, write);
+-        } else if (uav.texture.ptr()) {
+-          assert(arg.Flags & MTL_SM50_SHADER_ARGUMENT_TEXTURE_MINLOD_CLAMP);
+-          auto viewIdChecked = uav.texture->checkViewUseArray(uav.viewId, arg.Flags & MTL_SM50_SHADER_ARGUMENT_TEXTURE_ARRAY);
+-          encoded_buffer[arg.StructurePtrOffset] = access<stage>(uav.texture, viewIdChecked, access_flags).gpuResourceID;
+-          encoded_buffer[arg.StructurePtrOffset + 1] = TextureMetadata(uav.texture->arrayLength(viewIdChecked), 0);
+-          makeResident<stage, kind>(uav.texture.ptr(), viewIdChecked, read, write);
+-        } else {
+-          encoded_buffer[arg.StructurePtrOffset] = 0;
+-          encoded_buffer[arg.StructurePtrOffset + 1] = 0;
+-        }
+-      }
+-      if (arg.Flags & MTL_SM50_SHADER_ARGUMENT_UAV_COUNTER) {
+-        if (uav.counter) {
+-          auto [counter_alloc, offset] = access<stage>(uav.counter);
+-          encoded_buffer[arg.StructurePtrOffset + 2] = counter_alloc->gpuAddress() + offset;
+-          makeResident<stage, kind>(uav.counter.ptr());
+-        } else {
+-          /*
+-           * potentially cause gpu pagefault, even providing a dummy buffer doesn't improve since the returned
+-           * counter value is likely to be used as an index to another read/write operation.
+-           */
+-          encoded_buffer[arg.StructurePtrOffset + 2] = 0;
+-        }
+-      }
++      processShaderUAVArgument<stage, kind, true>(*this, arg, UAVBindingSet[arg.SM50BindingSlot], encoded_buffer);
+       break;
+     }
+     }
+@@ -454,6 +484,43 @@ ArgumentEncodingContext::encodeShaderResources(
+   }
+ }
+ 
++template void ArgumentEncodingContext::trackShaderUAVs<PipelineStage::Vertex>(
++    const MTL_SHADER_REFLECTION *reflection, const MTL_SM50_SHADER_ARGUMENT *arguments
++);
++template void ArgumentEncodingContext::trackShaderUAVs<PipelineStage::Pixel>(
++    const MTL_SHADER_REFLECTION *reflection, const MTL_SM50_SHADER_ARGUMENT *arguments
++);
++template void ArgumentEncodingContext::trackShaderUAVs<PipelineStage::Hull>(
++    const MTL_SHADER_REFLECTION *reflection, const MTL_SM50_SHADER_ARGUMENT *arguments
++);
++template void ArgumentEncodingContext::trackShaderUAVs<PipelineStage::Domain>(
++    const MTL_SHADER_REFLECTION *reflection, const MTL_SM50_SHADER_ARGUMENT *arguments
++);
++template void ArgumentEncodingContext::trackShaderUAVs<PipelineStage::Geometry>(
++    const MTL_SHADER_REFLECTION *reflection, const MTL_SM50_SHADER_ARGUMENT *arguments
++);
++template void ArgumentEncodingContext::trackShaderUAVs<PipelineStage::Compute>(
++    const MTL_SHADER_REFLECTION *reflection, const MTL_SM50_SHADER_ARGUMENT *arguments
++);
++
++template <PipelineStage stage>
++void
++ArgumentEncodingContext::trackShaderUAVs(
++    const MTL_SHADER_REFLECTION *reflection, const MTL_SM50_SHADER_ARGUMENT *arguments
++) {
++  auto BindingCount = reflection->NumArguments;
++  auto &UAVBindingSet = stage == PipelineStage::Compute ? cs_uav_ : om_uav_;
++
++  for (unsigned i = 0; i < BindingCount; i++) {
++    auto &arg = arguments[i];
++    if (arg.Type != SM50BindingType::UAV)
++      continue;
++    processShaderUAVArgument<stage, PipelineKind::Ordinary, false>(
++        *this, arg, UAVBindingSet[arg.SM50BindingSlot], nullptr
++    );
++  }
++}
++
+ CounterAllocation *
+ ArgumentEncodingContext::getCounterAllocation(Rc<Counter> const &counter) {
+   return queue_.counter_pool.getCurrentAllocation(counter);
+diff --git a/src/dxmt/dxmt_context.hpp b/src/dxmt/dxmt_context.hpp
+index e7e5f4bcaca91e8fc2534cf5387baf7a7a3b6cc0..04a3c116fdb1aaada4ab6bb0661cc1de06c2fecf 100644
+--- a/src/dxmt/dxmt_context.hpp
++++ b/src/dxmt/dxmt_context.hpp
+@@ -543,6 +543,13 @@ public:
+       const MTL_SHADER_REFLECTION *reflection, const MTL_SM50_SHADER_ARGUMENT *arguments,
+       uint64_t argument_buffer_offset
+   );
++  /**
++   * Records UAV access tracking for intrapass barriers without re-encoding shader argument buffers.
++   */
++  template <PipelineStage stage>
++  void trackShaderUAVs(
++      const MTL_SHADER_REFLECTION *reflection, const MTL_SM50_SHADER_ARGUMENT *arguments
++  );
+   template <PipelineKind kind> void encodeStreamOutputBuffers(uint64_t offset);
+ 
+   void retainAllocation(Allocation* allocation);
+diff --git a/tests/regression/meson.build b/tests/regression/meson.build
+index 73796fb4ffd51e269972d476a6fa1acad17d7d2b..4347526b8878fd270e33dac4c030f94ad5579ca2 100644
+--- a/tests/regression/meson.build
++++ b/tests/regression/meson.build
+@@ -50,6 +50,19 @@ test('context-state-dirty', executable('context-state-dirty', 'context_state_dir
+ test('linear-texture-buffer-pool', executable('linear-texture-buffer-pool',
+      'linear_texture_buffer_pool.cpp', '../../src/dxmt/dxmt_texture.cpp', '../../src/dxmt/dxmt_allocation.cpp',
+      include_directories: [inc, include_directories('../../include')]))
++test('uav-binding-dirty', executable('uav-binding-dirty',
++     'uav_binding_dirty.cpp',
++     '../../src/dxmt/dxmt_deptrack.cpp',
++     '../../src/dxmt/dxmt_counter.cpp',
++     '../../src/dxmt/dxmt_buffer.cpp',
++     '../../src/dxmt/dxmt_allocation.cpp',
++     cpp_args: ['-DDXMT_PAGE_SIZE=4096'],
++     include_directories: [inc, include_directories('../../include'), include_directories('../../src/airconv')]),
++     args: [
++       meson.current_source_dir() / '../../src/d3d11/d3d11_context_impl.cpp',
++       meson.current_source_dir() / '../../src/dxmt/dxmt_context.hpp',
++       meson.current_source_dir() / '../../src/dxmt/dxmt_context.cpp',
++     ])
+ if host_machine.system() == 'darwin' and add_languages('objcpp', required: false, native: false)
+   metal_dep = dependency('appleframeworks', modules: ['Metal', 'Foundation'])
+   test('pixel-format-view-metal', executable('pixel-format-view-metal', 'pixel_format_view_metal.mm',
+diff --git a/tests/regression/uav_binding_dirty.cpp b/tests/regression/uav_binding_dirty.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..a3d96b014b431b236bdd2b4ea2887ac7aa772edb
+--- /dev/null
++++ b/tests/regression/uav_binding_dirty.cpp
+@@ -0,0 +1,890 @@
++#include <array>
++#include <cassert>
++#include <cstddef>
++#include <cstdint>
++#include <cstdlib>
++#include <cstring>
++#include <fstream>
++#include <iterator>
++#include <string>
++#include <unordered_map>
++#include <vector>
++
++#include "../../src/dxmt/dxmt_binding_set.hpp"
++#include "../../src/dxmt/dxmt_context.hpp"
++#include "../../src/dxmt/dxmt_counter.hpp"
++#include "../../src/dxmt/dxmt_deptrack.hpp"
++#include "../../src/util/log/log.hpp"
++#include "airconv_public.h"
++
++namespace {
++
++struct MockBufferObj {
++  uint32_t refcount = 1;
++  uint64_t gpu_address = 0;
++  std::vector<uint8_t> storage;
++};
++
++static uint64_t g_next_handle = 1000;
++static std::unordered_map<obj_handle_t, MockBufferObj> g_mock_buffers;
++
++uint32_t
++read_mock_u32(obj_handle_t handle, uint64_t offset) {
++  auto it = g_mock_buffers.find(handle);
++  assert(it != g_mock_buffers.end());
++  assert(offset + sizeof(uint32_t) <= it->second.storage.size());
++  uint32_t value = 0;
++  std::memcpy(&value, it->second.storage.data() + offset, sizeof(uint32_t));
++  return value;
++}
++
++} // namespace
++
++namespace dxmt {
++
++void
++Logger::err(const std::string &) {}
++
++uint32_t
++MTLGetTexelSize(WMTPixelFormat) {
++  return 4;
++}
++
++namespace wsi {
++
++void *
++aligned_malloc(size_t size, size_t alignment) {
++  void *ptr = nullptr;
++  if (posix_memalign(&ptr, alignment < sizeof(void *) ? sizeof(void *) : alignment, size) != 0)
++    return nullptr;
++  return ptr;
++}
++
++void
++aligned_free(void *ptr) {
++  std::free(ptr);
++}
++
++} // namespace wsi
++
++} // namespace dxmt
++
++extern "C" void
++NSObject_retain(obj_handle_t obj) {
++  if (!obj)
++    return;
++  auto it = g_mock_buffers.find(obj);
++  if (it != g_mock_buffers.end())
++    ++it->second.refcount;
++}
++
++extern "C" void
++NSObject_release(obj_handle_t obj) {
++  if (!obj)
++    return;
++  auto it = g_mock_buffers.find(obj);
++  if (it == g_mock_buffers.end())
++    return;
++  assert(it->second.refcount > 0);
++  if (--it->second.refcount == 0)
++    g_mock_buffers.erase(it);
++}
++
++extern "C" obj_handle_t
++MTLDevice_newBuffer(obj_handle_t, struct WMTBufferInfo *info) {
++  obj_handle_t handle = g_next_handle++;
++  MockBufferObj obj;
++  obj.gpu_address = handle * 0x10000ull;
++  obj.storage.assign(info->length, 0);
++  if ((info->options & 0xf0) != WMTResourceStorageModePrivate)
++    info->memory.set(obj.storage.data());
++  else
++    info->memory.set(nullptr);
++  info->gpu_address = obj.gpu_address;
++  g_mock_buffers.emplace(handle, std::move(obj));
++  return handle;
++}
++
++extern "C" obj_handle_t
++MTLHeap_newBuffer(obj_handle_t, struct WMTBufferInfo *info, uint64_t) {
++  return MTLDevice_newBuffer(0, info);
++}
++
++extern "C" obj_handle_t
++MTLBuffer_newTexture(obj_handle_t, struct WMTTextureInfo *info, uint64_t, uint64_t) {
++  info->gpu_resource_id = 0;
++  return 0;
++}
++
++extern "C" void
++MTLBuffer_updateContents(obj_handle_t buffer, uint64_t offset, struct WMTConstMemoryPointer data, uint64_t length) {
++  auto it = g_mock_buffers.find(buffer);
++  assert(it != g_mock_buffers.end());
++  assert(offset + length <= it->second.storage.size());
++  std::memcpy(it->second.storage.data() + offset, data.ptr, length);
++}
++
++extern "C" bool
++MTLDevice_supportsFamily(obj_handle_t, enum WMTGPUFamily) {
++  return true;
++}
++
++extern "C" bool
++MTLDevice_hasUnifiedMemory(obj_handle_t) {
++  return true;
++}
++
++extern "C" void
++MTLResidencySet_addAllocations(obj_handle_t, const obj_handle_t *, uint64_t) {}
++extern "C" void
++MTLResidencySet_removeAllocations(obj_handle_t, const obj_handle_t *, uint64_t) {}
++extern "C" void
++MTLResidencySet_removeAllAllocations(obj_handle_t) {}
++extern "C" void
++MTLResidencySet_commit(obj_handle_t) {}
++
++namespace {
++
++// Compile-time verification that ArgumentEncodingContext::trackShaderUAVs is declared for every stage.
++static_assert(std::is_member_function_pointer_v<
++              decltype(&dxmt::ArgumentEncodingContext::trackShaderUAVs<dxmt::PipelineStage::Vertex>)>);
++static_assert(std::is_member_function_pointer_v<
++              decltype(&dxmt::ArgumentEncodingContext::trackShaderUAVs<dxmt::PipelineStage::Pixel>)>);
++static_assert(std::is_member_function_pointer_v<
++              decltype(&dxmt::ArgumentEncodingContext::trackShaderUAVs<dxmt::PipelineStage::Hull>)>);
++static_assert(std::is_member_function_pointer_v<
++              decltype(&dxmt::ArgumentEncodingContext::trackShaderUAVs<dxmt::PipelineStage::Domain>)>);
++static_assert(std::is_member_function_pointer_v<
++              decltype(&dxmt::ArgumentEncodingContext::trackShaderUAVs<dxmt::PipelineStage::Geometry>)>);
++static_assert(std::is_member_function_pointer_v<
++              decltype(&dxmt::ArgumentEncodingContext::trackShaderUAVs<dxmt::PipelineStage::Compute>)>);
++
++struct FakeBinding {
++  const void *RawPointer = nullptr;
++};
++
++struct FakeUAV {
++  dxmt::GenericAccessTracker tracker{};
++  dxmt::Rc<dxmt::Counter> counter;
++
++  bool
++  hasCounter() const {
++    return bool(counter.ptr());
++  }
++};
++
++struct FakeUAVBinding {
++  FakeUAV *RawPointer = nullptr;
++  FakeUAV *View = nullptr;
++};
++
++struct FakeShader {
++  MTL_SHADER_REFLECTION reflection{};
++  std::vector<MTL_SM50_SHADER_ARGUMENT> args{};
++  bool null_managed = false;
++};
++
++} // namespace
++
++namespace dxmt {
++
++template <> struct redundant_binding_trait<FakeBinding> {
++  static bool
++  is_redundant(const FakeBinding &left, const FakeBinding &right) {
++    return left.RawPointer == right.RawPointer;
++  }
++};
++
++template <> struct redundant_binding_trait<FakeUAVBinding> {
++  static bool
++  is_redundant(const FakeUAVBinding &left, const FakeUAVBinding &right) {
++    return left.RawPointer == right.RawPointer;
++  }
++};
++
++} // namespace dxmt
++
++namespace {
++
++struct FakeStageState {
++  dxmt::BindingSet<FakeBinding, 128> SRVs;
++  dxmt::BindingSet<FakeBinding, 16> Samplers;
++  dxmt::BindingSet<FakeBinding, 14> ConstantBuffers;
++  const FakeShader *Shader = nullptr;
++};
++
++struct TestUAVHarness {
++  dxmt::CounterPool counter_pool;
++  std::array<FakeStageState, 6> stages{};
++  dxmt::BindingSet<FakeUAVBinding, 64> om_uavs;
++  dxmt::BindingSet<FakeUAVBinding, 64> cs_uavs;
++  std::array<uint64_t, 5> non_pixel_uav_dirty_mask{};
++
++  // Encoding / barrier telemetry
++  bool optimize_state_updates = true;
++  dxmt::EncoderId current_encoder_id = 64;
++  dxmt::FenceSet wait_fences;
++  dxmt::FenceSet wait_fences_vertex;
++  dxmt::EncoderBarrierState barrier_state;
++  uint64_t intrapass_barrier_control_bits = 0;
++
++  uint32_t cb_argbuf_allocs = 0;
++  uint32_t res_argbuf_allocs = 0;
++  uint32_t encode_calls = 0;
++  uint32_t track_calls = 0;
++  uint32_t make_resident_calls = 0;
++  uint32_t set_buffer_offset_calls = 0;
++  uint32_t bind_output_buffer_calls = 0;
++  uint32_t update_counter_calls = 0;
++  uint32_t compute_barriers_emitted = 0;
++  uint32_t render_tile_barriers_emitted = 0;
++
++  std::array<uint64_t, 64> encoded_cs_counter_addrs{};
++  std::array<uint64_t, 64> encoded_om_counter_addrs{};
++  std::array<FakeUAV *, 64> enc_cs_uavs{};
++  std::array<FakeUAV *, 64> enc_om_uavs{};
++
++  explicit TestUAVHarness(WMT::Device dev) : counter_pool(dev) {}
++
++  void
++  newEncoder() {
++    current_encoder_id += 2;
++    wait_fences = {};
++    wait_fences_vertex = {};
++    barrier_state = {};
++    om_uavs.set_dirty();
++    cs_uavs.set_dirty();
++    non_pixel_uav_dirty_mask.fill(~0ull);
++  }
++
++  void
++  markNonPixelUAVSlotDirty(unsigned slot) {
++    uint64_t bit = 1ull << slot;
++    non_pixel_uav_dirty_mask[unsigned(dxmt::PipelineStage::Vertex)] |= bit;
++    non_pixel_uav_dirty_mask[unsigned(dxmt::PipelineStage::Geometry)] |= bit;
++    non_pixel_uav_dirty_mask[unsigned(dxmt::PipelineStage::Hull)] |= bit;
++    non_pixel_uav_dirty_mask[unsigned(dxmt::PipelineStage::Domain)] |= bit;
++  }
++
++  void
++  markOutputMergerUAVSlotDirty(unsigned slot) {
++    om_uavs.set_dirty(slot);
++    markNonPixelUAVSlotDirty(slot);
++  }
++
++  void
++  updateUAVCounter(FakeUAV *uav, uint32_t initial_count) {
++    if (!uav->hasCounter())
++      return;
++    ++update_counter_calls;
++    counter_pool.updateCounter(uav->counter, initial_count);
++    for (const auto &[slot, bound] : cs_uavs) {
++      if (bound.RawPointer == uav)
++        cs_uavs.set_dirty(slot);
++    }
++    for (const auto &[slot, bound] : om_uavs) {
++      if (bound.RawPointer == uav)
++        markOutputMergerUAVSlotDirty(slot);
++    }
++  }
++
++  void
++  setCSUAV(unsigned slot, FakeUAV *uav, uint32_t initial_count = ~0u) {
++    if (uav) {
++      bool replaced = false;
++      auto &entry = cs_uavs.bind(slot, {uav, nullptr}, replaced);
++      if (initial_count != ~0u)
++        updateUAVCounter(uav, initial_count);
++      if (!replaced) {
++        if (initial_count != ~0u && uav->hasCounter()) {
++          cs_uavs.set_dirty(slot);
++          enc_cs_uavs[slot] = uav;
++          ++bind_output_buffer_calls;
++        }
++        return;
++      }
++      entry.View = uav;
++      enc_cs_uavs[slot] = uav;
++      ++bind_output_buffer_calls;
++    } else if (cs_uavs.unbind(slot)) {
++      enc_cs_uavs[slot] = nullptr;
++      ++bind_output_buffer_calls;
++    }
++  }
++
++  void
++  setOMUAV(unsigned slot, FakeUAV *uav, uint32_t initial_count = ~0u) {
++    if (uav) {
++      bool replaced = false;
++      auto &entry = om_uavs.bind(slot, {uav, nullptr}, replaced);
++      if (initial_count != ~0u)
++        updateUAVCounter(uav, initial_count);
++      if (!replaced) {
++        if (initial_count != ~0u && uav->hasCounter()) {
++          markOutputMergerUAVSlotDirty(slot);
++          enc_om_uavs[slot] = uav;
++          ++bind_output_buffer_calls;
++        }
++        return;
++      }
++      entry.View = uav;
++      markNonPixelUAVSlotDirty(slot);
++      enc_om_uavs[slot] = uav;
++      ++bind_output_buffer_calls;
++    } else if (om_uavs.unbind(slot)) {
++      markNonPixelUAVSlotDirty(slot);
++      enc_om_uavs[slot] = nullptr;
++      ++bind_output_buffer_calls;
++    }
++  }
++
++  template <dxmt::PipelineStage stage>
++  void
++  setShader(const FakeShader *shader) {
++    auto &st = stages[unsigned(stage)];
++    if (shader) {
++      if (st.Shader == shader)
++        return;
++      st.Shader = shader;
++      st.ConstantBuffers.set_dirty();
++      st.SRVs.set_dirty();
++      st.Samplers.set_dirty();
++      if constexpr (stage == dxmt::PipelineStage::Compute) {
++        cs_uavs.set_dirty();
++      } else if constexpr (stage == dxmt::PipelineStage::Pixel) {
++        om_uavs.set_dirty();
++      } else if (!shader->null_managed && shader->reflection.UAVSlotMask) {
++        non_pixel_uav_dirty_mask[unsigned(stage)] = ~0ull;
++      }
++    } else {
++      st.Shader = nullptr;
++    }
++  }
++
++  template <dxmt::PipelineStage stage>
++  void
++  accessUAVs(const FakeShader *shader, bool encode) {
++    auto &enc_uavs = stage == dxmt::PipelineStage::Compute ? enc_cs_uavs : enc_om_uavs;
++    auto &encoded_addrs =
++        stage == dxmt::PipelineStage::Compute ? encoded_cs_counter_addrs : encoded_om_counter_addrs;
++    for (const auto &arg : shader->args) {
++      if (arg.Type != SM50BindingType::UAV)
++        continue;
++      auto *uav = enc_uavs[arg.SM50BindingSlot];
++      if (!uav) {
++        if (encode && (arg.Flags & MTL_SM50_SHADER_ARGUMENT_UAV_COUNTER))
++          encoded_addrs[arg.SM50BindingSlot] = 0;
++        continue;
++      }
++      int access_flags = ((arg.Flags >> 10) & 3) | dxmt::ResourceAccess::UAV;
++      if constexpr (stage == dxmt::PipelineStage::Compute) {
++        if (access_flags & dxmt::ResourceAccess::Write)
++          uav->tracker.accessExclusive(current_encoder_id, wait_fences, barrier_state, true);
++        else
++          uav->tracker.accessShared(current_encoder_id, wait_fences, barrier_state);
++      } else if constexpr (stage == dxmt::PipelineStage::Pixel) {
++        if (access_flags & dxmt::ResourceAccess::Write)
++          uav->tracker.accessExclusiveFragment(current_encoder_id, wait_fences, barrier_state, true);
++        else
++          uav->tracker.accessSharedFragment(current_encoder_id, wait_fences, barrier_state);
++      } else {
++        if (access_flags & dxmt::ResourceAccess::Write)
++          uav->tracker.accessExclusivePreRaster(
++              current_encoder_id - 1, wait_fences_vertex, barrier_state, true
++          );
++        else
++          uav->tracker.accessSharedPreRaster(current_encoder_id - 1, wait_fences_vertex, barrier_state);
++      }
++      if (encode)
++        ++make_resident_calls;
++      if (arg.Flags & MTL_SM50_SHADER_ARGUMENT_UAV_COUNTER) {
++        if (uav->hasCounter()) {
++          auto *alloc = counter_pool.getCurrentAllocation(uav->counter);
++          if (encode) {
++            encoded_addrs[arg.SM50BindingSlot] = alloc->buffer()->gpuAddress() + alloc->offset();
++            ++make_resident_calls;
++          }
++        } else if (encode) {
++          encoded_addrs[arg.SM50BindingSlot] = 0;
++        }
++      }
++    }
++  }
++
++  template <dxmt::PipelineStage stage>
++  void
++  uploadStage() {
++    auto &st = stages[unsigned(stage)];
++    if (!st.Shader || st.Shader->null_managed)
++      return;
++    const auto &refl = st.Shader->reflection;
++    auto &uav_set = stage == dxmt::PipelineStage::Compute ? cs_uavs : om_uavs;
++
++    bool dirty_cb = st.ConstantBuffers.any_dirty_masked(refl.ConstantBufferSlotMask);
++    bool dirty_sampler = st.Samplers.any_dirty_masked(refl.SamplerSlotMask);
++    bool dirty_srv = st.SRVs.any_dirty_masked(refl.SRVSlotMaskHi, refl.SRVSlotMaskLo);
++    bool uav_bound = uav_set.any_bound_masked(refl.UAVSlotMask);
++    bool dirty_uav = false;
++    if constexpr (stage == dxmt::PipelineStage::Pixel || stage == dxmt::PipelineStage::Compute) {
++      dirty_uav = uav_set.any_dirty_masked(refl.UAVSlotMask);
++    } else {
++      dirty_uav = (non_pixel_uav_dirty_mask[unsigned(stage)] & refl.UAVSlotMask) != 0;
++    }
++    if (!optimize_state_updates && !dirty_uav)
++      dirty_uav = uav_bound;
++
++    if (!dirty_cb && !dirty_sampler && !dirty_srv && !dirty_uav && !uav_bound)
++      return;
++
++    if (refl.NumConstantBuffers && dirty_cb) {
++      ++cb_argbuf_allocs;
++      st.ConstantBuffers.clear_dirty_mask(refl.ConstantBufferSlotMask);
++    }
++
++    if (refl.NumArguments) {
++      if (dirty_sampler || dirty_srv || dirty_uav) {
++        ++res_argbuf_allocs;
++        ++encode_calls;
++        ++set_buffer_offset_calls;
++        accessUAVs<stage>(st.Shader, true);
++        st.Samplers.clear_dirty_mask(refl.SamplerSlotMask);
++        st.SRVs.clear_dirty_mask(refl.SRVSlotMaskHi, refl.SRVSlotMaskLo);
++        if constexpr (stage == dxmt::PipelineStage::Pixel || stage == dxmt::PipelineStage::Compute) {
++          uav_set.clear_dirty_mask(refl.UAVSlotMask);
++        } else {
++          non_pixel_uav_dirty_mask[unsigned(stage)] &= ~refl.UAVSlotMask;
++        }
++      } else if (uav_bound) {
++        ++track_calls;
++        accessUAVs<stage>(st.Shader, false);
++      }
++    }
++  }
++
++  void
++  resolveComputeBarrier() {
++    if (barrier_state.barrierSet & ~intrapass_barrier_control_bits) {
++      ++compute_barriers_emitted;
++      barrier_state.barrierSet = 0;
++    }
++  }
++
++  void
++  resolveRenderBarrier() {
++    if (barrier_state.barrierSet & ~intrapass_barrier_control_bits) {
++      ++render_tile_barriers_emitted;
++      barrier_state.barrierSet = 0;
++    }
++  }
++
++  void
++  dispatch() {
++    uploadStage<dxmt::PipelineStage::Compute>();
++    resolveComputeBarrier();
++  }
++
++  void
++  drawOrdinary() {
++    uploadStage<dxmt::PipelineStage::Vertex>();
++    uploadStage<dxmt::PipelineStage::Pixel>();
++    resolveRenderBarrier();
++  }
++
++  void
++  drawTessellation() {
++    uploadStage<dxmt::PipelineStage::Vertex>();
++    uploadStage<dxmt::PipelineStage::Pixel>();
++    uploadStage<dxmt::PipelineStage::Hull>();
++    uploadStage<dxmt::PipelineStage::Domain>();
++    resolveRenderBarrier();
++  }
++};
++
++FakeShader
++make_shader(uint16_t cb_mask, uint64_t uav_mask, uint32_t flags, uint32_t slot = 0) {
++  FakeShader s{};
++  s.reflection.NumConstantBuffers = cb_mask ? 1u : 0u;
++  s.reflection.ConstantBufferSlotMask = cb_mask;
++  s.reflection.UAVSlotMask = uav_mask;
++  if (uav_mask) {
++    MTL_SM50_SHADER_ARGUMENT arg{};
++    arg.Type = SM50BindingType::UAV;
++    arg.SM50BindingSlot = slot;
++    arg.Flags = static_cast<MTL_SM50_SHADER_ARGUMENT_FLAG>(flags);
++    arg.StructurePtrOffset = 0;
++    s.args.push_back(arg);
++    s.reflection.NumArguments = 1;
++    s.reflection.ArgumentTableQwords = 4;
++  }
++  return s;
++}
++
++void
++test_clean_uav_skips_argbuf_and_preserves_barriers(WMT::Device dev) {
++  TestUAVHarness h(dev);
++  FakeShader cs_rw = make_shader(
++      1u, 1ull << 0,
++      MTL_SM50_SHADER_ARGUMENT_BUFFER | MTL_SM50_SHADER_ARGUMENT_READ_ACCESS | MTL_SM50_SHADER_ARGUMENT_WRITE_ACCESS
++  );
++  FakeShader cs_ro =
++      make_shader(0u, 1ull << 0, MTL_SM50_SHADER_ARGUMENT_BUFFER | MTL_SM50_SHADER_ARGUMENT_READ_ACCESS);
++  FakeUAV uav0{};
++  FakeBinding cb0{&cs_rw};
++
++  h.newEncoder();
++  h.setShader<dxmt::PipelineStage::Compute>(&cs_rw);
++  h.stages[unsigned(dxmt::PipelineStage::Compute)].ConstantBuffers.at(0) = cb0;
++  h.stages[unsigned(dxmt::PipelineStage::Compute)].ConstantBuffers.set_dirty(0);
++  h.setCSUAV(0, &uav0);
++
++  // Dispatch 1: UAV is dirty -> allocates argbuf, encodes resources, emits SetBufferOffset.
++  h.dispatch();
++  assert(h.cb_argbuf_allocs == 1);
++  assert(h.res_argbuf_allocs == 1);
++  assert(h.encode_calls == 1);
++  assert(h.track_calls == 0);
++  assert(h.make_resident_calls == 1);
++  assert(h.set_buffer_offset_calls == 1);
++  assert(h.compute_barriers_emitted == 0);
++
++  // Dispatch 2: only CB is dirty, UAV is bound & clean -> skips resource argbuf alloc, runs trackShaderUAVs,
++  // and GenericAccessTracker triggers a WaW barrier between consecutive dispatches.
++  h.stages[unsigned(dxmt::PipelineStage::Compute)].ConstantBuffers.set_dirty(0);
++  h.dispatch();
++  assert(h.cb_argbuf_allocs == 2);
++  assert(h.res_argbuf_allocs == 1);
++  assert(h.encode_calls == 1);
++  assert(h.track_calls == 1);
++  assert(h.make_resident_calls == 1);
++  assert(h.set_buffer_offset_calls == 1);
++  assert(h.compute_barriers_emitted == 1);
++
++  // Dispatch 3 under BeginUAVOverlap: WaW barrier suppressed, still skips argbuf alloc.
++  h.intrapass_barrier_control_bits = dxmt::kIntrapassControlBitIgnoreUAVWaW;
++  h.dispatch();
++  assert(h.res_argbuf_allocs == 1);
++  assert(h.track_calls == 2);
++  assert(h.compute_barriers_emitted == 1);
++
++  // Dispatch 4 after EndUAVOverlap: WaW barrier resumes without needing any argbuf reallocation.
++  h.intrapass_barrier_control_bits = 0;
++  h.dispatch();
++  assert(h.res_argbuf_allocs == 1);
++  assert(h.track_calls == 3);
++  assert(h.compute_barriers_emitted == 2);
++
++  // Render pass (PS UAV) also skips argbuf alloc on clean UAV and emits tile barrier via trackShaderUAVs.
++  FakeShader vs_plain = make_shader(1u, 0ull, 0u);
++  FakeShader ps_rw = make_shader(
++      1u, 1ull << 0,
++      MTL_SM50_SHADER_ARGUMENT_TEXTURE | MTL_SM50_SHADER_ARGUMENT_TEXTURE_MINLOD_CLAMP |
++          MTL_SM50_SHADER_ARGUMENT_READ_ACCESS | MTL_SM50_SHADER_ARGUMENT_WRITE_ACCESS
++  );
++  FakeUAV om_uav0{};
++  h.newEncoder();
++  h.setShader<dxmt::PipelineStage::Vertex>(&vs_plain);
++  h.setShader<dxmt::PipelineStage::Pixel>(&ps_rw);
++  h.setOMUAV(0, &om_uav0);
++
++  h.drawOrdinary();
++  assert(h.res_argbuf_allocs == 2);
++  assert(h.encode_calls == 2);
++  assert(h.render_tile_barriers_emitted == 0);
++
++  h.stages[unsigned(dxmt::PipelineStage::Pixel)].ConstantBuffers.set_dirty(0);
++  h.drawOrdinary();
++  assert(h.res_argbuf_allocs == 2);
++  assert(h.encode_calls == 2);
++  assert(h.track_calls == 4);
++  assert(h.render_tile_barriers_emitted == 1);
++
++  h.intrapass_barrier_control_bits = dxmt::kIntrapassControlBitIgnoreUAVWaW;
++  h.drawOrdinary();
++  assert(h.res_argbuf_allocs == 2);
++  assert(h.track_calls == 5);
++  assert(h.render_tile_barriers_emitted == 1);
++
++  h.intrapass_barrier_control_bits = 0;
++  h.drawOrdinary();
++  assert(h.res_argbuf_allocs == 2);
++  assert(h.track_calls == 6);
++  assert(h.render_tile_barriers_emitted == 2);
++
++  // Read-after-write sets RW barrier even if WaW is ignored; read-after-read emits no barrier.
++  h.newEncoder();
++  h.setShader<dxmt::PipelineStage::Compute>(&cs_rw);
++  h.dispatch();
++  assert(h.encode_calls == 3);
++  h.setShader<dxmt::PipelineStage::Compute>(&cs_ro);
++  h.dispatch();
++  assert(h.encode_calls == 4);
++  assert(h.compute_barriers_emitted == 3); // RW from cs_rw -> cs_ro
++  h.intrapass_barrier_control_bits = dxmt::kIntrapassControlBitIgnoreUAVWaW;
++  h.dispatch();
++  assert(h.encode_calls == 4);
++  assert(h.track_calls == 7);
++  assert(h.compute_barriers_emitted == 3); // RR emits no barrier
++  // Under BeginUAVOverlap, writing after read STILL triggers RW barrier!
++  h.newEncoder();
++  h.setShader<dxmt::PipelineStage::Compute>(&cs_ro);
++  h.dispatch();
++  assert(h.encode_calls == 5);
++  h.setShader<dxmt::PipelineStage::Compute>(&cs_rw);
++  h.dispatch();
++  assert(h.encode_calls == 6);
++  assert(h.compute_barriers_emitted == 4); // RW from cs_ro -> cs_rw
++  h.intrapass_barrier_control_bits = 0;
++
++  // Unbinding UAV (dirty_uav == true, uav_bound == false) re-encodes once to zero descriptor, then goes idle.
++  h.setCSUAV(0, nullptr);
++  h.dispatch();
++  assert(h.encode_calls == 7);
++  h.dispatch();
++  assert(h.encode_calls == 7);
++  assert(h.track_calls == 7);
++
++  // optimize_state_updates = false preserves legacy full argbuf re-encode behavior.
++  h.optimize_state_updates = false;
++  h.setCSUAV(0, &uav0);
++  h.dispatch();
++  assert(h.encode_calls == 8);
++  h.dispatch();
++  assert(h.encode_calls == 9);
++}
++
++void
++test_set_shader_uav_dirty_scoping(WMT::Device dev) {
++  TestUAVHarness h(dev);
++  FakeShader vs_a = make_shader(0u, 0ull, 0u);
++  FakeShader vs_b = make_shader(0u, 0ull, 0u);
++  FakeShader gs_null{};
++  gs_null.null_managed = true;
++  FakeShader ps_uav = make_shader(
++      0u, 1ull << 0,
++      MTL_SM50_SHADER_ARGUMENT_BUFFER | MTL_SM50_SHADER_ARGUMENT_READ_ACCESS | MTL_SM50_SHADER_ARGUMENT_WRITE_ACCESS
++  );
++  FakeShader ps_uav_alt = make_shader(
++      0u, 1ull << 0,
++      MTL_SM50_SHADER_ARGUMENT_BUFFER | MTL_SM50_SHADER_ARGUMENT_READ_ACCESS | MTL_SM50_SHADER_ARGUMENT_WRITE_ACCESS
++  );
++  FakeUAV om_uav0{};
++
++  h.newEncoder();
++  h.setShader<dxmt::PipelineStage::Vertex>(&vs_a);
++  h.setShader<dxmt::PipelineStage::Pixel>(&ps_uav);
++  h.setOMUAV(0, &om_uav0);
++
++  h.drawOrdinary();
++  assert(h.encode_calls == 1);
++  assert(h.res_argbuf_allocs == 1);
++
++  // Swapping VS (and binding/unbinding stream-out NullGeometryShader) must NOT dirty PS UAVs.
++  h.setShader<dxmt::PipelineStage::Vertex>(&vs_b);
++  h.setShader<dxmt::PipelineStage::Geometry>(&gs_null);
++  assert(!h.om_uavs.test_dirty(0));
++  h.drawOrdinary();
++  assert(h.encode_calls == 1);
++  assert(h.res_argbuf_allocs == 1);
++  assert(h.track_calls == 1);
++
++  // Swapping PS MUST dirty PS UAVs so the new PS gets its fragment argument table encoded.
++  h.setShader<dxmt::PipelineStage::Pixel>(&ps_uav_alt);
++  assert(h.om_uavs.test_dirty(0));
++  h.drawOrdinary();
++  assert(h.encode_calls == 2);
++  assert(h.res_argbuf_allocs == 2);
++
++  // Next draw with the new PS skips argbuf alloc again.
++  h.drawOrdinary();
++  assert(h.encode_calls == 2);
++  assert(h.track_calls == 2);
++
++  // Non-PS graphics stage with UAVSlotMask != 0: Pixel clearing OutputMerger.UAVs in PreDraw
++  // must NOT lose Hull/Domain's UAV dirty bits, and swapping VS with UAVSlotMask != 0 only dirties VS.
++  FakeShader ds_uav = make_shader(
++      0u, 1ull << 0,
++      MTL_SM50_SHADER_ARGUMENT_BUFFER | MTL_SM50_SHADER_ARGUMENT_READ_ACCESS | MTL_SM50_SHADER_ARGUMENT_WRITE_ACCESS
++  );
++  FakeShader vs_uav = make_shader(
++      0u, 1ull << 0,
++      MTL_SM50_SHADER_ARGUMENT_BUFFER | MTL_SM50_SHADER_ARGUMENT_READ_ACCESS | MTL_SM50_SHADER_ARGUMENT_WRITE_ACCESS
++  );
++  FakeShader vs_uav_b = make_shader(
++      0u, 1ull << 0,
++      MTL_SM50_SHADER_ARGUMENT_BUFFER | MTL_SM50_SHADER_ARGUMENT_READ_ACCESS | MTL_SM50_SHADER_ARGUMENT_WRITE_ACCESS
++  );
++  h.newEncoder();
++  h.setShader<dxmt::PipelineStage::Vertex>(&vs_uav);
++  h.setShader<dxmt::PipelineStage::Domain>(&ds_uav);
++  h.setShader<dxmt::PipelineStage::Pixel>(&ps_uav);
++  h.drawTessellation();
++  // Vertex, Pixel, Domain each encoded once (3 total).
++  assert(h.encode_calls == 5);
++
++  // Steady-state tessellation draw: all 3 skip argbuf alloc and use trackShaderUAVs.
++  h.drawTessellation();
++  assert(h.encode_calls == 5);
++  assert(h.track_calls == 5);
++
++  // Swap VS (with UAVSlotMask != 0): only VS re-encodes; Pixel and Domain skip argbuf alloc!
++  h.setShader<dxmt::PipelineStage::Vertex>(&vs_uav_b);
++  h.drawTessellation();
++  assert(h.encode_calls == 6);
++  assert(h.track_calls == 7);
++}
++
++void
++test_counter_rebind_on_non_replaced_uav(WMT::Device dev) {
++  TestUAVHarness h(dev);
++  FakeShader cs_counter = make_shader(
++      0u, 1ull << 0,
++      MTL_SM50_SHADER_ARGUMENT_BUFFER | MTL_SM50_SHADER_ARGUMENT_UAV_COUNTER |
++          MTL_SM50_SHADER_ARGUMENT_READ_ACCESS | MTL_SM50_SHADER_ARGUMENT_WRITE_ACCESS
++  );
++  FakeShader ps_counter = make_shader(
++      0u, 1ull << 0,
++      MTL_SM50_SHADER_ARGUMENT_BUFFER | MTL_SM50_SHADER_ARGUMENT_UAV_COUNTER |
++          MTL_SM50_SHADER_ARGUMENT_READ_ACCESS | MTL_SM50_SHADER_ARGUMENT_WRITE_ACCESS
++  );
++  FakeShader cs_no_counter = make_shader(
++      0u, 1ull << 0,
++      MTL_SM50_SHADER_ARGUMENT_BUFFER | MTL_SM50_SHADER_ARGUMENT_READ_ACCESS | MTL_SM50_SHADER_ARGUMENT_WRITE_ACCESS
++  );
++
++  FakeUAV uav_with_counter{};
++  uav_with_counter.counter = new dxmt::Counter();
++  FakeUAV uav_plain{};
++
++  // 1. Initial bind on CS with InitialCount = 10 -> allocates CounterAllocation #1.
++  h.newEncoder();
++  h.setShader<dxmt::PipelineStage::Compute>(&cs_counter);
++  h.setCSUAV(0, &uav_with_counter, 10u);
++  h.dispatch();
++  assert(h.encode_calls == 1);
++  assert(h.update_counter_calls == 1);
++
++  auto *alloc1 = h.counter_pool.getCurrentAllocation(uav_with_counter.counter);
++  uint64_t addr1 = alloc1->buffer()->gpuAddress() + alloc1->offset();
++  assert(h.encoded_cs_counter_addrs[0] == addr1);
++  assert(read_mock_u32(alloc1->buffer()->buffer().handle, alloc1->offset()) == 10u);
++
++  // 2. Re-bind SAME UAV with InitialCount = ~0u -> !replaced, counter unchanged, fast-path active.
++  h.setCSUAV(0, &uav_with_counter, ~0u);
++  assert(!h.cs_uavs.test_dirty(0));
++  h.dispatch();
++  assert(h.encode_calls == 1);
++  assert(h.track_calls == 1);
++  assert(h.update_counter_calls == 1);
++  assert(h.encoded_cs_counter_addrs[0] == addr1);
++
++  // 3. Re-bind SAME UAV with InitialCount = 42 -> !replaced && InitialCount != ~0u && hasCounter():
++  //    allocates a NEW CounterAllocation offset, marks slot dirty, re-binds counter, and updates argbuf!
++  uint32_t binds_before = h.bind_output_buffer_calls;
++  h.setCSUAV(0, &uav_with_counter, 42u);
++  assert(h.cs_uavs.test_dirty(0));
++  assert(h.bind_output_buffer_calls == binds_before + 1);
++  assert(h.update_counter_calls == 2);
++
++  auto *alloc2 = h.counter_pool.getCurrentAllocation(uav_with_counter.counter);
++  uint64_t addr2 = alloc2->buffer()->gpuAddress() + alloc2->offset();
++  assert(alloc2 != alloc1);
++  assert(alloc2->offset() != alloc1->offset());
++  assert(read_mock_u32(alloc2->buffer()->buffer().handle, alloc2->offset()) == 42u);
++
++  h.dispatch();
++  assert(h.encode_calls == 2);
++  assert(h.encoded_cs_counter_addrs[0] == addr2);
++
++  // 4. Same check for OMSetRenderTargetsAndUnorderedAccessViews (!replaced && InitialCount != ~0u).
++  h.newEncoder();
++  h.setShader<dxmt::PipelineStage::Pixel>(&ps_counter);
++  h.setOMUAV(0, &uav_with_counter, 7u);
++  h.drawOrdinary();
++  assert(h.encode_calls == 3);
++  auto *alloc3 = h.counter_pool.getCurrentAllocation(uav_with_counter.counter);
++  uint64_t addr3 = alloc3->buffer()->gpuAddress() + alloc3->offset();
++  assert(h.encoded_om_counter_addrs[0] == addr3);
++  assert(read_mock_u32(alloc3->buffer()->buffer().handle, alloc3->offset()) == 7u);
++
++  uint32_t om_binds_before = h.bind_output_buffer_calls;
++  h.setOMUAV(0, &uav_with_counter, 99u);
++  assert(h.om_uavs.test_dirty(0));
++  assert(h.bind_output_buffer_calls == om_binds_before + 1);
++  auto *alloc4 = h.counter_pool.getCurrentAllocation(uav_with_counter.counter);
++  uint64_t addr4 = alloc4->buffer()->gpuAddress() + alloc4->offset();
++  assert(alloc4 != alloc3);
++  assert(alloc4->offset() != alloc3->offset());
++  assert(read_mock_u32(alloc4->buffer()->buffer().handle, alloc4->offset()) == 99u);
++
++  h.drawOrdinary();
++  assert(h.encode_calls == 4);
++  assert(h.encoded_om_counter_addrs[0] == addr4);
++
++  // 5. Cross-stage counter update: updating counter via CS while UAV is also bound on OM dirties OM too.
++  h.cs_uavs.clear_dirty();
++  h.om_uavs.clear_dirty();
++  h.setCSUAV(0, &uav_with_counter, 123u);
++  assert(h.cs_uavs.test_dirty(0));
++  assert(h.om_uavs.test_dirty(0));
++
++  // 6. Re-bind SAME non-counter UAV with InitialCount = 0 stays clean.
++  h.setShader<dxmt::PipelineStage::Compute>(&cs_no_counter);
++  h.setCSUAV(0, &uav_plain, 0u);
++  h.dispatch();
++  assert(h.encode_calls == 5);
++  h.setCSUAV(0, &uav_plain, 0u);
++  assert(!h.cs_uavs.test_dirty(0));
++  h.dispatch();
++  assert(h.encode_calls == 5);
++  assert(h.track_calls == 2);
++}
++
++std::string
++read_text_file(const char *path) {
++  std::ifstream in(path);
++  assert(in.good());
++  return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
++}
++
++void
++test_source_invariants(const char *ctx_impl_path, const char *dxmt_ctx_hpp_path, const char *dxmt_ctx_cpp_path) {
++  std::string impl = read_text_file(ctx_impl_path);
++  std::string ctx_hpp = read_text_file(dxmt_ctx_hpp_path);
++  std::string ctx_cpp = read_text_file(dxmt_ctx_cpp_path);
++
++  // UploadShaderStageResourceBinding uses any_dirty_masked and calls trackShaderUAVs when clean+bound.
++  assert(impl.find("UAVBindingSet.any_dirty_masked(reflection->UAVSlotMask)") != std::string::npos);
++  assert(impl.find("enc.trackShaderUAVs<stage>(reflection, arg);") != std::string::npos);
++
++  // SetShader scopes UAV dirtying to Compute / Pixel (and guards null GetManagedShader()).
++  assert(impl.find("else if constexpr (stage == PipelineStage::Pixel)") != std::string::npos);
++  assert(impl.find("managed && managed->reflection().UAVSlotMask") != std::string::npos);
++
++  // Both *SetUnorderedAccessViews paths re-dirty & re-bind when !replaced && InitialCount != ~0u && pUAV->hasCounter().
++  size_t first_counter_fix = impl.find("if (InitialCount != ~0u && pUAV->hasCounter())");
++  assert(first_counter_fix != std::string::npos);
++  size_t second_counter_fix = impl.find("if (InitialCount != ~0u && pUAV->hasCounter())", first_counter_fix + 1);
++  assert(second_counter_fix != std::string::npos);
++  assert(impl.find("EmitBindUnorderedAccessView<PipelineStage::Compute>(Slot, pUAV);") != std::string::npos);
++  assert(impl.find("EmitBindUnorderedAccessView<PipelineStage::Pixel>(Slot, pUAV);") != std::string::npos);
++
++  // dxmt_context.{hpp,cpp} declares, defines, and instantiates trackShaderUAVs without encode-only work.
++  assert(ctx_hpp.find("void trackShaderUAVs(") != std::string::npos);
++  assert(ctx_cpp.find("ArgumentEncodingContext::trackShaderUAVs(") != std::string::npos);
++  assert(ctx_cpp.find("ArgumentEncodingContext::trackShaderUAVs<PipelineStage::Pixel>") != std::string::npos);
++  assert(ctx_cpp.find("ArgumentEncodingContext::trackShaderUAVs<PipelineStage::Compute>") != std::string::npos);
++  assert(ctx_cpp.find("processShaderUAVArgument<stage, PipelineKind::Ordinary, false>") != std::string::npos);
++}
++
++} // namespace
++
++int
++main(int argc, char **argv) {
++  assert(argc == 4);
++  WMT::Device dev(obj_handle_t(1));
++  test_clean_uav_skips_argbuf_and_preserves_barriers(dev);
++  test_set_shader_uav_dirty_scoping(dev);
++  test_counter_rebind_on_non_replaced_uav(dev);
++  test_source_invariants(argv[1], argv[2], argv[3]);
++  return 0;
++}

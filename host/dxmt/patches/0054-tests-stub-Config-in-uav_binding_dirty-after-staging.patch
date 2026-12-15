@@ -1,0 +1,57 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 23:26:25 +0100
+Subject: [PATCH 54/54] tests: stub Config in uav_binding_dirty after
+ staging-shared merge
+
+Co-Authored-By: Gemini <noreply@google.com>
+---
+ tests/regression/uav_binding_dirty.cpp | 28 ++++++++++++++++++++++++++
+ 1 file changed, 28 insertions(+)
+
+diff --git a/tests/regression/uav_binding_dirty.cpp b/tests/regression/uav_binding_dirty.cpp
+index a3d96b014b431b236bdd2b4ea2887ac7aa772edb..79d44a833126f0e080b0f7332e584a9be2c8c05a 100644
+--- a/tests/regression/uav_binding_dirty.cpp
++++ b/tests/regression/uav_binding_dirty.cpp
+@@ -14,6 +14,7 @@
+ #include "../../src/dxmt/dxmt_context.hpp"
+ #include "../../src/dxmt/dxmt_counter.hpp"
+ #include "../../src/dxmt/dxmt_deptrack.hpp"
++#include "../../src/util/config/config.hpp"
+ #include "../../src/util/log/log.hpp"
+ #include "airconv_public.h"
+ 
+@@ -45,6 +46,33 @@ namespace dxmt {
+ void
+ Logger::err(const std::string &) {}
+ 
++Config::Config() = default;
++Config::~Config() = default;
++
++Config &
++Config::getInstance() {
++  static Config instance;
++  return instance;
++}
++
++std::string
++Config::getOptionValue(const char *) const {
++  return "";
++}
++
++bool
++Config::parseOptionValue(const std::string &value, bool &result) {
++  if (value == "True") {
++    result = true;
++    return true;
++  }
++  if (value == "False") {
++    result = false;
++    return true;
++  }
++  return false;
++}
++
+ uint32_t
+ MTLGetTexelSize(WMTPixelFormat) {
+   return 4;

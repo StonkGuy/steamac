@@ -1,0 +1,1785 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 23:02:37 +0100
+Subject: [PATCH 52/54] dxmt,winemetal,d3d11: batch EndEncoding, gate labels,
+ and persist pooled residency
+
+- Drop redundant nested WMT::MakeAutoreleasePool() in SwitchToRenderEncoder.
+- Cache static WMT::Reference<WMT::String> encoder labels in ArgumentEncodingContext and gate setLabel() behind encode_labels_ (DXMT_DEBUG, MTL_DEBUG_LAYER, or capture active).
+- Add WMTBlitCommandEndEncoding, WMTComputeCommandEndEncoding, and WMTRenderCommandEndEncoding to winemetal.h and winemetal_unix.c, and emit them at CommandListBatch tails in ArgumentEncodingContext::flushCommands (and Presenter::encodeCommands when no post-draw fence callback is supplied).
+- Transfer {residency_set_, residency_object_} through GlobalBufferPool() so reused buffers/linear textures skip remove/re-add when residency_set matches, remove evicted/rejected entries outside mutex_ before BufferRef destruction, and gate dead Release-build UpdateStatistics formatting in d3d11_swapchain.cpp.
+- Add residency_pool_reuse.cpp and encoder_end_encoding_metal.mm regression tests.
+
+Co-Authored-By: Gemini <noreply@google.com>
+
+# Conflicts:
+#	tests/regression/meson.build
+---
+ src/d3d11/d3d11_context_impl.cpp              |   1 -
+ src/d3d11/d3d11_swapchain.cpp                 |   2 +
+ src/dxmt/dxmt_allocation.cpp                  |   2 -
+ src/dxmt/dxmt_allocation.hpp                  |  35 ++
+ src/dxmt/dxmt_buffer.cpp                      |  19 +-
+ src/dxmt/dxmt_buffer_pool.hpp                 | 156 +++++-
+ src/dxmt/dxmt_context.cpp                     | 185 ++++---
+ src/dxmt/dxmt_context.hpp                     |   7 +
+ src/dxmt/dxmt_presenter.cpp                   |  11 +-
+ src/dxmt/dxmt_texture.cpp                     |  19 +-
+ src/winemetal/unix/winemetal_unix.c           |  12 +
+ src/winemetal/winemetal.h                     |  20 +
+ .../regression/encoder_end_encoding_metal.mm  | 342 ++++++++++++
+ tests/regression/meson.build                  |   9 +
+ tests/regression/residency_pool_reuse.cpp     | 485 ++++++++++++++++++
+ 15 files changed, 1197 insertions(+), 108 deletions(-)
+ create mode 100644 tests/regression/encoder_end_encoding_metal.mm
+ create mode 100644 tests/regression/residency_pool_reuse.cpp
+
+diff --git a/src/d3d11/d3d11_context_impl.cpp b/src/d3d11/d3d11_context_impl.cpp
+index d0f682daf94630670f818cc090991406f6240c70..2f39f1e8735fcb8db3920fafff893e4c10f8d15f 100644
+--- a/src/d3d11/d3d11_context_impl.cpp
++++ b/src/d3d11/d3d11_context_impl.cpp
+@@ -4703,7 +4703,6 @@ public:
+       EmitST([rtvs = std::move(rtvs), dsv = std::move(dsv_info), effective_render_target, uav_only,
+             render_target_height, render_target_width, sample_count,
+             render_target_array, encoder_argbuf_size = std::move(allocated_encoder_argbuf_size)](ArgumentEncodingContext &ctx) {
+-        auto pool = WMT::MakeAutoreleasePool();
+         uint32_t dsv_planar_flags = DepthStencilPlanarFlags(dsv.PixelFormat);
+         auto& info = *ctx.startRenderPass(dsv_planar_flags, dsv.ReadOnlyFlags, rtvs.size(), *encoder_argbuf_size.data());
+ 
+diff --git a/src/d3d11/d3d11_swapchain.cpp b/src/d3d11/d3d11_swapchain.cpp
+index 102bfa1f4f436563975c94543591aafa4b919866..3267b099a5548e0e17a298af3790b60274a7f5e1 100644
+--- a/src/d3d11/d3d11_swapchain.cpp
++++ b/src/d3d11/d3d11_swapchain.cpp
+@@ -836,6 +836,7 @@ public:
+   };
+ 
+   void UpdateStatistics(const FrameStatisticsContainer& statistics, uint64_t frame_id) {
++#ifdef DXMT_DEBUG
+     hud.begin();
+     auto &frame = statistics.at(frame_id - 1); // show the previous one frame statistics
+     auto &average = statistics.average();
+@@ -914,6 +915,7 @@ public:
+       }
+     }
+     hud.end();
++#endif
+   }
+ 
+   BOOL STDMETHODCALLTYPE IsTemporaryMonoSupported() final { return FALSE; };
+diff --git a/src/dxmt/dxmt_allocation.cpp b/src/dxmt/dxmt_allocation.cpp
+index bc7aa7d6c9c344b58a2a2908d0d1cf199ca298e9..29c9c22116fdf4dc0b1df6a388c3fc08995abf6e 100644
+--- a/src/dxmt/dxmt_allocation.cpp
++++ b/src/dxmt/dxmt_allocation.cpp
+@@ -34,8 +34,6 @@ Allocation::decRef() {
+   if (refcount_.fetch_sub(1u, std::memory_order_release) == 1u) {
+     // residency is set up by the encoder thread
+     std::atomic_thread_fence(std::memory_order_acquire);
+-    if (residency_set_.ptr())
+-      residency_set_->remove(residency_object_);
+     this->free();
+   }
+ };
+diff --git a/src/dxmt/dxmt_allocation.hpp b/src/dxmt/dxmt_allocation.hpp
+index fbc9c7c52ca0bd0075b56a2e824d0fa5cbc4c022..c5ce227f21da80fcafd70c8077f2b39d78d6d325 100644
+--- a/src/dxmt/dxmt_allocation.hpp
++++ b/src/dxmt/dxmt_allocation.hpp
+@@ -22,6 +22,7 @@
+ #include "rc/util_rc_ptr.hpp"
+ #include <atomic>
+ #include <cstdint>
++#include <utility>
+ 
+ namespace dxmt {
+ 
+@@ -42,13 +43,47 @@ public:
+   // only called by the encoder thread
+   void
+   useResidencySet(ResidencySetTracker *residency_set, WMT::Allocation object) {
++    if (residency_set_.ptr() == residency_set && residency_object_ == object)
++      return;
+     if (residency_set_.ptr())
++      residency_set_->remove(residency_object_);
++    if (!residency_set) {
++      residency_set_ = nullptr;
++      residency_object_ = {};
+       return;
++    }
+     residency_set->add(object);
+     residency_set_ = residency_set;
+     residency_object_ = object;
+   }
+ 
++  void
++  initResidency(Rc<ResidencySetTracker> &&residency_set, WMT::Allocation object) {
++    residency_set_ = std::move(residency_set);
++    residency_object_ = object;
++  }
++
++protected:
++  ~Allocation() {
++    releaseResidency();
++  }
++
++  std::pair<Rc<ResidencySetTracker>, WMT::Allocation>
++  takeResidency() {
++    auto ret = std::make_pair(std::move(residency_set_), residency_object_);
++    residency_object_ = {};
++    return ret;
++  }
++
++  void
++  releaseResidency() {
++    if (residency_set_.ptr()) {
++      residency_set_->remove(residency_object_);
++      residency_set_ = nullptr;
++      residency_object_ = {};
++    }
++  }
++
+ private:
+   virtual void free() = 0;
+ 
+diff --git a/src/dxmt/dxmt_buffer.cpp b/src/dxmt/dxmt_buffer.cpp
+index 4206d3c5f5f48a8bfae75a0e0aca2c0e21f9830e..d95d5b4751571fcc94d1b656471122236472c369 100644
+--- a/src/dxmt/dxmt_buffer.cpp
++++ b/src/dxmt/dxmt_buffer.cpp
+@@ -67,11 +67,18 @@ BufferAllocation::BufferAllocation(WMT::Device device, const WMTBufferInfo &info
+     placed_buffer = wsi::aligned_malloc(info_.length, DXMT_PAGE_SIZE);
+     info_.memory.set(placed_buffer);
+   }
++  Rc<ResidencySetTracker> residency_set;
++  WMT::Allocation residency_object;
+   if (flags_.test(BufferAllocationFlag::CpuPlaced) ||
+-      !GlobalBufferPool().acquire(device_.handle, info_.length, info_.options, obj_, gpuAddress_, mappedMemory_)) {
++      !GlobalBufferPool().acquire(
++          device_.handle, info_.length, info_.options, obj_, gpuAddress_, mappedMemory_, residency_set,
++          residency_object
++      )) {
+     obj_ = device.newBuffer(info_);
+     gpuAddress_ = info_.gpu_address;
+     mappedMemory_ = info_.memory.get_accessible_or_null();
++  } else if (residency_set.ptr()) {
++    initResidency(std::move(residency_set), residency_object);
+   }
+ };
+ 
+@@ -99,9 +106,17 @@ void
+ BufferAllocation::free() {
+   if (obj_ && device_ && !placed_buffer && !flags_.test(BufferAllocationFlag::AllocatedOnHeap)) {
+     cached_view_.clear();
+-    GlobalBufferPool().release(device_.handle, info_.length, info_.options, std::move(obj_), gpuAddress_, mappedMemory_);
++    auto [residency_set, residency_object] = takeResidency();
++    GlobalBufferPool().release(
++        device_.handle, info_.length, info_.options, std::move(obj_), gpuAddress_, mappedMemory_,
++        std::move(residency_set), residency_object
++    );
++  } else {
++    releaseResidency();
+   }
+   if (placed_buffer) {
++    cached_view_.clear();
++    obj_ = nullptr;
+     wsi::aligned_free(placed_buffer);
+     placed_buffer = nullptr;
+   }
+diff --git a/src/dxmt/dxmt_buffer_pool.hpp b/src/dxmt/dxmt_buffer_pool.hpp
+index 2f4988307076da408b0241f047c3b674109caf23..6bfe61cb1bd33a32abf537addc4fbf79ce60c524 100644
+--- a/src/dxmt/dxmt_buffer_pool.hpp
++++ b/src/dxmt/dxmt_buffer_pool.hpp
+@@ -1,16 +1,39 @@
+ #pragma once
+ 
+ #include "Metal.hpp"
++#include "rc/util_rc_ptr.hpp"
+ #include "thread.hpp"
+ #include <cstddef>
+ #include <cstdint>
+ #include <cstring>
+ #include <mutex>
++#include <type_traits>
+ #include <utility>
+ #include <vector>
+ 
+ namespace dxmt {
+ 
++class ResidencySetTracker;
++
++namespace detail {
++
++template <typename BufferRef> struct DefaultBufferPoolResidencyTracker {
++  using type = void;
++};
++
++template <> struct DefaultBufferPoolResidencyTracker<WMT::Reference<WMT::Buffer>> {
++  using type = ResidencySetTracker;
++};
++
++template <typename Tracker> struct BufferPoolResidency {
++  Rc<Tracker> set;
++  WMT::Allocation object;
++};
++
++template <> struct BufferPoolResidency<void> {};
++
++} // namespace detail
++
+ /**
+  * Bounded pool of reusable Metal buffers keyed by (device, length, options).
+  *
+@@ -28,11 +51,16 @@ namespace dxmt {
+  * mapping are pooled (Managed would also need didModifyRange, Private has no
+  * mapping), everything else is released as before.
+  *
+- * Lifetime safety: callers release a BufferAllocation only after its GPU work
+- * has finished and Allocation::decRef has removed it from any residency set.
+- * Evicted entries are dropped outside the pool lock.
++ * Lifetime safety: callers release a BufferAllocation or TextureAllocation
++ * only after its GPU work has finished, transferring any ResidencySetTracker
++ * membership into the pool so reused buffers skip remove/add churn when reused
++ * on the same queue. Evicted entries remove residency outside the pool lock
++ * before dropping their BufferRef.
+  */
+-template <typename BufferRef, typename Mutex = std::mutex> class BufferPool {
++template <
++    typename BufferRef, typename Mutex = std::mutex,
++    typename ResidencyTracker = typename detail::DefaultBufferPoolResidencyTracker<BufferRef>::type>
++class BufferPool {
+ public:
+   static constexpr size_t kMaxEntries = 32;
+   static constexpr size_t kMaxTotalBytes = 32 * 1024 * 1024;
+@@ -54,10 +82,85 @@ public:
+       max_total_bytes_(max_total_bytes),
+       max_entry_bytes_(max_entry_bytes) {}
+ 
++  ~BufferPool() {
++    if constexpr (!std::is_void_v<ResidencyTracker>) {
++      for (auto &e : entries_) {
++        if (e.residency.set.ptr()) {
++          e.residency.set->remove(e.residency.object);
++          e.residency.set = nullptr;
++        }
++      }
++    }
++  }
++
+   bool
+   acquire(
+       uint64_t device_key, uint64_t length, uint64_t options, BufferRef &out_buf, uint64_t &out_gpu_addr,
+       void *&out_mapped
++  ) {
++    detail::BufferPoolResidency<ResidencyTracker> residency;
++    if (!acquireImpl(device_key, length, options, out_buf, out_gpu_addr, out_mapped, residency))
++      return false;
++    if constexpr (!std::is_void_v<ResidencyTracker>) {
++      if (residency.set.ptr()) {
++        residency.set->remove(residency.object);
++        residency.set = nullptr;
++      }
++    }
++    return true;
++  }
++
++  template <typename T = ResidencyTracker>
++    requires(!std::is_void_v<T>)
++  bool
++  acquire(
++      uint64_t device_key, uint64_t length, uint64_t options, BufferRef &out_buf, uint64_t &out_gpu_addr,
++      void *&out_mapped, Rc<T> &out_residency_set, WMT::Allocation &out_residency_object
++  ) {
++    detail::BufferPoolResidency<ResidencyTracker> residency;
++    if (!acquireImpl(device_key, length, options, out_buf, out_gpu_addr, out_mapped, residency))
++      return false;
++    out_residency_set = std::move(residency.set);
++    out_residency_object = residency.object;
++    return true;
++  }
++
++  void
++  release(
++      uint64_t device_key, uint64_t length, uint64_t options, BufferRef &&buf, uint64_t gpu_addr, void *mapped
++  ) {
++    detail::BufferPoolResidency<ResidencyTracker> residency;
++    releaseImpl(device_key, length, options, std::move(buf), gpu_addr, mapped, std::move(residency));
++  }
++
++  template <typename T = ResidencyTracker>
++    requires(!std::is_void_v<T>)
++  void
++  release(
++      uint64_t device_key, uint64_t length, uint64_t options, BufferRef &&buf, uint64_t gpu_addr, void *mapped,
++      Rc<T> &&residency_set, WMT::Allocation residency_object
++  ) {
++    detail::BufferPoolResidency<ResidencyTracker> residency{std::move(residency_set), residency_object};
++    releaseImpl(device_key, length, options, std::move(buf), gpu_addr, mapped, std::move(residency));
++  }
++
++  size_t
++  size() const {
++    std::lock_guard<Mutex> lock(mutex_);
++    return entries_.size();
++  }
++
++  size_t
++  totalBytes() const {
++    std::lock_guard<Mutex> lock(mutex_);
++    return total_bytes_;
++  }
++
++private:
++  bool
++  acquireImpl(
++      uint64_t device_key, uint64_t length, uint64_t options, BufferRef &out_buf, uint64_t &out_gpu_addr,
++      void *&out_mapped, detail::BufferPoolResidency<ResidencyTracker> &out_residency
+   ) {
+     if (!enabled_ || length == 0 || length > max_entry_bytes_)
+       return false;
+@@ -75,6 +178,7 @@ public:
+       out_buf = std::move(e.buffer);
+       out_gpu_addr = e.gpu_address;
+       out_mapped = e.mapped_memory;
++      out_residency = std::move(e.residency);
+       total_bytes_ -= static_cast<size_t>(e.length);
+       entries_.erase(entries_.begin() + (i - 1));
+     }
+@@ -84,38 +188,43 @@ public:
+   }
+ 
+   void
+-  release(
+-      uint64_t device_key, uint64_t length, uint64_t options, BufferRef &&buf, uint64_t gpu_addr, void *mapped
++  releaseImpl(
++      uint64_t device_key, uint64_t length, uint64_t options, BufferRef &&buf, uint64_t gpu_addr, void *mapped,
++      detail::BufferPoolResidency<ResidencyTracker> &&residency
+   ) {
+     if (!enabled_ || !buf || !poolable(options, mapped) || length == 0 || length > max_entry_bytes_ ||
+-        max_entries_ == 0 || length > max_total_bytes_)
++        max_entries_ == 0 || length > max_total_bytes_) {
++      if constexpr (!std::is_void_v<ResidencyTracker>) {
++        if (residency.set.ptr()) {
++          residency.set->remove(residency.object);
++          residency.set = nullptr;
++        }
++      }
+       return;
+-    std::vector<BufferRef> evicted;
++    }
++    std::vector<Entry> evicted;
+     {
+       std::lock_guard<Mutex> lock(mutex_);
+       while (!entries_.empty() && (entries_.size() >= max_entries_ || total_bytes_ + length > max_total_bytes_)) {
+         total_bytes_ -= static_cast<size_t>(entries_.front().length);
+-        evicted.push_back(std::move(entries_.front().buffer));
++        evicted.push_back(std::move(entries_.front()));
+         entries_.erase(entries_.begin());
+       }
+-      entries_.push_back(Entry{device_key, length, options, std::move(buf), gpu_addr, mapped});
++      entries_.push_back(Entry{
++          device_key, length, options, std::move(buf), gpu_addr, mapped, std::move(residency)
++      });
+       total_bytes_ += static_cast<size_t>(length);
+     }
++    if constexpr (!std::is_void_v<ResidencyTracker>) {
++      for (auto &e : evicted) {
++        if (e.residency.set.ptr()) {
++          e.residency.set->remove(e.residency.object);
++          e.residency.set = nullptr;
++        }
++      }
++    }
+   }
+ 
+-  size_t
+-  size() const {
+-    std::lock_guard<Mutex> lock(mutex_);
+-    return entries_.size();
+-  }
+-
+-  size_t
+-  totalBytes() const {
+-    std::lock_guard<Mutex> lock(mutex_);
+-    return total_bytes_;
+-  }
+-
+-private:
+   struct Entry {
+     uint64_t device_key;
+     uint64_t length;
+@@ -123,6 +232,7 @@ private:
+     BufferRef buffer;
+     uint64_t gpu_address;
+     void *mapped_memory;
++    [[no_unique_address]] detail::BufferPoolResidency<ResidencyTracker> residency;
+   };
+ 
+   bool enabled_;
+diff --git a/src/dxmt/dxmt_context.cpp b/src/dxmt/dxmt_context.cpp
+index 476dd1e63a0a33528409722ecb06e65f4e0357f4..23f53422933c5b5f16deda2e416a717191603452 100644
+--- a/src/dxmt/dxmt_context.cpp
++++ b/src/dxmt/dxmt_context.cpp
+@@ -25,12 +25,31 @@
+ #include "dxmt_occlusion_query.hpp"
+ #include "dxmt_presenter.hpp"
+ #include "dxmt_render_pass_opt.hpp"
++#include "util_env.hpp"
+ #include "wsi_platform.hpp"
+ #include <cstdint>
+ #include <cfloat>
+ 
+ namespace dxmt {
+ 
++namespace {
++
++bool
++ShouldEncodeLabels() {
++#ifdef DXMT_DEBUG
++  return true;
++#else
++  auto is_enabled = [](const char *name) {
++    auto val = env::getEnvVar(name);
++    return !val.empty() && val != "0";
++  };
++  return is_enabled("MTL_DEBUG_LAYER") || is_enabled("DXMT_DEBUG") || is_enabled("MTL_CAPTURE_ENABLED") ||
++         is_enabled("METAL_CAPTURE_ENABLED") || !env::getEnvVar("DXMT_CAPTURE_FRAME").empty();
++#endif
++}
++
++} // namespace
++
+ ArgumentEncodingContext::ArgumentEncodingContext(CommandQueue &queue, WMT::Device device, InternalCommandLibrary &lib) :
+     device_(device),
+     lib(lib),
+@@ -41,7 +60,8 @@ ArgumentEncodingContext::ArgumentEncodingContext(CommandQueue &queue, WMT::Devic
+     mv_scale_cmd(device, lib, *this),
+     tile_barrier_cmd(device, lib, *this),
+     timestamp_state_(device),
+-    queue_(queue) {
++    queue_(queue),
++    encode_labels_(ShouldEncodeLabels()) {
+   dummy_sampler_info_.support_argument_buffers = true;
+   dummy_sampler_info_.border_color = WMTSamplerBorderColorTransparentBlack;
+   dummy_sampler_info_.compare_function = WMTCompareFunctionNever;
+@@ -69,6 +89,13 @@ ArgumentEncodingContext::ArgumentEncodingContext(CommandQueue &queue, WMT::Devic
+   for (unsigned i = 0; i < kParityLane; i++) {
+     fence_pool_[i] = device.newFence();
+   }
++  if (encode_labels_) {
++    label_clear_pass_ = WMT::MakeString("ClearPass", WMTUTF8StringEncoding);
++    label_resolve_pass_ = WMT::MakeString("ResolvePass", WMTUTF8StringEncoding);
++    label_begin_scaler_ = WMT::MakeString("BeginScaler", WMTUTF8StringEncoding);
++    label_end_scaler_ = WMT::MakeString("EndScaler", WMTUTF8StringEncoding);
++    label_sample_timestamp_ = WMT::MakeString("SampleTimestamp", WMTUTF8StringEncoding);
++  }
+ };
+ 
+ ArgumentEncodingContext::~ArgumentEncodingContext() {
+@@ -1088,6 +1115,64 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
+ 
+   readbacks.timestamp = timestamp_state_.flush(cmdbuf);
+ 
++  auto encode_render_fence_batch = [&](WMT::RenderCommandEncoder encoder, EncoderData *data) {
++    auto alloc = [&](size_t sz, size_t align) { return allocate_cpu_heap(sz, align); };
++    CommandListBatch<wmtcmd_render_nop, decltype(alloc)> batch(alloc);
++    data->fence_wait.forEach([&](auto id) {
++      auto &cmd = batch.append<wmtcmd_render_fence_op>();
++      cmd.type = WMTRenderCommandWaitForFence;
++      cmd.fence = fence_pool_[id];
++      cmd.stages = WMTRenderStageFragment;
++    });
++    data->fence_update.forEach([&](auto id) {
++      auto &cmd = batch.append<wmtcmd_render_fence_op>();
++      cmd.type = WMTRenderCommandUpdateFence;
++      cmd.fence = fence_pool_[id];
++      cmd.stages = WMTRenderStageFragment;
++    });
++    auto &end = batch.append<wmtcmd_render_nop>();
++    end.type = WMTRenderCommandEndEncoding;
++    encoder.encodeCommands(batch.head());
++  };
++
++  auto encode_scaler_begin = [&](EncoderData *data, WMT::Fence scaler_fence) {
++    auto encoder = cmdbuf.blitCommandEncoder();
++    if (encode_labels_)
++      encoder.setLabel(label_begin_scaler_);
++    auto alloc = [&](size_t sz, size_t align) { return allocate_cpu_heap(sz, align); };
++    CommandListBatch<wmtcmd_blit_nop, decltype(alloc)> batch(alloc);
++    data->fence_wait.forEach([&](auto id) {
++      auto &cmd = batch.append<wmtcmd_blit_fence_op>();
++      cmd.type = WMTBlitCommandWaitForFence;
++      cmd.fence = fence_pool_[id];
++    });
++    auto &uf = batch.append<wmtcmd_blit_fence_op>();
++    uf.type = WMTBlitCommandUpdateFence;
++    uf.fence = scaler_fence;
++    auto &end = batch.append<wmtcmd_blit_nop>();
++    end.type = WMTBlitCommandEndEncoding;
++    encoder.encodeCommands(batch.head());
++  };
++
++  auto encode_scaler_end = [&](EncoderData *data, WMT::Fence scaler_fence) {
++    auto encoder = cmdbuf.blitCommandEncoder();
++    if (encode_labels_)
++      encoder.setLabel(label_end_scaler_);
++    auto alloc = [&](size_t sz, size_t align) { return allocate_cpu_heap(sz, align); };
++    CommandListBatch<wmtcmd_blit_nop, decltype(alloc)> batch(alloc);
++    auto &wf = batch.append<wmtcmd_blit_fence_op>();
++    wf.type = WMTBlitCommandWaitForFence;
++    wf.fence = scaler_fence;
++    data->fence_update.forEach([&](auto id) {
++      auto &cmd = batch.append<wmtcmd_blit_fence_op>();
++      cmd.type = WMTBlitCommandUpdateFence;
++      cmd.fence = fence_pool_[id];
++    });
++    auto &end = batch.append<wmtcmd_blit_nop>();
++    end.type = WMTBlitCommandEndEncoding;
++    encoder.encodeCommands(batch.head());
++  };
++
+   while (encoder_index) {
+     auto current = encoders[encoder_count - encoder_index];
+     switch (current->type) {
+@@ -1250,6 +1335,8 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
+             [&](auto id) { append_render_fence(tail_batch, WMTRenderCommandUpdateFence, id, WMTRenderStageFragment); },
+             [&](auto id) { append_render_fence(tail_batch, WMTRenderCommandUpdateFence, id, WMTRenderStagePreRaster); }
+         );
++        auto &end = tail_batch.template append<wmtcmd_render_nop>();
++        end.type = WMTRenderCommandEndEncoding;
+         encoder.encodeCommands(tail_batch.head());
+       } else {
+         batch.splice(data->cmd_head, data->cmd_tail);
+@@ -1258,9 +1345,10 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
+             [&](auto id) { append_render_fence(batch, WMTRenderCommandUpdateFence, id, WMTRenderStageFragment); },
+             [&](auto id) { append_render_fence(batch, WMTRenderCommandUpdateFence, id, WMTRenderStagePreRaster); }
+         );
++        auto &end = batch.template append<wmtcmd_render_nop>();
++        end.type = WMTRenderCommandEndEncoding;
+         encoder.encodeCommands(batch.head());
+       }
+-      encoder.endEncoding();
+       data->~RenderEncoderData();
+       break;
+     }
+@@ -1289,8 +1377,9 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
+         cmd.type = WMTComputeCommandUpdateFence;
+         cmd.fence = fence_pool_[id];
+       });
++      auto &end = batch.append<wmtcmd_compute_nop>();
++      end.type = WMTComputeCommandEndEncoding;
+       encoder.encodeCommands(batch.head());
+-      encoder.endEncoding();
+       data->~ComputeEncoderData();
+       break;
+     }
+@@ -1310,9 +1399,9 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
+         cmd.type = WMTBlitCommandUpdateFence;
+         cmd.fence = fence_pool_[id];
+       });
+-      if (!batch.empty())
+-        encoder.encodeCommands(batch.head());
+-      encoder.endEncoding();
++      auto &end = batch.append<wmtcmd_blit_nop>();
++      end.type = WMTBlitCommandEndEncoding;
++      encoder.encodeCommands(batch.head());
+       data->~BlitEncoderData();
+       break;
+     }
+@@ -1365,24 +1454,9 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
+         }
+         info.render_target_array_length = data->array_length;
+         auto encoder = cmdbuf.renderCommandEncoder(info);
+-        encoder.setLabel(WMT::String::string("ClearPass", WMTUTF8StringEncoding));
+-        auto alloc = [&](size_t sz, size_t align) { return allocate_cpu_heap(sz, align); };
+-        CommandListBatch<wmtcmd_render_nop, decltype(alloc)> batch(alloc);
+-        data->fence_wait.forEach([&](auto id) {
+-          auto &cmd = batch.append<wmtcmd_render_fence_op>();
+-          cmd.type = WMTRenderCommandWaitForFence;
+-          cmd.fence = fence_pool_[id];
+-          cmd.stages = WMTRenderStageFragment;
+-        });
+-        data->fence_update.forEach([&](auto id) {
+-          auto &cmd = batch.append<wmtcmd_render_fence_op>();
+-          cmd.type = WMTRenderCommandUpdateFence;
+-          cmd.fence = fence_pool_[id];
+-          cmd.stages = WMTRenderStageFragment;
+-        });
+-        if (!batch.empty())
+-          encoder.encodeCommands(batch.head());
+-        encoder.endEncoding();
++        if (encode_labels_)
++          encoder.setLabel(label_clear_pass_);
++        encode_render_fence_batch(encoder, data);
+       }
+       data->~ClearEncoderData();
+       break;
+@@ -1398,45 +1472,18 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
+         info.colors[0].resolve_texture = data->dst.texture();
+ 
+         auto encoder = cmdbuf.renderCommandEncoder(info);
+-        encoder.setLabel(WMT::String::string("ResolvePass", WMTUTF8StringEncoding));
+-        auto alloc = [&](size_t sz, size_t align) { return allocate_cpu_heap(sz, align); };
+-        CommandListBatch<wmtcmd_render_nop, decltype(alloc)> batch(alloc);
+-        data->fence_wait.forEach([&](auto id) {
+-          auto &cmd = batch.append<wmtcmd_render_fence_op>();
+-          cmd.type = WMTRenderCommandWaitForFence;
+-          cmd.fence = fence_pool_[id];
+-          cmd.stages = WMTRenderStageFragment;
+-        });
+-        data->fence_update.forEach([&](auto id) {
+-          auto &cmd = batch.append<wmtcmd_render_fence_op>();
+-          cmd.type = WMTRenderCommandUpdateFence;
+-          cmd.fence = fence_pool_[id];
+-          cmd.stages = WMTRenderStageFragment;
+-        });
+-        if (!batch.empty())
+-          encoder.encodeCommands(batch.head());
+-        encoder.endEncoding();
++        if (encode_labels_)
++          encoder.setLabel(label_resolve_pass_);
++        encode_render_fence_batch(encoder, data);
+       }
+       data->~ResolveEncoderData();
+       break;
+     }
+     case EncoderType::SpatialUpscale: {
+       auto data = static_cast<SpatialUpscaleData *>(current);
+-
+-      auto begin_scaler = cmdbuf.blitCommandEncoder();
+-      begin_scaler.setLabel(WMT::String::string("BeginScaler", WMTUTF8StringEncoding));
+-      data->fence_wait.forEach([&](auto id) { begin_scaler.waitForFence(fence_pool_[id]); });
+-      begin_scaler.updateFence(data->scaler->fence());
+-      begin_scaler.endEncoding();
+-
++      encode_scaler_begin(data, data->scaler->fence());
+       cmdbuf.encodeSpatialScale(data->scaler->scaler(), data->backbuffer, data->upscaled, data->scaler->fence());
+-
+-      auto end_scaler = cmdbuf.blitCommandEncoder();
+-      end_scaler.waitForFence(data->scaler->fence());
+-      end_scaler.setLabel(WMT::String::string("EndScaler", WMTUTF8StringEncoding));
+-      data->fence_update.forEach([&](auto id) { end_scaler.updateFence(fence_pool_[id]); });
+-      end_scaler.endEncoding();
+-
++      encode_scaler_end(data, data->scaler->fence());
+       data->~SpatialUpscaleData();
+       break;
+     }
+@@ -1454,23 +1501,12 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
+     }
+     case EncoderType::TemporalUpscale: {
+       auto data = static_cast<TemporalUpscaleData *>(current);
+-
+-      auto begin_scaler = cmdbuf.blitCommandEncoder();
+-      begin_scaler.setLabel(WMT::String::string("BeginScaler", WMTUTF8StringEncoding));
+-      data->fence_wait.forEach([&](auto id) { begin_scaler.waitForFence(fence_pool_[id]); });
+-      begin_scaler.updateFence(data->scaler->fence());
+-      begin_scaler.endEncoding();
+-
++      encode_scaler_begin(data, data->scaler->fence());
+       cmdbuf.encodeTemporalScale(
+           data->scaler->scaler(), data->input, data->output, data->depth, data->motion_vector, data->exposure,
+           data->scaler->fence(), data->props
+       );
+-
+-      auto end_scaler = cmdbuf.blitCommandEncoder();
+-      end_scaler.waitForFence(data->scaler->fence());
+-      end_scaler.setLabel(WMT::String::string("EndScaler", WMTUTF8StringEncoding));
+-      data->fence_update.forEach([&](auto id) { end_scaler.updateFence(fence_pool_[id]); });
+-      end_scaler.endEncoding();
++      encode_scaler_end(data, data->scaler->fence());
+       data->~TemporalUpscaleData();
+       break;
+     }
+@@ -1489,22 +1525,25 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
+         sample_buffer_info.start_of_encoder_sample_index = data->readback_index;
+         sample_buffer_info.end_of_encoder_sample_index = ~0ull; /* MTLCounterDontSample */
+         auto encoder = cmdbuf.blitCommandEncoderWithSampleBuffers(&sample_buffer_info, 1);
+-        encoder.setLabel(WMT::String::string("SampleTimestamp", WMTUTF8StringEncoding));
++        if (encode_labels_)
++          encoder.setLabel(label_sample_timestamp_);
+         {
+           /**
+           `sampleBufferAttachments` does not work when the blit encoder is empty, just do something
+           FIXME: potential perf overhead? 
+           */
+-          struct wmtcmd_blit_fillbuffer fill;
+-          fill.next.set(nullptr);
++          struct wmtcmd_blit_fillbuffer fill{};
++          struct wmtcmd_blit_nop end{};
++          fill.next.set(&end);
+           fill.type = WMTBlitCommandFillBuffer;
+           fill.buffer = dummy_cbuffer_;
+           fill.offset = 0;
+           fill.length = 4;
+           fill.value = 0;
++          end.next.set(nullptr);
++          end.type = WMTBlitCommandEndEncoding;
+           MTLBlitCommandEncoder_encodeCommands(encoder, (const struct wmtcmd_base *)&fill);
+         }
+-        encoder.endEncoding();
+ 
+       } else {
+         // Use timestamp from command buffer's `gpuEndTime`
+diff --git a/src/dxmt/dxmt_context.hpp b/src/dxmt/dxmt_context.hpp
+index 04a3c116fdb1aaada4ab6bb0661cc1de06c2fecf..c7007914f333e9793b327f3e326289c8d53f6a47 100644
+--- a/src/dxmt/dxmt_context.hpp
++++ b/src/dxmt/dxmt_context.hpp
+@@ -985,6 +985,13 @@ private:
+   CommandQueue& queue_;
+ 
+   ResidencySetTracker *residency_set_ = nullptr;
++
++  bool encode_labels_ = false;
++  WMT::Reference<WMT::String> label_clear_pass_;
++  WMT::Reference<WMT::String> label_resolve_pass_;
++  WMT::Reference<WMT::String> label_begin_scaler_;
++  WMT::Reference<WMT::String> label_end_scaler_;
++  WMT::Reference<WMT::String> label_sample_timestamp_;
+ };
+ 
+ template <>
+diff --git a/src/dxmt/dxmt_presenter.cpp b/src/dxmt/dxmt_presenter.cpp
+index 28d3fdf7484bf211cfa298e5ecf5032b62821619..6117ff65d2818a724bf765912fbf6d7c8ca39bb3 100644
+--- a/src/dxmt/dxmt_presenter.cpp
++++ b/src/dxmt/dxmt_presenter.cpp
+@@ -216,6 +216,8 @@ Presenter::encodeCommands(
+   draw.vertex_count = 3;
+   draw.base_instance = 0;
+   draw.instance_count = 1;
++  wmtcmd_render_nop end{};
++  end.type = WMTRenderCommandEndEncoding;
+ 
+   head.next.set(&tex0);
+   tex0.next.set(&tex1);
+@@ -223,11 +225,14 @@ Presenter::encodeCommands(
+   bytes.next.set(&pso);
+   pso.next.set(&vp);
+   vp.next.set(&draw);
+-  draw.next.set(nullptr);
++  draw.next.set(update_fences ? nullptr : &end);
++  end.next.set(nullptr);
+   encoder.encodeCommands(&head);
+ 
+-  update_fences(encoder);
+-  encoder.endEncoding();
++  if (update_fences) {
++    update_fences(encoder);
++    encoder.endEncoding();
++  }
+ 
+   return drawable;
+ }
+diff --git a/src/dxmt/dxmt_texture.cpp b/src/dxmt/dxmt_texture.cpp
+index ff296e07e3583f26c4ef7a27284b006fcfefe37b..d4aab43563daca87d3dfbe072bc64173468d6b66 100644
+--- a/src/dxmt/dxmt_texture.cpp
++++ b/src/dxmt/dxmt_texture.cpp
+@@ -124,12 +124,17 @@ TextureAllocation::TextureAllocation(
+ void
+ TextureAllocation::free(){
+   cached_view_.clear();
+-  obj_ = nullptr;
+   if (buffer_ && device_ &&
+       LinearTextureBufferPoolable(flags_, placed_buffer_, PoolLinearTextureBuffers())) {
++    obj_ = nullptr;
++    auto [residency_set, residency_object] = takeResidency();
+     GlobalBufferPool().release(
+-        device_.handle, buffer_length_, buffer_options_, std::move(buffer_), buffer_gpu_address_, mappedMemory
++        device_.handle, buffer_length_, buffer_options_, std::move(buffer_), buffer_gpu_address_, mappedMemory,
++        std::move(residency_set), residency_object
+     );
++  } else {
++    releaseResidency();
++    obj_ = nullptr;
+   }
+ #ifdef __i386__
+   if (placed_buffer_) {
+@@ -261,19 +266,25 @@ Texture::allocate(Flags<TextureAllocationFlag> flags) {
+     WMT::Reference<WMT::Buffer> buffer;
+     uint64_t gpu_address = 0;
+     void *mapped = nullptr;
++    Rc<ResidencySetTracker> residency_set;
++    WMT::Allocation residency_object;
+     bool poolable = LinearTextureBufferPoolable(flags, placed_buffer, PoolLinearTextureBuffers());
+     if (!poolable ||
+         !GlobalBufferPool().acquire(
+-            device_.handle, buffer_info.length, buffer_info.options, buffer, gpu_address, mapped
++            device_.handle, buffer_info.length, buffer_info.options, buffer, gpu_address, mapped, residency_set,
++            residency_object
+         )) {
+       buffer = device_.newBuffer(buffer_info);
+       gpu_address = buffer_info.gpu_address;
+       mapped = buffer_info.memory.get_accessible_or_null();
+     }
+-    return new TextureAllocation(
++    auto *allocation = new TextureAllocation(
+         this, device_, std::move(buffer), mapped, gpu_address, buffer_info.length, buffer_info.options,
+         placed_buffer, info, bytes_per_row_, flags
+     );
++    if (residency_set.ptr())
++      allocation->initResidency(std::move(residency_set), residency_object);
++    return allocation;
+   }
+   auto texture = flags.test(TextureAllocationFlag::Shared) ? device_.newSharedTexture(info) : device_.newTexture(info);
+   return new TextureAllocation(this, std::move(texture), info, flags);
+diff --git a/src/winemetal/unix/winemetal_unix.c b/src/winemetal/unix/winemetal_unix.c
+index 9adc4db1a46e0066f7bfaaa3c1dd67ec5292747f..d2c03f9a497c62bef695ae5bb7d1efecc2b1a29a 100644
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -786,6 +786,10 @@ _MTLBlitCommandEncoder_encodeCommands(void *obj) {
+       [encoder copyFromTexture:(id<MTLTexture>)body->src toTexture:(id<MTLTexture>)body->dst];
+       break;
+     }
++    case WMTBlitCommandEndEncoding: {
++      [encoder endEncoding];
++      break;
++    }
+     }
+ 
+     next = next->next.ptr;
+@@ -894,6 +898,10 @@ _MTLComputeCommandEncoder_encodeCommands(void *obj) {
+                              withRange:NSMakeRange(body->location, body->length)];
+       break;
+     }
++    case WMTComputeCommandEndEncoding: {
++      [encoder endEncoding];
++      break;
++    }
+     }
+ 
+     next = next->next.ptr;
+@@ -1281,6 +1289,10 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
+                              withRange:NSMakeRange(body->location, body->length)];
+       break;
+     }
++    case WMTRenderCommandEndEncoding: {
++      [encoder endEncoding];
++      break;
++    }
+     }
+     next = next->next.ptr;
+   }
+diff --git a/src/winemetal/winemetal.h b/src/winemetal/winemetal.h
+index ee97a04f934b7569982bfd0601b5e6b259faef74..646e21dac247fabe0d97315a12a667fa9bbcfc9a 100644
+--- a/src/winemetal/winemetal.h
++++ b/src/winemetal/winemetal.h
+@@ -891,6 +891,7 @@ enum WMTBlitCommandType : uint16_t {
+   WMTBlitCommandCopyFromTextureToBufferWithBlitOption,
+   WMTBlitCommandResetCommandsInBuffer,
+   WMTBlitCommandCopyTexture,
++  WMTBlitCommandEndEncoding,
+ };
+ 
+ enum WMTBlitOption : uint16_t {
+@@ -912,6 +913,13 @@ struct wmtcmd_blit_nop {
+   struct WMTMemoryPointer next;
+ };
+ 
++STATIC_ASSERT(sizeof(wmtcmd_base) == 16);
++STATIC_ASSERT(sizeof(wmtcmd_blit_nop) == 16);
++#if !defined(__cplusplus) && defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
++_Static_assert(sizeof(struct wmtcmd_base) == 16, "wmtcmd_base size mismatch");
++_Static_assert(sizeof(struct wmtcmd_blit_nop) == 16, "wmtcmd_blit_nop size mismatch");
++#endif
++
+ struct wmtcmd_blit_copy_from_buffer_to_buffer {
+   enum WMTBlitCommandType type;
+   uint16_t reserved[3];
+@@ -1069,6 +1077,7 @@ enum WMTComputeCommandType : uint16_t {
+   WMTComputeCommandUpdateFence,
+   WMTComputeCommandMemoryBarrier,
+   WMTComputeCommandExecuteCommandsInBuffer,
++  WMTComputeCommandEndEncoding,
+ };
+ 
+ struct wmtcmd_compute_nop {
+@@ -1077,6 +1086,11 @@ struct wmtcmd_compute_nop {
+   struct WMTMemoryPointer next;
+ };
+ 
++STATIC_ASSERT(sizeof(wmtcmd_compute_nop) == 16);
++#if !defined(__cplusplus) && defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
++_Static_assert(sizeof(struct wmtcmd_compute_nop) == 16, "wmtcmd_compute_nop size mismatch");
++#endif
++
+ struct wmtcmd_compute_dispatch {
+   enum WMTComputeCommandType type;
+   uint16_t reserved[3];
+@@ -1229,6 +1243,7 @@ enum WMTRenderCommandType : uint16_t {
+   WMTRenderCommandSetBlendFactor,
+   WMTRenderCommandSetStencilRef,
+   WMTRenderCommandSetDepthStencilState,
++  WMTRenderCommandEndEncoding,
+ };
+ 
+ struct wmtcmd_render_nop {
+@@ -1237,6 +1252,11 @@ struct wmtcmd_render_nop {
+   struct WMTMemoryPointer next;
+ };
+ 
++STATIC_ASSERT(sizeof(wmtcmd_render_nop) == 16);
++#if !defined(__cplusplus) && defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
++_Static_assert(sizeof(struct wmtcmd_render_nop) == 16, "wmtcmd_render_nop size mismatch");
++#endif
++
+ enum WMTRenderStages : uint8_t {
+   WMTRenderStageVertex = 1,
+   WMTRenderStageFragment = 2,
+diff --git a/tests/regression/encoder_end_encoding_metal.mm b/tests/regression/encoder_end_encoding_metal.mm
+new file mode 100644
+index 0000000000000000000000000000000000000000..de62cd5cb829f17ed147cc6308f7901527755091
+--- /dev/null
++++ b/tests/regression/encoder_end_encoding_metal.mm
+@@ -0,0 +1,342 @@
++// Real-Metal validation (MTL_DEBUG_LAYER=1) of batched WMT*CommandEndEncoding
++// in Blit, Compute, and Render command encoders, plus legacy endEncoding() compatibility.
++#import <Metal/Metal.h>
++#include "winemetal.h"
++#include "../../src/dxmt/dxmt_command_batch.hpp"
++#include <cassert>
++#include <cstddef>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <fstream>
++#include <iterator>
++#include <string>
++
++namespace {
++
++struct BumpArena {
++  alignas(16) uint8_t buf[8192]{};
++  size_t off = 0;
++
++  void *
++  operator()(size_t sz, size_t align) {
++    off = (off + align - 1) & ~(align - 1);
++    assert(off + sz <= sizeof(buf));
++    void *p = buf + off;
++    off += sz;
++    return p;
++  }
++};
++
++void
++dispatch_blit_commands(id<MTLBlitCommandEncoder> encoder, const struct wmtcmd_base *next) {
++  while (next) {
++    switch ((enum WMTBlitCommandType)next->type) {
++    default:
++      assert(!next->type && "unhandled blit command type");
++      break;
++    case WMTBlitCommandCopyFromBufferToBuffer: {
++      const auto *body = reinterpret_cast<const struct wmtcmd_blit_copy_from_buffer_to_buffer *>(next);
++      [encoder copyFromBuffer:(__bridge id<MTLBuffer>)(void *)body->src
++                 sourceOffset:body->src_offset
++                     toBuffer:(__bridge id<MTLBuffer>)(void *)body->dst
++            destinationOffset:body->dst_offset
++                         size:body->copy_length];
++      break;
++    }
++    case WMTBlitCommandFillBuffer: {
++      const auto *body = reinterpret_cast<const struct wmtcmd_blit_fillbuffer *>(next);
++      [encoder fillBuffer:(__bridge id<MTLBuffer>)(void *)body->buffer
++                    range:NSMakeRange(body->offset, body->length)
++                    value:body->value];
++      break;
++    }
++    case WMTBlitCommandEndEncoding: {
++      [encoder endEncoding];
++      break;
++    }
++    }
++    next = static_cast<const struct wmtcmd_base *>(next->next.ptr);
++  }
++}
++
++void
++dispatch_compute_commands(id<MTLComputeCommandEncoder> encoder, const struct wmtcmd_base *next) {
++  MTLSize threadgroup_size = {0, 0, 0};
++  while (next) {
++    switch ((enum WMTComputeCommandType)next->type) {
++    default:
++      assert(!next->type && "unhandled compute command type");
++      break;
++    case WMTComputeCommandSetPSO: {
++      const auto *body = reinterpret_cast<const struct wmtcmd_compute_setpso *>(next);
++      [encoder setComputePipelineState:(__bridge id<MTLComputePipelineState>)(void *)body->pso];
++      threadgroup_size = MTLSizeMake(
++          body->threadgroup_size.width, body->threadgroup_size.height, body->threadgroup_size.depth
++      );
++      break;
++    }
++    case WMTComputeCommandSetBuffer: {
++      const auto *body = reinterpret_cast<const struct wmtcmd_compute_setbuffer *>(next);
++      [encoder setBuffer:(__bridge id<MTLBuffer>)(void *)body->buffer offset:body->offset atIndex:body->index];
++      break;
++    }
++    case WMTComputeCommandDispatchThreads: {
++      const auto *body = reinterpret_cast<const struct wmtcmd_compute_dispatch *>(next);
++      [encoder dispatchThreads:MTLSizeMake(body->size.width, body->size.height, body->size.depth)
++          threadsPerThreadgroup:threadgroup_size];
++      break;
++    }
++    case WMTComputeCommandEndEncoding: {
++      [encoder endEncoding];
++      break;
++    }
++    }
++    next = static_cast<const struct wmtcmd_base *>(next->next.ptr);
++  }
++}
++
++void
++dispatch_render_commands(id<MTLRenderCommandEncoder> encoder, const struct wmtcmd_base *next) {
++  while (next) {
++    switch ((enum WMTRenderCommandType)next->type) {
++    default:
++      assert(!next->type && "unhandled render command type");
++      break;
++    case WMTRenderCommandSetPSO: {
++      const auto *body = reinterpret_cast<const struct wmtcmd_render_setpso *>(next);
++      [encoder setRenderPipelineState:(__bridge id<MTLRenderPipelineState>)(void *)body->pso];
++      break;
++    }
++    case WMTRenderCommandSetViewport: {
++      const auto *body = reinterpret_cast<const struct wmtcmd_render_setviewport *>(next);
++      MTLViewport vp = {
++          body->viewport.originX, body->viewport.originY, body->viewport.width,
++          body->viewport.height,  body->viewport.znear,   body->viewport.zfar,
++      };
++      [encoder setViewport:vp];
++      break;
++    }
++    case WMTRenderCommandDraw: {
++      const auto *body = reinterpret_cast<const struct wmtcmd_render_draw *>(next);
++      [encoder drawPrimitives:(MTLPrimitiveType)body->primitive_type
++                  vertexStart:body->vertex_start
++                  vertexCount:body->vertex_count
++                instanceCount:body->instance_count
++                 baseInstance:body->base_instance];
++      break;
++    }
++    case WMTRenderCommandEndEncoding: {
++      [encoder endEncoding];
++      break;
++    }
++    }
++    next = static_cast<const struct wmtcmd_base *>(next->next.ptr);
++  }
++}
++
++static const char *kShaderSource = R"(
++#include <metal_stdlib>
++using namespace metal;
++kernel void add_one(device const uint *in_buf [[buffer(0)]],
++                    device uint *out_buf [[buffer(1)]],
++                    uint gid [[thread_position_in_grid]]) {
++  out_buf[gid] = in_buf[gid] + 1u;
++}
++struct VOut { float4 pos [[position]]; };
++vertex VOut vs_tri(uint id [[vertex_id]]) {
++  float2 p = float2((id << 1) & 2, id & 2);
++  VOut o;
++  o.pos = float4(p * 2.0 - 1.0, 0.0, 1.0);
++  return o;
++}
++fragment float4 fs_solid() {
++  return float4(0.0f, 1.0f, 0.0f, 1.0f);
++}
++)";
++
++} // namespace
++
++int
++main(int argc, char **argv) {
++  static_assert(sizeof(wmtcmd_base) == 16);
++  static_assert(sizeof(wmtcmd_blit_nop) == 16);
++  static_assert(sizeof(wmtcmd_compute_nop) == 16);
++  static_assert(sizeof(wmtcmd_render_nop) == 16);
++
++  if (argc >= 2) {
++    std::ifstream in(argv[1]);
++    assert(in.good());
++    std::string src((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
++    assert(src.find("case WMTBlitCommandEndEncoding:") != std::string::npos);
++    assert(src.find("case WMTComputeCommandEndEncoding:") != std::string::npos);
++    assert(src.find("case WMTRenderCommandEndEncoding:") != std::string::npos);
++    assert(src.find("_MTLCommandEncoder_endEncoding") != std::string::npos);
++  }
++
++  @autoreleasepool {
++    id<MTLDevice> device = MTLCreateSystemDefaultDevice();
++    if (!device) {
++      std::puts("encoder-end-encoding-metal: no Metal device, skipped");
++      return 77;
++    }
++    NSError *error = nil;
++    id<MTLLibrary> lib = [device newLibraryWithSource:@(kShaderSource) options:nil error:&error];
++    if (!lib || error) {
++      std::fprintf(stderr, "newLibraryWithSource failed: %s\n",
++                   error ? error.localizedDescription.UTF8String : "unknown");
++    }
++    assert(lib && !error);
++
++    id<MTLComputePipelineState> compute_pso =
++        [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"add_one"] error:&error];
++    assert(compute_pso && !error);
++
++    MTLRenderPipelineDescriptor *rp_desc = [MTLRenderPipelineDescriptor new];
++    rp_desc.vertexFunction = [lib newFunctionWithName:@"vs_tri"];
++    rp_desc.fragmentFunction = [lib newFunctionWithName:@"fs_solid"];
++    rp_desc.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
++    id<MTLRenderPipelineState> render_pso = [device newRenderPipelineStateWithDescriptor:rp_desc error:&error];
++    assert(render_pso && !error);
++
++    constexpr uint32_t kCount = 64;
++    constexpr uint32_t kBytes = kCount * sizeof(uint32_t);
++    id<MTLBuffer> src_buf = [device newBufferWithLength:kBytes options:MTLResourceStorageModeShared];
++    id<MTLBuffer> mid_buf = [device newBufferWithLength:kBytes options:MTLResourceStorageModeShared];
++    id<MTLBuffer> out_buf = [device newBufferWithLength:kBytes options:MTLResourceStorageModeShared];
++    id<MTLBuffer> legacy_buf = [device newBufferWithLength:kBytes options:MTLResourceStorageModeShared];
++
++    auto *src_words = static_cast<uint32_t *>(src_buf.contents);
++    for (uint32_t i = 0; i < kCount; ++i)
++      src_words[i] = 100u + i;
++    std::memset(mid_buf.contents, 0, kBytes);
++    std::memset(out_buf.contents, 0, kBytes);
++    std::memset(legacy_buf.contents, 0, kBytes);
++
++    MTLTextureDescriptor *rt_desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
++                                                                                       width:8
++                                                                                      height:8
++                                                                                   mipmapped:NO];
++    rt_desc.storageMode = MTLStorageModeShared;
++    rt_desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
++    id<MTLTexture> rt_tex = [device newTextureWithDescriptor:rt_desc];
++    assert(rt_tex);
++
++    id<MTLCommandQueue> queue = [device newCommandQueue];
++    id<MTLCommandBuffer> cb = [queue commandBuffer];
++    BumpArena arena;
++
++    // 1. Blit copy ended solely via WMTBlitCommandEndEncoding in the batch.
++    {
++      id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
++      dxmt::CommandListBatch<wmtcmd_blit_nop, BumpArena> batch(arena);
++      auto &cp = batch.append<wmtcmd_blit_copy_from_buffer_to_buffer>();
++      cp.type = WMTBlitCommandCopyFromBufferToBuffer;
++      cp.src = reinterpret_cast<obj_handle_t>((__bridge void *)src_buf);
++      cp.src_offset = 0;
++      cp.dst = reinterpret_cast<obj_handle_t>((__bridge void *)mid_buf);
++      cp.dst_offset = 0;
++      cp.copy_length = kBytes;
++      auto &end = batch.append<wmtcmd_blit_nop>();
++      end.type = WMTBlitCommandEndEncoding;
++      dispatch_blit_commands(blit, reinterpret_cast<const struct wmtcmd_base *>(batch.head()));
++    }
++
++    // 2. Empty Blit encoder with only WMTBlitCommandEndEncoding; if encoder #1 was not ended,
++    //    creating encoder #2 triggers an immediate MTL_DEBUG_LAYER=1 assertion failure.
++    {
++      id<MTLBlitCommandEncoder> empty_blit = [cb blitCommandEncoder];
++      dxmt::CommandListBatch<wmtcmd_blit_nop, BumpArena> batch(arena);
++      auto &end = batch.append<wmtcmd_blit_nop>();
++      end.type = WMTBlitCommandEndEncoding;
++      dispatch_blit_commands(empty_blit, reinterpret_cast<const struct wmtcmd_base *>(batch.head()));
++    }
++
++    // 3. Compute encoder ended via WMTComputeCommandEndEncoding.
++    {
++      id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
++      dxmt::CommandListBatch<wmtcmd_compute_nop, BumpArena> batch(arena);
++      auto &pso = batch.append<wmtcmd_compute_setpso>();
++      pso.type = WMTComputeCommandSetPSO;
++      pso.pso = reinterpret_cast<obj_handle_t>((__bridge void *)compute_pso);
++      pso.threadgroup_size = {16, 1, 1};
++      auto &b0 = batch.append<wmtcmd_compute_setbuffer>();
++      b0.type = WMTComputeCommandSetBuffer;
++      b0.buffer = reinterpret_cast<obj_handle_t>((__bridge void *)mid_buf);
++      b0.offset = 0;
++      b0.index = 0;
++      auto &b1 = batch.append<wmtcmd_compute_setbuffer>();
++      b1.type = WMTComputeCommandSetBuffer;
++      b1.buffer = reinterpret_cast<obj_handle_t>((__bridge void *)out_buf);
++      b1.offset = 0;
++      b1.index = 1;
++      auto &disp = batch.append<wmtcmd_compute_dispatch>();
++      disp.type = WMTComputeCommandDispatchThreads;
++      disp.size = {kCount, 1, 1};
++      auto &end = batch.append<wmtcmd_compute_nop>();
++      end.type = WMTComputeCommandEndEncoding;
++      dispatch_compute_commands(ce, reinterpret_cast<const struct wmtcmd_base *>(batch.head()));
++    }
++
++    // 4. Render encoder ended via WMTRenderCommandEndEncoding.
++    {
++      MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
++      rp.colorAttachments[0].texture = rt_tex;
++      rp.colorAttachments[0].loadAction = MTLLoadActionClear;
++      rp.colorAttachments[0].storeAction = MTLStoreActionStore;
++      id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:rp];
++      dxmt::CommandListBatch<wmtcmd_render_nop, BumpArena> batch(arena);
++      auto &pso = batch.append<wmtcmd_render_setpso>();
++      pso.type = WMTRenderCommandSetPSO;
++      pso.pso = reinterpret_cast<obj_handle_t>((__bridge void *)render_pso);
++      auto &vp = batch.append<wmtcmd_render_setviewport>();
++      vp.type = WMTRenderCommandSetViewport;
++      vp.viewport = {0.0, 0.0, 8.0, 8.0, 0.0, 1.0};
++      auto &draw = batch.append<wmtcmd_render_draw>();
++      draw.type = WMTRenderCommandDraw;
++      draw.primitive_type = WMTPrimitiveTypeTriangle;
++      draw.vertex_start = 0;
++      draw.vertex_count = 3;
++      draw.instance_count = 1;
++      draw.base_instance = 0;
++      auto &end = batch.append<wmtcmd_render_nop>();
++      end.type = WMTRenderCommandEndEncoding;
++      dispatch_render_commands(re, reinterpret_cast<const struct wmtcmd_base *>(batch.head()));
++    }
++
++    // 5. Legacy separate endEncoding() path still works on subsequent encoder.
++    {
++      id<MTLBlitCommandEncoder> legacy_blit = [cb blitCommandEncoder];
++      dxmt::CommandListBatch<wmtcmd_blit_nop, BumpArena> batch(arena);
++      auto &fill = batch.append<wmtcmd_blit_fillbuffer>();
++      fill.type = WMTBlitCommandFillBuffer;
++      fill.buffer = reinterpret_cast<obj_handle_t>((__bridge void *)legacy_buf);
++      fill.offset = 0;
++      fill.length = kBytes;
++      fill.value = 0x42;
++      dispatch_blit_commands(legacy_blit, reinterpret_cast<const struct wmtcmd_base *>(batch.head()));
++      [(id<MTLCommandEncoder>)legacy_blit endEncoding];
++    }
++
++    [cb commit];
++    [cb waitUntilCompleted];
++    assert(cb.status == MTLCommandBufferStatusCompleted && !cb.error);
++
++    const auto *mid_words = static_cast<const uint32_t *>(mid_buf.contents);
++    const auto *out_words = static_cast<const uint32_t *>(out_buf.contents);
++    const auto *legacy_bytes = static_cast<const uint8_t *>(legacy_buf.contents);
++    for (uint32_t i = 0; i < kCount; ++i) {
++      assert(mid_words[i] == 100u + i);
++      assert(out_words[i] == 101u + i);
++    }
++    for (uint32_t i = 0; i < kBytes; ++i)
++      assert(legacy_bytes[i] == 0x42);
++
++    uint8_t pixel[4]{};
++    [rt_tex getBytes:pixel bytesPerRow:8 * 4 fromRegion:MTLRegionMake2D(4, 4, 1, 1) mipmapLevel:0];
++    assert(pixel[0] == 0 && pixel[1] == 255 && pixel[2] == 0 && pixel[3] == 255);
++
++    std::puts("encoder-end-encoding-metal: ok");
++  }
++  return 0;
++}
+diff --git a/tests/regression/meson.build b/tests/regression/meson.build
+index 8758fca94faeb3a5e9e859aca1a83d1fb8961955..c035eacd83b61d961058dd4ad2516442a8ce5747 100644
+--- a/tests/regression/meson.build
++++ b/tests/regression/meson.build
+@@ -73,9 +73,18 @@ test('staging-shared-map', executable('staging-shared-map',
+      include_directories: [inc, include_directories('../../include'), include_directories('../../src/airconv')],
+      cpp_args: ['-DDXMT_PAGE_SIZE=4096'],
+      dependencies: threads))
++test('residency-pool-reuse', executable('residency-pool-reuse',
++     'residency_pool_reuse.cpp', '../../src/dxmt/dxmt_buffer.cpp', '../../src/dxmt/dxmt_texture.cpp',
++     '../../src/dxmt/dxmt_allocation.cpp',
++     include_directories: [inc, include_directories('../../include')],
++     cpp_args: ['-DDXMT_PAGE_SIZE=4096']))
+ if host_machine.system() == 'darwin' and add_languages('objcpp', required: false, native: false)
+   metal_dep = dependency('appleframeworks', modules: ['Metal', 'Foundation'])
+   test('pixel-format-view-metal', executable('pixel-format-view-metal', 'pixel_format_view_metal.mm',
+        dependencies: metal_dep, override_options: ['cpp_std=c++20']),
+        env: ['MTL_DEBUG_LAYER=1'])
++  test('encoder-end-encoding-metal', executable('encoder-end-encoding-metal', 'encoder_end_encoding_metal.mm',
++       include_directories: inc, dependencies: metal_dep, override_options: ['cpp_std=c++20']),
++       args: [meson.current_source_dir() / '../../src/winemetal/unix/winemetal_unix.c'],
++       env: ['MTL_DEBUG_LAYER=1'])
+ endif
+diff --git a/tests/regression/residency_pool_reuse.cpp b/tests/regression/residency_pool_reuse.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..edde2bd8dbf635c854926c42ccb4793c4d615d71
+--- /dev/null
++++ b/tests/regression/residency_pool_reuse.cpp
+@@ -0,0 +1,485 @@
++#include "../../src/dxmt/dxmt_buffer.hpp"
++#include "../../src/dxmt/dxmt_buffer_pool.hpp"
++#include "../../src/dxmt/dxmt_texture.hpp"
++#include "../../src/util/config/config.hpp"
++#include "../../src/util/log/log.hpp"
++#include "../../src/util/wsi_platform.hpp"
++#include <cassert>
++#include <cstdint>
++#include <cstdlib>
++#include <cstring>
++#include <unordered_map>
++#include <unordered_set>
++#include <vector>
++
++namespace {
++
++enum class ObjKind {
++  Buffer,
++  Texture,
++  View,
++};
++
++struct MockObj {
++  ObjKind kind;
++  uint32_t refcount = 1;
++  std::vector<uint8_t> storage;
++  uint64_t gpu_address = 0;
++  bool placed = false;
++};
++
++enum class TraceEventKind {
++  RemoveResidency,
++  DestroyBuffer,
++  DestroyTexture,
++};
++
++struct TraceEvent {
++  TraceEventKind kind;
++  obj_handle_t set;
++  obj_handle_t obj;
++};
++
++static uint64_t next_handle = 100;
++static std::unordered_map<obj_handle_t, MockObj> mock_objects;
++static std::unordered_map<obj_handle_t, std::unordered_set<obj_handle_t>> staged_residency;
++static std::unordered_map<obj_handle_t, std::unordered_set<obj_handle_t>> committed_residency;
++static std::unordered_set<void *> live_placed_allocs;
++static std::vector<TraceEvent> trace_events;
++
++static uint32_t new_buffer_calls = 0;
++static uint32_t add_alloc_calls = 0;
++static uint32_t remove_alloc_calls = 0;
++static uint32_t commit_calls = 0;
++static bool verify_pool_unlocked_on_remove = false;
++
++} // namespace
++
++namespace dxmt {
++
++void
++Logger::err(const std::string &) {}
++
++Config::Config() = default;
++Config::~Config() = default;
++
++Config &
++Config::getInstance() {
++  static Config instance;
++  return instance;
++}
++
++std::string
++Config::getOptionValue(const char *option) const {
++  if (std::strcmp(option, "dxmt.poolLinearTextureBuffers") == 0)
++    return "True";
++  return "";
++}
++
++bool
++Config::parseOptionValue(const std::string &value, bool &result) {
++  if (value == "True") {
++    result = true;
++    return true;
++  }
++  if (value == "False") {
++    result = false;
++    return true;
++  }
++  return false;
++}
++
++uint32_t
++MTLGetTexelSize(WMTPixelFormat) {
++  return 4;
++}
++
++namespace wsi {
++
++void *
++aligned_malloc(size_t size, size_t alignment) {
++  void *ptr = nullptr;
++  if (posix_memalign(&ptr, alignment < sizeof(void *) ? sizeof(void *) : alignment, size) != 0)
++    return nullptr;
++  live_placed_allocs.insert(ptr);
++  return ptr;
++}
++
++void
++aligned_free(void *ptr) {
++  if (!ptr)
++    return;
++  assert(live_placed_allocs.erase(ptr) == 1);
++  std::free(ptr);
++}
++
++} // namespace wsi
++
++} // namespace dxmt
++
++extern "C" bool
++MTLDevice_supportsFamily(obj_handle_t, enum WMTGPUFamily) {
++  return true;
++}
++
++extern "C" void
++NSObject_retain(obj_handle_t obj) {
++  if (!obj)
++    return;
++  auto it = mock_objects.find(obj);
++  if (it != mock_objects.end())
++    ++it->second.refcount;
++}
++
++extern "C" void
++NSObject_release(obj_handle_t obj) {
++  if (!obj)
++    return;
++  auto it = mock_objects.find(obj);
++  if (it == mock_objects.end())
++    return;
++  assert(it->second.refcount > 0);
++  if (--it->second.refcount == 0) {
++    if (it->second.kind == ObjKind::Buffer) {
++      trace_events.push_back({TraceEventKind::DestroyBuffer, 0, obj});
++    } else if (it->second.kind == ObjKind::Texture) {
++      trace_events.push_back({TraceEventKind::DestroyTexture, 0, obj});
++    }
++    mock_objects.erase(it);
++  }
++}
++
++extern "C" obj_handle_t
++MTLDevice_newBuffer(obj_handle_t, struct WMTBufferInfo *info) {
++  ++new_buffer_calls;
++  obj_handle_t h = next_handle++;
++  MockObj obj;
++  obj.kind = ObjKind::Buffer;
++  obj.gpu_address = h * 0x1000ull;
++  if (info->memory.ptr) {
++    obj.placed = true;
++  } else if ((info->options & 0xf0) != WMTResourceStorageModePrivate) {
++    obj.storage.assign(static_cast<size_t>(info->length), 0);
++    info->memory.set(obj.storage.data());
++  } else {
++    info->memory.set(nullptr);
++  }
++  info->gpu_address = obj.gpu_address;
++  mock_objects.emplace(h, std::move(obj));
++  return h;
++}
++
++extern "C" obj_handle_t
++MTLHeap_newBuffer(obj_handle_t, struct WMTBufferInfo *info, uint64_t) {
++  return MTLDevice_newBuffer(0, info);
++}
++
++extern "C" obj_handle_t
++MTLBuffer_newTexture(obj_handle_t buffer, struct WMTTextureInfo *info, uint64_t, uint64_t) {
++  assert(mock_objects.contains(buffer));
++  obj_handle_t h = next_handle++;
++  MockObj obj;
++  obj.kind = ObjKind::Texture;
++  mock_objects.emplace(h, std::move(obj));
++  info->gpu_resource_id = h * 0x100ull;
++  return h;
++}
++
++extern "C" obj_handle_t
++MTLTexture_newTextureView(
++    obj_handle_t texture, enum WMTPixelFormat, enum WMTTextureType, uint16_t, uint16_t, uint16_t, uint16_t,
++    struct WMTTextureSwizzleChannels, uint64_t *gpu_resource_id
++) {
++  assert(mock_objects.contains(texture));
++  obj_handle_t h = next_handle++;
++  MockObj obj;
++  obj.kind = ObjKind::View;
++  mock_objects.emplace(h, std::move(obj));
++  *gpu_resource_id = h * 0x100ull;
++  return h;
++}
++
++extern "C" obj_handle_t
++MTLDevice_newTexture(obj_handle_t, struct WMTTextureInfo *info) {
++  obj_handle_t h = next_handle++;
++  MockObj obj;
++  obj.kind = ObjKind::Texture;
++  mock_objects.emplace(h, std::move(obj));
++  info->gpu_resource_id = h * 0x100ull;
++  return h;
++}
++
++extern "C" obj_handle_t
++MTLDevice_newSharedTexture(obj_handle_t device, struct WMTTextureInfo *info) {
++  return MTLDevice_newTexture(device, info);
++}
++
++extern "C" obj_handle_t
++MTLHeap_newTexture(obj_handle_t, struct WMTTextureInfo *info, uint64_t) {
++  obj_handle_t h = next_handle++;
++  MockObj obj;
++  obj.kind = ObjKind::Texture;
++  mock_objects.emplace(h, std::move(obj));
++  info->gpu_resource_id = h * 0x100ull;
++  return h;
++}
++
++extern "C" void
++MTLResidencySet_addAllocations(obj_handle_t set, const obj_handle_t *allocations, uint64_t count) {
++  ++add_alloc_calls;
++  for (uint64_t i = 0; i < count; ++i) {
++    assert(mock_objects.contains(allocations[i]));
++    staged_residency[set].insert(allocations[i]);
++  }
++}
++
++extern "C" void
++MTLResidencySet_removeAllocations(obj_handle_t set, const obj_handle_t *allocations, uint64_t count) {
++  ++remove_alloc_calls;
++  if (verify_pool_unlocked_on_remove) {
++    // Must not deadlock: GlobalBufferPool() drops evicted residency outside mutex_.
++    (void)dxmt::GlobalBufferPool().size();
++  }
++  for (uint64_t i = 0; i < count; ++i) {
++    // Residency removal must happen while the underlying Metal allocation is still live.
++    assert(mock_objects.contains(allocations[i]));
++    staged_residency[set].erase(allocations[i]);
++    trace_events.push_back({TraceEventKind::RemoveResidency, set, allocations[i]});
++  }
++}
++
++extern "C" void
++MTLResidencySet_removeAllAllocations(obj_handle_t set) {
++  staged_residency[set].clear();
++}
++
++extern "C" void
++MTLResidencySet_commit(obj_handle_t set) {
++  ++commit_calls;
++  committed_residency[set] = staged_residency[set];
++}
++
++static size_t
++find_trace_index(TraceEventKind kind, obj_handle_t obj) {
++  for (size_t i = 0; i < trace_events.size(); ++i) {
++    if (trace_events[i].kind == kind && trace_events[i].obj == obj)
++      return i;
++  }
++  return ~size_t(0);
++}
++
++int
++main() {
++  using namespace dxmt;
++
++  WMT::Device dev(obj_handle_t(1));
++  const obj_handle_t kSet1Handle = 1001;
++  const obj_handle_t kSet2Handle = 1002;
++  Rc<ResidencySetTracker> set1 = new ResidencySetTracker(WMT::Reference<WMT::ResidencySet>(kSet1Handle));
++  Rc<ResidencySetTracker> set2 = new ResidencySetTracker(WMT::Reference<WMT::ResidencySet>(kSet2Handle));
++
++  // 1. 50 pooled BufferAllocation acquire/release cycles on the same ResidencySetTracker:
++  //    only 1 addAllocations call and 0 removeAllocations calls across all 50 cycles.
++  Rc<Buffer> buf = new Buffer(4096, dev);
++  Flags<BufferAllocationFlag> shared_buf_flags;
++  shared_buf_flags.set(BufferAllocationFlag::CpuWriteCombined);
++  obj_handle_t pooled_handle = 0;
++  {
++    for (int i = 0; i < 50; ++i) {
++      auto alloc = buf->allocate(shared_buf_flags);
++      if (i == 0)
++        pooled_handle = alloc->buffer().handle;
++      assert(alloc->buffer().handle == pooled_handle);
++      alloc->useResidencySet(set1.ptr(), alloc->buffer());
++      set1->commit();
++    }
++    assert(new_buffer_calls == 1);
++    assert(add_alloc_calls == 1);
++    assert(remove_alloc_calls == 0);
++    assert(GlobalBufferPool().size() == 1);
++    assert(committed_residency[kSet1Handle].contains(pooled_handle));
++  }
++
++  // 2. 50 pooled linear TextureAllocation cycles cross-reusing the exact same pooled buffer
++  //    on the same ResidencySetTracker: still 0 extra addAllocations and 0 removeAllocations.
++  WMTTextureInfo tex_info{};
++  tex_info.type = WMTTextureType2D;
++  tex_info.width = 64;
++  tex_info.height = 16;
++  tex_info.depth = 1;
++  tex_info.array_length = 1;
++  tex_info.mipmap_level_count = 1;
++  tex_info.sample_count = 1;
++  tex_info.pixel_format = WMTPixelFormatRGBA8Unorm;
++  tex_info.usage = WMTTextureUsageShaderRead;
++  Rc<Texture> linear_tex = new Texture(4096, 256, tex_info, dev);
++  Flags<TextureAllocationFlag> shared_tex_flags;
++  shared_tex_flags.set(TextureAllocationFlag::ShaderReadonly);
++  shared_tex_flags.set(TextureAllocationFlag::CpuWriteCombined);
++  {
++    for (int i = 0; i < 50; ++i) {
++      auto alloc = linear_tex->allocate(shared_tex_flags);
++      assert(alloc->residencyObject().handle == pooled_handle);
++      alloc->useResidencySet(set1.ptr(), alloc->residencyObject());
++      set1->commit();
++    }
++    assert(new_buffer_calls == 1);
++    assert(add_alloc_calls == 1);
++    assert(remove_alloc_calls == 0);
++    assert(GlobalBufferPool().size() == 1);
++  }
++
++  // 3. Reusing the pooled buffer on a different CommandQueue/ResidencySetTracker (set2 != set1):
++  //    removes from set1, adds to set2, and persists set2 membership across subsequent reuses.
++  {
++    auto alloc = buf->allocate(shared_buf_flags);
++    assert(alloc->buffer().handle == pooled_handle);
++    alloc->useResidencySet(set2.ptr(), alloc->buffer());
++    set2->commit();
++    assert(remove_alloc_calls == 1);
++    assert(add_alloc_calls == 2);
++    assert(!staged_residency[kSet1Handle].contains(pooled_handle));
++    assert(committed_residency[kSet2Handle].contains(pooled_handle));
++  }
++  assert(remove_alloc_calls == 1);
++  {
++    for (int i = 0; i < 10; ++i) {
++      auto alloc = buf->allocate(shared_buf_flags);
++      assert(alloc->buffer().handle == pooled_handle);
++      alloc->useResidencySet(set2.ptr(), alloc->buffer());
++      set2->commit();
++    }
++    assert(remove_alloc_calls == 1);
++    assert(add_alloc_calls == 2);
++  }
++
++  // 4. Pool eviction must remove evicted allocations from their ResidencySetTracker outside
++  //    BufferPool::mutex_ and strictly BEFORE destroying the underlying MTLBuffer.
++  trace_events.clear();
++  verify_pool_unlocked_on_remove = true;
++  using PoolType = BufferPool<WMT::Reference<WMT::Buffer>, dxmt::mutex>;
++  std::vector<obj_handle_t> distinct_handles;
++  const size_t total_distinct = PoolType::kMaxEntries + 6;
++  for (size_t i = 0; i < total_distinct; ++i) {
++    Rc<Buffer> b = new Buffer(4096 + (i + 1) * 256, dev);
++    auto alloc = b->allocate(shared_buf_flags);
++    obj_handle_t h = alloc->buffer().handle;
++    distinct_handles.push_back(h);
++    alloc->useResidencySet(set1.ptr(), alloc->buffer());
++    set1->commit();
++  }
++  verify_pool_unlocked_on_remove = false;
++  assert(GlobalBufferPool().size() == PoolType::kMaxEntries);
++
++  unsigned evicted_count = 0;
++  for (obj_handle_t h : distinct_handles) {
++    size_t destroy_idx = find_trace_index(TraceEventKind::DestroyBuffer, h);
++    if (destroy_idx != ~size_t(0)) {
++      ++evicted_count;
++      size_t remove_idx = find_trace_index(TraceEventKind::RemoveResidency, h);
++      assert(remove_idx != ~size_t(0));
++      assert(remove_idx < destroy_idx);
++      assert(!staged_residency[kSet1Handle].contains(h));
++    }
++  }
++  assert(evicted_count >= 6);
++
++  // 5. Non-poolable allocations (Private, Managed, CpuPlaced, oversized, and non-linear Texture)
++  //    must also unlink residency before their Metal objects / backing memory are freed.
++  trace_events.clear();
++  {
++    Flags<BufferAllocationFlag> priv_flags;
++    priv_flags.set(BufferAllocationFlag::CpuInvisible);
++    auto priv_alloc = buf->allocate(priv_flags);
++    obj_handle_t priv_h = priv_alloc->buffer().handle;
++    priv_alloc->useResidencySet(set1.ptr(), priv_alloc->buffer());
++    set1->commit();
++    priv_alloc = nullptr;
++    size_t r_idx = find_trace_index(TraceEventKind::RemoveResidency, priv_h);
++    size_t d_idx = find_trace_index(TraceEventKind::DestroyBuffer, priv_h);
++    assert(r_idx != ~size_t(0) && d_idx != ~size_t(0) && r_idx < d_idx);
++
++    Flags<BufferAllocationFlag> placed_flags;
++    placed_flags.set(BufferAllocationFlag::CpuPlaced);
++    auto placed_alloc = buf->allocate(placed_flags);
++    obj_handle_t placed_h = placed_alloc->buffer().handle;
++    placed_alloc->useResidencySet(set1.ptr(), placed_alloc->buffer());
++    set1->commit();
++    assert(!live_placed_allocs.empty());
++    placed_alloc = nullptr;
++    assert(live_placed_allocs.empty());
++    r_idx = find_trace_index(TraceEventKind::RemoveResidency, placed_h);
++    d_idx = find_trace_index(TraceEventKind::DestroyBuffer, placed_h);
++    assert(r_idx != ~size_t(0) && d_idx != ~size_t(0) && r_idx < d_idx);
++
++    Rc<Buffer> big_buf = new Buffer(PoolType::kMaxEntryBytes + 4096, dev);
++    auto big_alloc = big_buf->allocate(shared_buf_flags);
++    obj_handle_t big_h = big_alloc->buffer().handle;
++    big_alloc->useResidencySet(set1.ptr(), big_alloc->buffer());
++    set1->commit();
++    big_alloc = nullptr;
++    r_idx = find_trace_index(TraceEventKind::RemoveResidency, big_h);
++    d_idx = find_trace_index(TraceEventKind::DestroyBuffer, big_h);
++    assert(r_idx != ~size_t(0) && d_idx != ~size_t(0) && r_idx < d_idx);
++
++    Rc<Texture> gpu_tex = new Texture(tex_info, dev);
++    Flags<TextureAllocationFlag> gpu_tex_flags;
++    gpu_tex_flags.set(TextureAllocationFlag::GpuPrivate);
++    auto tex_alloc = gpu_tex->allocate(gpu_tex_flags);
++    obj_handle_t tex_h = tex_alloc->residencyObject().handle;
++    tex_alloc->useResidencySet(set1.ptr(), tex_alloc->residencyObject());
++    set1->commit();
++    tex_alloc = nullptr;
++    r_idx = find_trace_index(TraceEventKind::RemoveResidency, tex_h);
++    d_idx = find_trace_index(TraceEventKind::DestroyTexture, tex_h);
++    assert(r_idx != ~size_t(0) && d_idx != ~size_t(0) && r_idx < d_idx);
++  }
++
++  // 6. Local BufferPool destruction and legacy 6-arg acquire cleanly remove residency while
++  //    the Metal buffer is still alive.
++  trace_events.clear();
++  {
++    BufferPool<WMT::Reference<WMT::Buffer>, dxmt::mutex> local_pool(true, 4, 65536, 16384);
++    WMTBufferInfo info1{};
++    info1.length = 1024;
++    info1.options = WMTResourceStorageModeShared;
++    auto b1 = dev.newBuffer(info1);
++    obj_handle_t h1 = b1.handle;
++    set1->add(b1);
++    set1->commit();
++    local_pool.release(dev.handle, 1024, info1.options, std::move(b1), info1.gpu_address, info1.memory.get(), Rc(set1), WMT::Allocation(h1));
++    assert(find_trace_index(TraceEventKind::RemoveResidency, h1) == ~size_t(0));
++
++    // Legacy 6-arg acquire strips residency so caller doesn't leak set1 membership.
++    WMT::Reference<WMT::Buffer> got;
++    uint64_t gpu_addr = 0;
++    void *mapped = nullptr;
++    assert(local_pool.acquire(dev.handle, 1024, info1.options, got, gpu_addr, mapped));
++    assert(find_trace_index(TraceEventKind::RemoveResidency, h1) != ~size_t(0));
++    assert(!staged_residency[kSet1Handle].contains(h1));
++
++    // Re-add and verify ~BufferPool() removes remaining entries before destroying buffer.
++    WMTBufferInfo info2{};
++    info2.length = 2048;
++    info2.options = WMTResourceStorageModeShared;
++    auto b2 = dev.newBuffer(info2);
++    obj_handle_t h2 = b2.handle;
++    set1->add(b2);
++    set1->commit();
++    local_pool.release(dev.handle, 2048, info2.options, std::move(b2), info2.gpu_address, info2.memory.get(), Rc(set1), WMT::Allocation(h2));
++    assert(find_trace_index(TraceEventKind::RemoveResidency, h2) == ~size_t(0));
++  }
++  // b2 from local_pool should have had RemoveResidency strictly before DestroyBuffer.
++  {
++    size_t last_r = ~size_t(0), last_d = ~size_t(0);
++    for (size_t i = 0; i < trace_events.size(); ++i) {
++      if (trace_events[i].kind == TraceEventKind::RemoveResidency)
++        last_r = i;
++      if (trace_events[i].kind == TraceEventKind::DestroyBuffer)
++        last_d = i;
++    }
++    assert(last_r != ~size_t(0) && last_d != ~size_t(0) && last_r < last_d);
++  }
++
++  return 0;
++}

@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
 Date: Mon, 14 Dec 2026 21:38:18 +0100
-Subject: [PATCH 37/47] d3d11,dxmt: implement DiscardView/DiscardResource for
+Subject: [PATCH 37/54] d3d11,dxmt: implement DiscardView/DiscardResource for
  load/store DontCare
 
 DXMT already advertises DiscardAPIsSeenByDriver = TRUE in

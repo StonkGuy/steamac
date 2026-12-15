@@ -1,0 +1,23 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 23:21:12 +0100
+Subject: [PATCH 53/54] dxmt: add missing <algorithm> include in
+ dxmt_ring_bump_allocator.hpp
+
+Co-Authored-By: Gemini <noreply@google.com>
+---
+ src/dxmt/dxmt_ring_bump_allocator.hpp | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/src/dxmt/dxmt_ring_bump_allocator.hpp b/src/dxmt/dxmt_ring_bump_allocator.hpp
+index f22dec7909e8e1b79db349e4b92d6e43dee88a7d..3908fe2c99f5e953369feb99c5bd7d6998229be3 100644
+--- a/src/dxmt/dxmt_ring_bump_allocator.hpp
++++ b/src/dxmt/dxmt_ring_bump_allocator.hpp
+@@ -6,6 +6,7 @@
+ #include "thread.hpp"
+ #include "util_math.hpp"
+ #include "wsi_platform.hpp"
++#include <algorithm>
+ #include <cstring>
+ #include <mutex>
+ #include <queue>

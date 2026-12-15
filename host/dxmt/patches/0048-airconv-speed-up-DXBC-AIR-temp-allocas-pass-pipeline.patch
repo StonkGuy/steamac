@@ -1,0 +1,1313 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 23:00:38 +0100
+Subject: [PATCH 48/54] airconv: speed up DXBC->AIR temp allocas, pass
+ pipeline, metadata, and SHA-256
+
+- Replace flat [4*N x i32] temp array alloca with per-component scalar i32 allocas
+  in register_file::temp_allocas (SmallVector<llvm::AllocaInst *, 64>) with lazy
+  entry-block growth for OOB ENB temp accesses and phase-aware tempRegisterCount
+  tracking in dxbc_instructions.cpp (leaving IndexableTemp untouched).
+- Scan addrspace(3) loads in SimdgroupImplicitMemBarrierPass before requesting
+  MemorySSAAnalysis, returning PreservedAnalyses::all() early when empty.
+- Streamline runOptimizationPasses by passing has_linked_bitcode, counting defined
+  non-declaration functions, skipping AlwaysInlinerPass/IPSCCPPass/DeadArgumentEliminationPass
+  and the second PromotePass on single-function unlinked shaders (keeping GlobalOptPass
+  when globals like icb/tgsm exist), and setting EagerlyInvalidate = false.
+- Match raw D3D11_SIGNATURE_PARAMETER fields in findSignatureElement before
+  constructing Signature, store metadata directly in StreamMDHelper(LLVMContext &)
+  using SmallVector<Metadata *, 24>, and optimize compute_sha256_hash with
+  CommonCrypto CC_SHA256 on Apple and 64-byte block processing elsewhere.
+- Add standalone LLVM-free regression test airconv_sha256_sig.cpp.
+
+Co-Authored-By: Gemini <noreply@google.com>
+---
+ src/airconv/air_signature.cpp                 |  89 +++----
+ src/airconv/airconv_context.cpp               |  29 +-
+ src/airconv/airconv_context.hpp               |   2 +-
+ src/airconv/dxbc_converter.cpp                |  45 ++--
+ src/airconv/dxbc_converter.hpp                |   2 +
+ src/airconv/dxbc_instructions.cpp             |  15 +-
+ src/airconv/dxbc_signature.cpp                | 122 +++------
+ src/airconv/nt/dxbc_converter_base.cpp        |  52 ++--
+ src/airconv/sha256.hpp                        | 132 +++++++---
+ .../simdgroup_implicit_membarrier.cpp         |  12 +-
+ tests/regression/airconv_sha256_sig.cpp       | 249 ++++++++++++++++++
+ tests/regression/meson.build                  |   2 +
+ 12 files changed, 510 insertions(+), 241 deletions(-)
+ create mode 100644 tests/regression/airconv_sha256_sig.cpp
+
+diff --git a/src/airconv/air_signature.cpp b/src/airconv/air_signature.cpp
+index b72ab6f6328a0ddc01b289dab48a035cf40e2fe9..3008a3e6fa7853356f0e96e9cf47c68c41fa0a87 100644
+--- a/src/airconv/air_signature.cpp
++++ b/src/airconv/air_signature.cpp
+@@ -19,6 +19,8 @@
+ #include "air_signature.hpp"
+ #include "llvm/ADT/APInt.h"
+ #include "llvm/ADT/STLExtras.h"
++#include "llvm/ADT/SmallVector.h"
++#include "llvm/ADT/StringRef.h"
+ #include "llvm/IR/Attributes.h"
+ #include "llvm/IR/Constants.h"
+ #include "llvm/IR/DataLayout.h"
+@@ -29,7 +31,6 @@
+ #include "llvm/IR/Module.h"
+ #include "llvm/IR/Type.h"
+ #include <cstdint>
+-#include <functional>
+ #include <string>
+ #include <utility>
+ #include <variant>
+@@ -42,49 +43,37 @@ namespace dxmt::air {
+ 
+ class StreamMDHelper {
+ public:
+-  auto string(std::string str) {
+-    factories.push_back([=](llvm::LLVMContext &context) {
+-      return MDString::get(context, str);
+-    });
+-    return this;
+-  };
+-  auto string(const char *c_str) {
+-    factories.push_back([=](llvm::LLVMContext &context) {
+-      return MDString::get(context, c_str);
+-    });
++  explicit StreamMDHelper(llvm::LLVMContext &context) : context(context) {}
++
++  auto string(llvm::StringRef str) {
++    mds.push_back(MDString::get(context, str));
+     return this;
+-  };
++  }
+   auto integer(uint64_t value, bool is_signed = false) {
+-    factories.push_back([=](llvm::LLVMContext &context) {
+-      return ConstantAsMetadata::get(
+-        ConstantInt::get(context, APInt{32, value, is_signed})
+-      );
+-    });
++    mds.push_back(ConstantAsMetadata::get(
++      ConstantInt::get(context, APInt{32, value, is_signed})
++    ));
+     return this;
+-  };
++  }
+   template <typename enumeration>
+   auto integer(enumeration value, bool is_signed = false) {
+-    factories.push_back([=](llvm::LLVMContext &context) {
+-      return ConstantAsMetadata::get(
+-        ConstantInt::get(context, APInt{32, (uint32_t)value, is_signed})
+-      );
+-    });
++    mds.push_back(ConstantAsMetadata::get(
++      ConstantInt::get(context, APInt{32, (uint32_t)value, is_signed})
++    ));
+     return this;
+-  };
++  }
+   auto metadata(llvm::Metadata *metadata) {
+-    factories.push_back([=](llvm::LLVMContext &context) { return metadata; });
++    mds.push_back(metadata);
+     return this;
+-  };
++  }
+ 
+-  auto BuildTuple(llvm::LLVMContext &context) {
+-    auto mds = factories | [&](auto factory) -> llvm::Metadata * {
+-      return factory(context);
+-    };
++  auto BuildTuple() const {
+     return MDTuple::get(context, mds);
+-  };
++  }
+ 
+ private:
+-  std::vector<std::function<llvm::Metadata *(llvm::LLVMContext &)>> factories;
++  llvm::LLVMContext &context;
++  llvm::SmallVector<llvm::Metadata *, 24> mds;
+ };
+ 
+ uint32_t ArgumentBufferBuilder::DefineBuffer(
+@@ -255,7 +244,7 @@ auto build_argument_binding_indirect_buffer(
+   md.integer(struct_layout->getAlignment().value());
+ 
+   md.string("air.arg_type_name");
+-  md.string(indirect_buffer.struct_type->getName().str());
++  md.string(indirect_buffer.struct_type->getName());
+ 
+   md.string("air.arg_name");
+   md.string(indirect_buffer.arg_name);
+@@ -365,7 +354,7 @@ auto ArgumentBufferBuilder::Build(
+   std::vector<llvm::Metadata *> indirect_argument;
+   uint32_t offset = 0;
+   for (auto argument : fieldsType) {
+-    StreamMDHelper metadata_field;
++    StreamMDHelper metadata_field(context);
+     metadata_field.integer(offset);
+     auto field_type = std::visit(
+       patterns{
+@@ -404,7 +393,7 @@ auto ArgumentBufferBuilder::Build(
+       argument
+     );
+     fields.push_back(field_type);
+-    indirect_argument.push_back(metadata_field.BuildTuple(context));
++    indirect_argument.push_back(metadata_field.BuildTuple());
+     offset++;
+   };
+ 
+@@ -414,7 +403,7 @@ auto ArgumentBufferBuilder::Build(
+   // struct_type.
+   auto struct_layout = layout.getStructLayout(struct_type);
+   auto member_offsets = struct_layout->getMemberOffsets();
+-  StreamMDHelper struct_metadata;
++  StreamMDHelper struct_metadata(context);
+   for (auto [field_type, member_offset, indirect_argument_metadata] :
+        zip(fields, member_offsets, indirect_argument)) {
+     struct_metadata.integer(member_offset)
+@@ -427,17 +416,15 @@ auto ArgumentBufferBuilder::Build(
+       ->string(cast<MDString>(
+                  cast<MDTuple>(indirect_argument_metadata)->operands().end()[-3]
+       )
+-                 ->getString()
+-                 .str()) // FIXME: is this guaranteed?
++                 ->getString()) // FIXME: is this guaranteed?
+       ->string(cast<MDString>(
+                  cast<MDTuple>(indirect_argument_metadata)->operands().end()[-1]
+       )
+-                 ->getString()
+-                 .str()) // FIXME: is this guaranteed?
++                 ->getString()) // FIXME: is this guaranteed?
+       ->string("air.indirect_argument")
+       ->metadata(indirect_argument_metadata);
+   }
+-  return std::make_pair(struct_type, struct_metadata.BuildTuple(context));
++  return std::make_pair(struct_type, struct_metadata.BuildTuple());
+ };
+ 
+ uint32_t FunctionSignatureBuilder::DefineInput(const FunctionInput &input) {
+@@ -532,7 +519,7 @@ auto FunctionSignatureBuilder::CreateFunction(
+ 
+   for (auto &item : enumerate(mesh_vertex_outputs)) {
+     auto output = item.value();
+-    StreamMDHelper md;
++    StreamMDHelper md(context);
+     std::visit(
+         patterns{
+             [&](const OutputMeshData &vertex_out) {
+@@ -571,12 +558,12 @@ auto FunctionSignatureBuilder::CreateFunction(
+         },
+         output
+     );
+-    metadata_mesh_vertex_output.push_back(md.BuildTuple(context));
++    metadata_mesh_vertex_output.push_back(md.BuildTuple());
+   }
+ 
+   for (auto &item : enumerate(mesh_primitive_outputs)) {
+     auto output = item.value();
+-    StreamMDHelper md;
++    StreamMDHelper md(context);
+     std::visit(
+         patterns{
+             [&](const OutputMeshData &primitive_out) {
+@@ -612,13 +599,13 @@ auto FunctionSignatureBuilder::CreateFunction(
+         },
+         output
+     );
+-    metadata_mesh_primitive_output.push_back(md.BuildTuple(context));
++    metadata_mesh_primitive_output.push_back(md.BuildTuple());
+   }
+ 
+   for (auto &item : enumerate(inputs)) {
+     auto i = item.index();
+     auto input = item.value();
+-    StreamMDHelper metadata_field;
++    StreamMDHelper metadata_field(context);
+     metadata_field.integer(i);
+     llvm::Type *field_type = std::visit(
+       patterns{
+@@ -820,7 +807,7 @@ auto FunctionSignatureBuilder::CreateFunction(
+           );
+         },
+         [&](const InputMesh &mesh) -> llvm::Type * {
+-          StreamMDHelper mesh_info;
++          StreamMDHelper mesh_info(context);
+           mesh_info.string("air.mesh_type_info")
+             ->metadata(MDTuple::get(context, metadata_mesh_vertex_output))
+             ->metadata(MDTuple::get(context, metadata_mesh_primitive_output))
+@@ -839,7 +826,7 @@ auto FunctionSignatureBuilder::CreateFunction(
+           }
+ 
+           metadata_field.string("air.mesh")
+-            ->metadata(mesh_info.BuildTuple(context))
++            ->metadata(mesh_info.BuildTuple())
+             ->string("air.arg_type_name")
+             ->string("mesh<>") // HARDCODED
+             ->string("air.arg_name")
+@@ -854,14 +841,14 @@ auto FunctionSignatureBuilder::CreateFunction(
+       input
+     );
+ 
+-    metadata_input.push_back(metadata_field.BuildTuple(context));
++    metadata_input.push_back(metadata_field.BuildTuple());
+     type_input.push_back(field_type);
+   };
+   for (auto &item : enumerate(outputs)) {
+     if (skip_output)
+       continue;
+     auto output = item.value();
+-    StreamMDHelper md;
++    StreamMDHelper md(context);
+     llvm::Type *field_type = std::visit(
+       patterns{
+         [&](const OutputVertex &vertex_out) {
+@@ -966,7 +953,7 @@ auto FunctionSignatureBuilder::CreateFunction(
+       },
+       output
+     );
+-    metadata_output.push_back(md.BuildTuple(context));
++    metadata_output.push_back(md.BuildTuple());
+     type_output.push_back(field_type);
+   };
+   auto output_struct_type = (type_output.size() > 0 && !skip_output)
+diff --git a/src/airconv/airconv_context.cpp b/src/airconv/airconv_context.cpp
+index ffa25964f8508e452c9cecba1c2581db9688a894..32076d816fc875dae3783d08c7d34bf2077b179d 100644
+--- a/src/airconv/airconv_context.cpp
++++ b/src/airconv/airconv_context.cpp
+@@ -65,7 +65,7 @@ void initializeModule(llvm::Module &M) {
+ static std::atomic_flag llvm_overwrite = false;
+ 
+ void
+-runOptimizationPasses(llvm::Module &M) {
++runOptimizationPasses(llvm::Module &M, bool has_linked_bitcode) {
+ 
+   if (!llvm_overwrite.test_and_set()) {
+     auto Map = cl::getRegisteredOptions();
+@@ -126,14 +126,27 @@ runOptimizationPasses(llvm::Module &M) {
+     EarlyFPM.addPass(SimplifyCFGPass());
+     EarlyFPM.addPass(SROAPass());
+     EarlyFPM.addPass(EarlyCSEPass());
+-    MPM.addPass(createModuleToFunctionPassAdaptor(std::move(EarlyFPM), true /* ? */));
++    MPM.addPass(createModuleToFunctionPassAdaptor(std::move(EarlyFPM), false));
+   }
+ 
+-  MPM.addPass(AlwaysInlinerPass());
+-  MPM.addPass(IPSCCPPass());
+-  MPM.addPass(GlobalOptPass());
+-  MPM.addPass(createModuleToFunctionPassAdaptor(PromotePass()));
+-  MPM.addPass(DeadArgumentEliminationPass());
++  bool has_multiple_functions = false;
++  size_t defined_functions = 0;
++  for (const auto &F : M) {
++    if (!F.isDeclaration() && ++defined_functions > 1) {
++      has_multiple_functions = true;
++      break;
++    }
++  }
++
++  if (has_linked_bitcode || has_multiple_functions) {
++    MPM.addPass(AlwaysInlinerPass());
++    MPM.addPass(IPSCCPPass());
++    MPM.addPass(GlobalOptPass());
++    MPM.addPass(createModuleToFunctionPassAdaptor(PromotePass(), false));
++    MPM.addPass(DeadArgumentEliminationPass());
++  } else if (!M.global_empty()) {
++    MPM.addPass(GlobalOptPass());
++  }
+ 
+   {
+     // Create a small function pass pipeline to cleanup after all the global
+@@ -146,7 +159,7 @@ runOptimizationPasses(llvm::Module &M) {
+     GlobalCleanupPM.addPass(air::Lower16BitTexReadPass());
+     GlobalCleanupPM.addPass(air::SimdgroupImplicitMemBarrierPass());
+ 
+-    MPM.addPass(createModuleToFunctionPassAdaptor(std::move(GlobalCleanupPM), true /* ? */));
++    MPM.addPass(createModuleToFunctionPassAdaptor(std::move(GlobalCleanupPM), false));
+   }
+ 
+   // MPM.addPass(VerifierPass());
+diff --git a/src/airconv/airconv_context.hpp b/src/airconv/airconv_context.hpp
+index 5f75096680a7c4ea9a1e0a553ae6bee71970e73c..38c6b04707b170728f3d01634b9bd95af9837bf7 100644
+--- a/src/airconv/airconv_context.hpp
++++ b/src/airconv/airconv_context.hpp
+@@ -6,7 +6,7 @@ namespace dxmt {
+ 
+ void initializeModule(llvm::Module &M);
+ 
+-void runOptimizationPasses(llvm::Module &M);
++void runOptimizationPasses(llvm::Module &M, bool has_linked_bitcode = false);
+ 
+ void linkMSAD(llvm::Module &M);
+ 
+diff --git a/src/airconv/dxbc_converter.cpp b/src/airconv/dxbc_converter.cpp
+index ce009f91ba7124ea7d5b2ff9997bcbf522db794b..61bf97d3af6b09a65e465ba78c348f88881f2fe6 100644
+--- a/src/airconv/dxbc_converter.cpp
++++ b/src/airconv/dxbc_converter.cpp
+@@ -144,29 +144,30 @@ void setup_tgsm(
+   }
+ }
+ 
++static void init_temp_allocas(
++  register_file &temp, uint32_t temp_register_count,
++  llvm::Type *int_ty, llvm::IRBuilder<> &builder
++) {
++  const uint32_t total = 4 * temp_register_count;
++  temp.temp_allocas.resize(total);
++  for (uint32_t i = 0; i < total; i++) {
++    temp.temp_allocas[i] = builder.CreateAlloca(int_ty);
++  }
++}
++
+ void setup_temp_register(
+   const ShaderInfo *shader_info, io_binding_map &resource_map,
+   air::AirType &types, llvm::Module &module, llvm::IRBuilder<> &builder
+ ) {
+-  resource_map.temp.ptr_int4 = builder.CreateAlloca(
+-    llvm::ArrayType::get(types._int, 4 * shader_info->tempRegisterCount)
+-  );
+-  resource_map.temp.ptr_float4 = builder.CreateBitCast(
+-    resource_map.temp.ptr_int4,
+-    llvm::ArrayType::get(types._float, 4 * shader_info->tempRegisterCount)
+-      ->getPointerTo()
++  init_temp_allocas(
++    resource_map.temp, shader_info->tempRegisterCount, types._int, builder
+   );
+   for (auto &phase : shader_info->phases) {
+     resource_map.phases.push_back({});
+     auto &phase_temp = resource_map.phases.back();
+ 
+-    phase_temp.temp.ptr_int4 = builder.CreateAlloca(
+-      llvm::ArrayType::get(types._int, 4 * phase.tempRegisterCount)
+-    );
+-    phase_temp.temp.ptr_float4 = builder.CreateBitCast(
+-      phase_temp.temp.ptr_int4,
+-      llvm::ArrayType::get(types._float, 4 * phase.tempRegisterCount)
+-        ->getPointerTo()
++    init_temp_allocas(
++      phase_temp.temp, phase.tempRegisterCount, types._int, builder
+     );
+ 
+     for (auto &[idx, info] : phase.indexableTempRegisterCounts) {
+@@ -1323,7 +1324,9 @@ AIRCONV_API int SM50Compile(
+   if (shader_info.use_samplepos)
+     linkSamplePos(*pModule);
+ 
+-  runOptimizationPasses(*pModule);
++  runOptimizationPasses(
++    *pModule, shader_info.use_msad || shader_info.use_samplepos
++  );
+ 
+   // Serialize AIR
+   auto compiled = new SM50CompiledBitcodeInternal();
+@@ -1383,7 +1386,7 @@ AIRCONV_API int SM50CompileTessellationPipelineHull(
+     linkSamplePos(*pModule);
+   linkTessellation(*pModule);
+ 
+-  runOptimizationPasses(*pModule);
++  runOptimizationPasses(*pModule, true);
+ 
+   // Serialize AIR
+   auto compiled = new SM50CompiledBitcodeInternal();
+@@ -1444,7 +1447,7 @@ AIRCONV_API int SM50CompileTessellationPipelineDomain(
+     linkSamplePos(*pModule);
+   linkTessellation(*pModule);
+   
+-  runOptimizationPasses(*pModule);
++  runOptimizationPasses(*pModule, true);
+ 
+   // Serialize AIR
+   auto compiled = new SM50CompiledBitcodeInternal();
+@@ -1503,7 +1506,9 @@ AIRCONV_API int SM50CompileGeometryPipelineVertex(
+   if (shader_info.use_samplepos)
+     linkSamplePos(*pModule);
+ 
+-  runOptimizationPasses(*pModule);
++  runOptimizationPasses(
++    *pModule, shader_info.use_msad || shader_info.use_samplepos
++  );
+ 
+   // Serialize AIR
+   auto compiled = new SM50CompiledBitcodeInternal();
+@@ -1563,7 +1568,9 @@ AIRCONV_API int SM50CompileGeometryPipelineGeometry(
+   if (shader_info.use_samplepos)
+     linkSamplePos(*pModule);
+   
+-  runOptimizationPasses(*pModule);
++  runOptimizationPasses(
++    *pModule, shader_info.use_msad || shader_info.use_samplepos
++  );
+ 
+   // Serialize AIR
+   auto compiled = new SM50CompiledBitcodeInternal();
+diff --git a/src/airconv/dxbc_converter.hpp b/src/airconv/dxbc_converter.hpp
+index 238ff2db93cad5955a4f1afd9aad5c7db2071c92..dee015630a3462696087ea1ac31eea9727af7931 100644
+--- a/src/airconv/dxbc_converter.hpp
++++ b/src/airconv/dxbc_converter.hpp
+@@ -9,6 +9,7 @@
+ #include <variant>
+ #include <vector>
+ 
++#include "llvm/ADT/SmallVector.h"
+ #include "DXBCParser/DXBCUtils.h"
+ #include "air_signature.hpp"
+ #include "air_type.hpp"
+@@ -123,6 +124,7 @@ struct context;
+ struct register_file {
+   llvm::Value *ptr_int4 = nullptr;
+   llvm::Value *ptr_float4 = nullptr;
++  llvm::SmallVector<llvm::AllocaInst *, 64> temp_allocas{};
+ };
+ 
+ struct indexable_register_file {
+diff --git a/src/airconv/dxbc_instructions.cpp b/src/airconv/dxbc_instructions.cpp
+index b557724b9092d65fa4cbc53cc19866feb45ded48..d7b269dda4f0c63527d4a48a1d630cddb0ad6784 100644
+--- a/src/airconv/dxbc_instructions.cpp
++++ b/src/airconv/dxbc_instructions.cpp
+@@ -570,11 +570,22 @@ Instruction readInstruction(
+   ShaderInfo &shader_info, uint32_t phase
+ ) {
+   // HACK: ENB will access temp register out of range
++  if (phase != ~0u)
++    assert(shader_info.phases.size() > phase);
++  uint32_t &temp_count =
++    phase != ~0u ? shader_info.phases[phase].tempRegisterCount : shader_info.tempRegisterCount;
+   for (unsigned i = 0; i < Inst.NumOperands(); i++) {
+     auto &O = Inst.Operand(i);
+     if (O.OperandType() == microsoft::D3D10_SB_OPERAND_TYPE_TEMP) {
+-      shader_info.tempRegisterCount =
+-        std::max(shader_info.tempRegisterCount, O.RegIndex(0) + 1);
++      temp_count = std::max(temp_count, O.RegIndex(0) + 1);
++    }
++    for (unsigned d = 0; d < (unsigned)O.OperandIndexDimension(); d++) {
++      auto index_type = O.OperandIndexType(d);
++      if ((index_type == microsoft::D3D10_SB_OPERAND_INDEX_RELATIVE ||
++           index_type == microsoft::D3D10_SB_OPERAND_INDEX_IMMEDIATE32_PLUS_RELATIVE) &&
++          O.OperandIndex(d)->m_RelRegType == microsoft::D3D10_SB_OPERAND_TYPE_TEMP) {
++        temp_count = std::max(temp_count, O.OperandIndex(d)->m_RelIndex + 1);
++      }
+     }
+   }
+   using namespace microsoft;
+diff --git a/src/airconv/dxbc_signature.cpp b/src/airconv/dxbc_signature.cpp
+index 792518e832a68ab26cfe5f83109044aa0b057a25..5b6b567fd32c346ef523a31e554963986e0906b4 100644
+--- a/src/airconv/dxbc_signature.cpp
++++ b/src/airconv/dxbc_signature.cpp
+@@ -48,6 +48,26 @@ to_air_interpolation(microsoft::D3D10_SB_INTERPOLATION_MODE mode) {
+   }
+ }
+ 
++template <typename Matcher>
++inline Signature
++findSignatureElement(const CSignatureParser &parser, Matcher &&matcher) {
++  const D3D11_SIGNATURE_PARAMETER *parameters;
++  parser.GetParameters(&parameters);
++  for (unsigned i = 0; i < parser.GetNumParameters(); i++) {
++    if (matcher(parameters[i])) {
++      return Signature(parameters[i]);
++    }
++  }
++  return Signature();
++}
++
++inline Signature
++findSignatureElement(const CSignatureParser &parser, unsigned reg, uint32_t mask) {
++  return findSignatureElement(parser, [&](const D3D11_SIGNATURE_PARAMETER &param) {
++    return (param.Register == reg) && ((param.Mask & mask) != 0);
++  });
++}
++
+ void handle_signature_vs(
+   CSignatureParser &inputParser, const CSignatureParser &outputParser,
+   D3D10ShaderBinary::CInstruction &Inst, SM50ShaderInternal *sm50_shader,
+@@ -58,29 +78,6 @@ void handle_signature_vs(
+   auto &signature_handlers = sm50_shader->signature_handlers;
+   auto &func_signature = sm50_shader->func_signature;
+ 
+-  auto findInputElement = [&](auto matcher) -> Signature {
+-    const D3D11_SIGNATURE_PARAMETER *parameters;
+-    inputParser.GetParameters(&parameters);
+-    for (unsigned i = 0; i < inputParser.GetNumParameters(); i++) {
+-      auto sig = Signature(parameters[i]);
+-      if (matcher(sig)) {
+-        return sig;
+-      }
+-    }
+-    return Signature();
+-  };
+-  auto findOutputElement = [&](auto matcher) -> Signature {
+-    const D3D11_SIGNATURE_PARAMETER *parameters;
+-    outputParser.GetParameters(&parameters);
+-    for (unsigned i = 0; i < outputParser.GetNumParameters(); i++) {
+-      auto sig = Signature(parameters[i]);
+-      if (matcher(sig)) {
+-        return sig;
+-      }
+-    }
+-    return Signature();
+-  };
+-
+   switch (Inst.m_OpCode) {
+   case D3D10_SB_OPCODE_DCL_INPUT_SGV: {
+     unsigned reg = Inst.m_Operands[0].m_Index[0].m_RegIndex;
+@@ -120,9 +117,7 @@ void handle_signature_vs(
+       assert(Inst.m_Operands[0].m_IndexDimension == D3D10_SB_OPERAND_INDEX_1D);
+ 
+       auto mask = Inst.m_Operands[0].m_WriteMask >> 4;
+-      auto sig = findInputElement([=](Signature &sig) {
+-        return (sig.reg() == reg) && ((sig.mask() & mask) != 0);
+-      });
++      auto sig = findSignatureElement(inputParser, reg, mask);
+       max_input_register = std::max(reg + 1, max_input_register);
+       if (sig.mask() == 0) break;
+       signature_handlers.push_back(
+@@ -171,7 +166,7 @@ void handle_signature_vs(
+     unsigned reg = Inst.m_Operands[0].m_Index[0].m_RegIndex;
+     auto mask = Inst.m_Operands[0].m_WriteMask >> 4;
+     auto siv = Inst.m_OutputDeclSIV.Name;
+-    auto sig = findOutputElement([=](Signature &sig) { return (sig.reg() == reg) && ((sig.mask() & mask) != 0); });
++    auto sig = findSignatureElement(outputParser, reg, mask);
+     switch (siv) {
+     case D3D10_SB_NAME_CLIP_DISTANCE: {
+       for (unsigned i = 0; i < 4; i++) {
+@@ -267,9 +262,7 @@ void handle_signature_vs(
+       // normal output register
+       auto reg = Inst.m_Operands[0].m_Index[0].m_RegIndex;
+       auto mask = Inst.m_Operands[0].m_WriteMask >> 4;
+-      auto sig = findOutputElement([=](Signature sig) {
+-        return (sig.reg() == reg) && ((sig.mask() & mask) != 0);
+-      });
++      auto sig = findSignatureElement(outputParser, reg, mask);
+       max_output_register = std::max(reg + 1, max_output_register);
+       if (sig.mask() == 0) break;
+       uint32_t assigned_index = func_signature.DefineOutput(OutputVertex{
+@@ -312,29 +305,6 @@ void handle_signature_ps(
+   auto &signature_handlers = sm50_shader->signature_handlers;
+   auto &func_signature = sm50_shader->func_signature;
+ 
+-  auto findInputElement = [&](auto matcher) -> Signature {
+-    const D3D11_SIGNATURE_PARAMETER *parameters;
+-    inputParser.GetParameters(&parameters);
+-    for (unsigned i = 0; i < inputParser.GetNumParameters(); i++) {
+-      auto sig = Signature(parameters[i]);
+-      if (matcher(sig)) {
+-        return sig;
+-      }
+-    }
+-    return Signature();
+-  };
+-  auto findOutputElement = [&](auto matcher) -> Signature {
+-    const D3D11_SIGNATURE_PARAMETER *parameters;
+-    outputParser.GetParameters(&parameters);
+-    for (unsigned i = 0; i < outputParser.GetNumParameters(); i++) {
+-      auto sig = Signature(parameters[i]);
+-      if (matcher(sig)) {
+-        return sig;
+-      }
+-    }
+-    return Signature();
+-  };
+-
+   switch (Inst.m_OpCode) {
+   case D3D10_SB_OPCODE_DCL_INPUT_SIV: {
+     assert(0);
+@@ -369,7 +339,7 @@ void handle_signature_ps(
+     unsigned reg = Inst.m_Operands[0].m_Index[0].m_RegIndex;
+     auto mask = Inst.m_Operands[0].m_WriteMask >> 4;
+     auto siv = Inst.m_InputPSDeclSIV.Name;
+-    auto sig = findInputElement([=](Signature sig) { return (sig.reg() == reg) && ((sig.mask() & mask) != 0); });
++    auto sig = findSignatureElement(inputParser, reg, mask);
+     auto interpolation =
+       to_air_interpolation(Inst.m_InputPSDeclSIV.InterpolationMode);
+     uint32_t assigned_index;
+@@ -458,9 +428,7 @@ void handle_signature_ps(
+     auto mask = Inst.m_Operands[0].m_WriteMask >> 4;
+     auto interpolation =
+       to_air_interpolation(Inst.m_InputPSDecl.InterpolationMode);
+-    auto sig = findInputElement([=](Signature sig) {
+-      return (sig.reg() == reg) && ((sig.mask() & mask) != 0);
+-    });
++    auto sig = findSignatureElement(inputParser, reg, mask);
+     max_input_register = std::max(reg + 1, max_input_register);
+     if (sig.mask() == 0) break;
+     signature_handlers.push_back([=, type = sig.componentType(), name = sig.consistentAttributeName()]
+@@ -575,9 +543,7 @@ void handle_signature_ps(
+       // normal output register
+       auto reg = Inst.m_Operands[0].m_Index[0].m_RegIndex;
+       auto mask = Inst.m_Operands[0].m_WriteMask >> 4;
+-      auto sig = findOutputElement([=](Signature sig) {
+-        return (sig.reg() == reg) && ((sig.mask() & mask) != 0);
+-      });
++      auto sig = findSignatureElement(outputParser, reg, mask);
+       max_output_register = std::max(reg + 1, max_output_register);
+       pso_valid_output_reg_mask |= (1 << reg);
+       if (sig.mask() == 0) break;
+@@ -793,18 +759,6 @@ void handle_signature_ds(
+   auto &mesh_output_handlers = sm50_shader->mesh_output_handlers;
+   uint32_t &num_mesh_vertex_data = sm50_shader->num_mesh_vertex_data;
+ 
+-  auto findOutputElement = [&](auto matcher) -> Signature {
+-    const D3D11_SIGNATURE_PARAMETER *parameters;
+-    outputParser.GetParameters(&parameters);
+-    for (unsigned i = 0; i < outputParser.GetNumParameters(); i++) {
+-      auto sig = Signature(parameters[i]);
+-      if (matcher(sig)) {
+-        return sig;
+-      }
+-    }
+-    return Signature();
+-  };
+-
+   switch (Inst.m_OpCode) {
+   case D3D10_SB_OPCODE_DCL_INPUT_SIV: {
+     unsigned reg = Inst.m_Operands[0].m_Index[0].m_RegIndex;
+@@ -872,7 +826,7 @@ void handle_signature_ds(
+     unsigned reg = Inst.m_Operands[0].m_Index[0].m_RegIndex;
+     auto mask = Inst.m_Operands[0].m_WriteMask >> 4;
+     auto siv = Inst.m_OutputDeclSIV.Name;
+-    auto sig = findOutputElement([=](Signature &sig) { return (sig.reg() == reg) && ((sig.mask() & mask) != 0); });
++    auto sig = findSignatureElement(outputParser, reg, mask);
+     switch (siv) {
+     case D3D10_SB_NAME_CLIP_DISTANCE: {
+       for (unsigned i = 0; i < 4; i++) {
+@@ -949,9 +903,7 @@ void handle_signature_ds(
+       // normal output register
+       auto reg = Inst.m_Operands[0].m_Index[0].m_RegIndex;
+       auto mask = Inst.m_Operands[0].m_WriteMask >> 4;
+-      auto sig = findOutputElement([=](Signature sig) {
+-        return (sig.reg() == reg) && ((sig.mask() & mask) != 0);
+-      });
++      auto sig = findSignatureElement(outputParser, reg, mask);
+       max_output_register = std::max(reg + 1, max_output_register);
+       if (sig.mask() == 0) break;
+       auto const mesh_vertex_data_index = num_mesh_vertex_data++;
+@@ -1057,18 +1009,6 @@ handle_signature_gs(
+   auto &mesh_output_handlers = sm50_shader->mesh_output_handlers;
+   uint32_t &num_mesh_vertex_data = sm50_shader->num_mesh_vertex_data;
+ 
+-  auto findOutputElement = [&](auto matcher) -> Signature {
+-    const D3D11_SIGNATURE_PARAMETER *parameters;
+-    outputParser.GetParameters(&parameters);
+-    for (unsigned i = 0; i < outputParser.GetNumParameters(); i++) {
+-      auto sig = Signature(parameters[i]);
+-      if (matcher(sig)) {
+-        return sig;
+-      }
+-    }
+-    return Signature();
+-  };
+-
+   switch (Inst.m_OpCode) {
+   case D3D10_SB_OPCODE_DCL_INPUT_SGV: {
+     // auto mask = Inst.m_Operands[0].m_WriteMask >> 4;
+@@ -1135,7 +1075,7 @@ handle_signature_gs(
+     unsigned reg = Inst.m_Operands[0].m_Index[0].m_RegIndex;
+     auto mask = Inst.m_Operands[0].m_WriteMask >> 4;
+     auto siv = Inst.m_OutputDeclSIV.Name;
+-    auto sig = findOutputElement([=](Signature &sig) { return (sig.reg() == reg) && ((sig.mask() & mask) != 0); });
++    auto sig = findSignatureElement(outputParser, reg, mask);
+     switch (siv) {
+     case D3D10_SB_NAME_CLIP_DISTANCE: {
+       for (unsigned i = 0; i < 4; i++) {
+@@ -1208,9 +1148,7 @@ handle_signature_gs(
+       // normal output register
+       auto reg = Inst.m_Operands[0].m_Index[0].m_RegIndex;
+       auto mask = Inst.m_Operands[0].m_WriteMask >> 4;
+-      auto sig = findOutputElement([=](Signature sig) {
+-        return (sig.reg() == reg) && ((sig.mask() & mask) != 0);
+-      });
++      auto sig = findSignatureElement(outputParser, reg, mask);
+       max_output_register = std::max(reg + 1, max_output_register);
+       if (sig.mask() == 0) break;
+       auto const mesh_vertex_data_index = num_mesh_vertex_data++;
+diff --git a/src/airconv/nt/dxbc_converter_base.cpp b/src/airconv/nt/dxbc_converter_base.cpp
+index 8104ba79fa9af790e5fa9dc4a4fb97c9bf6dbcc0..947551e55b85f5d703c9173616e9ccab2169eff7 100644
+--- a/src/airconv/nt/dxbc_converter_base.cpp
++++ b/src/airconv/nt/dxbc_converter_base.cpp
+@@ -21,6 +21,7 @@
+ #include "air_builder.hpp"
+ #include "llvm/IR/Constants.h"
+ #include "llvm/IR/DerivedTypes.h"
++#include "llvm/IR/Function.h"
+ #include "llvm/IR/Instructions.h"
+ #include "llvm/IR/Intrinsics.h"
+ #include "llvm/IR/Value.h"
+@@ -204,32 +205,40 @@ Converter::LoadOperand(const SrcOperandInput &SrcOp, mask_t Mask) {
+   return ApplySrcModifier(SrcOp._, ValueIntVec4, Mask);
+ }
+ 
++static llvm::AllocaInst *
++GetOrCreateTempAlloca(
++    io_binding_map &Res, llvm::Function *Fn, llvm::Type *TyInt, uint32_t RegId, uint32_t Comp, uint32_t Phase
++) {
++  if (Phase != ~0u)
++    assert(Phase < Res.phases.size());
++  auto &RegFile = Phase != ~0u ? Res.phases[Phase].temp : Res.temp;
++  size_t Index = size_t(RegId) * 4 + Comp;
++  if (Index >= RegFile.temp_allocas.size()) {
++    size_t OldSize = RegFile.temp_allocas.size();
++    size_t NewSize = (size_t(RegId) + 1) * 4;
++    RegFile.temp_allocas.resize(NewSize);
++    auto &EntryBB = Fn->getEntryBlock();
++    llvm::IRBuilder<> EntryBuilder(&EntryBB, EntryBB.getFirstInsertionPt());
++    for (size_t i = OldSize; i < NewSize; i++) {
++      RegFile.temp_allocas[i] = EntryBuilder.CreateAlloca(TyInt);
++    }
++  }
++  return RegFile.temp_allocas[Index];
++}
++
+ llvm::Value *
+ Converter::LoadOperand(const SrcOperandTemp &SrcOp, mask_t Mask) {
+-
+-  auto Handle = res.temp.ptr_int4;
+-
+-  if (SrcOp.phase != ~0u) {
+-    Handle = res.phases[SrcOp.phase].temp.ptr_int4;
+-  }
+-  auto TyHandle = GetArrayType(Handle);
+   auto TyInt = air.getIntTy();
+ 
+   if (auto Comp = ComponentFromScalarMask(Mask, SrcOp._.swizzle); Comp >= 0) {
+-    auto Ptr = ir.CreateGEP(
+-        TyHandle, Handle,
+-        {ir.getInt32(0), ir.CreateAdd(ir.CreateShl(ir.getInt32(SrcOp.regid), 2), ir.getInt32(Comp))}
+-    );
++    auto Ptr = GetOrCreateTempAlloca(res, ctx.function, TyInt, SrcOp.regid, (uint32_t)Comp, SrcOp.phase);
+     auto ValueInt = ir.CreateLoad(TyInt, Ptr);
+     return ApplySrcModifier(SrcOp._, ValueInt, Mask);
+   }
+ 
+   llvm::Value *ValueIntVec4 = llvm::PoisonValue::get(air.getIntTy(4));
+   for (auto [DstComp, _] : EnumerateComponents(MemoryAccessMask(Mask, SrcOp._.swizzle))) {
+-    auto Ptr = ir.CreateGEP(
+-        TyHandle, Handle,
+-        {ir.getInt32(0), ir.CreateAdd(ir.CreateShl(ir.getInt32(SrcOp.regid), 2), ir.getInt32(DstComp))}
+-    );
++    auto Ptr = GetOrCreateTempAlloca(res, ctx.function, TyInt, SrcOp.regid, DstComp, SrcOp.phase);
+     ValueIntVec4 = ir.CreateInsertElement(ValueIntVec4, ir.CreateLoad(TyInt, Ptr), DstComp);
+   }
+   return ApplySrcModifier(SrcOp._, ValueIntVec4, Mask);
+@@ -703,19 +712,10 @@ Converter::StoreOperandHull(const DstOperandIndexableOutput &DstOp, llvm::Value
+ void
+ Converter::StoreOperand(const DstOperandTemp &DstOp, llvm::Value *Value) {
+   auto ValueInt = ZExtAndBitcastToInt32(Value);
+-
+-  auto Handle = res.temp.ptr_int4;
+-
+-  if (DstOp.phase != ~0u) {
+-    Handle = res.phases[DstOp.phase].temp.ptr_int4;
+-  }
+-  auto TyHandle = GetArrayType(Handle);
++  auto TyInt = air.getIntTy();
+ 
+   for (auto [DstComp, SrcComp] : EnumerateComponents(DstOp._.mask)) {
+-    auto Ptr = ir.CreateInBoundsGEP(
+-        TyHandle, Handle,
+-        {ir.getInt32(0), ir.CreateAdd(ir.CreateShl(ir.getInt32(DstOp.regid), 2), ir.getInt32(DstComp))}
+-    );
++    auto Ptr = GetOrCreateTempAlloca(res, ctx.function, TyInt, DstOp.regid, DstComp, DstOp.phase);
+     ir.CreateStore(ExtractElement(ValueInt, SrcComp), Ptr);
+   }
+ }
+diff --git a/src/airconv/sha256.hpp b/src/airconv/sha256.hpp
+index 78d1ff5eb679b2fb4869ce4bc68b0730aee69fb2..879960b66084aa23116ebf014c7d76f3aa042d1e 100644
+--- a/src/airconv/sha256.hpp
++++ b/src/airconv/sha256.hpp
+@@ -18,8 +18,14 @@ http://csrc.nist.gov/publications/fips/fips180-2/fips180-2withchangenotice.pdf
+ #define __METALLIB_SHA256_HPP__
+ 
+ /*************************** HEADER FILES ***************************/
++#include <bit>
++#include <cstddef>
+ #include <cstdint>
+ #include <cstring>
++#include <limits>
++#ifdef __APPLE__
++#include <CommonCrypto/CommonDigest.h>
++#endif
+ 
+ /****************************** MACROS ******************************/
+ #define SHA256_BLOCK_SIZE 32 // SHA256 outputs a 32 byte digest
+@@ -49,8 +55,10 @@ static_assert(sizeof(sha256_hash) == SHA256_BLOCK_SIZE, "invalid hash size");
+ #define SHA256_SIG1(x)                                                         \
+   (SHA256_ROTRIGHT(x, 17) ^ SHA256_ROTRIGHT(x, 19) ^ ((x) >> 10))
+ 
+-/**************************** VARIABLES *****************************/
+-static constexpr const uint32_t k[64]{
++/*********************** FUNCTION DEFINITIONS ***********************/
++namespace sha256_detail {
++
++inline constexpr uint32_t k[64]{
+     0x428A2F98, 0x71374491, 0xB5C0FBCF, 0xE9B5DBA5, 0x3956C25B, 0x59F111F1,
+     0x923F82A4, 0xAB1C5ED5, 0xD807AA98, 0x12835B01, 0x243185BE, 0x550C7DC3,
+     0x72BE5D74, 0x80DEB1FE, 0x9BDC06A7, 0xC19BF174, 0xE49B69C1, 0xEFBE4786,
+@@ -63,9 +71,35 @@ static constexpr const uint32_t k[64]{
+     0x5B9CCA4F, 0x682E6FF3, 0x748F82EE, 0x78A5636F, 0x84C87814, 0x8CC70208,
+     0x90BEFFFA, 0xA4506CEB, 0xBEF9A3F7, 0xC67178F2};
+ 
+-/*********************** FUNCTION DEFINITIONS ***********************/
+-static inline sha256_hash compute_sha256_hash(const uint8_t *data,
+-                                              const size_t size) {
++inline uint32_t load_be32(const uint8_t *p) {
++  uint32_t v;
++  std::memcpy(&v, p, sizeof(v));
++  if constexpr (std::endian::native == std::endian::little) {
++#if defined(__clang__) || defined(__GNUC__)
++    return __builtin_bswap32(v);
++#else
++    return ((v & 0x000000FFu) << 24u) | ((v & 0x0000FF00u) << 8u) |
++           ((v & 0x00FF0000u) >> 8u) | ((v & 0xFF000000u) >> 24u);
++#endif
++  } else {
++    return v;
++  }
++}
++
++inline void store_be32(uint8_t *p, uint32_t v) {
++  if constexpr (std::endian::native == std::endian::little) {
++#if defined(__clang__) || defined(__GNUC__)
++    v = __builtin_bswap32(v);
++#else
++    v = ((v & 0x000000FFu) << 24u) | ((v & 0x0000FF00u) << 8u) |
++        ((v & 0x00FF0000u) >> 8u) | ((v & 0xFF000000u) >> 24u);
++#endif
++  }
++  std::memcpy(p, &v, sizeof(v));
++}
++
++inline sha256_hash compute_sha256_hash_portable(const uint8_t *data,
++                                                const size_t size) {
+   // init
+   struct {
+     uint8_t data[64];
+@@ -76,13 +110,11 @@ static inline sha256_hash compute_sha256_hash(const uint8_t *data,
+   } ctx;
+ 
+   // transform
+-  const auto sha256_transform = [&ctx]() {
+-    uint32_t a, b, c, d, e, f, g, h, i, j, t1, t2, m[64];
++  const auto sha256_transform = [&ctx](const uint8_t *block) {
++    uint32_t a, b, c, d, e, f, g, h, i, t1, t2, m[64];
+ 
+-    for (i = 0, j = 0; i < 16; ++i, j += 4) {
+-      m[i] = (uint32_t(ctx.data[j]) << 24u) |
+-             (uint32_t(ctx.data[j + 1]) << 16u) |
+-             (uint32_t(ctx.data[j + 2]) << 8u) | uint32_t(ctx.data[j + 3]);
++    for (i = 0; i < 16; ++i) {
++      m[i] = load_be32(block + i * 4);
+     }
+     for (; i < 64; ++i) {
+       m[i] =
+@@ -121,15 +153,18 @@ static inline sha256_hash compute_sha256_hash(const uint8_t *data,
+     ctx.state[7] += h;
+   };
+ 
+-  // update
+-  for (size_t i = 0; i < size; ++i) {
+-    ctx.data[ctx.datalen] = data[i];
+-    ++ctx.datalen;
+-    if (ctx.datalen == 64) {
+-      sha256_transform();
+-      ctx.bitlen += 512;
+-      ctx.datalen = 0;
+-    }
++  // update in 64-byte blocks
++  size_t remaining = size;
++  const uint8_t *ptr = data;
++  while (remaining >= 64) {
++    sha256_transform(ptr);
++    ptr += 64;
++    remaining -= 64;
++    ctx.bitlen += 512;
++  }
++  if (remaining > 0) {
++    std::memcpy(ctx.data, ptr, remaining);
++    ctx.datalen = uint32_t(remaining);
+   }
+ 
+   // final
+@@ -138,20 +173,20 @@ static inline sha256_hash compute_sha256_hash(const uint8_t *data,
+   // Pad whatever data is left in the buffer.
+   if (ctx.datalen < 56) {
+     ctx.data[pad_idx++] = 0x80;
+-    while (pad_idx < 56) {
+-      ctx.data[pad_idx++] = 0x00;
++    if (pad_idx < 56) {
++      std::memset(ctx.data + pad_idx, 0, 56 - pad_idx);
+     }
+   } else {
+     ctx.data[pad_idx++] = 0x80;
+-    while (pad_idx < 64) {
+-      ctx.data[pad_idx++] = 0x00;
++    if (pad_idx < 64) {
++      std::memset(ctx.data + pad_idx, 0, 64 - pad_idx);
+     }
+-    sha256_transform();
+-    memset(ctx.data, 0, 56);
++    sha256_transform(ctx.data);
++    std::memset(ctx.data, 0, 56);
+   }
+ 
+   // Append to the padding the total message's length in bits and transform.
+-  ctx.bitlen += ctx.datalen * 8;
++  ctx.bitlen += uint64_t(ctx.datalen) * 8;
+   ctx.data[63] = uint8_t(ctx.bitlen & 0xFFull);
+   ctx.data[62] = uint8_t((ctx.bitlen >> 8ull) & 0xFFull);
+   ctx.data[61] = uint8_t((ctx.bitlen >> 16ull) & 0xFFull);
+@@ -160,26 +195,49 @@ static inline sha256_hash compute_sha256_hash(const uint8_t *data,
+   ctx.data[58] = uint8_t((ctx.bitlen >> 40ull) & 0xFFull);
+   ctx.data[57] = uint8_t((ctx.bitlen >> 48ull) & 0xFFull);
+   ctx.data[56] = uint8_t((ctx.bitlen >> 56ull) & 0xFFull);
+-  sha256_transform();
++  sha256_transform(ctx.data);
+ 
+   // Since this implementation uses little endian byte ordering and SHA uses
+   // big endian, reverse all the bytes when copying the final state to the
+   // output hash.
+   sha256_hash ret;
+-  for (uint32_t i = 0; i < 4; ++i) {
+-    ret.hash[i] = (ctx.state[0] >> (24 - i * 8)) & 0x000000FF;
+-    ret.hash[i + 4] = (ctx.state[1] >> (24 - i * 8)) & 0x000000FF;
+-    ret.hash[i + 8] = (ctx.state[2] >> (24 - i * 8)) & 0x000000FF;
+-    ret.hash[i + 12] = (ctx.state[3] >> (24 - i * 8)) & 0x000000FF;
+-    ret.hash[i + 16] = (ctx.state[4] >> (24 - i * 8)) & 0x000000FF;
+-    ret.hash[i + 20] = (ctx.state[5] >> (24 - i * 8)) & 0x000000FF;
+-    ret.hash[i + 24] = (ctx.state[6] >> (24 - i * 8)) & 0x000000FF;
+-    ret.hash[i + 28] = (ctx.state[7] >> (24 - i * 8)) & 0x000000FF;
++  for (uint32_t i = 0; i < 8; ++i) {
++    store_be32(ret.hash + i * 4, ctx.state[i]);
+   }
+ 
+   return ret;
+ }
+ 
++} // namespace sha256_detail
++
++inline sha256_hash compute_sha256_hash(const uint8_t *data,
++                                       const size_t size) {
++#ifdef __APPLE__
++  sha256_hash ret;
++  const uint8_t *safe_data = data ? data : reinterpret_cast<const uint8_t *>("");
++  if (size <= static_cast<size_t>(std::numeric_limits<CC_LONG>::max())) {
++    CC_SHA256(safe_data, static_cast<CC_LONG>(size), ret.hash);
++    return ret;
++  }
++  CC_SHA256_CTX ctx;
++  CC_SHA256_Init(&ctx);
++  size_t remaining = size;
++  const uint8_t *ptr = safe_data;
++  constexpr size_t kMaxChunk = std::numeric_limits<CC_LONG>::max();
++  while (remaining > 0) {
++    CC_LONG chunk =
++        static_cast<CC_LONG>(remaining > kMaxChunk ? kMaxChunk : remaining);
++    CC_SHA256_Update(&ctx, ptr, chunk);
++    ptr += chunk;
++    remaining -= chunk;
++  }
++  CC_SHA256_Final(ret.hash, &ctx);
++  return ret;
++#else
++  return sha256_detail::compute_sha256_hash_portable(data, size);
++#endif
++}
++
+ // cleanup
+ #undef SHA256_ROTLEFT
+ #undef SHA256_ROTRIGHT
+diff --git a/src/airconv/transforms/simdgroup_implicit_membarrier.cpp b/src/airconv/transforms/simdgroup_implicit_membarrier.cpp
+index 0f26a59780ebe6a01be61c9f59fe3a00bcd2fff7..b78de78241477f72f0d268853876e786658b05f0 100644
+--- a/src/airconv/transforms/simdgroup_implicit_membarrier.cpp
++++ b/src/airconv/transforms/simdgroup_implicit_membarrier.cpp
+@@ -15,12 +15,7 @@ SimdgroupImplicitMemBarrierPass::run(Function &F, FunctionAnalysisManager &AM) {
+   if (!F.getParent()->getNamedMetadata("air.kernel"))
+     return PreservedAnalyses::all();
+ 
+-  bool Changed = false;
+-
+   SmallVector<LoadInst *, 4> ToCheck;
+-  SmallDenseSet<Instruction *, 4> Fenced;
+-
+-  auto &MemSSA = AM.getResult<MemorySSAAnalysis>(F).getMSSA();
+ 
+   for (auto &BB : F) {
+     for (auto &Inst : BB) {
+@@ -31,6 +26,13 @@ SimdgroupImplicitMemBarrierPass::run(Function &F, FunctionAnalysisManager &AM) {
+     }
+   }
+ 
++  if (ToCheck.empty())
++    return PreservedAnalyses::all();
++
++  bool Changed = false;
++  SmallDenseSet<Instruction *, 4> Fenced;
++  auto &MemSSA = AM.getResult<MemorySSAAnalysis>(F).getMSSA();
++
+   for (auto &Load : ToCheck) {
+     auto MA = MemSSA.getMemoryAccess(Load);
+     auto DefAccess = MA->getDefiningAccess();
+diff --git a/tests/regression/airconv_sha256_sig.cpp b/tests/regression/airconv_sha256_sig.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..152f91fafc13893aa600b195ffbe1bf8e9b6e91c
+--- /dev/null
++++ b/tests/regression/airconv_sha256_sig.cpp
+@@ -0,0 +1,249 @@
++#include <algorithm>
++#include <array>
++#include <bit>
++#include <cassert>
++#include <cctype>
++#include <cstdint>
++#include <cstring>
++#include <string>
++#include <string_view>
++#include <vector>
++
++#include "sha256.hpp"
++
++#if !__has_include("d3dcommon.h")
++using D3D_MIN_PRECISION = int;
++#ifndef D3D11_SO_STREAM_COUNT
++#define D3D11_SO_STREAM_COUNT 4
++#endif
++#endif
++#include "DXBCUtils.h"
++
++namespace {
++
++std::string
++to_hex(const sha256_hash &h) {
++  static constexpr char kHex[] = "0123456789abcdef";
++  std::string out;
++  out.reserve(64);
++  for (uint8_t b : h.hash) {
++    out.push_back(kHex[b >> 4]);
++    out.push_back(kHex[b & 0xf]);
++  }
++  return out;
++}
++
++bool
++operator==(const sha256_hash &a, const sha256_hash &b) {
++  return std::memcmp(a.hash, b.hash, sizeof(a.hash)) == 0;
++}
++
++// Standalone mirror of dxbc_converter.hpp::Signature with construction counter
++// to verify zero Signature allocations occur for non-matching parameters.
++struct TrackedSignature {
++  static inline unsigned constructed_count = 0;
++
++  TrackedSignature(const microsoft::D3D11_SIGNATURE_PARAMETER &p) :
++      semantic_name_(p.SemanticName),
++      semantic_index_(static_cast<uint8_t>(p.SemanticIndex)),
++      stream_(static_cast<uint8_t>(p.Stream)),
++      mask_(p.Mask),
++      register_(static_cast<uint8_t>(p.Register)),
++      system_value_(p.SystemValue),
++      component_type_(p.ComponentType) {
++    ++constructed_count;
++    std::transform(semantic_name_.begin(), semantic_name_.end(), semantic_name_.begin(), [](unsigned char c) {
++      return static_cast<char>(std::tolower(c));
++    });
++  }
++
++  TrackedSignature() :
++      semantic_name_("INVALID"),
++      semantic_index_(0),
++      stream_(0),
++      mask_(0),
++      register_(0),
++      system_value_(microsoft::D3D10_SB_NAME_UNDEFINED),
++      component_type_(microsoft::D3D10_SB_REGISTER_COMPONENT_UNKNOWN) {}
++
++  std::string_view semanticName() const { return semantic_name_; }
++  uint32_t semanticIndex() const { return semantic_index_; }
++  uint32_t stream() const { return stream_; }
++  uint32_t mask() const { return mask_; }
++  uint32_t reg() const { return register_; }
++  uint32_t componentType() const { return component_type_; }
++
++  std::string consistentAttributeName() const {
++    return "reg" + std::to_string(register_) + "_" + std::to_string(std::countr_zero(static_cast<unsigned>(mask_ & 0xFu)));
++  }
++
++  std::string semantic_name_;
++  uint8_t semantic_index_;
++  uint8_t stream_;
++  uint8_t mask_;
++  uint8_t register_;
++  microsoft::D3D10_SB_NAME system_value_;
++  uint32_t component_type_;
++};
++
++// Mirrors the zero-alloc findSignatureElement logic in dxbc_signature.cpp.
++TrackedSignature
++find_signature_element_zero_alloc(
++    const microsoft::D3D11_SIGNATURE_PARAMETER *params, unsigned count, unsigned reg, uint32_t mask
++) {
++  for (unsigned i = 0; i < count; i++) {
++    if ((params[i].Register == reg) && ((params[i].Mask & mask) != 0)) {
++      return TrackedSignature(params[i]);
++    }
++  }
++  return TrackedSignature();
++}
++
++// Legacy behavior: constructs TrackedSignature on every visited element.
++TrackedSignature
++find_signature_element_legacy(
++    const microsoft::D3D11_SIGNATURE_PARAMETER *params, unsigned count, unsigned reg, uint32_t mask
++) {
++  for (unsigned i = 0; i < count; i++) {
++    auto sig = TrackedSignature(params[i]);
++    if ((sig.reg() == reg) && ((sig.mask() & mask) != 0)) {
++      return sig;
++    }
++  }
++  return TrackedSignature();
++}
++
++void
++test_sha256() {
++  static_assert(sizeof(sha256_hash) == 32);
++
++  sha256_hash zero{};
++  for (uint8_t b : zero.hash)
++    assert(b == 0);
++
++  struct Vector {
++    const char *input;
++    const char *expected_hex;
++  };
++  const Vector vectors[] = {
++      {"", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"},
++      {"abc", "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"},
++      {"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq",
++       "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"},
++      {"abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu",
++       "cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1"},
++  };
++
++  for (const auto &v : vectors) {
++    const auto *bytes = reinterpret_cast<const uint8_t *>(v.input);
++    const size_t len = std::strlen(v.input);
++    auto h_api = compute_sha256_hash(bytes, len);
++    auto h_portable = sha256_detail::compute_sha256_hash_portable(bytes, len);
++    assert(to_hex(h_api) == v.expected_hex);
++    assert(to_hex(h_portable) == v.expected_hex);
++    assert(h_api == h_portable);
++  }
++
++  // Null pointer with zero length must match empty string without UB.
++  {
++    auto h_null = compute_sha256_hash(nullptr, 0);
++    auto h_null_portable = sha256_detail::compute_sha256_hash_portable(nullptr, 0);
++    assert(to_hex(h_null) == vectors[0].expected_hex);
++    assert(h_null == h_null_portable);
++  }
++
++  // NIST 1,000,000 * 'a' test vector.
++  {
++    std::vector<uint8_t> million_a(1000000, uint8_t('a'));
++    auto h_api = compute_sha256_hash(million_a.data(), million_a.size());
++    auto h_portable = sha256_detail::compute_sha256_hash_portable(million_a.data(), million_a.size());
++    static constexpr const char *kExpected =
++        "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0";
++    assert(to_hex(h_api) == kExpected);
++    assert(to_hex(h_portable) == kExpected);
++  }
++
++  // Exhaustive block-boundary (0..260) and unaligned pointer offset (0..7) check.
++  std::vector<uint8_t> buf(512);
++  for (size_t i = 0; i < buf.size(); ++i)
++    buf[i] = static_cast<uint8_t>((i * 131u + 17u) & 0xffu);
++
++  for (size_t offset = 0; offset < 8; ++offset) {
++    for (size_t len = 0; len <= 260; ++len) {
++      auto h_api = compute_sha256_hash(buf.data() + offset, len);
++      auto h_portable = sha256_detail::compute_sha256_hash_portable(buf.data() + offset, len);
++      assert(h_api == h_portable);
++    }
++  }
++}
++
++void
++test_dxbc_signature_matching() {
++  char name_pos[] = "SV_POSITION";
++  char name_tex[] = "TEXCOORD";
++  char name_col[] = "COLOR";
++  char name_clip[] = "SV_ClipDistance";
++
++  std::array<microsoft::D3D11_SIGNATURE_PARAMETER, 6> params{{
++      {0, name_pos, 0, microsoft::D3D10_SB_NAME_POSITION, microsoft::D3D10_SB_REGISTER_COMPONENT_FLOAT32, 0, 0b1111, {0}, D3D_MIN_PRECISION{}},
++      {0, name_tex, 0, microsoft::D3D10_SB_NAME_UNDEFINED, microsoft::D3D10_SB_REGISTER_COMPONENT_FLOAT32, 1, 0b0011, {0}, D3D_MIN_PRECISION{}},
++      {0, name_tex, 1, microsoft::D3D10_SB_NAME_UNDEFINED, microsoft::D3D10_SB_REGISTER_COMPONENT_FLOAT32, 1, 0b1100, {0}, D3D_MIN_PRECISION{}},
++      {0, name_col, 0, microsoft::D3D10_SB_NAME_UNDEFINED, microsoft::D3D10_SB_REGISTER_COMPONENT_UINT32, 2, 0b0111, {0}, D3D_MIN_PRECISION{}},
++      {0, name_clip, 0, microsoft::D3D10_SB_NAME_CLIP_DISTANCE, microsoft::D3D10_SB_REGISTER_COMPONENT_FLOAT32, 3, 0b0011, {0}, D3D_MIN_PRECISION{}},
++      {0, name_clip, 1, microsoft::D3D10_SB_NAME_CLIP_DISTANCE, microsoft::D3D10_SB_REGISTER_COMPONENT_FLOAT32, 3, 0b0100, {0}, D3D_MIN_PRECISION{}},
++  }};
++
++  struct Query {
++    unsigned reg;
++    uint32_t mask;
++    uint8_t expected_mask;
++    uint32_t expected_index;
++    const char *expected_name;
++    const char *expected_attr;
++  };
++  const Query queries[] = {
++      {0, 0b1111, 0b1111, 0, "sv_position", "reg0_0"},
++      {1, 0b0011, 0b0011, 0, "texcoord", "reg1_0"},
++      {1, 0b1100, 0b1100, 1, "texcoord", "reg1_2"},
++      {1, 0b1111, 0b0011, 0, "texcoord", "reg1_0"},
++      {2, 0b0010, 0b0111, 0, "color", "reg2_0"},
++      {3, 0b0100, 0b0100, 1, "sv_clipdistance", "reg3_2"},
++      {3, 0b1000, 0, 0, "INVALID", nullptr},
++      {9, 0b1111, 0, 0, "INVALID", nullptr},
++  };
++
++  for (const auto &q : queries) {
++    TrackedSignature::constructed_count = 0;
++    auto fast = find_signature_element_zero_alloc(params.data(), static_cast<unsigned>(params.size()), q.reg, q.mask);
++    const unsigned fast_constructions = TrackedSignature::constructed_count;
++
++    TrackedSignature::constructed_count = 0;
++    auto legacy = find_signature_element_legacy(params.data(), static_cast<unsigned>(params.size()), q.reg, q.mask);
++
++    assert(fast.mask() == legacy.mask());
++    assert(fast.reg() == legacy.reg());
++    assert(fast.stream() == legacy.stream());
++    assert(fast.semanticIndex() == legacy.semanticIndex());
++    assert(fast.semanticName() == legacy.semanticName());
++    assert(fast.componentType() == legacy.componentType());
++
++    assert(fast.mask() == q.expected_mask);
++    assert(fast.semanticIndex() == q.expected_index);
++    assert(fast.semanticName() == q.expected_name);
++    if (q.expected_attr) {
++      assert(fast.consistentAttributeName() == q.expected_attr);
++      assert(fast_constructions == 1);
++    } else {
++      assert(fast_constructions == 0);
++    }
++  }
++}
++
++} // namespace
++
++int
++main() {
++  test_sha256();
++  test_dxbc_signature_matching();
++  return 0;
++}
+diff --git a/tests/regression/meson.build b/tests/regression/meson.build
+index 097e768470dbe54dcd1b8617408c02c31416c6a4..73796fb4ffd51e269972d476a6fa1acad17d7d2b 100644
+--- a/tests/regression/meson.build
++++ b/tests/regression/meson.build
+@@ -43,6 +43,8 @@ if not fs.is_file(meson.current_source_dir() / '../../include/native/directx/d3d
+ endif
+ test('exportable-fence', executable('exportable-fence', 'exportable_fence.cpp',
+      include_directories: exportable_fence_inc))
++test('airconv-sha256-sig', executable('airconv-sha256-sig', 'airconv_sha256_sig.cpp',
++     include_directories: [exportable_fence_inc, include_directories('../../src/airconv'), include_directories('../../libs/DXBCParser')]))
+ test('context-state-dirty', executable('context-state-dirty', 'context_state_dirty.cpp',
+      include_directories: inc))
+ test('linear-texture-buffer-pool', executable('linear-texture-buffer-pool',

@@ -1,0 +1,448 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 23:16:52 +0100
+Subject: [PATCH 51/54] dxmt,d3d11,util: fix placed block lifetime, alignment,
+ and review feedback
+
+- Release Block::buffer before wsi::aligned_free(placed_address) in
+  StagingBufferBlockAllocator::Block::~Block() to prevent UAF on placed
+  MTLBuffer destruction.
+- Align/round placed staging blocks to at least 16384 bytes and fall back
+  to non-placed device_.newBuffer when BytesNoCopy allocation fails.
+- Fix swapped aligned_alloc arguments and alignment/size rounding in
+  src/util/wsi_platform_darwin.cpp.
+- Guard CommandQueue::AllocateArgumentBuffer for null mapped_address and
+  expose IsStagingBufferManaged() directly on Immediate/DeferredContextBase
+  and MTLD3D11CommandList.
+- Expand tests/regression/staging_shared_map.cpp to verify buffer-before-free
+  ordering, BytesNoCopy failure fallback, and depth_count > 1 contiguous and
+  slice-strided WriteStagingData3D paths.
+
+Co-Authored-By: Gemini <noreply@google.com>
+---
+ src/d3d11/d3d11_context_def.cpp         |   6 +
+ src/d3d11/d3d11_context_imm.cpp         |   6 +
+ src/d3d11/d3d11_context_impl.cpp        |  19 ++--
+ src/dxmt/dxmt_command_queue.hpp         |   2 +-
+ src/dxmt/dxmt_ring_bump_allocator.hpp   |  26 ++++-
+ src/util/wsi_platform_darwin.cpp        |  13 ++-
+ tests/regression/staging_shared_map.cpp | 145 ++++++++++++++++++++++--
+ 7 files changed, 192 insertions(+), 25 deletions(-)
+
+diff --git a/src/d3d11/d3d11_context_def.cpp b/src/d3d11/d3d11_context_def.cpp
+index e7f1ec7a7a8e1b34a298073a5e8e900413cce965..907949b37b388cb75bd0527ab28838fe599684b5 100644
+--- a/src/d3d11/d3d11_context_def.cpp
++++ b/src/d3d11/d3d11_context_def.cpp
+@@ -55,6 +55,12 @@ DeferredContextBase::AllocateStagingBuffer(size_t size, size_t alignment) {
+   return ctx_state.current_cmdlist->AllocateStagingBuffer(size, alignment);
+ }
+ 
++template <>
++bool
++DeferredContextBase::IsStagingBufferManaged() const noexcept {
++  return ctx_state.current_cmdlist->IsStagingBufferManaged();
++}
++
+ template <>
+ void DeferredContextBase::UseCopyDestination(Rc<StagingResource> &staging) {
+   ctx_state.current_cmdlist->written_staging_resources.push_back(staging);
+diff --git a/src/d3d11/d3d11_context_imm.cpp b/src/d3d11/d3d11_context_imm.cpp
+index b410d146df2c6cbf5be76725eac2a550fc4602cd..f2cfb12b683e710409af031d4fe49b859a8dfa21 100644
+--- a/src/d3d11/d3d11_context_imm.cpp
++++ b/src/d3d11/d3d11_context_imm.cpp
+@@ -54,6 +54,12 @@ ImmediateContextBase::AllocateStagingBuffer(size_t size, size_t alignment) {
+   return ctx_state.cmd_queue.AllocateStagingBuffer(size, alignment);
+ }
+ 
++template <>
++bool
++ImmediateContextBase::IsStagingBufferManaged() const noexcept {
++  return ctx_state.cmd_queue.IsStagingBufferManaged();
++}
++
+ template <>
+ void
+ ImmediateContextBase::UseCopyDestination(Rc<StagingResource> &staging) {
+diff --git a/src/d3d11/d3d11_context_impl.cpp b/src/d3d11/d3d11_context_impl.cpp
+index 96d9ef8392e144ef8020002f559ee5add3736935..d0f682daf94630670f818cc090991406f6240c70 100644
+--- a/src/d3d11/d3d11_context_impl.cpp
++++ b/src/d3d11/d3d11_context_impl.cpp
+@@ -1246,9 +1246,7 @@ public:
+          * one is legal; order the write with the rest of the GPU timeline by
+          * blitting it into the staging buffer, like a copy into staging */
+         auto [mapped, upload, upload_offset] = AllocateStagingBuffer(copy_len, 16);
+-        WriteStagingData(
+-            upload, upload_offset, mapped, m_parent->GetDXMTDevice().queue().IsStagingBufferManaged(), pSrcData, copy_len
+-        );
++        WriteStagingData(upload, upload_offset, mapped, IsStagingBufferManaged(), pSrcData, copy_len);
+         SwitchToBlitEncoder(CommandBufferState::UpdateBlitEncoderActive);
+         UseCopyDestination(staging);
+         EmitOP([upload, upload_offset, dst_ = std::move(staging), copy_offset,
+@@ -1265,10 +1263,7 @@ public:
+         promote_flush = true;
+       } else if (auto bindable = GetResourceCommon(pDstResource)) {
+         auto [mapped, staging_buffer, offset] = AllocateStagingBuffer(copy_len, 16);
+-        WriteStagingData(
+-            staging_buffer, offset, mapped, m_parent->GetDXMTDevice().queue().IsStagingBufferManaged(), pSrcData,
+-            copy_len
+-        );
++        WriteStagingData(staging_buffer, offset, mapped, IsStagingBufferManaged(), pSrcData, copy_len);
+         SwitchToBlitEncoder(CommandBufferState::UpdateBlitEncoderActive);
+         EmitOP([staging_buffer, offset, dst = bindable->buffer(), copy_offset, copy_len](ArgumentEncodingContext &enc) {
+           auto [dst_buffer, dst_offset] = enc.access(dst, copy_offset, copy_len, ResourceAccess::Write);
+@@ -3372,6 +3367,7 @@ public:
+   template <typename T> moveonly_list<T> AllocateCommandData(size_t n = 1);
+ 
+   std::tuple<void *, WMT::Buffer, uint64_t> AllocateStagingBuffer(size_t size, size_t alignment);
++  bool IsStagingBufferManaged() const noexcept;
+   void UseCopyDestination(Rc<StagingResource> &);
+   void UseCopySource(Rc<StagingResource> &);
+ 
+@@ -4383,7 +4379,7 @@ public:
+       auto total_bytes = bytes_per_depth_slice * cmd.DstSize.depth;
+       auto [mapped, staging_buffer, offset] = AllocateStagingBuffer(total_bytes, 16);
+       WriteStagingData3D(
+-          staging_buffer, offset, mapped, m_parent->GetDXMTDevice().queue().IsStagingBufferManaged(), pSrcData,
++          staging_buffer, offset, mapped, IsStagingBufferManaged(), pSrcData,
+           cmd.DstSize.depth, cmd.EffectiveRows, cmd.EffectiveBytesPerRow, bytes_per_depth_slice, SrcRowPitch,
+           SrcDepthPitch, cmd.EffectiveBytesPerRow, bytes_per_depth_slice, total_bytes
+       );
+@@ -4414,7 +4410,7 @@ public:
+       auto total_bytes = row_bytes * rows * depth;
+       auto [mapped, upload, upload_offset] = AllocateStagingBuffer(total_bytes, 16);
+       WriteStagingData3D(
+-          upload, upload_offset, mapped, m_parent->GetDXMTDevice().queue().IsStagingBufferManaged(), pSrcData, depth,
++          upload, upload_offset, mapped, IsStagingBufferManaged(), pSrcData, depth,
+           rows, row_bytes, row_bytes * rows, SrcRowPitch, SrcDepthPitch, row_bytes, row_bytes * rows, total_bytes
+       );
+       SwitchToBlitEncoder(CommandBufferState::UpdateBlitEncoderActive);
+@@ -5755,6 +5751,11 @@ public:
+     return {block.mapped_address ? ptr_add(block.mapped_address, offset) : nullptr, block.buffer, offset};
+   }
+ 
++  bool
++  IsStagingBufferManaged() const noexcept {
++    return staging_allocator.allocator().is_managed();
++  }
++
+   void *
+   allocate_cpu_heap(size_t size, size_t alignment) {
+     auto [block, offset] = cpu_command_allocator.allocate(1, 0, size, alignment);
+diff --git a/src/dxmt/dxmt_command_queue.hpp b/src/dxmt/dxmt_command_queue.hpp
+index 053973c7b7bec26acf28bc8bbbd739f4b1ace628..843326b6b94d71af40a5cede9fc0e36b7bca6041 100644
+--- a/src/dxmt/dxmt_command_queue.hpp
++++ b/src/dxmt/dxmt_command_queue.hpp
+@@ -323,7 +323,7 @@ public:
+   std::tuple<void *, WMT::Buffer, uint64_t>
+   AllocateArgumentBuffer(uint64_t seq, size_t size) {
+     auto [block, offset] = argbuf_allocator.allocate(seq, cpu_coherent.signaledValue(), size, 64);
+-    return {ptr_add(block.mapped_address, offset), block.buffer, offset};
++    return {block.mapped_address ? ptr_add(block.mapped_address, offset) : nullptr, block.buffer, offset};
+   }
+ 
+   void *
+diff --git a/src/dxmt/dxmt_ring_bump_allocator.hpp b/src/dxmt/dxmt_ring_bump_allocator.hpp
+index b9e624a853d92ebb6241d844d80a230bee15c354..f22dec7909e8e1b79db349e4b92d6e43dee88a7d 100644
+--- a/src/dxmt/dxmt_ring_bump_allocator.hpp
++++ b/src/dxmt/dxmt_ring_bump_allocator.hpp
+@@ -225,6 +225,7 @@ public:
+     void *placed_address;
+ 
+     ~Block() {
++      buffer = nullptr;
+       if (placed_address) {
+         wsi::aligned_free(placed_address);
+         placed_address = nullptr;
+@@ -253,18 +254,31 @@ public:
+   Block
+   allocate(size_t block_size) {
+     Block block{};
++    constexpr size_t kPlacedAlignment = std::max<size_t>(DXMT_PAGE_SIZE, 16384);
+     size_t alloc_size =
+-        placed_buffer_ ? std::max(align(block_size, DXMT_PAGE_SIZE), size_t(DXMT_PAGE_SIZE)) : block_size;
+-    block.placed_address = placed_buffer_ ? wsi::aligned_malloc(alloc_size, DXMT_PAGE_SIZE) : nullptr;
++        placed_buffer_ ? std::max(align(block_size, kPlacedAlignment), kPlacedAlignment) : block_size;
++    block.placed_address = placed_buffer_ ? wsi::aligned_malloc(alloc_size, kPlacedAlignment) : nullptr;
+     WMTBufferInfo info;
+     info.options = buffer_info_;
+     info.memory.set(block.placed_address);
+     info.length = alloc_size;
+     block.buffer = device_.newBuffer(info);
+-    block.gpu_address = info.gpu_address;
+-    /* CPU writes go where newBuffer says the contents are (like BufferAllocation does);
+-       get_accessible_or_null() returns nullptr on __i386__ when high_part != 0 */
+-    block.mapped_address = info.memory.get_accessible_or_null();
++    if (!block.buffer && block.placed_address) {
++      wsi::aligned_free(block.placed_address);
++      block.placed_address = nullptr;
++      info.length = block_size;
++      info.memory.set(nullptr);
++      block.buffer = device_.newBuffer(info);
++    }
++    if (block.buffer) {
++      block.gpu_address = info.gpu_address;
++      /* CPU writes go where newBuffer says the contents are (like BufferAllocation does);
++         get_accessible_or_null() returns nullptr on __i386__ when high_part != 0 */
++      block.mapped_address = info.memory.get_accessible_or_null();
++    } else {
++      block.gpu_address = 0;
++      block.mapped_address = nullptr;
++    }
+     return block;
+   };
+ 
+diff --git a/src/util/wsi_platform_darwin.cpp b/src/util/wsi_platform_darwin.cpp
+index 0bf8a3b4274a68893d5f7e84a1311c0af16146ee..c65c94fd79dc7583cbf2bb555c7d3d8eeef5deb5 100644
+--- a/src/util/wsi_platform_darwin.cpp
++++ b/src/util/wsi_platform_darwin.cpp
+@@ -1,12 +1,21 @@
+ #include "wsi_platform.hpp"
++#include <algorithm>
++#include <bit>
+ #include <cstdlib>
++#include <limits>
+ 
+ namespace dxmt::wsi {
+ 
+ void *aligned_malloc(size_t size, size_t alignment) {
+-  return aligned_alloc(size, alignment);
++  alignment = std::max(alignment, sizeof(void *));
++  if (!std::has_single_bit(alignment))
++    alignment = std::bit_ceil(alignment);
++  if (size > std::numeric_limits<size_t>::max() - alignment + 1)
++    return nullptr;
++  size_t aligned_size = size == 0 ? alignment : (size + alignment - 1) & ~(alignment - 1);
++  return std::aligned_alloc(alignment, aligned_size);
+ }
+ 
+-void aligned_free(void *ptr) { return free(ptr); }
++void aligned_free(void *ptr) { std::free(ptr); }
+ 
+ } // namespace dxmt::wsi
+\ No newline at end of file
+diff --git a/tests/regression/staging_shared_map.cpp b/tests/regression/staging_shared_map.cpp
+index 1ef5d32343eeb3f159f8a90c13639da1d007aa9d..98f4886d8f308565a2745bd336c5ddf332a71765 100644
+--- a/tests/regression/staging_shared_map.cpp
++++ b/tests/regression/staging_shared_map.cpp
+@@ -75,9 +75,12 @@ static std::unordered_map<obj_handle_t, bool> g_device_unified_memory;
+ 
+ static bool g_config_shared_staging = true;
+ static bool g_force_null_mapping = false;
++static bool g_reject_placed_newbuffer = false;
++static bool g_reject_all_newbuffer = false;
+ 
+ static uint32_t g_aligned_malloc_calls = 0;
+ static uint32_t g_aligned_free_calls = 0;
++static uint32_t g_placed_buffers_released_before_free = 0;
+ static std::unordered_map<void *, std::pair<size_t, size_t>> g_live_aligned_allocs;
+ 
+ static uint32_t g_new_buffer_calls = 0;
+@@ -89,6 +92,7 @@ static void
+ reset_counters() {
+   g_aligned_malloc_calls = 0;
+   g_aligned_free_calls = 0;
++  g_placed_buffers_released_before_free = 0;
+   g_new_buffer_calls = 0;
+   g_did_modify_calls.clear();
+   g_update_contents_calls.clear();
+@@ -214,8 +218,13 @@ NSObject_release(obj_handle_t obj) {
+   if (it == g_objects.end())
+     return;
+   assert(it->second.refcount > 0);
+-  if (--it->second.refcount == 0)
++  if (--it->second.refcount == 0) {
++    if (it->second.kind == ObjKind::Buffer && it->second.buffer.placed_ptr != nullptr) {
++      assert(g_live_aligned_allocs.contains(it->second.buffer.placed_ptr));
++      ++g_placed_buffers_released_before_free;
++    }
+     g_objects.erase(it);
++  }
+ }
+ 
+ extern "C" obj_handle_t
+@@ -237,6 +246,10 @@ MTLDevice_supportsFamily(obj_handle_t, enum WMTGPUFamily) {
+ extern "C" obj_handle_t
+ MTLDevice_newBuffer(obj_handle_t, struct WMTBufferInfo *info) {
+   ++g_new_buffer_calls;
++  if (g_reject_all_newbuffer)
++    return NULL_OBJECT_HANDLE;
++  if (info->memory.ptr && g_reject_placed_newbuffer)
++    return NULL_OBJECT_HANDLE;
+   obj_handle_t h = alloc_obj(ObjKind::Buffer);
+   auto &buf = g_objects.at(h).buffer;
+   buf.length = info->length;
+@@ -477,11 +490,12 @@ main() {
+     shared_ring.free_blocks(~0ull);
+   }
+ 
+-  // 3. placed_buffer = true uses wsi::aligned_malloc(..., DXMT_PAGE_SIZE) and wsi::aligned_free
++  // 3. placed_buffer = true uses >=16KB page-aligned wsi::aligned_malloc, releases buffer before aligned_free,
++  //    and falls back to non-placed newBuffer if BytesNoCopy fails
+   {
+     reset_counters();
+     {
+-      RingBumpState<StagingBufferBlockAllocator, 8192> placed_ring(
++      RingBumpState<StagingBufferBlockAllocator, 16384> placed_ring(
+           StagingBufferBlockAllocator(
+               unified_dev, StagingBufferResourceOptions(unified_dev, WMTResourceOptionCPUCacheModeWriteCombined), true
+           )
+@@ -490,24 +504,56 @@ main() {
+       assert(off0 == 0);
+       assert(b0.placed_address != nullptr);
+       assert(b0.mapped_address == b0.placed_address);
+-      assert(reinterpret_cast<std::uintptr_t>(b0.placed_address) % DXMT_PAGE_SIZE == 0);
++      assert(reinterpret_cast<std::uintptr_t>(b0.placed_address) % 16384 == 0);
+       assert(g_aligned_malloc_calls == 1);
+ 
+-      // Oversized unaligned ad-hoc allocation rounds placed backing size up to DXMT_PAGE_SIZE multiple.
+-      auto [b1, off1] = placed_ring.allocate(2, 0, 9001, 16);
++      // Oversized unaligned ad-hoc allocation rounds placed backing size up to 16KB page multiple.
++      auto [b1, off1] = placed_ring.allocate(2, 0, 17001, 16);
+       assert(off1 == 0);
+       assert(b1.placed_address != nullptr);
+       assert(b1.mapped_address == b1.placed_address);
++      assert(reinterpret_cast<std::uintptr_t>(b1.placed_address) % 16384 == 0);
+       assert(g_aligned_malloc_calls == 2);
+       size_t backing_len = 0;
+       (void)buffer_bytes(b1.buffer.handle, &backing_len);
+-      assert(backing_len == 12288);
++      assert(backing_len == 32768);
+ 
+       placed_ring.free_blocks(~0ull);
++      assert(g_placed_buffers_released_before_free == 2);
+       assert(g_aligned_free_calls == 2);
+       assert(g_live_aligned_allocs.empty());
+     }
+     assert(g_live_aligned_allocs.empty());
++
++    // BytesNoCopy rejection fallback frees placed_address and allocates a non-placed buffer cleanly
++    reset_counters();
++    g_reject_placed_newbuffer = true;
++    StagingBufferBlockAllocator placed_alloc(
++        unified_dev, StagingBufferResourceOptions(unified_dev, WMTResourceOptionCPUCacheModeWriteCombined), true
++    );
++    auto fb = placed_alloc.allocate(512);
++    assert(g_aligned_malloc_calls == 1);
++    assert(g_aligned_free_calls == 1);
++    assert(g_new_buffer_calls == 2);
++    assert(g_live_aligned_allocs.empty());
++    assert(fb.buffer != nullptr);
++    assert(fb.placed_address == nullptr);
++    assert(fb.mapped_address != nullptr);
++    assert(fb.gpu_address != 0);
++    g_reject_placed_newbuffer = false;
++
++    // Total allocation failure handles null buffer safely with no leaks
++    reset_counters();
++    g_reject_all_newbuffer = true;
++    auto nb = placed_alloc.allocate(512);
++    assert(g_aligned_malloc_calls == 1);
++    assert(g_aligned_free_calls == 1);
++    assert(g_live_aligned_allocs.empty());
++    assert(nb.buffer == nullptr);
++    assert(nb.placed_address == nullptr);
++    assert(nb.mapped_address == nullptr);
++    assert(nb.gpu_address == 0);
++    g_reject_all_newbuffer = false;
+   }
+ 
+   // 4. Multi-row pitch-mismatched uploads (WriteStagingData3D) on unified vs !hasUnifiedMemory()
+@@ -562,6 +608,73 @@ main() {
+       for (size_t r = 0; r < 4; ++r)
+         for (size_t c = 0; c < 12; ++c)
+           assert(ddata[z * 48 + r * 12 + c] == static_cast<uint8_t>((z * 64 + r * 16 + c) & 0xffu));
++
++    // depth_count > 1 contiguous 3D upload (src_row_pitch == dst_row_pitch && src_depth_pitch == dst_depth_pitch)
++    {
++      std::vector<uint8_t> contig3d(3 * 48);
++      for (size_t i = 0; i < contig3d.size(); ++i)
++        contig3d[i] = static_cast<uint8_t>((i * 5 + 3) & 0xffu);
++
++      reset_counters();
++      auto [cu, cuoff] = unified_ring.allocate(2, 0, contig3d.size(), 16);
++      WriteStagingData3D(
++          cu.buffer, cuoff, ptr_add(cu.mapped_address, cuoff), unified_ring.allocator().is_managed(),
++          contig3d.data(), 3, 4, 12, 48, 12, 48, 12, 48, contig3d.size()
++      );
++      assert(g_update_contents_calls.empty());
++      assert(g_did_modify_calls.empty());
++      assert(std::memcmp(buffer_bytes(cu.buffer.handle) + cuoff, contig3d.data(), contig3d.size()) == 0);
++
++      reset_counters();
++      auto [cd, cdoff] = discrete_ring.allocate(2, 0, contig3d.size(), 16);
++      WriteStagingData3D(
++          cd.buffer, cdoff, ptr_add(cd.mapped_address, cdoff), discrete_ring.allocator().is_managed(),
++          contig3d.data(), 3, 4, 12, 48, 12, 48, 12, 48, contig3d.size()
++      );
++      assert(g_update_contents_calls.empty());
++      assert(g_did_modify_calls.size() == 1);
++      assert(g_did_modify_calls[0].buffer == cd.buffer.handle);
++      assert(g_did_modify_calls[0].start == cdoff);
++      assert(g_did_modify_calls[0].length == contig3d.size());
++      assert(std::memcmp(buffer_bytes(cd.buffer.handle) + cdoff, contig3d.data(), contig3d.size()) == 0);
++    }
++
++    // depth_count > 1 slice-strided 3D upload (src_row_pitch == dst_row_pitch, src_depth_pitch > dst_depth_pitch)
++    {
++      std::vector<uint8_t> sliced3d(3 * 64, 0xcc);
++      for (size_t z = 0; z < 3; ++z)
++        for (size_t i = 0; i < 48; ++i)
++          sliced3d[z * 64 + i] = static_cast<uint8_t>((z * 48 + i + 7) & 0xffu);
++
++      reset_counters();
++      auto [su, suoff] = unified_ring.allocate(3, 0, 3 * 48, 16);
++      WriteStagingData3D(
++          su.buffer, suoff, ptr_add(su.mapped_address, suoff), unified_ring.allocator().is_managed(),
++          sliced3d.data(), 3, 4, 12, 48, 12, 64, 12, 48, 3 * 48
++      );
++      assert(g_update_contents_calls.empty());
++      assert(g_did_modify_calls.empty());
++      const uint8_t *sudata = buffer_bytes(su.buffer.handle) + suoff;
++      for (size_t z = 0; z < 3; ++z)
++        for (size_t i = 0; i < 48; ++i)
++          assert(sudata[z * 48 + i] == static_cast<uint8_t>((z * 48 + i + 7) & 0xffu));
++
++      reset_counters();
++      auto [sd, sdoff] = discrete_ring.allocate(3, 0, 3 * 48, 16);
++      WriteStagingData3D(
++          sd.buffer, sdoff, ptr_add(sd.mapped_address, sdoff), discrete_ring.allocator().is_managed(),
++          sliced3d.data(), 3, 4, 12, 48, 12, 64, 12, 48, 3 * 48
++      );
++      assert(g_update_contents_calls.empty());
++      assert(g_did_modify_calls.size() == 1);
++      assert(g_did_modify_calls[0].buffer == sd.buffer.handle);
++      assert(g_did_modify_calls[0].start == sdoff);
++      assert(g_did_modify_calls[0].length == 3 * 48);
++      const uint8_t *sddata = buffer_bytes(sd.buffer.handle) + sdoff;
++      for (size_t z = 0; z < 3; ++z)
++        for (size_t i = 0; i < 48; ++i)
++          assert(sddata[z * 48 + i] == static_cast<uint8_t>((z * 48 + i + 7) & 0xffu));
++    }
+   }
+ 
+   // 5. ResourceInitializer::initWithData & initDepthStencilWithData (unified, discrete, and null-map fallback)
+@@ -757,6 +870,24 @@ main() {
+       for (size_t c = 0; c < 8; ++c)
+         assert(raw2[r * 8 + c] == static_cast<uint8_t>(0x90 + r * 8 + c));
+ 
++    // depth_count > 1 slice-strided null-map fallback
++    auto [b3, off3] = null_ring.allocate(1, 0, 3 * 16, 16);
++    void *mapped3 = b3.mapped_address ? ptr_add(b3.mapped_address, off3) : nullptr;
++    assert(mapped3 == nullptr);
++    std::vector<uint8_t> vol(3 * 24, 0);
++    for (size_t z = 0; z < 3; ++z)
++      for (size_t i = 0; i < 16; ++i)
++        vol[z * 24 + i] = static_cast<uint8_t>(0x20 + z * 16 + i);
++    WriteStagingData3D(
++        b3.buffer, off3, mapped3, null_ring.allocator().is_managed(),
++        vol.data(), 3, 2, 8, 16, 8, 24, 8, 16, 3 * 16
++    );
++    assert(g_update_contents_calls.size() == 6);
++    const uint8_t *raw3 = buffer_bytes(b3.buffer.handle) + off3;
++    for (size_t z = 0; z < 3; ++z)
++      for (size_t i = 0; i < 16; ++i)
++        assert(raw3[z * 16 + i] == static_cast<uint8_t>(0x20 + z * 16 + i));
++
+     g_force_null_mapping = false;
+   }
+ 
