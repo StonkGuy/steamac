@@ -590,8 +590,13 @@ void check_pixel_accuracy()
 	verify_case("id_srgb_flip_wide", 128, 128, 128, 128, true, true, 0.0f, true, false);
 	verify_case("id_srgb_sharp", 128, 128, 128, 128, true, false, 0.5f, false, false);
 	verify_case("id_lin8", 128, 128, 128, 128, false, false, 0.0f, false, false);
+	verify_case("id_f16", 128, 128, 128, 128, false, false, 0.0f, false, true);
 	verify_case("fov_srgb", 256, 256, 128, 128, true, false, 0.0f, false, false);
+	verify_case("fov_lin8", 256, 256, 128, 128, false, false, 0.0f, false, false);
+	verify_case("fov_srgb_odd_chroma", 260, 260, 130, 130, true, false, 0.0f, false, false);
+	verify_case("fov_srgb_sharp_odd_flip", 260, 260, 130, 130, true, true, 0.75f, false, false);
 	verify_case("fov_srgb_sharp_flip_wide", 256, 256, 128, 128, true, true, 0.5f, true, false);
+	verify_case("fov_srgb_4x", 512, 512, 128, 128, true, false, 0.0f, false, false);
 	verify_case("fov_f16", 256, 256, 128, 128, false, false, 0.0f, false, true);
 }
 } // namespace
