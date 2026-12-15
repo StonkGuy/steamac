@@ -63,7 +63,8 @@ private:
 	std::optional<AudioFormat> speaker, microphone;
 
 	pcm::Resampler resampler;
-	std::vector<int16_t> in, mixed, out;
+	std::vector<int16_t> in, mixed, out, mic_mono;
+	std::mutex mic_mutex;
 	std::atomic<int> last_mic_active{-1};
 
 	std::atomic<bool> quit{false};

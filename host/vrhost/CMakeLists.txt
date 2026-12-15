@@ -194,6 +194,14 @@ target_link_libraries(vrhost-test-vd PRIVATE vrhost-core "-framework Foundation"
 add_executable(test_vrlink_validate tests/test_vrlink_validate.cpp src/compositor/foveation_params.cpp)
 target_link_libraries(test_vrlink_validate PRIVATE vrhost-core)
 add_test(NAME vrlink_validate COMMAND test_vrlink_validate)
+# Annex-B and audio PCM benchmark (5 interleaved before/after rounds, p50/p99): excluded from default ctest
+# (CONFIGURATIONS Bench, label bench); smoke check keeps it building and verified
+add_executable(bench_annexb_audio tests/bench_annexb_audio.cpp)
+target_link_libraries(bench_annexb_audio PRIVATE vrhost-core)
+add_test(NAME bench_annexb_audio COMMAND bench_annexb_audio CONFIGURATIONS Bench)
+set_tests_properties(bench_annexb_audio PROPERTIES LABELS bench TIMEOUT 60 RUN_SERIAL TRUE)
+add_test(NAME bench_annexb_audio_smoke COMMAND bench_annexb_audio --rounds 1 --iters 5)
+set_tests_properties(bench_annexb_audio_smoke PROPERTIES TIMEOUT 30)
 # the test headset as a tool, for a running steamac-vrhost (docs/vr.md "Testing without a headset")
 add_executable(vrhost-test-headset tests/test_headset_tool.mm tests/fake_headset.cpp tests/vt_decode.mm)
 set_source_files_properties(tests/test_headset_tool.mm PROPERTIES COMPILE_FLAGS -fobjc-arc)
