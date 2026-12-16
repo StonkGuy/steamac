@@ -53,7 +53,10 @@ pacer::pacer(uint64_t frame_duration) :
 		        samples.clear();
 		        {
 			        std::unique_lock lock(compute_mutex);
-			        compute_cv.wait(lock);
+			        compute_cv.wait(lock, [&] { return t.stop_requested() || pending_compute; });
+			        if (t.stop_requested())
+				        break;
+			        pending_compute = false;
 			        for (const auto & time: frame_times_compute)
 			        {
 				        if (time.decoded > time.present)
@@ -77,7 +80,10 @@ pacer::pacer(uint64_t frame_duration) :
 pacer::~pacer()
 {
 	u_var_remove_root(this);
-	worker.request_stop();
+	{
+		std::lock_guard lock(compute_mutex);
+		worker.request_stop();
+	}
 	compute_cv.notify_all();
 }
 
@@ -150,6 +156,7 @@ void pacer::on_feedback(const wivrn::from_headset::feedback & feedback, const cl
 		{
 			std::unique_lock lock(compute_mutex);
 			std::swap(frame_times, frame_times_compute);
+			pending_compute = true;
 			compute_cv.notify_all();
 		}
 		// adjust phase
@@ -185,11 +192,11 @@ void pacer::mark_timing_point(
 
 		//! Just after submitting work to the GPU.
 		case COMP_TARGET_TIMING_POINT_SUBMIT_END:
+		{
+			std::lock_guard lock(mutex);
 			if (when_ns > last_wake_up_ns and when_ns < last_wake_up_ns + 100'000'000)
-			{
-				std::lock_guard lock(mutex);
 				mean_wake_up_to_present_ns = std::lerp(mean_wake_up_to_present_ns, when_ns - last_wake_up_ns, 0.1);
-			}
+		}
 	}
 }
 

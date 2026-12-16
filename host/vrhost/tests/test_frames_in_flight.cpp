@@ -278,5 +278,48 @@ int main()
 		CHECK(ms_since(t0) < 20);
 		CHECK(not g.estimate().throttled);
 	}
+	{
+		// reset() clears last_id / last_ready_id across headset reconnect so frame_id restarting at 1 works
+		FramesInFlight g(1);
+		g.ready(500, now_ns());
+		g.reset();
+		g.ready(1, now_ns());
+		auto copy = std::async(std::launch::async, [&] {
+			std::this_thread::sleep_for(std::chrono::milliseconds(10));
+			g.ready(2, now_ns());
+		});
+		ns t0 = now_ns();
+		CHECK(g.wait(2, period, now_ns()));
+		CHECK(ms_since(t0) >= 8);
+		copy.get();
+	}
+	{
+		// huge id gap + UINT64_MAX in release_time() does not spin or hang
+		AdaptiveRelease ar;
+		const ns ms = 1'000'000, base = now_ns();
+		for (uint64_t i = 1; i <= 4; i++)
+		{
+			ar.released(i, base + i * 50 * ms);
+			ar.frame(i, base + i * 50 * ms + 10 * ms, base + i * 50 * ms + 50 * ms);
+		}
+		ns t0 = now_ns();
+		(void)ar.release_time(UINT64_MAX);
+		CHECK(ms_since(t0) < 20);
+	}
+	{
+		// superseded_now = true in ready() does not advance clean_streak on the same frame
+		AdaptiveRelease ar;
+		ns t = now_ns();
+		for (uint64_t i = 1; i <= 5; i++)
+		{
+			ar.released(i, t + i * 10 * 1'000'000LL);
+			ar.frame(i, t + i * 10 * 1'000'000LL + 2'000'000LL, t + i * 10 * 1'000'000LL + 8'000'000LL);
+		}
+		ar.superseded(t + 60'000'000LL, 2);
+		CHECK(ar.throttled());
+		uint32_t before = ar.probe_interval();
+		ar.frame(6, t + 70'000'000LL, t + 76'000'000LL, true);
+		CHECK(ar.probe_interval() == before);
+	}
 	return test_result("frames_in_flight");
 }

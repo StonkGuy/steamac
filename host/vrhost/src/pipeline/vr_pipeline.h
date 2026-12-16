@@ -44,10 +44,12 @@ public:
 	// superseded_to, stalls_to, encode_ns_to: also recorded there (the pipeline's live stats)
 	SessionEncoderSink(VrSession & session, uint32_t w, uint32_t h, Sent sent = {},
 	                   std::atomic<uint64_t> * superseded_to = nullptr, std::atomic<uint64_t> * stalls_to = nullptr,
-	                   std::atomic<int64_t> * encode_ns_to = nullptr);
+	                   std::atomic<int64_t> * encode_ns_to = nullptr, bool sbs = false);
 	~SessionEncoderSink() override;
+	bool is_sbs() const override { return sbs; }
 	CVPixelBufferRef acquire(int eye) override;
 	void encode(int eye, CVPixelBufferRef buffer, const LinkFrame & frame, const FoveationParams & params) override;
+	bool encode_frame(CVPixelBufferRef buf[2], const LinkFrame & frame, const FoveationParams params[2]) override;
 	// blocks until no frame waits or encodes (tests, shutdown)
 	void drain();
 	uint64_t superseded() const { return n_superseded; }
@@ -71,6 +73,7 @@ private:
 	std::atomic<uint64_t> * stalls_to;
 	std::atomic<int64_t> * encode_ns_to;
 	CVPixelBufferPoolRef pool = nullptr;
+	bool sbs = false;
 	Job building;
 	std::mutex jm;
 	std::condition_variable jcv;
@@ -135,13 +138,14 @@ private:
 	void on_message(const void *, size_t);
 	void send_state(bool connected);
 	static vrl_state default_view(); // the view a game gets before any headset connected
+	std::mutex view_mutex;
 	vrl_state last_view{};           // the last connected headset's view (send_state)
 	void send_input();
 	void frame_clock();
 	VrSession & session;
 	std::mutex m;
-	uint32_t w = 0, h = 0, up_w = 0;
-	bool vd_fov = false;
+	uint32_t w = 0, h = 0, up_w = 0, up_h = 0;
+	bool vd_fov = false, sbs_mode = false;
 	std::array<uint32_t, 6> last_geometry{}; // eye image sizes, format, flags of the last frame (logged on change)
 	CompositorOptions opt;
 	std::atomic<const char *> last_upscaler{""};

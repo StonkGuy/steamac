@@ -315,8 +315,8 @@ void check_vd_pixel_accuracy()
 					{
 						int xm = int(xmin + xmax) / 2, ym = int(ymin + ymax) / 2;
 						auto samp = [&](int sx, int sy, int k) {
-							sx = std::clamp(sx, 0, int(tex_w) - 1);
-							sy = std::clamp(sy, 0, int(sh) - 1);
+							sx = std::clamp(sx, int(src[e].x), int(src[e].x + sw) - 1);
+							sy = std::clamp(sy, int(src[e].y), int(src[e].y + sh) - 1);
 							return img_rgb[(sy * tex_w + sx) * 3 + k];
 						};
 						for (int k = 0; k < 3; k++)
@@ -406,6 +406,72 @@ int main()
 			// alias away where the periphery is stored at down to 1/4 resolution); the old path is off by > 5 degrees
 			CHECK(e->centre_max <= 0.45);
 			CHECK(e->edge_p99 <= 0.8);
+		}
+		// vd_foveation_boundaries flip-edge (1-texel collapse check)
+		{
+			auto fl = vd_foveation_boundaries(true, 10, 8, 64);
+			CHECK(fl.front() == 18 and fl.back() == 10);
+			bool in_range = true, valid_bins = true;
+			for (size_t i = 0; i < fl.size(); i++)
+			{
+				in_range = in_range and fl[i] >= 10 and fl[i] <= 18;
+				if (i)
+					valid_bins = valid_bins and fl[i - 1] >= fl[i];
+			}
+			CHECK(in_range and valid_bins);
+		}
+		// SBS (out[1] == nullptr) + compose_async check
+		{
+			uint32_t sw = 128, sh = 128, ow = 96, oh = 96;
+			NSDictionary * sprops = @{
+				(id)kIOSurfaceWidth: @(sw * 2),
+				(id)kIOSurfaceHeight: @(sh),
+				(id)kIOSurfaceBytesPerElement: @4,
+				(id)kIOSurfacePixelFormat: @(kCVPixelFormatType_32BGRA),
+			};
+			IOSurfaceRef surf = IOSurfaceCreate((__bridge CFDictionaryRef)sprops);
+			IOSurfaceLock(surf, 0, nullptr);
+			uint8_t * base = (uint8_t *)IOSurfaceGetBaseAddress(surf);
+			size_t bpr = IOSurfaceGetBytesPerRow(surf);
+			for (uint32_t y = 0; y < sh; y++)
+			{
+				uint8_t * row = base + y * bpr;
+				for (uint32_t x = 0; x < sw; x++) // Left eye: bright red
+				{
+					row[x * 4 + 0] = 0; row[x * 4 + 1] = 0; row[x * 4 + 2] = 255; row[x * 4 + 3] = 255;
+				}
+				for (uint32_t x = sw; x < sw * 2; x++) // Right eye: bright green
+				{
+					row[x * 4 + 0] = 0; row[x * 4 + 1] = 255; row[x * 4 + 2] = 0; row[x * 4 + 3] = 255;
+				}
+			}
+			IOSurfaceUnlock(surf, 0, nullptr);
+			EyeCompositor comp(ow, oh, {.vd_foveation = true});
+			CVPixelBufferRef sbs_out[2] = {nv12(ow * 2, oh), nullptr};
+			EyeSource src[2] = {
+				{surf, uint32_t(MTLPixelFormatBGRA8Unorm), false, 0, 0, sw, sh, false},
+				{surf, uint32_t(MTLPixelFormatBGRA8Unorm), false, sw, 0, sw, sh, false},
+			};
+			float ex[2] = {-0.032f, 0.032f};
+			FoveationParams params[2];
+			std::atomic<bool> done{false}, ok_flag{false};
+			comp.compose_async(src, kFov, ex, sbs_out, params, {}, [&](bool ok, int64_t) {
+				ok_flag = ok;
+				done = true;
+			});
+			comp.wait_idle();
+			CHECK(done and ok_flag);
+			CVPixelBufferLockBaseAddress(sbs_out[0], kCVPixelBufferLock_ReadOnly);
+			const uint8_t * yptr = (const uint8_t *)CVPixelBufferGetBaseAddressOfPlane(sbs_out[0], 0);
+			size_t ybpr = CVPixelBufferGetBytesPerRowOfPlane(sbs_out[0], 0);
+			// Left half luma (red ~= 54), right half luma (green ~= 182)
+			uint8_t yl = yptr[(oh / 2) * ybpr + ow / 2];
+			uint8_t yr = yptr[(oh / 2) * ybpr + ow + ow / 2];
+			CHECK(std::abs(int(yl) - 54) <= 3);
+			CHECK(std::abs(int(yr) - 182) <= 3);
+			CVPixelBufferUnlockBaseAddress(sbs_out[0], kCVPixelBufferLock_ReadOnly);
+			CVPixelBufferRelease(sbs_out[0]);
+			CFRelease(surf);
 		}
 		return test_result("vd_foveation");
 	}

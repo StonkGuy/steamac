@@ -40,9 +40,9 @@ class pacer
 public:
 	struct frame_info
 	{
-		int64_t frame_id;
-		int64_t present_ns;
-		int64_t predicted_display_time;
+		int64_t frame_id = -1;
+		int64_t present_ns = 0;
+		int64_t predicted_display_time = 0;
 	};
 
 private:
@@ -69,10 +69,11 @@ private:
 
 	std::mutex compute_mutex;
 	std::condition_variable compute_cv;
+	bool pending_compute = false;
 	std::vector<frame_time> frame_times_compute;
 	std::jthread worker;
 
-	std::array<frame_info, 8> in_flight_frames;
+	std::array<frame_info, 8> in_flight_frames{};
 
 public:
 	pacer(uint64_t frame_duration);

@@ -25,6 +25,9 @@ struct VtEncoder::impl
 	std::atomic<uint64_t> n_stalls{0};
 	std::atomic<int> delay_frames{0}; // test seam: outputs handed over late
 	std::atomic<uint32_t> delay_ms{0};
+	struct Pending;
+	std::shared_ptr<Pending> reusable_pending;
+	size_t last_annexb_cap = 0;
 
 	~impl();
 	void open(); // creates and configures `session` (throws)
@@ -130,6 +133,11 @@ void VtEncoder::impl::Pending::convert(EncoderConfig::Codec codec, BitstreamForm
 
 	CMBlockBufferRef block = CMSampleBufferGetDataBuffer(sample);
 	const size_t total = block ? CMBlockBufferGetDataLength(block) : 0;
+	if (total == 0)
+	{
+		out.idr = false;
+		return;
+	}
 
 	size_t ps_bytes = 0;
 	if (out.idr)
@@ -154,9 +162,6 @@ void VtEncoder::impl::Pending::convert(EncoderConfig::Codec codec, BitstreamForm
 			}
 		}
 	}
-
-	if (total == 0)
-		return;
 
 	std::span<const uint8_t> src;
 	std::vector<uint8_t> tmp;
@@ -233,6 +238,20 @@ void VtEncoder::impl::open()
 	set_num(s, kVTCompressionPropertyKey_MaxKeyFrameInterval, INT32_MAX, false);
 	set_num(s, kVTCompressionPropertyKey_ExpectedFrameRate, cfg.fps, false);
 	set_num(s, kVTCompressionPropertyKey_AverageBitRate, cfg.bitrate_bps, false);
+	if (not cfg.low_latency_rc and cfg.bitrate_bps > 0)
+	{
+		double bytes_per_sec = double(cfg.bitrate_bps) / 8.0;
+		double one_sec = 1.0;
+		CFNumberRef nums[2] = {
+		        CFNumberCreate(nullptr, kCFNumberDoubleType, &bytes_per_sec),
+		        CFNumberCreate(nullptr, kCFNumberDoubleType, &one_sec),
+		};
+		CFArrayRef limits = CFArrayCreate(nullptr, (const void **)nums, 2, &kCFTypeArrayCallBacks);
+		set_prop(s, kVTCompressionPropertyKey_DataRateLimits, limits, false);
+		CFRelease(limits);
+		CFRelease(nums[0]);
+		CFRelease(nums[1]);
+	}
 	// BT.709 full range, matching WiVRn's server colour conversion (foveation.comp) and client sampler setup.
 	set_prop(s, kVTCompressionPropertyKey_ColorPrimaries, kCVImageBufferColorPrimaries_ITU_R_709_2, false);
 	set_prop(s, kVTCompressionPropertyKey_TransferFunction, kCVImageBufferTransferFunction_ITU_R_709_2, false);
@@ -326,39 +345,50 @@ EncodedFrame VtEncoder::encode(CVPixelBufferRef buf, int64_t pts_ns, bool force_
 {
 	if (not p->session)
 		throw std::runtime_error("no VideoToolbox session (not recreated after a stall)");
-	// Each frame's output lands in its own Pending, held by the output handler: a frame given up by the watchdog
-	// can still complete later without touching this encoder or the next frame.
-	auto pending = std::make_shared<impl::Pending>();
+	// Reuse Pending across normal frames; detached only when the watchdog gives up on a stalled callback.
+	if (not p->reusable_pending)
+		p->reusable_pending = std::make_shared<impl::Pending>();
+	auto pending = p->reusable_pending;
+	{
+		std::lock_guard lk(pending->mutex);
+		pending->done = false;
+		pending->status = noErr;
+		pending->out.idr = false;
+		pending->out.annexb.clear();
+		if (p->last_annexb_cap > 0)
+			pending->out.annexb.reserve(p->last_annexb_cap);
+	}
 	const EncoderConfig::Codec codec = p->cfg.codec;
 	bool late = false;
 	for (int n = p->delay_frames; n > 0 and not late;)
 		late = p->delay_frames.compare_exchange_weak(n, n - 1);
 	const int64_t delay = late ? int64_t(p->delay_ms) * 1'000'000 : 0;
 	int64_t begin = now_ns();
-	CFDictionaryRef props = nullptr;
-	if (force_idr)
-	{
+	static const CFDictionaryRef kForceKeyFrameDict = [] {
 		const void * k[] = {kVTEncodeFrameOptionKey_ForceKeyFrame};
 		const void * v[] = {kCFBooleanTrue};
-		props = CFDictionaryCreate(nullptr, k, v, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-	}
+		return CFDictionaryCreate(nullptr, k, v, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	}();
+	CFDictionaryRef props = force_idr ? kForceKeyFrameDict : nullptr;
 	OSStatus st = VTCompressionSessionEncodeFrameWithOutputHandler(
 	        p->session, buf, CMTimeMake(pts_ns, 1'000'000'000), kCMTimeInvalid, props, nullptr,
-	        ^(OSStatus status, VTEncodeInfoFlags, CMSampleBufferRef sample) {
+	        ^(OSStatus status, VTEncodeInfoFlags infoFlags, CMSampleBufferRef sample) {
+		        CMSampleBufferRef use_sample = (infoFlags & kVTEncodeInfo_FrameDropped) ? nullptr : sample;
 		        if (not delay)
-			        return pending->complete(codec, bitstream_fmt, status, sample);
-		        if (sample)
-			        CFRetain(sample);
+			        return pending->complete(codec, bitstream_fmt, status, use_sample);
+		        if (use_sample)
+			        CFRetain(use_sample);
 		        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delay), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-			        pending->complete(codec, bitstream_fmt, status, sample);
-			        if (sample)
-				        CFRelease(sample);
+			        pending->complete(codec, bitstream_fmt, status, use_sample);
+			        if (use_sample)
+				        CFRelease(use_sample);
 		        });
 	        });
-	if (props)
-		CFRelease(props);
 	if (st != noErr)
+	{
+		p->reusable_pending.reset();
 		throw std::runtime_error("VTCompressionSessionEncodeFrame failed: " + std::to_string(st));
+	}
 
 	std::unique_lock lock(pending->mutex);
 	auto ready = [&] { return pending->done; };
@@ -367,11 +397,13 @@ EncodedFrame VtEncoder::encode(CVPixelBufferRef buf, int64_t pts_ns, bool force_
 	else if (not pending->cv.wait_for(lock, std::chrono::milliseconds(p->cfg.stall_timeout_ms), ready))
 	{
 		lock.unlock();
+		p->reusable_pending.reset(); // detach so late callback never touches reused Pending
 		p->stalled();
 		throw EncodeStalled("VideoToolbox gave no output for " + std::to_string(p->cfg.stall_timeout_ms) + " ms");
 	}
 	if (pending->status != noErr)
 		throw std::runtime_error("encode failed: " + std::to_string(pending->status));
+	p->last_annexb_cap = std::max(p->last_annexb_cap, pending->out.annexb.capacity());
 	EncodedFrame r = std::move(pending->out);
 	r.encode_begin = begin;
 	r.encode_end = now_ns();

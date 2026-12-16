@@ -232,7 +232,13 @@ std::optional<TrackedPose> PoseHistory::at(ns t) const
 	}
 
 	if (mode == Mode::exact)
+	{
+		a.pose.orientation = normalize(a.pose.orientation);
+		a.pose.position = finite_vec(a.pose.position);
+		a.linear_velocity = finite_vec(a.linear_velocity);
+		a.angular_velocity = finite_vec(a.angular_velocity);
 		return a;
+	}
 	if (mode == Mode::before)
 	{
 		TrackedPose r = a;

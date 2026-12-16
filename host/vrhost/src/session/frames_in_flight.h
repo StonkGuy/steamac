@@ -79,16 +79,30 @@ public:
 
 	// Link thread: frame `id` was received at `t`; the game submitted it at `submitted` and its GPU work ended (the
 	// copy for the host) at `copied`, both for adaptive (0 = unknown).
-	void ready(uint64_t id, ns t, ns submitted = 0, ns copied = 0)
+	void reset()
+	{
+		{
+			std::lock_guard l(m);
+			last_ready_id = 0;
+			last_ready_time = 0;
+			last_superseded_total = 0;
+			ar.reset();
+		}
+		cv.notify_all();
+	}
+
+	void ready(uint64_t id, ns t, ns submitted = 0, ns copied = 0, bool superseded_now = false)
 	{
 		{
 			std::lock_guard l(m);
 			last_ready_id = std::max(last_ready_id, id);
 			last_ready_time = t;
 			if (submitted and copied)
-				ar.frame(id, submitted, copied);
+				ar.frame(id, submitted, copied, superseded_now);
 			else
-				ar.arrived(t);
+				ar.arrived(t, superseded_now);
+			if (superseded_now)
+				ar.superseded(t, 1);
 		}
 		cv.notify_one();
 	}
