@@ -59,6 +59,11 @@ on:
         type: string
         required: false
         default: ubuntu-24.04-arm
+      reuse_run_id:
+        description: Optional workflow run ID to reuse dxmt-host and guest artifacts from (skips dxmt/guest/vr/layer; receipts still verified)
+        type: string
+        required: false
+        default: ''
 
 permissions:
   contents: read
@@ -103,6 +108,7 @@ jobs:
   dxmt:
     name: DXMT host library and PE dlls
     needs: compatibility-checks
+    if: ${{ inputs.reuse_run_id == '' }}
     runs-on: ${{ inputs.dxmt_runner || 'macos-26' }}
     timeout-minutes: 120
     env:
@@ -147,6 +153,10 @@ jobs:
             fi
           fi
           xcodebuild -version
+          sdk=$(xcrun --show-sdk-path 2>/dev/null || true)
+          if [ -n "$sdk" ] && [ -f "$sdk/System/Library/Frameworks/Metal.framework/Headers/MTL4CommandQueue.h" ]; then
+            echo "KK_SDKROOT=$sdk" >> "$GITHUB_ENV"
+          fi
           xcrun -sdk macosx -f metal >/dev/null 2>&1 || xcodebuild -downloadComponent MetalToolchain
           xcrun -sdk macosx -f metal
           arch -x86_64 /usr/bin/true 2>/dev/null || softwareupdate --install-rosetta --agree-to-license
@@ -179,6 +189,7 @@ jobs:
   guest:
     name: Guest kernel, Mesa, initramfs
     needs: compatibility-checks
+    if: ${{ inputs.reuse_run_id == '' }}
     runs-on: ${{ inputs.linux_arm64_runner || 'ubuntu-24.04-arm' }}
     timeout-minutes: 300
     steps:
@@ -302,6 +313,7 @@ jobs:
     # Steam Runtime 3 sniper SDK) and Proton's vrclient_x64 with guest/proton-vrclient/patches, both x86-64
     # Linux builds in containers. 30-layer.sh ships them in the layer; without them the VR setting stays off.
     name: VR guest payload
+    if: ${{ inputs.reuse_run_id == '' }}
     runs-on: ${{ inputs.linux_x64_runner || 'ubuntu-24.04' }}
     timeout-minutes: 240
     steps:
@@ -341,6 +353,7 @@ jobs:
   layer:
     name: DXMT guest payload and layer
     needs: [dxmt, guest, vr]
+    if: ${{ inputs.reuse_run_id == '' }}
     runs-on: ${{ inputs.linux_arm64_runner || 'ubuntu-24.04-arm' }}
     timeout-minutes: 60
     steps:
@@ -398,9 +411,13 @@ jobs:
 
   app:
     name: Host stack, app, DMG
-    needs: [dxmt, layer]
+    needs: [compatibility-checks, dxmt, layer]
+    if: ${{ !cancelled() && needs.compatibility-checks.result == 'success' && (inputs.reuse_run_id != '' || (needs.dxmt.result == 'success' && needs.layer.result == 'success')) }}
     runs-on: ${{ inputs.app_runner || 'macos-26' }}
     timeout-minutes: 240
+    permissions:
+      contents: read
+      actions: read
     env:
       DEVELOPER_DIR: ${{ (inputs.app_runner || 'macos-26') == 'xcode-27' && '/Applications/Xcode_27.1.app/Contents/Developer' || '/Applications/Xcode_26.6.app/Contents/Developer' }}
     steps:
@@ -415,9 +432,13 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: dxmt-host
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.reuse_run_id || github.run_id }}
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: guest
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.reuse_run_id || github.run_id }}
       - name: Guest images and DXMT host library into work/
         run: |
           tar -xf guest.tar
