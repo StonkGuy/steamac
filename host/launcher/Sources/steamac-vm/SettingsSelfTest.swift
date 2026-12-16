@@ -720,9 +720,15 @@ enum SettingsSelfTest {
                                 || (node as? NSAccessibilityProtocol)?.accessibilityRole() == .popUpButton {
                                 count += 1
                             }
-                            if let ax = node as? NSAccessibilityProtocol {
-                                for child in ax.accessibilityChildren() ?? [] { walk(child as AnyObject, depth: depth + 1) }
-                                for child in ax.accessibilityChildrenInNavigationOrder() ?? [] { walk(child as AnyObject, depth: depth + 1) }
+                            if let obj = node as? NSObject {
+                                if obj.responds(to: #selector(NSAccessibilityProtocol.accessibilityChildren)),
+                                   let children = obj.perform(#selector(NSAccessibilityProtocol.accessibilityChildren))?.takeUnretainedValue() as? NSArray {
+                                    for child in children { walk(child as AnyObject, depth: depth + 1) }
+                                }
+                                if obj.responds(to: #selector(NSAccessibilityProtocol.accessibilityChildrenInNavigationOrder)),
+                                   let navChildren = obj.perform(#selector(NSAccessibilityProtocol.accessibilityChildrenInNavigationOrder))?.takeUnretainedValue() as? NSArray {
+                                    for child in navChildren { walk(child as AnyObject, depth: depth + 1) }
+                                }
                             }
                             if let view = node as? NSView {
                                 for sub in view.subviews { walk(sub, depth: depth + 1) }
