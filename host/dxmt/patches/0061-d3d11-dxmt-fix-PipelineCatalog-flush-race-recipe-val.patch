@@ -1,0 +1,354 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 20:59:46 +0100
+Subject: [PATCH 61/85] d3d11,dxmt: fix PipelineCatalog flush race, recipe
+ validation and IndexBufferFormat normalization
+
+---
+ src/d3d11/d3d11_context_impl.cpp   |  2 +
+ src/d3d11/d3d11_pipeline.hpp       | 14 +++---
+ src/d3d11/d3d11_pipeline_cache.cpp | 69 +++++++++++++++++++-----------
+ src/d3d11/d3d11_state_object.hpp   |  6 ++-
+ src/dxmt/dxmt_pipeline_catalog.hpp | 46 +++++++++++++++++---
+ 5 files changed, 100 insertions(+), 37 deletions(-)
+
+diff --git a/src/d3d11/d3d11_context_impl.cpp b/src/d3d11/d3d11_context_impl.cpp
+index 9c887881fa38220157efe5f486bc969d374e79a2..aead2a1dcdca3fa75f1bd49cf0f0daadda186704 100644
+--- a/src/d3d11/d3d11_context_impl.cpp
++++ b/src/d3d11/d3d11_context_impl.cpp
+@@ -5042,6 +5042,8 @@ public:
+ 
+     MTL_GRAPHICS_PIPELINE_DESC pipelineDesc;
+     InitializeGraphicsPipelineDesc<IndexedDraw>(pipelineDesc);
++    pipelineDesc.IndexBufferFormat = SM50_INDEX_BUFFER_FORMAT_NONE;
++    pipelineDesc.GSStripTopology = false;
+ 
+     const size_t cache_hash =
+         std::hash<MTL_GRAPHICS_PIPELINE_DESC>{}(pipelineDesc) ^
+diff --git a/src/d3d11/d3d11_pipeline.hpp b/src/d3d11/d3d11_pipeline.hpp
+index d319abdeabb49a575ef0be36ac85a6ea0a2d4778..6d40e6f275c3b6ec955d530815c2ce2e72e95e27 100644
+--- a/src/d3d11/d3d11_pipeline.hpp
++++ b/src/d3d11/d3d11_pipeline.hpp
+@@ -6,6 +6,7 @@
+ #include "d3d11_shader.hpp"
+ #include "d3d11_state_object.hpp"
+ #include "util_hash.hpp"
++#include <algorithm>
+ 
+ struct MTL_GRAPHICS_PIPELINE_DESC {
+   ManagedShader VertexShader;
+@@ -66,8 +67,9 @@ template <> struct hash<MTL_GRAPHICS_PIPELINE_DESC> {
+     state.add((size_t)v.SampleMask);
+     state.add((size_t)v.GSPassthrough);
+     state.add((size_t)v.SampleCount);
+-    state.add((size_t)v.NumColorAttachments);
+-    for (unsigned i = 0; i < v.NumColorAttachments; i++) {
++    const unsigned num_color = std::min<unsigned>(v.NumColorAttachments, 8u);
++    state.add((size_t)num_color);
++    for (unsigned i = 0; i < num_color; i++) {
+       state.add(v.ColorAttachmentFormats[i]);
+     }
+     return state;
+@@ -76,9 +78,11 @@ template <> struct hash<MTL_GRAPHICS_PIPELINE_DESC> {
+ template <> struct equal_to<MTL_GRAPHICS_PIPELINE_DESC> {
+   bool operator()(const MTL_GRAPHICS_PIPELINE_DESC &x,
+                   const MTL_GRAPHICS_PIPELINE_DESC &y) const {
+-    if (x.NumColorAttachments != y.NumColorAttachments)
++    const unsigned num_color_x = std::min<unsigned>(x.NumColorAttachments, 8u);
++    const unsigned num_color_y = std::min<unsigned>(y.NumColorAttachments, 8u);
++    if (num_color_x != num_color_y)
+       return false;
+-    for (unsigned i = 0; i < x.NumColorAttachments; i++) {
++    for (unsigned i = 0; i < num_color_x; i++) {
+       if (x.ColorAttachmentFormats[i] != y.ColorAttachmentFormats[i])
+         return false;
+     }
+@@ -91,7 +95,7 @@ template <> struct equal_to<MTL_GRAPHICS_PIPELINE_DESC> {
+       if (x_.AlphaToCoverageEnable != y_.AlphaToCoverageEnable)
+         return false;
+       uint32_t num_blend_target =
+-          x_.IndependentBlendEnable ? x.NumColorAttachments : 1;
++          x_.IndependentBlendEnable ? num_color_x : 1;
+       for (unsigned i = 0; i < num_blend_target; i++) {
+         auto &blend_target_x = x_.RenderTarget[i];
+         auto &blend_target_y = y_.RenderTarget[i];
+diff --git a/src/d3d11/d3d11_pipeline_cache.cpp b/src/d3d11/d3d11_pipeline_cache.cpp
+index 53c70405b3144e9684989a4b7548be46fa446213..92340965e83d54876b1217b0e2ca341ee50a737f 100644
+--- a/src/d3d11/d3d11_pipeline_cache.cpp
++++ b/src/d3d11/d3d11_pipeline_cache.cpp
+@@ -332,10 +332,11 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
+       r.has_il = 1;
+       r.il_sha1 = pDesc->InputLayout->sha1();
+     }
+-    r.num_color_attachments = static_cast<uint8_t>(pDesc->NumColorAttachments);
++    const unsigned num_color = std::min<unsigned>(pDesc->NumColorAttachments, 8u);
++    r.num_color_attachments = static_cast<uint8_t>(num_color);
+     r.sample_count = pDesc->SampleCount;
+     r.rasterization_enabled = pDesc->RasterizationEnabled ? 1 : 0;
+-    for (unsigned i = 0; i < pDesc->NumColorAttachments; ++i)
++    for (unsigned i = 0; i < num_color; ++i)
+       r.color_formats[i] = static_cast<uint32_t>(pDesc->ColorAttachmentFormats[i]);
+     r.depth_stencil_format = static_cast<uint32_t>(pDesc->DepthStencilFormat);
+     r.topology_class = static_cast<uint32_t>(pDesc->TopologyClass);
+@@ -346,19 +347,23 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
+     pDesc->BlendState->GetDesc1(&bd);
+     r.independent_blend_enable = bd.IndependentBlendEnable ? 1 : 0;
+     r.alpha_to_coverage_enable = bd.AlphaToCoverageEnable ? 1 : 0;
+-    unsigned n_rt = bd.IndependentBlendEnable ? pDesc->NumColorAttachments : 1;
+-    for (unsigned i = 0; i < n_rt && i < 8; ++i) {
++    unsigned n_rt = bd.IndependentBlendEnable ? 8u : 1u;
++    for (unsigned i = 0; i < n_rt; ++i) {
+       const auto &src = bd.RenderTarget[i];
+       auto &dst = r.blend_targets[i];
+       dst.blend_enable = src.BlendEnable ? 1 : 0;
+       dst.logic_op_enable = src.LogicOpEnable ? 1 : 0;
+-      dst.src_blend = static_cast<uint8_t>(src.SrcBlend);
+-      dst.dest_blend = static_cast<uint8_t>(src.DestBlend);
+-      dst.blend_op = static_cast<uint8_t>(src.BlendOp);
+-      dst.src_blend_alpha = static_cast<uint8_t>(src.SrcBlendAlpha);
+-      dst.dest_blend_alpha = static_cast<uint8_t>(src.DestBlendAlpha);
+-      dst.blend_op_alpha = static_cast<uint8_t>(src.BlendOpAlpha);
+-      dst.logic_op = static_cast<uint8_t>(src.LogicOp);
++      if (dst.blend_enable) {
++        dst.src_blend = static_cast<uint8_t>(src.SrcBlend);
++        dst.dest_blend = static_cast<uint8_t>(src.DestBlend);
++        dst.blend_op = static_cast<uint8_t>(src.BlendOp);
++        dst.src_blend_alpha = static_cast<uint8_t>(src.SrcBlendAlpha);
++        dst.dest_blend_alpha = static_cast<uint8_t>(src.DestBlendAlpha);
++        dst.blend_op_alpha = static_cast<uint8_t>(src.BlendOpAlpha);
++      }
++      if (dst.logic_op_enable) {
++        dst.logic_op = static_cast<uint8_t>(src.LogicOp);
++      }
+       dst.write_mask = src.RenderTargetWriteMask;
+     }
+     return true;
+@@ -369,6 +374,8 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
+     if (!prewarm_enabled_ || recipes.empty())
+       return;
+     for (const auto &r : recipes) {
++      if (r.num_color_attachments > 8 || r.sample_count == 0)
++        continue;
+       ManagedShader vs = nullptr;
+       ManagedShader ps = nullptr;
+       ManagedInputLayout il = nullptr;
+@@ -396,19 +403,23 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
+       D3D11_BLEND_DESC1 bd = kDefaultBlendDesc;
+       bd.IndependentBlendEnable = r.independent_blend_enable ? TRUE : FALSE;
+       bd.AlphaToCoverageEnable = r.alpha_to_coverage_enable ? TRUE : FALSE;
+-      unsigned n_rt = bd.IndependentBlendEnable ? r.num_color_attachments : 1;
+-      for (unsigned i = 0; i < n_rt && i < 8; ++i) {
++      unsigned n_rt = bd.IndependentBlendEnable ? 8u : 1u;
++      for (unsigned i = 0; i < n_rt; ++i) {
+         const auto &src = r.blend_targets[i];
+         auto &dst = bd.RenderTarget[i];
+         dst.BlendEnable = src.blend_enable ? TRUE : FALSE;
+         dst.LogicOpEnable = src.logic_op_enable ? TRUE : FALSE;
+-        dst.SrcBlend = static_cast<D3D11_BLEND>(src.src_blend);
+-        dst.DestBlend = static_cast<D3D11_BLEND>(src.dest_blend);
+-        dst.BlendOp = static_cast<D3D11_BLEND_OP>(src.blend_op);
+-        dst.SrcBlendAlpha = static_cast<D3D11_BLEND>(src.src_blend_alpha);
+-        dst.DestBlendAlpha = static_cast<D3D11_BLEND>(src.dest_blend_alpha);
+-        dst.BlendOpAlpha = static_cast<D3D11_BLEND_OP>(src.blend_op_alpha);
+-        dst.LogicOp = static_cast<D3D11_LOGIC_OP>(src.logic_op);
++        if (src.blend_enable) {
++          dst.SrcBlend = static_cast<D3D11_BLEND>(src.src_blend);
++          dst.DestBlend = static_cast<D3D11_BLEND>(src.dest_blend);
++          dst.BlendOp = static_cast<D3D11_BLEND_OP>(src.blend_op);
++          dst.SrcBlendAlpha = static_cast<D3D11_BLEND>(src.src_blend_alpha);
++          dst.DestBlendAlpha = static_cast<D3D11_BLEND>(src.dest_blend_alpha);
++          dst.BlendOpAlpha = static_cast<D3D11_BLEND_OP>(src.blend_op_alpha);
++        }
++        if (src.logic_op_enable) {
++          dst.LogicOp = static_cast<D3D11_LOGIC_OP>(src.logic_op);
++        }
+         dst.RenderTargetWriteMask = src.write_mask;
+       }
+       Com<IMTLD3D11BlendState> bs;
+@@ -421,12 +432,14 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
+       desc.BlendState = bs.ptr();
+       desc.InputLayout = il;
+       desc.NumColorAttachments = r.num_color_attachments;
+-      for (unsigned i = 0; i < r.num_color_attachments && i < 8; ++i)
++      for (unsigned i = 0; i < r.num_color_attachments; ++i)
+         desc.ColorAttachmentFormats[i] = static_cast<WMTPixelFormat>(r.color_formats[i]);
+       desc.DepthStencilFormat = static_cast<WMTPixelFormat>(r.depth_stencil_format);
+       desc.TopologyClass = static_cast<WMTPrimitiveTopologyClass>(r.topology_class);
+       desc.RasterizationEnabled = r.rasterization_enabled != 0;
+       desc.SampleCount = r.sample_count;
++      desc.GSStripTopology = false;
++      desc.IndexBufferFormat = SM50_INDEX_BUFFER_FORMAT_NONE;
+       desc.SampleMask = r.sample_mask;
+       desc.GSPassthrough = r.gs_passthrough;
+ 
+@@ -594,14 +607,22 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
+   void GetGraphicsPipeline(MTL_GRAPHICS_PIPELINE_DESC *pDesc,
+                            MTLCompiledGraphicsPipeline **ppPipeline,
+                            bool low_priority = false) override {
++    // Ordinary graphics pipelines never inspect IndexBufferFormat or
++    // GSStripTopology; normalize them so runtime draws share cache keys with
++    // prewarmed recipes and across index formats.
++    MTL_GRAPHICS_PIPELINE_DESC desc = *pDesc;
++    desc.NumColorAttachments = std::min<UINT>(desc.NumColorAttachments, 8u);
++    desc.IndexBufferFormat = SM50_INDEX_BUFFER_FORMAT_NONE;
++    desc.GSStripTopology = false;
++
+     bool inserted = false;
+     {
+       std::lock_guard<dxmt::mutex> lock(mutex_);
+-      if (auto iter = pipelines_.find(*pDesc); iter != pipelines_.end()) {
++      if (auto iter = pipelines_.find(desc); iter != pipelines_.end()) {
+         *ppPipeline = iter->second.get();
+         return;
+       }
+-      auto res = pipelines_.insert({*pDesc, CreateGraphicsPipeline(device, pDesc, low_priority)});
++      auto res = pipelines_.insert({desc, CreateGraphicsPipeline(device, &desc, low_priority)});
+       inserted = res.second;
+       if (!inserted) {
+         D3D11_ASSERT(0 && "duplicated graphics pipeline");
+@@ -615,7 +636,7 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
+     }
+     if (inserted && prewarm_enabled_) {
+       PipelineRecipe recipe;
+-      if (buildRecipeFromDesc(pDesc, recipe))
++      if (buildRecipeFromDesc(&desc, recipe))
+         catalog_.record(recipe);
+     }
+   }
+diff --git a/src/d3d11/d3d11_state_object.hpp b/src/d3d11/d3d11_state_object.hpp
+index f7c260e5ed3db61096cd3b4e939f700d719aab2c..0d5af9ffe8f27b8a4d325b361470dd47163b2467 100644
+--- a/src/d3d11/d3d11_state_object.hpp
++++ b/src/d3d11/d3d11_state_object.hpp
+@@ -198,7 +198,11 @@ constexpr D3D11_RENDER_TARGET_BLEND_DESC1 kDefaultRenderTargetBlendDesc = {
+ constexpr D3D11_BLEND_DESC1 kDefaultBlendDesc = {
+     .AlphaToCoverageEnable = FALSE,
+     .IndependentBlendEnable = FALSE,
+-    .RenderTarget = {kDefaultRenderTargetBlendDesc}};
++    .RenderTarget = {
++        kDefaultRenderTargetBlendDesc, kDefaultRenderTargetBlendDesc,
++        kDefaultRenderTargetBlendDesc, kDefaultRenderTargetBlendDesc,
++        kDefaultRenderTargetBlendDesc, kDefaultRenderTargetBlendDesc,
++        kDefaultRenderTargetBlendDesc, kDefaultRenderTargetBlendDesc}};
+ 
+ constexpr D3D11_SAMPLER_DESC kDefaultSamplerDesc = {
+     .Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+diff --git a/src/dxmt/dxmt_pipeline_catalog.hpp b/src/dxmt/dxmt_pipeline_catalog.hpp
+index 1d549c820812bf15be1179b2342e1e9d8498af86..0c9d05e1acabbe70e69d1f292799900e402be77f 100644
+--- a/src/dxmt/dxmt_pipeline_catalog.hpp
++++ b/src/dxmt/dxmt_pipeline_catalog.hpp
+@@ -3,6 +3,7 @@
+ #include "sha1/sha1_util.hpp"
+ #include "thread.hpp"
+ #include <array>
++#include <atomic>
+ #include <cstdint>
+ #include <cstdio>
+ #include <cstring>
+@@ -14,6 +15,8 @@
+ 
+ #ifdef _WIN32
+ #include <windows.h>
++#else
++#include <unistd.h>
+ #endif
+ 
+ namespace dxmt {
+@@ -145,6 +148,11 @@ public:
+     if (computeChecksum(loaded.data(), loaded.size()) != hdr.checksum)
+       return false;
+ 
++    for (const auto &r : loaded) {
++      if (r.num_color_attachments > 8 || r.sample_count == 0)
++        return false;
++    }
++
+     for (const auto &r : loaded)
+       addRecipeLocked(r, /*from_disk=*/true);
+     return true;
+@@ -214,16 +222,23 @@ public:
+     std::lock_guard<dxmt::mutex> write_lock(write_mutex_);
+     std::string path;
+     std::vector<PipelineRecipe> snapshot;
++    uint32_t flushed_dirty = 0;
+     {
+       std::lock_guard<dxmt::mutex> lock(mutex_);
+       if (path_.empty() || dirty_count_ == 0)
+         return false;
+       path = path_;
+       snapshot = recipes_;
++      flushed_dirty = dirty_count_;
+       dirty_count_ = 0;
+       flush_requested_ = false;
+     }
+-    return writeSnapshot(path, snapshot);
++    if (!writeSnapshot(path, snapshot)) {
++      std::lock_guard<dxmt::mutex> lock(mutex_);
++      dirty_count_ += flushed_dirty;
++      return false;
++    }
++    return true;
+   }
+ 
+   size_t
+@@ -236,23 +251,31 @@ private:
+   void
+   writerLoop() {
+     for (;;) {
+-      std::string path;
+-      std::vector<PipelineRecipe> snapshot;
+       {
+         std::unique_lock<dxmt::mutex> lock(mutex_);
+         writer_cv_.wait(lock, [this]() { return stop_writer_ || flush_requested_; });
+         if (stop_writer_ && dirty_count_ == 0)
+           break;
++      }
++      // Match flush()'s lock order (write_mutex_ -> mutex_) so concurrent
++      // flush() calls never interleave and get overwritten by an older snapshot.
++      std::lock_guard<dxmt::mutex> write_lock(write_mutex_);
++      std::string path;
++      std::vector<PipelineRecipe> snapshot;
++      uint32_t flushed_dirty = 0;
++      {
++        std::lock_guard<dxmt::mutex> lock(mutex_);
+         flush_requested_ = false;
+         if (!path_.empty() && dirty_count_ > 0) {
+           path = path_;
+           snapshot = recipes_;
++          flushed_dirty = dirty_count_;
+           dirty_count_ = 0;
+         }
+       }
+-      if (!path.empty()) {
+-        std::lock_guard<dxmt::mutex> write_lock(write_mutex_);
+-        (void)writeSnapshot(path, snapshot);
++      if (!path.empty() && !writeSnapshot(path, snapshot)) {
++        std::lock_guard<dxmt::mutex> lock(mutex_);
++        dirty_count_ += flushed_dirty;
+       }
+       std::lock_guard<dxmt::mutex> lock(mutex_);
+       if (stop_writer_ && dirty_count_ == 0)
+@@ -271,7 +294,14 @@ private:
+     hdr.recipe_count = static_cast<uint32_t>(snapshot.size());
+     hdr.checksum = computeChecksum(snapshot.data(), snapshot.size());
+ 
+-    std::string tmp = path + ".tmp";
++    static std::atomic<uint64_t> s_tmp_seq{0};
++#ifdef _WIN32
++    uint32_t pid = GetCurrentProcessId();
++#else
++    uint32_t pid = static_cast<uint32_t>(::getpid());
++#endif
++    std::string tmp = path + ".tmp." + std::to_string(pid) + "." +
++                      std::to_string(s_tmp_seq.fetch_add(1, std::memory_order_relaxed));
+     FILE *f = std::fopen(tmp.c_str(), "wb");
+     if (!f)
+       return false;
+@@ -312,6 +342,8 @@ private:
+ 
+   bool
+   addRecipeLocked(const PipelineRecipe &r, bool from_disk) {
++    if (r.num_color_attachments > 8)
++      return false;
+     if (!seen_.insert(r).second)
+       return false;
+     size_t idx = recipes_.size();

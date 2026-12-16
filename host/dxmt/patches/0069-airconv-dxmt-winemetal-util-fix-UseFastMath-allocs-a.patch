@@ -1,0 +1,470 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 21:14:51 +0100
+Subject: [PATCH 69/85] airconv,dxmt,winemetal,util: fix UseFastMath allocs,
+ airconv SCCP/linked-bitcode, WMTVRSubmit guards, ArgumentEncodingContext UAF,
+ lock-free LinearTextureAlignmentCache & EndEncoding guards
+
+---
+ src/airconv/airconv_context.cpp        |  7 ++--
+ src/airconv/dxbc_converter.cpp         | 10 +++---
+ src/airconv/nt/dxbc_converter_base.cpp |  8 ++---
+ src/airconv/nt/dxbc_converter_base.hpp | 23 ++++++++++++-
+ src/dxmt/dxmt_command_queue.cpp        |  3 +-
+ src/dxmt/dxmt_context.cpp              | 15 +++++---
+ src/dxmt/dxmt_linear_alignment.hpp     | 47 ++++++++++++++++++++++----
+ src/dxmt/dxmt_presenter.cpp            | 14 ++++----
+ src/util/wsi_platform_darwin.cpp       |  5 ++-
+ src/winemetal/unix/winemetal_unix.c    | 28 ++++++++++-----
+ src/winemetal/winemetal.h              |  1 +
+ src/winemetal/winemetal_thunks.c       |  7 ++++
+ 12 files changed, 127 insertions(+), 41 deletions(-)
+
+diff --git a/src/airconv/airconv_context.cpp b/src/airconv/airconv_context.cpp
+index 32076d816fc875dae3783d08c7d34bf2077b179d..21b3db360f75278b520586756b910c8d2674eac5 100644
+--- a/src/airconv/airconv_context.cpp
++++ b/src/airconv/airconv_context.cpp
+@@ -19,6 +19,7 @@
+ #include "llvm/Transforms/IPO/DeadArgumentElimination.h"
+ #include "llvm/Transforms/IPO/GlobalOpt.h"
+ #include "llvm/Transforms/IPO/SCCP.h"
++#include "llvm/Transforms/Scalar/SCCP.h"
+ #include "llvm/Transforms/IPO/Annotation2Metadata.h"
+ #include "llvm/Transforms/IPO/ForceFunctionAttrs.h"
+ #include "llvm/Transforms/IPO/InferFunctionAttrs.h"
+@@ -144,8 +145,10 @@ runOptimizationPasses(llvm::Module &M, bool has_linked_bitcode) {
+     MPM.addPass(GlobalOptPass());
+     MPM.addPass(createModuleToFunctionPassAdaptor(PromotePass(), false));
+     MPM.addPass(DeadArgumentEliminationPass());
+-  } else if (!M.global_empty()) {
+-    MPM.addPass(GlobalOptPass());
++  } else {
++    if (!M.global_empty())
++      MPM.addPass(GlobalOptPass());
++    MPM.addPass(createModuleToFunctionPassAdaptor(SCCPPass(), false));
+   }
+ 
+   {
+diff --git a/src/airconv/dxbc_converter.cpp b/src/airconv/dxbc_converter.cpp
+index 459fb979bf0c967e9f5338fb69255591848bf0c2..c9cbe6321802a7af73e20b5fa7629a90c6ba6d24 100644
+--- a/src/airconv/dxbc_converter.cpp
++++ b/src/airconv/dxbc_converter.cpp
+@@ -1431,7 +1431,9 @@ AIRCONV_API int SM50CompileTessellationPipelineHull(
+ 
+   context.setOpaquePointers(false);
+ 
+-  auto &shader_info =
++  const auto &vs_info =
++    ((dxmt::dxbc::SM50ShaderInternal *)pVertexShader)->shader_info;
++  const auto &hs_info =
+     ((dxmt::dxbc::SM50ShaderInternal *)pHullShader)->shader_info;
+ 
+   auto pModule = std::make_unique<Module>("shader.air", context);
+@@ -1445,9 +1447,9 @@ AIRCONV_API int SM50CompileTessellationPipelineHull(
+     SM50_RETURN_ERROR(errorObj, ppError, 1);
+   }
+ 
+-  if (shader_info.use_msad)
++  if (vs_info.use_msad || hs_info.use_msad)
+     linkMSAD(*pModule);
+-  if (shader_info.use_samplepos)
++  if (vs_info.use_samplepos || hs_info.use_samplepos)
+     linkSamplePos(*pModule);
+   linkTessellation(*pModule);
+ 
+@@ -1552,7 +1554,7 @@ AIRCONV_API int SM50CompileGeometryPipelineVertex(
+ 
+   context.setOpaquePointers(false);
+ 
+-  auto &shader_info = ((dxmt::dxbc::SM50ShaderInternal *)pGeometryShader)->shader_info;
++  auto &shader_info = ((dxmt::dxbc::SM50ShaderInternal *)pVertexShader)->shader_info;
+ 
+   auto pModule = std::make_unique<Module>("shader.air", context);
+   initializeModule(*pModule);
+diff --git a/src/airconv/nt/dxbc_converter_base.cpp b/src/airconv/nt/dxbc_converter_base.cpp
+index 947551e55b85f5d703c9173616e9ccab2169eff7..42cb9e686dc030576500ef1bcc5ec7b682853dce 100644
+--- a/src/airconv/nt/dxbc_converter_base.cpp
++++ b/src/airconv/nt/dxbc_converter_base.cpp
+@@ -2965,11 +2965,10 @@ Converter::CreateGEPInt32WithBoundCheck(AtomicBufferResourceHandle &Buffer, llvm
+   );
+ }
+ 
+-std::unique_ptr<llvm::IRBuilder<>::FastMathFlagGuard>
++std::optional<FastMathGuard>
+ Converter::UseFastMath(bool OptOut) {
+   if (OptOut)
+-    return nullptr;
+-  auto Guard = std::make_unique<llvm::IRBuilder<>::FastMathFlagGuard>(ir);
++    return std::nullopt;
+   llvm::FastMathFlags FMF;
+ 
+   /**
+@@ -2986,8 +2985,7 @@ Converter::UseFastMath(bool OptOut) {
+ 
+   FMF.setApproxFunc();
+   FMF.setNoSignedZeros();
+-  ir.setFastMathFlags(FMF);
+-  return Guard;
++  return std::optional<FastMathGuard>(std::in_place, ir, FMF);
+ }
+ 
+ bool
+diff --git a/src/airconv/nt/dxbc_converter_base.hpp b/src/airconv/nt/dxbc_converter_base.hpp
+index 19793140fac2137ad232fb792808fde5e36af29e..6def4e95360597d31a1e977b7f1563e12da3c1ae 100644
+--- a/src/airconv/nt/dxbc_converter_base.hpp
++++ b/src/airconv/nt/dxbc_converter_base.hpp
+@@ -28,6 +28,7 @@
+ #include "air_builder.hpp"
+ #include "tl/generator.hpp"
+ #include "ftl.hpp"
++#include <optional>
+ 
+ namespace dxmt::dxbc {
+ 
+@@ -98,6 +99,26 @@ enum class TessellatorOutputPrimitive {
+   triangle_ccw,
+ };
+ 
++class FastMathGuard {
++public:
++  FastMathGuard(llvm::IRBuilderBase &ir, llvm::FastMathFlags fmf)
++      : ir_(&ir), saved_(ir.getFastMathFlags()) {
++    ir.setFastMathFlags(fmf);
++  }
++  ~FastMathGuard() {
++    if (ir_)
++      ir_->setFastMathFlags(saved_);
++  }
++  FastMathGuard(const FastMathGuard &) = delete;
++  FastMathGuard &operator=(const FastMathGuard &) = delete;
++  FastMathGuard(FastMathGuard &&) = delete;
++  FastMathGuard &operator=(FastMathGuard &&) = delete;
++
++private:
++  llvm::IRBuilderBase *ir_;
++  llvm::FastMathFlags saved_;
++};
++
+ class Converter {
+ public:
+   Converter(llvm::air::AIRBuilder &air, context &ctx_legacy, io_binding_map &res_legacy) :
+@@ -502,7 +523,7 @@ public:
+   llvm::Value * CreateGEPInt32WithBoundCheck(AtomicBufferResourceHandle &Buffer, llvm::Value* Index);
+ 
+   [[nodiscard]]
+-  std::unique_ptr<llvm::IRBuilder<>::FastMathFlagGuard> UseFastMath(bool OptOut);
++  std::optional<FastMathGuard> UseFastMath(bool OptOut);
+ 
+   bool
+   IsConstantZero(llvm::Value *Value) const {
+diff --git a/src/dxmt/dxmt_command_queue.cpp b/src/dxmt/dxmt_command_queue.cpp
+index 1505a667c1024bb819cfd9f1b950f934bd1940a2..22b39a0d947ab4f458a74cfcf839da9ce9904bab 100644
+--- a/src/dxmt/dxmt_command_queue.cpp
++++ b/src/dxmt/dxmt_command_queue.cpp
+@@ -52,7 +52,8 @@ CommandQueue::CommandQueue(WMT::Device device) :
+     copy_temp_allocator({device, WMTResourceHazardTrackingModeUntracked | WMTResourceStorageModePrivate}),
+     argbuf_allocator({
+         device,
+-        WMTResourceHazardTrackingModeUntracked | WMTResourceCPUCacheModeWriteCombined | WMTResourceStorageModeShared
++        WMTResourceHazardTrackingModeUntracked | WMTResourceCPUCacheModeWriteCombined | WMTResourceStorageModeShared,
++        kStagingBufferPlaced
+     }),
+     cpu_command_allocator({}),
+     reftracker_storage_allocator({}),
+diff --git a/src/dxmt/dxmt_context.cpp b/src/dxmt/dxmt_context.cpp
+index d6b406ad439d5a1d156dadc63670ccd6a86de6fa..358bdaefc4af86d6f882589ebfc45b7f5646ca81 100644
+--- a/src/dxmt/dxmt_context.cpp
++++ b/src/dxmt/dxmt_context.cpp
+@@ -77,13 +77,14 @@ ArgumentEncodingContext::ArgumentEncodingContext(CommandQueue &queue, WMT::Devic
+   dummy_sampler_info_.max_anisotroy = 1;
+   dummy_sampler_info_.lod_average = false;
+   dummy_sampler_ = device.newSamplerState(dummy_sampler_info_);
+-  dummy_cbuffer_host_ = wsi::aligned_malloc(65536, DXMT_PAGE_SIZE);
++  dummy_cbuffer_host_ = kStagingBufferPlaced ? wsi::aligned_malloc(65536, DXMT_PAGE_SIZE) : nullptr;
+   dummy_cbuffer_info_.length = 65536;
+   dummy_cbuffer_info_.memory.set(dummy_cbuffer_host_);
+   dummy_cbuffer_info_.options = WMTResourceOptionCPUCacheModeWriteCombined | WMTResourceStorageModeShared |
+                                 WMTResourceHazardTrackingModeUntracked;
+   dummy_cbuffer_ = device.newBuffer(dummy_cbuffer_info_);
+-  std::memset(dummy_cbuffer_info_.memory.get(), 0, 65536);
++  if (void *mapped = dummy_cbuffer_info_.memory.get_accessible_or_null())
++    std::memset(mapped, 0, 65536);
+   cpu_buffer_chunks_.emplace_back();
+   barrier_event_ = device_.newEvent();
+   for (unsigned i = 0; i < kParityLane; i++) {
+@@ -115,7 +116,11 @@ ArgumentEncodingContext::~ArgumentEncodingContext() {
+       }
+     }
+   }
+-  wsi::aligned_free(dummy_cbuffer_host_);
++  dummy_cbuffer_ = nullptr;
++  if (dummy_cbuffer_host_) {
++    wsi::aligned_free(dummy_cbuffer_host_);
++    dummy_cbuffer_host_ = nullptr;
++  }
+ };
+ 
+ void
+@@ -1692,13 +1697,13 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
+     case EncoderType::Present: {
+       auto data = static_cast<PresentData *>(current);
+       auto t0 = clock::now();
+-      std::array<obj_handle_t, 64> wait_fences;
++      std::array<obj_handle_t, kParityLane> wait_fences;
+       size_t num_wait_fences = 0;
+       data->fence_wait.forEach([&](auto id) {
+         if (num_wait_fences < wait_fences.size())
+           wait_fences[num_wait_fences++] = fence_pool_[id].handle;
+       });
+-      std::array<obj_handle_t, 64> update_fences;
++      std::array<obj_handle_t, kParityLane> update_fences;
+       size_t num_update_fences = 0;
+       data->fence_update.forEach([&](auto id) {
+         if (num_update_fences < update_fences.size())
+diff --git a/src/dxmt/dxmt_linear_alignment.hpp b/src/dxmt/dxmt_linear_alignment.hpp
+index c0d53c457b97cf0535c9e01720527933f2e2ee5d..80bcf248bc5612b110d263cf2e1f7bc6103fcfec 100644
+--- a/src/dxmt/dxmt_linear_alignment.hpp
++++ b/src/dxmt/dxmt_linear_alignment.hpp
+@@ -1,6 +1,8 @@
+ #pragma once
+ 
+ #include "winemetal.h"
++#include <array>
++#include <atomic>
+ #include <cstdint>
+ #include <map>
+ #include <mutex>
+@@ -18,23 +20,54 @@ namespace dxmt {
+  */
+ class LinearTextureAlignmentCache {
+ public:
++  static constexpr size_t kFastFormatSlots = 256;
++
++  LinearTextureAlignmentCache() {
++    for (auto &slot : fast_table_)
++      slot.store(0, std::memory_order_relaxed);
++  }
++
+   template <typename Device>
+   uint64_t
+   get(Device &device, WMTPixelFormat format) {
+-    std::pair<uint64_t, uint32_t> key{(uint64_t)device.handle, (uint32_t)format};
+-    {
+-      std::lock_guard<std::mutex> lock(mutex_);
+-      auto found = values_.find(key);
+-      if (found != values_.end())
+-        return found->second;
++    const uint64_t dev = static_cast<uint64_t>(device.handle);
++    const uint32_t fmt = static_cast<uint32_t>(format);
++
++    if (fmt < kFastFormatSlots && dev != kUnassignedDevice) {
++      uint64_t primary = primary_device_.load(std::memory_order_acquire);
++      if (primary == dev) {
++        if (uint64_t cached = fast_table_[fmt].load(std::memory_order_acquire))
++          return cached;
++      }
+     }
+-    auto value = device.minimumLinearTextureAlignmentForPixelFormat(format);
++
+     std::lock_guard<std::mutex> lock(mutex_);
++    uint64_t primary = primary_device_.load(std::memory_order_relaxed);
++    if (primary == kUnassignedDevice && dev != kUnassignedDevice) {
++      primary_device_.store(dev, std::memory_order_release);
++      primary = dev;
++    }
++
++    std::pair<uint64_t, uint32_t> key{dev, fmt};
++    auto found = values_.find(key);
++    if (found != values_.end()) {
++      if (primary == dev && fmt < kFastFormatSlots && found->second != 0)
++        fast_table_[fmt].store(found->second, std::memory_order_release);
++      return found->second;
++    }
++
++    auto value = device.minimumLinearTextureAlignmentForPixelFormat(format);
+     values_.emplace(key, value);
++    if (primary == dev && fmt < kFastFormatSlots && value != 0)
++      fast_table_[fmt].store(value, std::memory_order_release);
+     return value;
+   }
+ 
+ private:
++  static constexpr uint64_t kUnassignedDevice = ~0ull;
++
++  std::atomic<uint64_t> primary_device_{kUnassignedDevice};
++  std::array<std::atomic<uint64_t>, kFastFormatSlots> fast_table_;
+   std::mutex mutex_;
+   std::map<std::pair<uint64_t, uint32_t>, uint64_t> values_;
+ };
+diff --git a/src/dxmt/dxmt_presenter.cpp b/src/dxmt/dxmt_presenter.cpp
+index a1b0a506f5e7ecd201ef8cc789929dbf3b697db4..ca098115b5b127812e2d624cbf40681e06c0ca5b 100644
+--- a/src/dxmt/dxmt_presenter.cpp
++++ b/src/dxmt/dxmt_presenter.cpp
+@@ -200,11 +200,12 @@ Presenter::encodeCommands(
+   std::vector<wmtcmd_render_fence_op> overflow_wait;
+   wmtcmd_render_fence_op inline_wait[kMaxInlineFences];
+   wmtcmd_render_fence_op *wait_cmds = inline_wait;
+-  if (num_wait_fences > kMaxInlineFences) {
+-    overflow_wait.resize(num_wait_fences);
++  const size_t safe_wait_fences = wait_fences ? num_wait_fences : 0;
++  if (safe_wait_fences > kMaxInlineFences) {
++    overflow_wait.resize(safe_wait_fences);
+     wait_cmds = overflow_wait.data();
+   }
+-  for (size_t i = 0; i < num_wait_fences; i++) {
++  for (size_t i = 0; i < safe_wait_fences; i++) {
+     wait_cmds[i] = {};
+     wait_cmds[i].type = WMTRenderCommandWaitForFence;
+     wait_cmds[i].fence = wait_fences[i];
+@@ -248,11 +249,12 @@ Presenter::encodeCommands(
+   std::vector<wmtcmd_render_fence_op> overflow_update;
+   wmtcmd_render_fence_op inline_update[kMaxInlineFences];
+   wmtcmd_render_fence_op *update_cmds = inline_update;
+-  if (num_update_fences > kMaxInlineFences) {
+-    overflow_update.resize(num_update_fences);
++  const size_t safe_update_fences = update_fences ? num_update_fences : 0;
++  if (safe_update_fences > kMaxInlineFences) {
++    overflow_update.resize(safe_update_fences);
+     update_cmds = overflow_update.data();
+   }
+-  for (size_t i = 0; i < num_update_fences; i++) {
++  for (size_t i = 0; i < safe_update_fences; i++) {
+     update_cmds[i] = {};
+     update_cmds[i].type = WMTRenderCommandUpdateFence;
+     update_cmds[i].fence = update_fences[i];
+diff --git a/src/util/wsi_platform_darwin.cpp b/src/util/wsi_platform_darwin.cpp
+index c65c94fd79dc7583cbf2bb555c7d3d8eeef5deb5..587f6817c28dd38835dab08616096010ab453e20 100644
+--- a/src/util/wsi_platform_darwin.cpp
++++ b/src/util/wsi_platform_darwin.cpp
+@@ -8,8 +8,11 @@ namespace dxmt::wsi {
+ 
+ void *aligned_malloc(size_t size, size_t alignment) {
+   alignment = std::max(alignment, sizeof(void *));
+-  if (!std::has_single_bit(alignment))
++  if (!std::has_single_bit(alignment)) {
++    if (alignment > (size_t(1) << (std::numeric_limits<size_t>::digits - 1)))
++      return nullptr;
+     alignment = std::bit_ceil(alignment);
++  }
+   if (size > std::numeric_limits<size_t>::max() - alignment + 1)
+     return nullptr;
+   size_t aligned_size = size == 0 ? alignment : (size + alignment - 1) & ~(alignment - 1);
+diff --git a/src/winemetal/unix/winemetal_unix.c b/src/winemetal/unix/winemetal_unix.c
+index ec18f81046991a084ceffb29600c139089b97709..c65436fdf1f3eadecb5418bf315e9260f1793691 100644
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -582,6 +582,8 @@ _MTLCommandBuffer_renderCommandEncoder(void *obj) {
+ static NTSTATUS
+ _MTLCommandEncoder_endEncoding(void *obj) {
+   struct unixcall_generic_obj_noret *params = obj;
++  if (!params || !params->handle)
++    return STATUS_SUCCESS;
+   [(id<MTLCommandEncoder>)params->handle endEncoding];
+   return STATUS_SUCCESS;
+ }
+@@ -775,8 +777,10 @@ _MTLDevice_newMeshRenderPipelineState(void *obj) {
+ static NTSTATUS
+ _MTLBlitCommandEncoder_encodeCommands(void *obj) {
+   struct unixcall_generic_obj_cmd_noret *params = obj;
+-  const struct wmtcmd_base *next = params->cmd_head.ptr;
+-  id<MTLBlitCommandEncoder> encoder = (id<MTLBlitCommandEncoder>)params->encoder;
++  const struct wmtcmd_base *next = params ? params->cmd_head.ptr : NULL;
++  id<MTLBlitCommandEncoder> encoder = params ? (id<MTLBlitCommandEncoder>)params->encoder : nil;
++  if (!encoder || !next)
++    return STATUS_SUCCESS;
+   while (next) {
+     switch ((enum WMTBlitCommandType)next->type) {
+     default:
+@@ -901,7 +905,7 @@ _MTLBlitCommandEncoder_encodeCommands(void *obj) {
+     }
+     case WMTBlitCommandEndEncoding: {
+       [encoder endEncoding];
+-      break;
++      return STATUS_SUCCESS;
+     }
+     }
+ 
+@@ -913,8 +917,10 @@ _MTLBlitCommandEncoder_encodeCommands(void *obj) {
+ static NTSTATUS
+ _MTLComputeCommandEncoder_encodeCommands(void *obj) {
+   struct unixcall_generic_obj_cmd_noret *params = obj;
+-  const struct wmtcmd_base *next = params->cmd_head.ptr;
+-  id<MTLComputeCommandEncoder> encoder = (id<MTLComputeCommandEncoder>)params->encoder;
++  const struct wmtcmd_base *next = params ? params->cmd_head.ptr : NULL;
++  id<MTLComputeCommandEncoder> encoder = params ? (id<MTLComputeCommandEncoder>)params->encoder : nil;
++  if (!encoder || !next)
++    return STATUS_SUCCESS;
+   MTLSize threadgroup_size = {0, 0, 0};
+   while (next) {
+     switch ((enum WMTComputeCommandType)next->type) {
+@@ -1013,7 +1019,7 @@ _MTLComputeCommandEncoder_encodeCommands(void *obj) {
+     }
+     case WMTComputeCommandEndEncoding: {
+       [encoder endEncoding];
+-      break;
++      return STATUS_SUCCESS;
+     }
+     }
+ 
+@@ -1025,8 +1031,10 @@ _MTLComputeCommandEncoder_encodeCommands(void *obj) {
+ static NTSTATUS
+ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
+   struct unixcall_generic_obj_cmd_noret *params = obj;
+-  const struct wmtcmd_base *next = params->cmd_head.ptr;
+-  id<MTLRenderCommandEncoder> encoder = (id<MTLRenderCommandEncoder>)params->encoder;
++  const struct wmtcmd_base *next = params ? params->cmd_head.ptr : NULL;
++  id<MTLRenderCommandEncoder> encoder = params ? (id<MTLRenderCommandEncoder>)params->encoder : nil;
++  if (!encoder || !next)
++    return STATUS_SUCCESS;
+   /* Cleared by a null SetPSO (pipeline creation failed) so the draws queued
+    * for that pipeline are dropped rather than run on the previous one. */
+   bool pso_valid = true;
+@@ -1404,7 +1412,7 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
+     }
+     case WMTRenderCommandEndEncoding: {
+       [encoder endEncoding];
+-      break;
++      return STATUS_SUCCESS;
+     }
+     }
+     next = next->next.ptr;
+@@ -3388,6 +3396,8 @@ _MTLDevice_newLibraryWithSource(void *obj) {
+ 
+ static NTSTATUS
+ _WMTVRSubmit(void *obj) {
++  if (!obj)
++    return 0xC000000D; /* STATUS_INVALID_PARAMETER */
+   /* only a remoting executor with a VR host implements the export */
+   return 0xC00000BB; /* STATUS_NOT_SUPPORTED */
+ }
+diff --git a/src/winemetal/winemetal.h b/src/winemetal/winemetal.h
+index 41606a8602f8702d0181687257d103a2dc0b7a3e..56dd8815c1d8452c9736f02837875c57136c18d2 100644
+--- a/src/winemetal/winemetal.h
++++ b/src/winemetal/winemetal.h
+@@ -2210,5 +2210,6 @@ _Static_assert(sizeof(struct WMTVRSubmitInfo) == 224, "WMTVRSubmitInfo size mism
+ #endif
+ 
+ WINEMETAL_API uint32_t WMTVRSubmit(const struct WMTVRSubmitInfo *info);
++WINEMETAL_API uint32_t WMTVRSubmitEx(const struct WMTVRSubmitInfo *info, uint32_t info_size);
+ 
+ #endif
+\ No newline at end of file
+diff --git a/src/winemetal/winemetal_thunks.c b/src/winemetal/winemetal_thunks.c
+index 2340e177da2dfbd87062f6ad68fe991ecd6fe257..77c89d3073b93591e27bac5a30947bafdca310d9 100644
+--- a/src/winemetal/winemetal_thunks.c
++++ b/src/winemetal/winemetal_thunks.c
+@@ -1334,7 +1334,14 @@ MTLTexture_getBytes(
+ 
+ WINEMETAL_API uint32_t
+ WMTVRSubmit(const struct WMTVRSubmitInfo *info) {
++  return WMTVRSubmitEx(info, info ? (uint32_t)sizeof(*info) : 0u);
++}
++
++WINEMETAL_API uint32_t
++WMTVRSubmitEx(const struct WMTVRSubmitInfo *info, uint32_t info_size) {
+   struct unixcall_wmtvr_submit params;
++  if (!info || info_size != sizeof(*info))
++    return 0xC000000D; /* STATUS_INVALID_PARAMETER */
+   params.info = *info;
+   return WINE_UNIX_CALL(146, &params);
+ }

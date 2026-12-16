@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
 Date: Mon, 14 Dec 2026 23:03:42 +0100
-Subject: [PATCH 31/54] dxmt: answer event queries from a CPU-side copy of the
+Subject: [PATCH 31/85] dxmt: answer event queries from a CPU-side copy of the
  queue's event value
 
 ID3D11DeviceContext::GetData on an EVENT or TIMESTAMP_DISJOINT query read

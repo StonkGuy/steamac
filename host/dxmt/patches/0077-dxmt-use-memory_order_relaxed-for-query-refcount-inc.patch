@@ -1,0 +1,41 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 21:42:54 +0100
+Subject: [PATCH 77/85] dxmt: use memory_order_relaxed for query refcount
+ increments
+
+---
+ src/dxmt/dxmt_occlusion_query.hpp | 6 +++---
+ 1 file changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/src/dxmt/dxmt_occlusion_query.hpp b/src/dxmt/dxmt_occlusion_query.hpp
+index bb5d9f69fc337c264638f83fcbcf5fcb8a8ee69e..9f34a1f7fce41a66bcdea0949c3ab90a1aae3c74 100644
+--- a/src/dxmt/dxmt_occlusion_query.hpp
++++ b/src/dxmt/dxmt_occlusion_query.hpp
+@@ -87,7 +87,7 @@ class VisibilityResultQuery {
+ public:
+   void
+   incRef() {
+-    refcount_.fetch_add(1u, std::memory_order_acquire);
++    refcount_.fetch_add(1u, std::memory_order_relaxed);
+   }
+   void
+   decRef() {
+@@ -203,7 +203,7 @@ public:
+ 
+   void
+   incRef() {
+-    refcount_.fetch_add(1u, std::memory_order_acquire);
++    refcount_.fetch_add(1u, std::memory_order_relaxed);
+   }
+ 
+   void
+@@ -389,7 +389,7 @@ class TimestampQuery {
+ public:
+   void
+   incRef() {
+-    refcount_.fetch_add(1u, std::memory_order_acquire);
++    refcount_.fetch_add(1u, std::memory_order_relaxed);
+   }
+   void
+   decRef() {

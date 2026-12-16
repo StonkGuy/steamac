@@ -1,0 +1,124 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 22:03:30 +0100
+Subject: [PATCH 79/85] dxmt,d3d11: fix PipelineCatalog shutdown spin on
+ empty/bad path and validate recipe blend enums
+
+---
+ src/d3d11/d3d11_pipeline_cache.cpp |  6 ++---
+ src/dxmt/dxmt_pipeline_catalog.hpp | 38 +++++++++++++++++++++++++-----
+ 2 files changed, 35 insertions(+), 9 deletions(-)
+
+diff --git a/src/d3d11/d3d11_pipeline_cache.cpp b/src/d3d11/d3d11_pipeline_cache.cpp
+index 29f9268dd94ef9da4c253ba42207c3bb864d4767..d65b5f0310dda5bc6456a79b0f1dae77b2519360 100644
+--- a/src/d3d11/d3d11_pipeline_cache.cpp
++++ b/src/d3d11/d3d11_pipeline_cache.cpp
+@@ -443,7 +443,7 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
+   buildRecipeFromDesc(const MTL_GRAPHICS_PIPELINE_DESC *pDesc, PipelineRecipe &r) {
+     if (!pDesc || !pDesc->VertexShader || !pDesc->BlendState || pDesc->SOLayout ||
+         pDesc->HullShader || pDesc->DomainShader || pDesc->GeometryShader ||
+-        pDesc->NumColorAttachments > 8)
++        pDesc->NumColorAttachments > 8 || pDesc->SampleCount == 0)
+       return false;
+     r = {};
+     r.vs_sha1 = pDesc->VertexShader->sha1();
+@@ -489,7 +489,7 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
+       }
+       dst.write_mask = src.RenderTargetWriteMask;
+     }
+-    return true;
++    return PipelineCatalog::isValidRecipe(r);
+   }
+ 
+   void
+@@ -497,7 +497,7 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
+     if (!prewarm_enabled_ || recipes.empty())
+       return;
+     for (const auto &r : recipes) {
+-      if (r.num_color_attachments > 8 || r.sample_count == 0)
++      if (!PipelineCatalog::isValidRecipe(r))
+         continue;
+       ManagedShader vs = nullptr;
+       ManagedShader ps = nullptr;
+diff --git a/src/dxmt/dxmt_pipeline_catalog.hpp b/src/dxmt/dxmt_pipeline_catalog.hpp
+index 1873723084af0cff73ec5162920fcd7e28d4e5d9..b8881052386cea1153f873133c7606b12c737f18 100644
+--- a/src/dxmt/dxmt_pipeline_catalog.hpp
++++ b/src/dxmt/dxmt_pipeline_catalog.hpp
+@@ -100,6 +100,32 @@ public:
+     uint64_t checksum;
+   };
+ 
++  static bool
++  isValidRecipe(const PipelineRecipe &r) noexcept {
++    if (r.num_color_attachments > 8 || r.sample_count == 0)
++      return false;
++    const unsigned n_rt = r.independent_blend_enable ? 8u : 1u;
++    for (unsigned i = 0; i < n_rt; ++i) {
++      const auto &bt = r.blend_targets[i];
++      if (bt.write_mask > 0xFu)
++        return false;
++      if (bt.blend_enable && bt.logic_op_enable)
++        return false;
++      if (bt.blend_enable) {
++        if (bt.src_blend < 1 || bt.src_blend > 19 ||
++            bt.dest_blend < 1 || bt.dest_blend > 19 ||
++            bt.src_blend_alpha < 1 || bt.src_blend_alpha > 19 ||
++            bt.dest_blend_alpha < 1 || bt.dest_blend_alpha > 19 ||
++            bt.blend_op < 1 || bt.blend_op > 5 ||
++            bt.blend_op_alpha < 1 || bt.blend_op_alpha > 5)
++          return false;
++      }
++      if (bt.logic_op_enable && bt.logic_op > 15)
++        return false;
++    }
++    return true;
++  }
++
+   explicit PipelineCatalog(uint32_t cache_version = 0, uint32_t metal_version = 0) :
+       cache_version_(cache_version),
+       metal_version_(metal_version) {}
+@@ -149,7 +175,7 @@ public:
+       return false;
+ 
+     for (const auto &r : loaded) {
+-      if (r.num_color_attachments > 8 || r.sample_count == 0)
++      if (!isValidRecipe(r))
+         return false;
+     }
+ 
+@@ -263,8 +289,10 @@ private:
+       std::string path;
+       std::vector<PipelineRecipe> snapshot;
+       uint32_t flushed_dirty = 0;
++      bool stopping = false;
+       {
+         std::lock_guard<dxmt::mutex> lock(mutex_);
++        stopping = stop_writer_;
+         flush_requested_ = false;
+         if (!path_.empty() && dirty_count_ > 0) {
+           path = path_;
+@@ -273,13 +301,11 @@ private:
+           dirty_count_ = 0;
+         }
+       }
+-      bool write_failed = !path.empty() && !writeSnapshot(path, snapshot);
+-      if (write_failed) {
++      if (!path.empty() && !writeSnapshot(path, snapshot)) {
+         std::lock_guard<dxmt::mutex> lock(mutex_);
+         dirty_count_ += flushed_dirty;
+       }
+-      std::lock_guard<dxmt::mutex> lock(mutex_);
+-      if (stop_writer_ && (dirty_count_ == 0 || write_failed))
++      if (stopping)
+         break;
+     }
+   }
+@@ -343,7 +369,7 @@ private:
+ 
+   bool
+   addRecipeLocked(const PipelineRecipe &r, bool from_disk) {
+-    if (r.num_color_attachments > 8)
++    if (!isValidRecipe(r))
+       return false;
+     if (!seen_.insert(r).second)
+       return false;

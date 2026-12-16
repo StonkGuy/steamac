@@ -1,0 +1,389 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 22:05:19 +0100
+Subject: [PATCH 82/85] dxmt,d3d11: preserve Discard ordering across active
+ passes, enable Clear->Discard fence transfer and deferred-PFV discard
+ preservation
+
+---
+ src/d3d11/d3d11_context_impl.cpp  |   7 +-
+ src/dxmt/dxmt_context.cpp         | 107 ++++++++++++++++++++++++------
+ src/dxmt/dxmt_context.hpp         |  25 ++++++-
+ src/dxmt/dxmt_render_pass_opt.hpp |  97 +++++++++++++++++++++++++++
+ 4 files changed, 214 insertions(+), 22 deletions(-)
+
+diff --git a/src/d3d11/d3d11_context_impl.cpp b/src/d3d11/d3d11_context_impl.cpp
+index 0747e80c762f30d3d35c3f791fcdcee1e77ef31e..71f0d5bb6d6b4272112f3d02c429ed164b58fd27 100644
+--- a/src/d3d11/d3d11_context_impl.cpp
++++ b/src/d3d11/d3d11_context_impl.cpp
+@@ -1308,10 +1308,11 @@ public:
+         return;
+       if (IsTextureBoundToCurrentPass(tex.ptr()))
+         InvalidateCurrentPass(true);
+-      EmitOP([texture = std::move(tex)](ArgumentEncodingContext &enc) mutable {
++      EmitOP([texture = tex](ArgumentEncodingContext &enc) mutable {
+         auto full_view = texture->fullView;
+         enc.discardTexture(forward_rc(texture), full_view, 3, true);
+       });
++      PromotePixelFormatView(tex.ptr(), skip_copy_on_clear_deferred_pfv_);
+     }
+   }
+ 
+@@ -5468,6 +5469,10 @@ public:
+   IsTextureBoundToCurrentPass(Texture *texture) const noexcept {
+     if (!texture || cmdbuf_state == CommandBufferState::Idle)
+       return false;
++    if (cmdbuf_state == CommandBufferState::BlitEncoderActive ||
++        cmdbuf_state == CommandBufferState::UpdateBlitEncoderActive ||
++        cmdbuf_state == CommandBufferState::ReadbackBlitEncoderActive)
++      return false;
+     if (cmdbuf_state == CommandBufferState::ComputeEncoderActive ||
+         cmdbuf_state == CommandBufferState::ComputePipelineReady) {
+       for (const auto &[slot, entry] : state_.ComputeStageUAV.UAVs) {
+diff --git a/src/dxmt/dxmt_context.cpp b/src/dxmt/dxmt_context.cpp
+index 2c473b4a62874a011e586b9d622828536f6a1139..2d0b9ae65b20952dcb4d8acc3fb62f3a38880f53 100644
+--- a/src/dxmt/dxmt_context.cpp
++++ b/src/dxmt/dxmt_context.cpp
+@@ -900,6 +900,16 @@ ArgumentEncodingContext::promotePixelFormatView(Rc<Texture> &&texture, bool skip
+     return;
+   }
+ 
++  const size_t n_trackers = std::min(old_allocation->fenceTrackers.size(), new_allocation->fenceTrackers.size());
++  std::vector<uint8_t> saved_discarded;
++  for (size_t i = 0; i < n_trackers; ++i) {
++    if (uint8_t planes = old_allocation->fenceTrackers[i].discardedPlanes()) {
++      if (saved_discarded.empty())
++        saved_discarded.resize(n_trackers, 0);
++      saved_discarded[i] = planes;
++    }
++  }
++
+   startBlitPass();
+   retainAllocation(old_allocation);
+   for (auto &tracker : old_allocation->fenceTrackers)
+@@ -915,25 +925,18 @@ ArgumentEncodingContext::promotePixelFormatView(Rc<Texture> &&texture, bool skip
+     track<PipelineStage::Compute>(tracker, ResourceAccess::Write);
+   endPass();
+ 
++  for (size_t i = 0; i < saved_discarded.size(); ++i) {
++    if (saved_discarded[i])
++      allocation->fenceTrackers[i].markDiscarded(saved_discarded[i]);
++  }
++
+   texture->markPixelFormatViewPromoted();
+ }
+ 
+ void
+-ArgumentEncodingContext::discardTexture(
+-    Rc<Texture> &&texture, uint64_t viewId, unsigned planeMask, bool fullResource
++ArgumentEncodingContext::emitDiscard(
++    TextureAllocation *allocation, TextureViewKey view, unsigned planeMask, bool fullResource
+ ) {
+-  if (!texture || !viewId || !planeMask)
+-    return;
+-  if (texture->textureType() == WMTTextureType3D)
+-    return;
+-  auto allocation = texture->current();
+-  if (!allocation || allocation->mappedMemory != nullptr)
+-    return;
+-  if (allocation->flags().test(TextureAllocationFlag::GpuReadonly) ||
+-      allocation->flags().test(TextureAllocationFlag::ShaderReadonly))
+-    return;
+-
+-  TextureViewKey view = viewId;
+   for (unsigned slice = view.array_start; slice < view.array_end; slice++) {
+     for (unsigned level = view.mip_start; level < view.mip_end; level++) {
+       allocation->fenceTrackers[slice * view.mip_count + level].markDiscarded(planeMask);
+@@ -950,12 +953,55 @@ ArgumentEncodingContext::discardTexture(
+   encoder_info->attachment = DiscardTarget{allocation, view};
+   encoder_info->discard_planes = planeMask;
+   encoder_info->full_resource = fullResource;
+-  // Append to completed encoders directly without ending an unrelated active encoder.
+   encoder_last->next = encoder_info;
+   encoder_last = encoder_info;
+   encoder_count_++;
+ }
+ 
++void
++ArgumentEncodingContext::flushPendingDiscards() {
++  for (const auto &pending : pending_discards_) {
++    emitDiscard(pending.allocation, pending.view, pending.plane_mask, pending.full_resource);
++  }
++  pending_discards_.clear();
++}
++
++void
++ArgumentEncodingContext::cancelPendingDiscard(
++    TextureAllocation *allocation, unsigned slice_start, unsigned slice_end, unsigned mip_start, unsigned mip_end
++) {
++  std::erase_if(pending_discards_, [&](const PendingDiscard &d) {
++    return d.allocation == allocation &&
++           d.view.array_start < slice_end && slice_start < d.view.array_end &&
++           d.view.mip_start < mip_end && mip_start < d.view.mip_end;
++  });
++}
++
++void
++ArgumentEncodingContext::discardTexture(
++    Rc<Texture> &&texture, uint64_t viewId, unsigned planeMask, bool fullResource
++) {
++  if (!texture || !viewId || !planeMask)
++    return;
++  if (texture->textureType() == WMTTextureType3D)
++    return;
++  auto allocation = texture->current();
++  if (!allocation || allocation->mappedMemory != nullptr)
++    return;
++  if (allocation->flags().test(TextureAllocationFlag::GpuReadonly) ||
++      allocation->flags().test(TextureAllocationFlag::ShaderReadonly))
++    return;
++
++  TextureViewKey view = viewId;
++  if (encoder_current != nullptr) {
++    // Keep temporal order [..., active encoder, Discard] without splitting unrelated passes.
++    retainAllocation(allocation);
++    pending_discards_.push_back({allocation, view, planeMask, fullResource});
++    return;
++  }
++  emitDiscard(allocation, view, planeMask, fullResource);
++}
++
+ bool
+ ArgumentEncodingContext::isTextureDiscarded(
+     Rc<Texture> const &texture, uint64_t viewId, unsigned planeBit
+@@ -1189,6 +1235,8 @@ ArgumentEncodingContext::endPass() {
+ 
+   encoder_current = nullptr;
+   encoder_count_++;
++  if (unlikely(!pending_discards_.empty()))
++    flushPendingDiscards();
+ }
+ 
+ std::pair<WMT::Buffer, size_t>
+@@ -1320,6 +1368,8 @@ constexpr unsigned kEncoderOptimizerThreshold = 64;
+ QueryReadbacks
+ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId, uint64_t event_seq_id) {
+   assert(!encoder_current);
++  if (unlikely(!pending_discards_.empty()))
++    flushPendingDiscards();
+   flushPendingDummyClears(cmdbuf);
+ 
+   unsigned encoder_count = encoder_count_;
+@@ -1346,7 +1396,7 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
+       for (i = j + 1; i < encoder_count; i++) {
+         if (encoders[i]->type == EncoderType::Null)
+           continue;
+-        if (checkEncoderRelation(encoders[j], encoders[i]) == DXMT_ENCODER_LIST_OP_SYNCHRONIZE)
++        if (checkEncoderRelation(encoders, encoder_count, j, i) == DXMT_ENCODER_LIST_OP_SYNCHRONIZE)
+           break;
+       }
+     }
+@@ -1900,7 +1950,11 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
+ }
+ 
+ DXMT_ENCODER_LIST_OP
+-ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *latter) {
++ArgumentEncodingContext::checkEncoderRelation(
++    EncoderData **encoders, unsigned encoder_count, unsigned former_idx, unsigned latter_idx
++) {
++  EncoderData *former = encoders[former_idx];
++  EncoderData *latter = encoders[latter_idx];
+ 
+   if (former->type == EncoderType::Null)
+     return DXMT_ENCODER_LIST_OP_SWAP;
+@@ -1926,9 +1980,22 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
+       auto render = reinterpret_cast<RenderEncoderData *>(former);
+       OptimizeRenderToDiscardStoreActions(render, discard);
+     } else if (former->type == EncoderType::Clear) {
+-      auto clear = reinterpret_cast<ClearEncoderData *>(former);
+-      if (clear->fence_wait.empty() && clear->fence_update.empty() &&
+-          OptimizeClearToDiscard(clear, discard)) {
++      auto is_null = [](const EncoderData *e) { return e->type == EncoderType::Null; };
++      auto is_discard = [](const EncoderData *e) { return e->type == EncoderType::Discard; };
++      auto is_fence_carrier = [](const EncoderData *e) {
++        return e->type == EncoderType::Render || e->type == EncoderType::Compute ||
++               e->type == EncoderType::Blit || e->type == EncoderType::Clear ||
++               e->type == EncoderType::Resolve;
++      };
++      auto is_barrier = [](const EncoderData *e) {
++        return e->type == EncoderType::SignalEvent || e->type == EncoderType::WaitForEvent ||
++               e->type == EncoderType::SampleTimestamp;
++      };
++      auto is_render = [](const EncoderData *e) { return e->type == EncoderType::Render; };
++      if (TryEliminateClearWithDiscard<EncoderData, ClearEncoderData, DiscardEncoderData, RenderEncoderData>(
++              encoders, encoder_count, former_idx, latter_idx,
++              is_null, is_discard, is_fence_carrier, is_barrier, is_render)) {
++        auto clear = reinterpret_cast<ClearEncoderData *>(former);
+         currentFrameStatistics().clear_pass_optimized++;
+         clear->~ClearEncoderData();
+         clear->next = nullptr;
+diff --git a/src/dxmt/dxmt_context.hpp b/src/dxmt/dxmt_context.hpp
+index 3611ffcd398fcf0e95b632246dde80244973f29c..de0305c3df3860cbdd97e6d367623f4bd97c7fce 100644
+--- a/src/dxmt/dxmt_context.hpp
++++ b/src/dxmt/dxmt_context.hpp
+@@ -390,6 +390,8 @@ public:
+   access(Rc<Texture> const &texture, unsigned level, unsigned slice, int flags) {
+     auto allocation = texture->current();
+     retainAllocation(allocation);
++    if (unlikely(!pending_discards_.empty()) && (flags & ResourceAccess::Write))
++      cancelPendingDiscard(allocation, slice, slice + 1, level, level + 1);
+     if (!allocation->flags().test(TextureAllocationFlag::GpuReadonly)) {
+       if (likely(allocation->flags().test(TextureAllocationFlag::ShaderReadonly))) {
+         track<stage>(allocation->fenceTrackers[0], flags);
+@@ -408,6 +410,10 @@ public:
+     auto allocation = texture->current();
+     retainAllocation(allocation);
+     auto &view = texture->view(viewId, allocation);
++    if (unlikely(!pending_discards_.empty()) && (flags & ResourceAccess::Write)) {
++      TextureViewKey v = viewId;
++      cancelPendingDiscard(allocation, v.array_start, v.array_end, v.mip_start, v.mip_end);
++    }
+     if (!allocation->flags().test(TextureAllocationFlag::GpuReadonly)) {
+       if (likely(allocation->flags().test(TextureAllocationFlag::ShaderReadonly))) {
+         track<stage>(allocation->fenceTrackers[0], flags);
+@@ -551,6 +557,7 @@ public:
+       pending_queries_.clear();
+       active_visibility_query_count_ = 0;
+       deferred_visibility_query_stack_.clear();
++      pending_discards_.clear();
+     }
+   }
+ 
+@@ -934,7 +941,15 @@ public:
+   TileBarrierContext tile_barrier_cmd;
+ 
+ private:
+-  DXMT_ENCODER_LIST_OP checkEncoderRelation(EncoderData* former, EncoderData* latter);
++  void emitDiscard(TextureAllocation *allocation, TextureViewKey view, unsigned planeMask, bool fullResource);
++  void flushPendingDiscards();
++  void cancelPendingDiscard(
++      TextureAllocation *allocation, unsigned slice_start, unsigned slice_end, unsigned mip_start, unsigned mip_end
++  );
++
++  DXMT_ENCODER_LIST_OP checkEncoderRelation(
++      EncoderData **encoders, unsigned encoder_count, unsigned former_idx, unsigned latter_idx
++  );
+   bool hasDataDependency(EncoderData* from, EncoderData* to);
+   bool isEncoderSignatureMatched(RenderEncoderData* former, RenderEncoderData* latter);
+   RenderEncoderColorAttachmentData *isClearColorSignatureMatched(ClearEncoderData* former, RenderEncoderData* latter);
+@@ -988,6 +1003,14 @@ private:
+   WMTBufferInfo dummy_cbuffer_info_;
+   bool dummy_cbuffer_resident_ = false;
+ 
++  struct PendingDiscard {
++    TextureAllocation *allocation;
++    TextureViewKey view;
++    unsigned plane_mask;
++    bool full_resource;
++  };
++  std::vector<PendingDiscard> pending_discards_;
++
+   EncoderData encoder_head = {EncoderType::Null, nullptr, ~0ull};
+   EncoderData *encoder_last = &encoder_head;
+   EncoderData *encoder_current = nullptr;
+diff --git a/src/dxmt/dxmt_render_pass_opt.hpp b/src/dxmt/dxmt_render_pass_opt.hpp
+index 8b4c12eeddee2330625c0bfaab90d0046dbd209b..9c59845133a1e577f206a70b54feffe9858fed15 100644
+--- a/src/dxmt/dxmt_render_pass_opt.hpp
++++ b/src/dxmt/dxmt_render_pass_opt.hpp
+@@ -182,4 +182,101 @@ OptimizeClearToDiscard(ClearData *clear, const DiscardData *discard) {
+   return false;
+ }
+ 
++/**
++ * Safely applies OptimizeClearToDiscard between encoders[clear_idx] and
++ * encoders[discard_idx] while preserving Metal fence invariants (including
++ * FenceLocalityCheck's WEAK_FENCE_MASK 64-encoder lookback).
++ *
++ * - Partial DSV discard: Clear stays live and keeps its own fences.
++ * - Full Clear elimination: transfers clear's fence_wait / fence_update onto
++ *   a surviving fence-capable carrier encoder in the same command buffer
++ *   (earliest carrier after clear_idx, or latest carrier before clear_idx whose
++ *   fence_update already satisfies clear->fence_wait). If no carrier exists,
++ *   keeps Clear intact so no fence update is ever dropped.
++ *
++ * Returns true iff the Clear encoder was fully eliminated (caller must mark
++ * it Null and destroy it).
++ */
++template <
++    typename EncoderBase, typename ClearData, typename DiscardData, typename RenderData,
++    typename IsNullFn, typename IsDiscardFn, typename IsFenceCarrierFn, typename IsBarrierFn, typename IsRenderFn>
++inline bool
++TryEliminateClearWithDiscard(
++    EncoderBase **encoders, unsigned encoder_count, unsigned clear_idx, unsigned discard_idx,
++    IsNullFn &&is_null, IsDiscardFn &&is_discard, IsFenceCarrierFn &&is_fence_carrier,
++    IsBarrierFn &&is_barrier, IsRenderFn &&is_render
++) {
++  auto *clear = static_cast<ClearData *>(encoders[clear_idx]);
++  const auto *discard = static_cast<const DiscardData *>(encoders[discard_idx]);
++  if (!discard->attachment || !discard->discard_planes || !clear->attachment)
++    return false;
++  if (!IsAttachmentContainedInView(clear->attachment, discard->attachment))
++    return false;
++
++  if (clear->clear_dsv) {
++    unsigned remaining = clear->clear_dsv & ~discard->discard_planes;
++    if (remaining == clear->clear_dsv)
++      return false;
++    if (remaining != 0) {
++      // Partial DSV discard: Clear still runs and signals its own fences.
++      return OptimizeClearToDiscard(clear, discard);
++    }
++  } else if ((discard->discard_planes & 1) == 0) {
++    return false;
++  }
++
++  // Full Clear elimination: find a surviving fence-capable carrier encoder.
++  // 1. Prefer earliest surviving carrier after clear_idx (before any event/timestamp barrier).
++  EncoderBase *carrier = nullptr;
++  for (unsigned k = clear_idx + 1; k < encoder_count; ++k) {
++    EncoderBase *cand = encoders[k];
++    if (is_null(cand) || is_discard(cand))
++      continue;
++    if (is_barrier(cand))
++      break;
++    if (is_fence_carrier(cand)) {
++      carrier = cand;
++      break;
++    }
++    break;
++  }
++  if (carrier) {
++    if (is_render(carrier)) {
++      auto *r = static_cast<RenderData *>(carrier);
++      if (r->fence_wait_vertex.intersectedWith(clear->fence_update)) {
++        r->fence_wait_vertex.merge(clear->fence_wait);
++        r->fence_wait_vertex.subtract(clear->fence_update);
++      }
++    }
++    carrier->fence_wait.merge(clear->fence_wait);
++    carrier->fence_wait.subtract(clear->fence_update);
++    carrier->fence_update.merge(clear->fence_update);
++    return OptimizeClearToDiscard(clear, discard);
++  }
++
++  // 2. Fallback: latest surviving carrier before clear_idx (after any event/timestamp barrier),
++  //    valid when clear->fence_wait is empty or already satisfied by carrier's fence_update.
++  for (unsigned k = clear_idx; k > 0; --k) {
++    EncoderBase *cand = encoders[k - 1];
++    if (is_null(cand) || is_discard(cand))
++      continue;
++    if (is_barrier(cand))
++      break;
++    if (is_fence_carrier(cand)) {
++      auto carrier_updates = cand->fence_update;
++      if (is_render(cand)) {
++        carrier_updates.merge(static_cast<RenderData *>(cand)->fence_update_vertex);
++      }
++      if (clear->fence_wait.empty() || carrier_updates.contains(clear->fence_wait)) {
++        cand->fence_update.merge(clear->fence_update);
++        return OptimizeClearToDiscard(clear, discard);
++      }
++    }
++    break;
++  }
++
++  // No carrier available in this command buffer; keep Clear so fence_update is never dropped.
++  return false;
++}
++
+ } // namespace dxmt

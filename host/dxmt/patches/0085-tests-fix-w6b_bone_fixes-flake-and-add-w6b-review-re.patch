@@ -1,0 +1,989 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 22:11:33 +0100
+Subject: [PATCH 85/85] tests: fix w6b_bone_fixes flake and add w6b review
+ regression coverage
+
+---
+ tests/regression/meson.build          |  18 +
+ tests/regression/w6b_bone_fixes.cpp   |  10 +-
+ tests/regression/w6b_review_fixes.cpp | 895 ++++++++++++++++++++++++++
+ 3 files changed, 918 insertions(+), 5 deletions(-)
+ create mode 100644 tests/regression/w6b_review_fixes.cpp
+
+diff --git a/tests/regression/meson.build b/tests/regression/meson.build
+index b34c0dae85eca344f9b890c672abb1997feccbf7..d50c747a3c3ace7213f52cf8dc2a9e21323160f5 100644
+--- a/tests/regression/meson.build
++++ b/tests/regression/meson.build
+@@ -100,6 +100,24 @@ test('w6b-bone-fixes', executable('w6b-bone-fixes',
+      'w6b_bone_fixes.cpp',
+      include_directories: [inc, include_directories('../../include')],
+      dependencies: threads), timeout: 30)
++test('w6b-review-fixes', executable('w6b-review-fixes',
++     'w6b_review_fixes.cpp',
++     '../../src/dxmt/dxmt_resource_initializer.cpp',
++     '../../src/dxmt/dxmt_counter.cpp',
++     '../../src/dxmt/dxmt_buffer.cpp',
++     '../../src/dxmt/dxmt_texture.cpp',
++     '../../src/dxmt/dxmt_allocation.cpp',
++     '../../src/dxmt/dxmt_deptrack.cpp',
++     include_directories: [inc, include_directories('../../include'), include_directories('../../src/airconv')],
++     cpp_args: ['-DDXMT_PAGE_SIZE=4096'],
++     dependencies: threads),
++     args: [
++       meson.current_source_dir() / '../../src/dxmt/dxmt_command_queue.cpp',
++       meson.current_source_dir() / '../../src/dxmt/dxmt_context.cpp',
++       meson.current_source_dir() / '../../src/d3d11/d3d11_context_impl.cpp',
++       meson.current_source_dir() / '../../src/winemetal/unix/winemetal_unix.c',
++       meson.current_source_dir() / '../../src/winemetal/winemetal_thunks.c',
++     ], timeout: 30)
+ test('w6c-fixes', executable('w6c-fixes',
+      'w6c_fixes.cpp',
+      '../../src/dxmt/dxmt_buffer.cpp',
+diff --git a/tests/regression/w6b_bone_fixes.cpp b/tests/regression/w6b_bone_fixes.cpp
+index 5280ef4f1777d7f701c046972033f2b64e0731b4..73dde5a4fc56b21fd762f28cfd90c6cbeb94cb46 100644
+--- a/tests/regression/w6b_bone_fixes.cpp
++++ b/tests/regression/w6b_bone_fixes.cpp
+@@ -25,6 +25,7 @@ struct PromoTask {
+ 
+ template <> struct dxmt::task_trait<PromoTask *> {
+   PromoTask *run_task(PromoTask *t) {
++    t->started.set_value();
+     if (t->seq)
+       t->order = t->seq->fetch_add(1, std::memory_order_relaxed);
+     if (t->gate.valid())
+@@ -80,12 +81,12 @@ int main() {
+   // 1. BufferPool slack-bucket reuse (<= 1.25x), out_actual_length, and detachResidencySet.
+   {
+     dxmt::BufferPool<PoolFakeBuf, std::mutex, NullResidencyTracker> pool(true, 8, 1 << 20, 1 << 20);
+-    std::vector<uint8_t> mem(2560, 0xaa);
++    std::vector<uint8_t> mem(4096, 0xaa);
+     NullResidencyTracker tracker_a, tracker_b;
+     pool.release(1, 2560, 0, PoolFakeBuf(1), 0x1000, mem.data(), dxmt::Rc<NullResidencyTracker>(&tracker_a), {}, 2560);
+     pool.release(1, 4096, 0, PoolFakeBuf(2), 0x2000, mem.data(), dxmt::Rc<NullResidencyTracker>(&tracker_b), {}, 4096);
+ 
+-    // 2048 + 2048/4 = 2560 matches buf 1 via slack bucket and reports actual_length = 2560.
++    // 2048 + 2048/4 = 2560 matches buf 1 via slack bucket and zero-fills full actual_length = 2560.
+     PoolFakeBuf out_buf;
+     uint64_t gpu = 0, actual = 0, res_bytes = 0;
+     void *mapped = nullptr;
+@@ -93,7 +94,7 @@ int main() {
+     WMT::Allocation out_alloc{};
+     assert(pool.acquire(1, 2048, 0, out_buf, gpu, mapped, out_set, out_alloc, &res_bytes, true, &actual));
+     assert(out_buf.id == 1 && actual == 2560 && res_bytes == 2560);
+-    assert(mem[0] == 0 && mem[2047] == 0);
++    assert(mem[0] == 0 && mem[2047] == 0 && mem[2048] == 0 && mem[2559] == 0 && mem[2560] == 0xaa);
+     out_set = nullptr;
+ 
+     // detaching tracker_b removes residency from buf 2 while keeping buf 2 in the pool for reuse.
+@@ -143,8 +144,7 @@ int main() {
+     PromoTask promoted_low_2{{}, {}, false, -1, &seq};
+ 
+     sched.submit_low_priority(&blocker);
+-    // Give blocker a moment to occupy the single low-priority slot.
+-    std::this_thread::sleep_for(std::chrono::milliseconds(15));
++    assert(blocker.started.get_future().wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+     sched.submit_low_priority(&queued_low_1);
+     sched.submit_low_priority(&promoted_low_2);
+     sched.promote(&promoted_low_2);
+diff --git a/tests/regression/w6b_review_fixes.cpp b/tests/regression/w6b_review_fixes.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..ca27f57aba23a9c892cc42b14fecd24d03b94776
+--- /dev/null
++++ b/tests/regression/w6b_review_fixes.cpp
+@@ -0,0 +1,895 @@
++#include "../../src/dxmt/dxmt_buffer_pool.hpp"
++#include "../../src/dxmt/dxmt_command_list.hpp"
++#include "../../src/dxmt/dxmt_command_queue.hpp"
++#include "../../src/dxmt/dxmt_counter.hpp"
++#include "../../src/dxmt/dxmt_deptrack.hpp"
++#include "../../src/dxmt/dxmt_format.hpp"
++#include "../../src/dxmt/dxmt_occlusion_query.hpp"
++#include "../../src/dxmt/dxmt_pipeline_catalog.hpp"
++#include "../../src/dxmt/dxmt_render_pass_opt.hpp"
++#include "../../src/dxmt/dxmt_resource_initializer.hpp"
++#include "../../src/dxmt/dxmt_ring_bump_allocator.hpp"
++#include "../../src/dxmt/dxmt_tasks.hpp"
++#include "../../src/util/config/config.hpp"
++#include "../../src/util/log/log.hpp"
++#include "../../src/util/wsi_platform.hpp"
++#include <array>
++#include <atomic>
++#include <cassert>
++#include <chrono>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <fstream>
++#include <future>
++#include <iterator>
++#include <string>
++#include <thread>
++#include <unistd.h>
++#include <unordered_map>
++#include <vector>
++
++namespace {
++
++enum class ObjKind {
++  Buffer,
++  Texture,
++  View,
++  Queue,
++  CommandBuffer,
++  Encoder,
++  Event,
++  AutoreleasePool,
++};
++
++struct MockObj {
++  ObjKind kind;
++  uint32_t refcount = 1;
++  uint64_t length = 0;
++  std::vector<uint8_t> storage;
++  void *placed_ptr = nullptr;
++  uint64_t gpu_address = 0;
++  uint64_t event_value = 0;
++};
++
++static uint64_t g_next_handle = 1000;
++static std::unordered_map<obj_handle_t, MockObj> g_objects;
++static bool g_fail_next_new_buffer = false;
++static bool g_reject_all_new_buffer = false;
++static uint32_t g_commit_count = 0;
++static std::vector<uint16_t> g_encoded_blit_types;
++static std::vector<obj_handle_t> g_encoded_fill_buffers;
++static std::vector<obj_handle_t> g_encoded_copy_srcs;
++static std::vector<std::function<void()>> g_on_commit_hooks;
++
++static obj_handle_t
++alloc_obj(ObjKind kind) {
++  obj_handle_t h = g_next_handle++;
++  MockObj obj{};
++  obj.kind = kind;
++  g_objects.emplace(h, std::move(obj));
++  return h;
++}
++
++static std::string
++read_file_text(const char *path) {
++  std::ifstream f(path);
++  assert(f.is_open());
++  return std::string(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
++}
++
++} // namespace
++
++namespace dxmt {
++
++void Logger::warn(const std::string &) {}
++void Logger::err(const std::string &) {}
++
++Config::Config() = default;
++Config::~Config() = default;
++
++Config &
++Config::getInstance() {
++  static Config instance;
++  return instance;
++}
++
++std::string
++Config::getOptionValue(const char *) const {
++  return "";
++}
++
++bool
++Config::parseOptionValue(const std::string &value, bool &result) {
++  if (value == "True") {
++    result = true;
++    return true;
++  }
++  if (value == "False") {
++    result = false;
++    return true;
++  }
++  return false;
++}
++
++uint32_t
++DepthStencilPlanarFlags(WMTPixelFormat format) {
++  return format == WMTPixelFormatDepth32Float_Stencil8 ? 3u : 0u;
++}
++
++uint32_t
++MTLGetTexelSize(WMTPixelFormat format) {
++  return format == WMTPixelFormatDepth32Float_Stencil8 ? 8u : 4u;
++}
++
++namespace wsi {
++
++void *
++aligned_malloc(size_t size, size_t alignment) {
++  void *ptr = nullptr;
++  if (posix_memalign(&ptr, alignment < sizeof(void *) ? sizeof(void *) : alignment, size) != 0)
++    return nullptr;
++  return ptr;
++}
++
++void
++aligned_free(void *ptr) {
++  std::free(ptr);
++}
++
++} // namespace wsi
++
++} // namespace dxmt
++
++extern "C" void
++NSObject_retain(obj_handle_t obj) {
++  if (!obj)
++    return;
++  auto it = g_objects.find(obj);
++  if (it != g_objects.end())
++    ++it->second.refcount;
++}
++
++extern "C" void
++NSObject_release(obj_handle_t obj) {
++  if (!obj)
++    return;
++  auto it = g_objects.find(obj);
++  if (it == g_objects.end())
++    return;
++  assert(it->second.refcount > 0);
++  if (--it->second.refcount == 0)
++    g_objects.erase(it);
++}
++
++extern "C" obj_handle_t
++NSAutoreleasePool_alloc_init() {
++  return alloc_obj(ObjKind::AutoreleasePool);
++}
++
++extern "C" bool
++MTLDevice_hasUnifiedMemory(obj_handle_t) {
++  return true;
++}
++
++extern "C" bool
++MTLDevice_supportsFamily(obj_handle_t, enum WMTGPUFamily) {
++  return true;
++}
++
++extern "C" obj_handle_t
++MTLDevice_newBuffer(obj_handle_t, struct WMTBufferInfo *info) {
++  if (g_reject_all_new_buffer)
++    return NULL_OBJECT_HANDLE;
++  if (g_fail_next_new_buffer) {
++    g_fail_next_new_buffer = false;
++    return NULL_OBJECT_HANDLE;
++  }
++  obj_handle_t h = alloc_obj(ObjKind::Buffer);
++  auto &obj = g_objects.at(h);
++  obj.length = info->length;
++  obj.gpu_address = h * 0x1000ull;
++  if (info->memory.ptr) {
++    obj.placed_ptr = info->memory.ptr;
++    std::memset(obj.placed_ptr, 0, info->length);
++  } else if ((info->options & 0xf0) != WMTResourceStorageModePrivate) {
++    obj.storage.assign(info->length, 0);
++    info->memory.set(obj.storage.data());
++  } else {
++    info->memory.set(nullptr);
++  }
++  info->gpu_address = obj.gpu_address;
++  return h;
++}
++
++extern "C" obj_handle_t
++MTLHeap_newBuffer(obj_handle_t, struct WMTBufferInfo *info, uint64_t) {
++  return MTLDevice_newBuffer(0, info);
++}
++
++extern "C" obj_handle_t
++MTLDevice_newCommandQueue(obj_handle_t, uint64_t) {
++  return alloc_obj(ObjKind::Queue);
++}
++
++extern "C" obj_handle_t
++MTLDevice_newSharedEvent(obj_handle_t) {
++  return alloc_obj(ObjKind::Event);
++}
++
++extern "C" uint64_t
++MTLSharedEvent_signaledValue(obj_handle_t event) {
++  auto it = g_objects.find(event);
++  return it != g_objects.end() ? it->second.event_value : 0;
++}
++
++extern "C" bool
++MTLSharedEvent_waitUntilSignaledValue(obj_handle_t event, uint64_t value, uint64_t) {
++  auto it = g_objects.find(event);
++  return it != g_objects.end() && it->second.event_value >= value;
++}
++
++extern "C" obj_handle_t
++MTLCommandQueue_commandBuffer(obj_handle_t) {
++  return alloc_obj(ObjKind::CommandBuffer);
++}
++
++extern "C" obj_handle_t
++MTLCommandBuffer_blitCommandEncoder(obj_handle_t) {
++  return alloc_obj(ObjKind::Encoder);
++}
++
++extern "C" obj_handle_t
++MTLCommandBuffer_renderCommandEncoder(obj_handle_t, struct WMTRenderPassInfo *) {
++  return alloc_obj(ObjKind::Encoder);
++}
++
++extern "C" void
++MTLCommandBuffer_encodeSignalEvent(obj_handle_t, obj_handle_t event, uint64_t value) {
++  auto it = g_objects.find(event);
++  if (it != g_objects.end())
++    it->second.event_value = value;
++}
++
++extern "C" void
++MTLCommandBuffer_commit(obj_handle_t) {
++  ++g_commit_count;
++  for (auto &fn : g_on_commit_hooks)
++    fn();
++}
++
++extern "C" void
++MTLCommandEncoder_endEncoding(obj_handle_t) {}
++
++extern "C" void
++MTLBlitCommandEncoder_encodeCommands(obj_handle_t, const struct wmtcmd_base *cmd_head) {
++  for (const wmtcmd_base *cur = static_cast<const wmtcmd_base *>(cmd_head->next.ptr); cur != nullptr;
++       cur = static_cast<const wmtcmd_base *>(cur->next.ptr)) {
++    g_encoded_blit_types.push_back(cur->type);
++    // C3: must never flush an uninitialized/Nop node into Metal.
++    assert(cur->type != WMTBlitCommandNop);
++    if (cur->type == WMTBlitCommandFillBuffer) {
++      const auto *fb = reinterpret_cast<const wmtcmd_blit_fillbuffer *>(cur);
++      assert(fb->buffer != 0);
++      g_encoded_fill_buffers.push_back(fb->buffer);
++    } else if (cur->type == WMTBlitCommandCopyFromBufferToTexture) {
++      const auto *cp = reinterpret_cast<const wmtcmd_blit_copy_from_buffer_to_texture *>(cur);
++      assert(cp->src != 0 && cp->dst != 0);
++      g_encoded_copy_srcs.push_back(cp->src);
++    } else if (cur->type == WMTBlitCommandCopyFromBufferToTextureWithBlitOption) {
++      const auto *cp = reinterpret_cast<const wmtcmd_blit_copy_from_buffer_to_texture_withblitoption *>(cur);
++      assert(cp->src != 0 && cp->dst != 0);
++      g_encoded_copy_srcs.push_back(cp->src);
++    }
++  }
++}
++
++extern "C" void
++MTLRenderCommandEncoder_encodeCommands(obj_handle_t, const struct wmtcmd_base *) {}
++
++extern "C" void
++MTLBuffer_didModifyRange(obj_handle_t, uint64_t, uint64_t) {}
++
++extern "C" void
++MTLBuffer_updateContents(obj_handle_t buffer, uint64_t offset, struct WMTConstMemoryPointer data, uint64_t length) {
++  auto it = g_objects.find(buffer);
++  assert(it != g_objects.end() && it->second.kind == ObjKind::Buffer);
++  if (length && !it->second.storage.empty())
++    std::memcpy(it->second.storage.data() + offset, data.ptr, length);
++}
++
++extern "C" obj_handle_t
++MTLDevice_newTexture(obj_handle_t, struct WMTTextureInfo *info) {
++  obj_handle_t h = alloc_obj(ObjKind::Texture);
++  info->gpu_resource_id = h * 0x100ull;
++  return h;
++}
++
++extern "C" obj_handle_t
++MTLDevice_newSharedTexture(obj_handle_t dev, struct WMTTextureInfo *info) {
++  return MTLDevice_newTexture(dev, info);
++}
++
++extern "C" obj_handle_t
++MTLHeap_newTexture(obj_handle_t, struct WMTTextureInfo *info, uint64_t) {
++  return MTLDevice_newTexture(0, info);
++}
++
++extern "C" obj_handle_t
++MTLBuffer_newTexture(obj_handle_t, struct WMTTextureInfo *info, uint64_t, uint64_t) {
++  return MTLDevice_newTexture(0, info);
++}
++
++extern "C" obj_handle_t
++MTLTexture_newTextureView(
++    obj_handle_t, enum WMTPixelFormat, enum WMTTextureType, uint16_t, uint16_t, uint16_t, uint16_t,
++    struct WMTTextureSwizzleChannels, uint64_t *gpu_resource_id
++) {
++  obj_handle_t h = alloc_obj(ObjKind::View);
++  *gpu_resource_id = h * 0x100ull;
++  return h;
++}
++
++extern "C" void
++MTLResidencySet_addAllocations(obj_handle_t, const obj_handle_t *, uint64_t) {}
++extern "C" void
++MTLResidencySet_removeAllocations(obj_handle_t, const obj_handle_t *, uint64_t) {}
++extern "C" void
++MTLResidencySet_removeAllAllocations(obj_handle_t) {}
++extern "C" void
++MTLResidencySet_commit(obj_handle_t) {}
++
++namespace {
++
++struct FakeRingAlloc {
++  struct Block {
++    int id = 0;
++    bool is_valid() const noexcept { return id != 0; }
++  };
++  bool fail = false;
++  int next_id = 1;
++  Block allocate(size_t) {
++    if (fail)
++      return Block{0};
++    return Block{next_id++};
++  }
++};
++
++struct SchedTask {
++  std::atomic<bool> done{false};
++  std::atomic<bool> ran{false};
++  std::promise<void> entered;
++  bool signal_entered = false;
++  std::shared_future<void> gate;
++  SchedTask *dep = nullptr;
++};
++
++struct FakeView {
++  void *allocation = nullptr;
++  struct {
++    uint32_t mip_start = 0, mip_end = 1, array_start = 0, array_end = 1;
++  } key{};
++};
++
++struct FakeEncoder {
++  dxmt::EncoderType type;
++  dxmt::FenceSet fence_wait{};
++  dxmt::FenceSet fence_update{};
++};
++
++struct FakeRender : FakeEncoder {
++  FakeRender() : FakeEncoder{dxmt::EncoderType::Render} {}
++  dxmt::FenceSet fence_wait_vertex{};
++  dxmt::FenceSet fence_update_vertex{};
++  struct Att {
++    FakeView *attachment = nullptr;
++    WMTLoadAction load_action = WMTLoadActionLoad;
++    WMTStoreAction store_action = WMTStoreActionStore;
++    uint16_t level = 0;
++    uint16_t slice = 0;
++    uint32_t depth_plane = 0;
++  };
++  std::array<Att, 8> colors{};
++  Att depth{};
++  Att stencil{};
++  uint8_t dsv_readonly_flags = 0;
++  uint8_t render_target_count = 1;
++};
++
++struct FakeClear : FakeEncoder {
++  FakeClear() : FakeEncoder{dxmt::EncoderType::Clear} {}
++  FakeView *attachment = nullptr;
++  unsigned clear_dsv = 0;
++};
++
++struct FakeDiscard : FakeEncoder {
++  FakeDiscard() : FakeEncoder{dxmt::EncoderType::Discard} {}
++  FakeView *attachment = nullptr;
++  unsigned discard_planes = 0;
++  bool full_resource = false;
++};
++
++} // namespace
++
++namespace dxmt {
++
++template <> struct task_trait<SchedTask *> {
++  SchedTask *
++  run_task(SchedTask *t) {
++    if (t->signal_entered) {
++      t->signal_entered = false;
++      t->entered.set_value();
++    }
++    if (t->gate.valid())
++      t->gate.wait();
++    if (t->dep && !t->dep->done.load(std::memory_order_acquire))
++      return t->dep;
++    t->ran.store(true, std::memory_order_release);
++    return t;
++  }
++  bool
++  get_done(SchedTask *t) {
++    return t->done.load(std::memory_order_acquire);
++  }
++  void
++  set_done(SchedTask *t) {
++    t->done.store(true, std::memory_order_release);
++    t->done.notify_all();
++  }
++};
++
++} // namespace dxmt
++
++int
++main(int argc, char **argv) {
++  assert(argc >= 6);
++  const std::string cmdq_src = read_file_text(argv[1]);
++  const std::string ctx_src = read_file_text(argv[2]);
++  const std::string d3d11_ctx_src = read_file_text(argv[3]);
++  const std::string winemetal_unix_src = read_file_text(argv[4]);
++  const std::string winemetal_thunks_src = read_file_text(argv[5]);
++
++  using namespace dxmt;
++
++  // 1. C1: PipelineCatalog shutdown on bad path AND cleared path (setPath("")) with dirty_count_ > 0.
++  {
++    {
++      PipelineCatalog cat(5, 320);
++      cat.setPath("/nonexistent_w6b_review_dir/catalog.bin");
++      for (uint32_t i = 0; i < PipelineCatalog::kFlushBatch + 2; ++i) {
++        PipelineRecipe r{};
++        r.vs_sha1.data[0] = static_cast<uint8_t>(i);
++        r.num_color_attachments = 1;
++        r.sample_count = 1;
++        assert(cat.record(r));
++      }
++    }
++    {
++      std::string tmp_path = "/tmp/dxmt_w6b_c1_clear_" + std::to_string(getpid()) + ".bin";
++      std::remove(tmp_path.c_str());
++      {
++        PipelineCatalog cat(5, 320);
++        cat.setPath(tmp_path);
++        for (uint32_t i = 0; i < PipelineCatalog::kFlushBatch + 2; ++i) {
++          PipelineRecipe r{};
++          r.vs_sha1.data[0] = static_cast<uint8_t>(i + 100);
++          r.num_color_attachments = 1;
++          r.sample_count = 1;
++          assert(cat.record(r));
++        }
++        cat.setPath("");
++        PipelineRecipe extra{};
++        extra.vs_sha1.data[0] = 250;
++        extra.num_color_attachments = 1;
++        extra.sample_count = 1;
++        assert(cat.record(extra));
++        // Must exit writerLoop cleanly without spinning even though dirty_count_ > 0 and path_ is empty.
++      }
++      std::remove(tmp_path.c_str());
++    }
++  }
++
++  // 2. M2: PipelineCatalog validation of sample_count == 0 and blend/logic-op enums.
++  {
++    PipelineCatalog cat(6, 320);
++    PipelineRecipe bad_sample{};
++    bad_sample.num_color_attachments = 1;
++    bad_sample.sample_count = 0;
++    assert(!cat.record(bad_sample));
++
++    PipelineRecipe bad_mask{};
++    bad_mask.num_color_attachments = 1;
++    bad_mask.sample_count = 1;
++    bad_mask.blend_targets[0].write_mask = 0x1F;
++    assert(!cat.record(bad_mask));
++
++    PipelineRecipe bad_blend_op{};
++    bad_blend_op.num_color_attachments = 1;
++    bad_blend_op.sample_count = 1;
++    bad_blend_op.blend_targets[0].blend_enable = 1;
++    bad_blend_op.blend_targets[0].src_blend = 1;
++    bad_blend_op.blend_targets[0].dest_blend = 1;
++    bad_blend_op.blend_targets[0].blend_op = 6; // out of range [1..5]
++    bad_blend_op.blend_targets[0].src_blend_alpha = 1;
++    bad_blend_op.blend_targets[0].dest_blend_alpha = 1;
++    bad_blend_op.blend_targets[0].blend_op_alpha = 1;
++    bad_blend_op.blend_targets[0].write_mask = 0xF;
++    assert(!cat.record(bad_blend_op));
++
++    PipelineRecipe bad_blend_factor = bad_blend_op;
++    bad_blend_factor.blend_targets[0].blend_op = 1;
++    bad_blend_factor.blend_targets[0].dest_blend_alpha = 20; // out of range [1..19]
++    assert(!cat.record(bad_blend_factor));
++
++    PipelineRecipe bad_logic = bad_blend_op;
++    bad_logic.blend_targets[0].blend_enable = 0;
++    bad_logic.blend_targets[0].logic_op_enable = 1;
++    bad_logic.blend_targets[0].logic_op = 16; // out of range [0..15]
++    assert(!cat.record(bad_logic));
++
++    PipelineRecipe bad_both = bad_blend_op;
++    bad_both.blend_targets[0].blend_op = 1;
++    bad_both.blend_targets[0].logic_op_enable = 1;
++    assert(!cat.record(bad_both));
++
++    PipelineRecipe valid_unblended{};
++    valid_unblended.num_color_attachments = 1;
++    valid_unblended.sample_count = 1;
++    valid_unblended.blend_targets[0].write_mask = 0xF;
++    assert(cat.record(valid_unblended));
++    assert(cat.size() == 1);
++  }
++
++  // 3. C2: CounterPool teardown order & CommandQueue destructor ordering.
++  {
++    WMT::Device dev{alloc_obj(ObjKind::Texture)};
++    CounterPool pool(dev);
++    Rc<Counter> c = new Counter();
++    auto *alloc = pool.getCurrentAllocation(c);
++    assert(alloc != nullptr);
++    c = nullptr; // released BEFORE pool.clear()
++    pool.clear();
++
++    auto pos_clear_state = cmdq_src.find("argument_encoding_ctx.clearState(true);");
++    auto pos_counter_clear = cmdq_src.find("counter_pool.clear();");
++    auto pos_detach = cmdq_src.find("GlobalBufferPool().detachResidencySet");
++    assert(pos_clear_state != std::string::npos);
++    assert(pos_counter_clear != std::string::npos);
++    assert(pos_detach != std::string::npos);
++    assert(pos_clear_state < pos_counter_clear);
++    assert(pos_counter_clear < pos_detach);
++  }
++
++  // 4. C3 & H4: RingBumpState <= coherent_id reuse + ResourceInitializer rollback & zero-buffer.
++  {
++    FakeRingAlloc alloc;
++    RingBumpState<FakeRingAlloc, 64> ring{std::move(alloc)};
++    auto [b1, o1] = ring.allocate(5, 0, 32, 16);
++    assert(b1.is_valid() && b1.id == 1 && o1 == 0);
++    // Block has last_used_seq_id == 5; when coherent_id == 5 and allocator cannot allocate new blocks,
++    // <= allows immediate reuse of block 1!
++    auto [b2, o2] = ring.allocate(6, 5, 48, 16);
++    assert(b2.is_valid() && b2.id == 1 && o2 == 0);
++
++    // Real ResourceInitializer C3/H4 tests.
++    WMT::Device dev{alloc_obj(ObjKind::Texture)};
++    ResourceInitializer init(dev);
++
++    WMTTextureInfo ds_info{};
++    ds_info.type = WMTTextureType2D;
++    ds_info.pixel_format = WMTPixelFormatDepth32Float_Stencil8;
++    ds_info.width = 8;
++    ds_info.height = 8;
++    ds_info.depth = 1;
++    ds_info.array_length = 1;
++    ds_info.mipmap_level_count = 1;
++    ds_info.sample_count = 1;
++    ds_info.usage = WMTTextureUsageShaderRead;
++    ds_info.options = WMTResourceStorageModePrivate;
++    Rc<Texture> ds_tex = new Texture(ds_info, dev);
++    Flags<TextureAllocationFlag> tf;
++    tf.set(TextureAllocationFlag::GpuPrivate);
++    auto ds_alloc = ds_tex->allocate(tf);
++    std::vector<uint8_t> ds_data(8 * 8 * 8, 0x33);
++
++    g_encoded_blit_types.clear();
++    g_encoded_copy_srcs.clear();
++    g_fail_next_new_buffer = true; // fails first GPU heap allocation on attempt 0
++    init.initWithData(ds_tex.ptr(), ds_alloc.ptr(), 0, 0, ds_data.data(), 8 * 8, 0, 0);
++    init.flushToWait();
++    assert(g_encoded_copy_srcs.size() == 2);
++
++    // Non-empty-batch OOM retry: fill the 32 MiB GPU upload block (8 x 1024x1024 RGBA8 = 32 MiB),
++    // then force newBuffer to fail on initDepthStencilWithData so ALLOC_GPU flushes the 8 valid
++    // blits cleanly (zero uninitialized/Nop nodes) and reuses the block on attempt 1 via <=!
++    {
++      WMTTextureInfo big_info = ds_info;
++      big_info.pixel_format = WMTPixelFormatRGBA8Unorm;
++      big_info.width = 1024;
++      big_info.height = 1024;
++      Rc<Texture> big_tex = new Texture(big_info, dev);
++      auto big_alloc = big_tex->allocate(tf);
++      std::vector<uint8_t> big_data(1024 * 1024 * 4, 0x55);
++
++      g_encoded_blit_types.clear();
++      g_encoded_copy_srcs.clear();
++      for (int k = 0; k < 8; ++k) {
++        init.initWithData(big_tex.ptr(), big_alloc.ptr(), 0, 0, big_data.data(), 1024 * 4, 0, 0);
++      }
++      g_reject_all_new_buffer = true;
++      init.initWithData(ds_tex.ptr(), ds_alloc.ptr(), 0, 0, ds_data.data(), 8 * 8, 0, 0);
++      g_reject_all_new_buffer = false;
++      init.flushToWait();
++      assert(g_encoded_copy_srcs.size() == 10);
++    }
++
++    // Zero-buffer growth: single commit (no double-flush), old zero buffer kept alive during commit then freed.
++    WMTTextureInfo rgba_info = ds_info;
++    rgba_info.pixel_format = WMTPixelFormatRGBA8Unorm;
++    rgba_info.width = 64;
++    rgba_info.height = 64;
++    Rc<Texture> tex64 = new Texture(rgba_info, dev);
++    auto alloc64 = tex64->allocate(tf);
++
++    g_encoded_fill_buffers.clear();
++    g_commit_count = 0;
++    init.initWithZero(tex64.ptr(), alloc64.ptr(), 0, 0);
++    assert(g_encoded_fill_buffers.empty()); // still queued in current batch
++    obj_handle_t small_zero = 0;
++    {
++      // Flush small zero buffer creation first, or trigger growth while queued!
++      init.flushToWait();
++      assert(g_encoded_fill_buffers.size() == 1);
++      small_zero = g_encoded_fill_buffers[0];
++      assert(g_objects.contains(small_zero));
++    }
++
++    // Now queue a blit using small_zero, then immediately request a LARGER zero buffer in the same batch.
++    init.initWithZero(tex64.ptr(), alloc64.ptr(), 0, 0);
++    rgba_info.width = 128;
++    rgba_info.height = 128;
++    Rc<Texture> tex128 = new Texture(rgba_info, dev);
++    auto alloc128 = tex128->allocate(tf);
++
++    bool old_alive_at_first_commit = false;
++    g_on_commit_hooks.push_back([&]() {
++      if (g_commit_count == 1)
++        old_alive_at_first_commit = g_objects.contains(small_zero);
++    });
++    g_commit_count = 0;
++    g_encoded_fill_buffers.clear();
++    init.initWithZero(tex128.ptr(), alloc128.ptr(), 0, 0);
++    assert(g_commit_count == 1); // H4: NO double-flush!
++    assert(old_alive_at_first_commit);
++    assert(!g_objects.contains(small_zero)); // old zero_buffer released after commit
++    g_on_commit_hooks.clear();
++    init.flushToWait();
++    assert(g_encoded_fill_buffers.size() == 1);
++    obj_handle_t med_zero = g_encoded_fill_buffers[0];
++
++    // If newBuffer fails when growing zero_buffer_, must NOT encode FillBuffer with buffer == 0.
++    rgba_info.width = 256;
++    rgba_info.height = 256;
++    Rc<Texture> tex256 = new Texture(rgba_info, dev);
++    auto alloc256 = tex256->allocate(tf);
++    g_reject_all_new_buffer = true;
++    g_encoded_fill_buffers.clear();
++    init.initWithZero(tex256.ptr(), alloc256.ptr(), 0, 0);
++    init.flushToWait();
++    g_reject_all_new_buffer = false;
++    assert(!g_objects.contains(med_zero));
++  }
++
++  // 5. C4 & H7: TryEliminateClearWithDiscard & Discard ordering checks.
++  {
++    int a0 = 0, a1 = 0;
++    FakeView v0{&a0}, v1{&a1};
++    auto is_null = [](const FakeEncoder *e) { return e->type == EncoderType::Null; };
++    auto is_discard = [](const FakeEncoder *e) { return e->type == EncoderType::Discard; };
++    auto is_carrier = [](const FakeEncoder *e) {
++      return e->type == EncoderType::Render || e->type == EncoderType::Clear;
++    };
++    auto is_barrier = [](const FakeEncoder *e) { return e->type == EncoderType::SignalEvent; };
++    auto is_render = [](const FakeEncoder *e) { return e->type == EncoderType::Render; };
++
++    // (a) Partial DSV discard: keeps Clear intact.
++    {
++      FakeClear clr;
++      clr.attachment = &v0;
++      clr.clear_dsv = 3;
++      clr.fence_update.set(10);
++      FakeDiscard disc;
++      disc.attachment = &v0;
++      disc.discard_planes = 1;
++      FakeRender rnd;
++      FakeEncoder *encs[] = {&clr, &disc, &rnd};
++      assert((!TryEliminateClearWithDiscard<FakeEncoder, FakeClear, FakeDiscard, FakeRender>(
++          encs, 3, 0, 1, is_null, is_discard, is_carrier, is_barrier, is_render)));
++      assert(clr.clear_dsv == 2 && clr.fence_update.test(10));
++    }
++
++    // (b) [Clear, Discard, Render] forward carrier transfers fence_update & fence_wait.
++    {
++      FakeClear clr;
++      clr.attachment = &v0;
++      clr.fence_wait.set(8);
++      clr.fence_update.set(9);
++      FakeDiscard disc;
++      disc.attachment = &v0;
++      disc.discard_planes = 1;
++      FakeRender rnd;
++      rnd.fence_wait_vertex.set(9);
++      rnd.fence_update.set(10);
++      FakeEncoder *encs[] = {&clr, &disc, &rnd};
++      assert((TryEliminateClearWithDiscard<FakeEncoder, FakeClear, FakeDiscard, FakeRender>(
++          encs, 3, 0, 1, is_null, is_discard, is_carrier, is_barrier, is_render)));
++      assert(rnd.fence_update.test(9) && rnd.fence_update.test(10));
++      assert(rnd.fence_wait.test(8) && !rnd.fence_wait.test(9));
++      assert(rnd.fence_wait_vertex.test(8) && !rnd.fence_wait_vertex.test(9));
++    }
++
++    // (c) [Render, Clear, Discard] backward carrier preserves fence_update & allows DontCare.
++    {
++      FakeRender rnd;
++      rnd.colors[0] = {&v0, WMTLoadActionLoad, WMTStoreActionStore};
++      rnd.fence_update.set(11);
++      FakeClear clr;
++      clr.attachment = &v0;
++      clr.fence_update.set(12);
++      FakeDiscard disc;
++      disc.attachment = &v0;
++      disc.discard_planes = 1;
++      FakeEncoder *encs[] = {&rnd, &clr, &disc};
++      assert((TryEliminateClearWithDiscard<FakeEncoder, FakeClear, FakeDiscard, FakeRender>(
++          encs, 3, 1, 2, is_null, is_discard, is_carrier, is_barrier, is_render)));
++      assert(rnd.fence_update.test(11) && rnd.fence_update.test(12));
++      OptimizeRenderToDiscardStoreActions(&rnd, &disc);
++      assert(rnd.colors[0].store_action == WMTStoreActionDontCare);
++    }
++
++    // (d) Isolated [Clear, Discard] without carrier keeps Clear intact.
++    {
++      FakeClear clr;
++      clr.attachment = &v0;
++      clr.fence_update.set(13);
++      FakeDiscard disc;
++      disc.attachment = &v0;
++      disc.discard_planes = 1;
++      FakeEncoder *encs[] = {&clr, &disc};
++      assert((!TryEliminateClearWithDiscard<FakeEncoder, FakeClear, FakeDiscard, FakeRender>(
++          encs, 2, 0, 1, is_null, is_discard, is_carrier, is_barrier, is_render)));
++      assert(clr.attachment == &v0 && clr.fence_update.test(13));
++    }
++
++    // Structural checks on C4, M8, H1, H6.
++    assert(ctx_src.find("pending_discards_.push_back") != std::string::npos);
++    assert(ctx_src.find("flushPendingDiscards();") != std::string::npos);
++    assert(ctx_src.find("saved_discarded") != std::string::npos);
++    assert(d3d11_ctx_src.find("BlitEncoderActive") != std::string::npos);
++    assert(d3d11_ctx_src.find("PromotePixelFormatView(tex.ptr(), skip_copy_on_clear_deferred_pfv_);") != std::string::npos);
++    assert(d3d11_ctx_src.find("allocation->updateContents(copy_offset, pSrcData, copy_len, sub);\n            return;") !=
++           std::string::npos);
++    assert(winemetal_unix_src.find("int saved_errno = errno;") != std::string::npos);
++    assert(winemetal_unix_src.find("params->ret_pso && !err && info->binary_archive_for_serialization") !=
++           std::string::npos);
++    assert(winemetal_thunks_src.find("params.ret_error = 0;\n  UNIX_CALL(113, &params);") != std::string::npos);
++  }
++
++  // 6. H2, H3, M7: task_scheduler promote race stress, promoted_tasks_ cleanup, and scaling.
++  {
++    for (int iter = 0; iter < 50; ++iter) {
++      task_scheduler<SchedTask *> sched(/*thread_limit=*/2, /*max_low_priority_inflight=*/1);
++      std::promise<void> block_lp;
++      auto lp_gate = block_lp.get_future().share();
++      std::promise<void> block_dep;
++      auto dep_gate = block_dep.get_future().share();
++
++      SchedTask lp_blocker;
++      lp_blocker.signal_entered = true;
++      lp_blocker.gate = lp_gate;
++      SchedTask dep;
++      dep.gate = dep_gate;
++      SchedTask child;
++      child.dep = &dep;
++
++      sched.submit_low_priority(&lp_blocker);
++      assert(lp_blocker.entered.get_future().wait_for(std::chrono::seconds(5)) == std::future_status::ready);
++      sched.submit(&dep);
++      sched.submit_low_priority(&child);
++
++      // Concurrently release dep and promote child while lp_blocker occupies the only low-prio slot.
++      std::thread t_dep([&]() { block_dep.set_value(); });
++      std::thread t_prom([&]() { sched.promote(&child); });
++      t_dep.join();
++      t_prom.join();
++
++      auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
++      while (!child.done.load(std::memory_order_acquire)) {
++        assert(std::chrono::steady_clock::now() < deadline);
++        std::this_thread::yield();
++      }
++      assert(child.ran.load(std::memory_order_acquire));
++      assert(sched.promoted_task_count() == 0);
++
++      block_lp.set_value();
++      sched.shutdown();
++    }
++
++    // M7: scaling beyond max_low_priority_inflight when promoted continuations wake together.
++    {
++      task_scheduler<SchedTask *> sched(/*thread_limit=*/4, /*max_low_priority_inflight=*/1);
++      std::promise<void> dep_p, hold_p;
++      auto dep_gate = dep_p.get_future().share();
++      auto hold_gate = hold_p.get_future().share();
++
++      SchedTask dep;
++      dep.gate = dep_gate;
++      SchedTask c1, c2, c3;
++      c1.dep = &dep;
++      c2.dep = &dep;
++      c3.dep = &dep;
++      c1.gate = hold_gate;
++      c2.gate = hold_gate;
++      c3.gate = hold_gate;
++
++      sched.submit(&dep);
++      sched.submit_low_priority(&c1);
++      sched.submit_low_priority(&c2);
++      sched.submit_low_priority(&c3);
++      for (int i = 0; i < 200; ++i)
++        std::this_thread::yield();
++      sched.promote(&c1);
++      sched.promote(&c2);
++      sched.promote(&c3);
++      dep_p.set_value();
++
++      auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
++      while (sched.thread_count() < 3 && std::chrono::steady_clock::now() < deadline)
++        std::this_thread::yield();
++      assert(sched.thread_count() >= 3 && sched.thread_count() <= 4);
++
++      hold_p.set_value();
++      sched.shutdown();
++      assert(sched.promoted_task_count() == 0);
++    }
++  }
++
++  // 7. H5: CommandList::emit null buffer guard & moveonly_list null guard.
++  {
++    CommandList<int> list;
++    assert(list.emit([](int &) {}, nullptr) == 0);
++    int dummy = 0;
++    list.execute(dummy);
++
++    moveonly_list<int> empty_list(nullptr, 4);
++    assert(empty_list.size() == 0 && empty_list.data() == nullptr);
++  }
++
++  // 8. M3: VisibilityResultQuery::issue null readbackBuffer & VisibilityResultReadback unmapped no-pool.
++  {
++    VisibilityResultQuery q;
++    q.begin(1, 0);
++    q.end(1, 2);
++    q.issue(1, nullptr, 4);
++    uint64_t val = 999;
++    assert(q.getValue(&val) && val == 0);
++
++    WMT::Device dev{alloc_obj(ObjKind::Texture)};
++    Rc<VisibilityBufferPool> vpool = new VisibilityBufferPool();
++    std::vector<Rc<VisibilityResultQuery>> qs;
++    qs.push_back(new VisibilityResultQuery());
++    qs[0]->begin(2, 0);
++    qs[0]->end(2, 1);
++    {
++      VisibilityResultReadback rb(dev, 2, 1, qs, vpool);
++      // Simulate unmapped buffer (e.g. __i386__ high_part != 0)
++      rb.visibility_result_heap_info.memory.set(nullptr);
++    }
++    uint64_t val2 = 999;
++    assert(qs[0]->getValue(&val2) && val2 == 0);
++    VisibilityBufferPool::Entry out{};
++    assert(!vpool->acquire(8, out));
++  }
++
++  return 0;
++}

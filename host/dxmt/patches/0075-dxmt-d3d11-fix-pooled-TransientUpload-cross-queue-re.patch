@@ -1,0 +1,323 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 21:37:15 +0100
+Subject: [PATCH 75/85] dxmt,d3d11: fix pooled TransientUpload/cross-queue
+ residency, static buffer bloat, catalog shutdown spin and PSO
+ canonicalization
+
+---
+ src/d3d11/d3d11_buffer.cpp         | 14 +++++++++++---
+ src/d3d11/d3d11_context_impl.cpp   |  4 ++++
+ src/d3d11/d3d11_pipeline.hpp       |  1 +
+ src/d3d11/d3d11_pipeline_cache.cpp | 20 ++++++++++++++------
+ src/dxmt/dxmt_allocation.cpp       |  2 +-
+ src/dxmt/dxmt_allocation.hpp       |  8 ++++++--
+ src/dxmt/dxmt_buffer.cpp           | 15 +++++++++++----
+ src/dxmt/dxmt_dynamic.cpp          | 12 ++++++++----
+ src/dxmt/dxmt_pipeline_catalog.hpp |  5 +++--
+ src/dxmt/dxmt_texture.cpp          | 14 ++++++++++----
+ 10 files changed, 69 insertions(+), 26 deletions(-)
+
+diff --git a/src/d3d11/d3d11_buffer.cpp b/src/d3d11/d3d11_buffer.cpp
+index cade3fa2533a2527632ed7beb36e1331bdea1ebd..b7a7031f75943783d3c65d03027c24d8c89cd5d4 100644
+--- a/src/d3d11/d3d11_buffer.cpp
++++ b/src/d3d11/d3d11_buffer.cpp
+@@ -83,11 +83,12 @@ public:
+   D3D11Buffer(const tag_buffer::DESC1 *pDesc, const D3D11_SUBRESOURCE_DATA *pInitialData, MTLD3D11Device *device) :
+       TResourceBase<tag_buffer>(*pDesc, device) {
+     buffer_ = new Buffer(pDesc->ByteWidth, device->GetMTLDevice());
++    const bool is_constant_buffer = (pDesc->BindFlags & D3D11_BIND_CONSTANT_BUFFER) != 0;
+     bool shared_small_default =
+         pDesc->Usage == D3D11_USAGE_DEFAULT &&
+         !(pDesc->BindFlags & kD3D11OutputBindFlags) &&
+         device->GetMTLDevice().hasUnifiedMemory() &&
+-        ((pDesc->BindFlags & D3D11_BIND_CONSTANT_BUFFER) || pDesc->ByteWidth <= 65536);
++        (is_constant_buffer || pDesc->ByteWidth <= 65536);
+     Flags<BufferAllocationFlag> flags;
+     if (!m_parent->IsTraced() && (pDesc->Usage == D3D11_USAGE_DYNAMIC || shared_small_default) &&
+         !CpuCachedDynamicResources())
+@@ -97,7 +98,11 @@ public:
+       flags.set(BufferAllocationFlag::GpuReadonly);
+     if (pDesc->Usage != D3D11_USAGE_DYNAMIC) {
+       if (shared_small_default) {
+-        flags.set(BufferAllocationFlag::SuballocateFromOnePage);
++        if (is_constant_buffer)
++          flags.set(BufferAllocationFlag::SuballocateFromOnePage);
++#ifdef __i386__
++        flags.set(BufferAllocationFlag::CpuPlaced);
++#endif
+       } else if (pInitialData) {
+         flags.set(BufferAllocationFlag::GpuManaged);
+       } else if (pDesc->BindFlags & kD3D11OutputBindFlags) {
+@@ -124,7 +129,10 @@ public:
+     structured = pDesc->MiscFlags & D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
+     allow_raw_view = pDesc->MiscFlags & D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS;
+     if (!(desc.BindFlags & kD3D11OutputBindFlags)) {
+-      dynamic_ = new DynamicBuffer(buffer_.ptr(), flags);
++      auto dynamic_flags = flags;
++      if (shared_small_default)
++        dynamic_flags.set(BufferAllocationFlag::SuballocateFromOnePage);
++      dynamic_ = new DynamicBuffer(buffer_.ptr(), dynamic_flags);
+     }
+   }
+ 
+diff --git a/src/d3d11/d3d11_context_impl.cpp b/src/d3d11/d3d11_context_impl.cpp
+index 6d750282eee75b7dec2c5c25256eb215876c58b5..71fffc452bc01c8df6d924008eeefd3ed3eafd33 100644
+--- a/src/d3d11/d3d11_context_impl.cpp
++++ b/src/d3d11/d3d11_context_impl.cpp
+@@ -5081,6 +5081,10 @@ public:
+ 
+     MTL_GRAPHICS_PIPELINE_DESC pipelineDesc;
+     InitializeGraphicsPipelineDesc<IndexedDraw>(pipelineDesc);
++    pipelineDesc.NumColorAttachments = std::min<UINT>(pipelineDesc.NumColorAttachments, 8u);
++    pipelineDesc.HullShader = nullptr;
++    pipelineDesc.DomainShader = nullptr;
++    pipelineDesc.GeometryShader = nullptr;
+     pipelineDesc.IndexBufferFormat = SM50_INDEX_BUFFER_FORMAT_NONE;
+     pipelineDesc.GSStripTopology = false;
+ 
+diff --git a/src/d3d11/d3d11_pipeline.hpp b/src/d3d11/d3d11_pipeline.hpp
+index f812a8094d94b7da90043cbc9505b38022f774e3..f620215ea879a629a50f95486cfd3bf2c62df23b 100644
+--- a/src/d3d11/d3d11_pipeline.hpp
++++ b/src/d3d11/d3d11_pipeline.hpp
+@@ -67,6 +67,7 @@ template <> struct hash<MTL_GRAPHICS_PIPELINE_DESC> {
+     state.add((size_t)v.GSStripTopology);
+     state.add((size_t)v.SampleMask);
+     state.add((size_t)v.GSPassthrough);
++    state.add((size_t)v.RasterizationEnabled);
+     state.add((size_t)v.SampleCount);
+     state.add((size_t)num_color);
+     for (unsigned i = 0; i < num_color; i++) {
+diff --git a/src/d3d11/d3d11_pipeline_cache.cpp b/src/d3d11/d3d11_pipeline_cache.cpp
+index 651e61a63720d74e8d8e2ce57bfa030ef8298f75..232768435277fc0bf64b48aaef884a2062c4d2e7 100644
+--- a/src/d3d11/d3d11_pipeline_cache.cpp
++++ b/src/d3d11/d3d11_pipeline_cache.cpp
+@@ -743,6 +743,9 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
+     // prewarmed recipes and across index formats.
+     MTL_GRAPHICS_PIPELINE_DESC desc = *pDesc;
+     desc.NumColorAttachments = std::min<UINT>(desc.NumColorAttachments, 8u);
++    desc.HullShader = nullptr;
++    desc.DomainShader = nullptr;
++    desc.GeometryShader = nullptr;
+     desc.IndexBufferFormat = SM50_INDEX_BUFFER_FORMAT_NONE;
+     desc.GSStripTopology = false;
+ 
+@@ -794,19 +797,21 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
+   void GetGeometryPipeline(
+       MTL_GRAPHICS_PIPELINE_DESC *pDesc,
+       MTLCompiledGeometryPipeline **ppPipeline) override {
++    MTL_GRAPHICS_PIPELINE_DESC desc = *pDesc;
++    desc.NumColorAttachments = std::min<UINT>(desc.NumColorAttachments, 8u);
+     {
+       std::shared_lock<dxmt::shared_mutex> shared_lock(mutex_gs_);
+-      if (auto iter = pipelines_gs_.find(*pDesc); iter != pipelines_gs_.end()) {
++      if (auto iter = pipelines_gs_.find(desc); iter != pipelines_gs_.end()) {
+         *ppPipeline = iter->second.get();
+         return;
+       }
+     }
+     std::unique_lock<dxmt::shared_mutex> lock(mutex_gs_);
+-    if (auto iter = pipelines_gs_.find(*pDesc); iter != pipelines_gs_.end()) {
++    if (auto iter = pipelines_gs_.find(desc); iter != pipelines_gs_.end()) {
+       *ppPipeline = iter->second.get();
+       return;
+     }
+-    auto [iter, inserted] = pipelines_gs_.insert({*pDesc, CreateGeometryPipeline(device, pDesc, &archive_manager_)});
++    auto [iter, inserted] = pipelines_gs_.insert({desc, CreateGeometryPipeline(device, &desc, &archive_manager_)});
+     if (!inserted) {
+       D3D11_ASSERT(0 && "duplicated geometry pipeline");
+     } else {
+@@ -818,19 +823,22 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
+   void GetTessellationPipeline(MTL_GRAPHICS_PIPELINE_DESC * pDesc,
+                                    MTLCompiledTessellationMeshPipeline *
+                                        *ppPipeline) override {
++    MTL_GRAPHICS_PIPELINE_DESC desc = *pDesc;
++    desc.NumColorAttachments = std::min<UINT>(desc.NumColorAttachments, 8u);
++    desc.GSStripTopology = false;
+     {
+       std::shared_lock<dxmt::shared_mutex> shared_lock(mutex_ts_);
+-      if (auto iter = pipelines_ts_.find(*pDesc); iter != pipelines_ts_.end()) {
++      if (auto iter = pipelines_ts_.find(desc); iter != pipelines_ts_.end()) {
+         *ppPipeline = iter->second.get();
+         return;
+       }
+     }
+     std::unique_lock<dxmt::shared_mutex> lock(mutex_ts_);
+-    if (auto iter = pipelines_ts_.find(*pDesc); iter != pipelines_ts_.end()) {
++    if (auto iter = pipelines_ts_.find(desc); iter != pipelines_ts_.end()) {
+       *ppPipeline = iter->second.get();
+       return;
+     }
+-    auto [iter, inserted] = pipelines_ts_.insert({*pDesc, CreateTessellationMeshPipeline(device, pDesc, &archive_manager_)});
++    auto [iter, inserted] = pipelines_ts_.insert({desc, CreateTessellationMeshPipeline(device, &desc, &archive_manager_)});
+     if (!inserted) {
+       D3D11_ASSERT(0 && "duplicated tessellation pipeline");
+     } else {
+diff --git a/src/dxmt/dxmt_allocation.cpp b/src/dxmt/dxmt_allocation.cpp
+index 29c9c22116fdf4dc0b1df6a388c3fc08995abf6e..ea9adba1e1fa0b144127db551c57f68e18fb80eb 100644
+--- a/src/dxmt/dxmt_allocation.cpp
++++ b/src/dxmt/dxmt_allocation.cpp
+@@ -26,7 +26,7 @@ namespace dxmt {
+ 
+ void
+ Allocation::incRef() {
+-  refcount_.fetch_add(1u, std::memory_order_acquire);
++  refcount_.fetch_add(1u, std::memory_order_relaxed);
+ };
+ 
+ void
+diff --git a/src/dxmt/dxmt_allocation.hpp b/src/dxmt/dxmt_allocation.hpp
+index c0b1db11ee85cbf17f833b219ea0aa3a6c6fe7b5..a5853e10f8d6d7dce253fbe319303d255b487181 100644
+--- a/src/dxmt/dxmt_allocation.hpp
++++ b/src/dxmt/dxmt_allocation.hpp
+@@ -84,10 +84,14 @@ public:
+       }
+       return false;
+     }
++    if (residency_set_.ptr()) {
++      residency_set_->remove(residency_object_, residency_bytes_);
++      residency_set_ = nullptr;
++      residency_object_ = {};
++      residency_bytes_ = 0;
++    }
+     if (!residency_set->tryAdd(object, bytes))
+       return false;
+-    if (residency_set_.ptr())
+-      residency_set_->remove(residency_object_, residency_bytes_);
+     residency_set_ = residency_set;
+     residency_object_ = object;
+     residency_bytes_ = bytes;
+diff --git a/src/dxmt/dxmt_buffer.cpp b/src/dxmt/dxmt_buffer.cpp
+index aa5f06dea6316b287f675b73ea1df6908955e32b..60e17d78e79d278493edd4bc11653677462698f9 100644
+--- a/src/dxmt/dxmt_buffer.cpp
++++ b/src/dxmt/dxmt_buffer.cpp
+@@ -58,13 +58,17 @@ BufferAllocation::BufferAllocation(WMT::Device device, const WMTBufferInfo &info
+   info_.length = std::max(info_.length, 256ull);
+   suballocation_size_ = info_.length;
+   constexpr uint64_t kMaxSuballocBufferBytes = 256 * 1024;
+-  constexpr uint64_t kMaxSuballocSlabBytes = 1024 * 1024;
++  constexpr uint64_t kMaxSuballocSlabBytes = 256 * 1024;
+   if (flags_.test(BufferAllocationFlag::SuballocateFromOnePage) && suballocation_size_ <= kMaxSuballocBufferBytes) {
+     suballocation_size_ = align(info_.length, 16);
+     const uint64_t min_slab =
+         flags_.test(BufferAllocationFlag::SuballocLargeSlab) ? (64ull * 1024) : (16ull * 1024);
+-    uint64_t slab_bytes = std::max<uint64_t>(min_slab, align(suballocation_size_ * 4, DXMT_PAGE_SIZE));
+-    slab_bytes = std::min<uint64_t>(slab_bytes, kMaxSuballocSlabBytes);
++    const uint64_t multiplier = (suballocation_size_ <= 16ull * 1024) ? 4u : 2u;
++    uint64_t slab_bytes = std::max<uint64_t>(min_slab, align(suballocation_size_ * multiplier, DXMT_PAGE_SIZE));
++    slab_bytes = std::max<uint64_t>(
++        std::min<uint64_t>(slab_bytes, kMaxSuballocSlabBytes),
++        align(suballocation_size_, DXMT_PAGE_SIZE)
++    );
+     suballocation_count_ = slab_bytes / suballocation_size_;
+     info_.length = slab_bytes;
+   }
+@@ -88,7 +92,10 @@ BufferAllocation::BufferAllocation(WMT::Device device, const WMTBufferInfo &info
+     gpuAddress_ = info_.gpu_address;
+     mappedMemory_ = info_.memory.get_accessible_or_null();
+   } else if (residency_set.ptr()) {
+-    initResidency(std::move(residency_set), residency_object, residency_bytes);
++    if (residencyHint() == ResidencyHint::TransientUpload)
++      residency_set->remove(residency_object, residency_bytes);
++    else
++      initResidency(std::move(residency_set), residency_object, residency_bytes);
+   }
+ };
+ 
+diff --git a/src/dxmt/dxmt_dynamic.cpp b/src/dxmt/dxmt_dynamic.cpp
+index 63f0c6dd2d8dee4af214461b938da4d247cd75b1..90d50f68a130dbfdf387d6150cf28f7524eb8a5e 100644
+--- a/src/dxmt/dxmt_dynamic.cpp
++++ b/src/dxmt/dxmt_dynamic.cpp
+@@ -9,13 +9,15 @@ DynamicBuffer::DynamicBuffer(Buffer *buffer, Flags<BufferAllocationFlag> flags)
+ 
+ void
+ DynamicBuffer::incRef() {
+-  refcount_.fetch_add(1u, std::memory_order_acquire);
++  refcount_.fetch_add(1u, std::memory_order_relaxed);
+ };
+ 
+ void
+ DynamicBuffer::decRef() {
+-  if (refcount_.fetch_sub(1u, std::memory_order_release) == 1u)
++  if (refcount_.fetch_sub(1u, std::memory_order_release) == 1u) {
++    std::atomic_thread_fence(std::memory_order_acquire);
+     delete this;
++  }
+ };
+ 
+ Rc<BufferAllocation>
+@@ -82,13 +84,15 @@ DynamicLinearTexture::DynamicLinearTexture(Texture *texture, Flags<TextureAlloca
+ 
+ void
+ DynamicLinearTexture::incRef() {
+-  refcount_.fetch_add(1u, std::memory_order_acquire);
++  refcount_.fetch_add(1u, std::memory_order_relaxed);
+ };
+ 
+ void
+ DynamicLinearTexture::decRef() {
+-  if (refcount_.fetch_sub(1u, std::memory_order_release) == 1u)
++  if (refcount_.fetch_sub(1u, std::memory_order_release) == 1u) {
++    std::atomic_thread_fence(std::memory_order_acquire);
+     delete this;
++  }
+ };
+ 
+ Rc<TextureAllocation>
+diff --git a/src/dxmt/dxmt_pipeline_catalog.hpp b/src/dxmt/dxmt_pipeline_catalog.hpp
+index 0c9d05e1acabbe70e69d1f292799900e402be77f..1873723084af0cff73ec5162920fcd7e28d4e5d9 100644
+--- a/src/dxmt/dxmt_pipeline_catalog.hpp
++++ b/src/dxmt/dxmt_pipeline_catalog.hpp
+@@ -273,12 +273,13 @@ private:
+           dirty_count_ = 0;
+         }
+       }
+-      if (!path.empty() && !writeSnapshot(path, snapshot)) {
++      bool write_failed = !path.empty() && !writeSnapshot(path, snapshot);
++      if (write_failed) {
+         std::lock_guard<dxmt::mutex> lock(mutex_);
+         dirty_count_ += flushed_dirty;
+       }
+       std::lock_guard<dxmt::mutex> lock(mutex_);
+-      if (stop_writer_ && dirty_count_ == 0)
++      if (stop_writer_ && (dirty_count_ == 0 || write_failed))
+         break;
+     }
+   }
+diff --git a/src/dxmt/dxmt_texture.cpp b/src/dxmt/dxmt_texture.cpp
+index 0fb23e448ab83068693f32cc7ad0128905a629b9..5f3713da2fa45fe0f1791f8c7a8b32ac4618f17b 100644
+--- a/src/dxmt/dxmt_texture.cpp
++++ b/src/dxmt/dxmt_texture.cpp
+@@ -171,13 +171,15 @@ EstimateTextureBytes(const WMTTextureInfo &info) {
+ 
+ void
+ TextureView::incRef() {
+-  refcount_.fetch_add(1u, std::memory_order_acquire);
++  refcount_.fetch_add(1u, std::memory_order_relaxed);
+ };
+ 
+ void
+ TextureView::decRef() {
+-  if (refcount_.fetch_sub(1u, std::memory_order_release) == 1u)
++  if (refcount_.fetch_sub(1u, std::memory_order_release) == 1u) {
++    std::atomic_thread_fence(std::memory_order_acquire);
+     delete this;
++  }
+ };
+ 
+ TextureView::TextureView(TextureAllocation *allocation) :
+@@ -418,8 +420,12 @@ Texture::allocate(Flags<TextureAllocationFlag> flags) {
+         this, device_, std::move(buffer), mapped, gpu_address, buffer_length, buffer_info.options,
+         placed_buffer, info, bytes_per_row_, flags
+     );
+-    if (residency_set.ptr())
+-      allocation->initResidency(std::move(residency_set), residency_object, residency_bytes);
++    if (residency_set.ptr()) {
++      if (allocation->residencyHint() == ResidencyHint::TransientUpload)
++        residency_set->remove(residency_object, residency_bytes);
++      else
++        allocation->initResidency(std::move(residency_set), residency_object, residency_bytes);
++    }
+     return allocation;
+   }
+   auto texture = flags.test(TextureAllocationFlag::Shared) ? device_.newSharedTexture(info) : device_.newTexture(info);

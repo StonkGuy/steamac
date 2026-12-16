@@ -1,0 +1,483 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 21:36:13 +0100
+Subject: [PATCH 74/85] dxmt,d3d11,winemetal: wire LowPriorityCompile TLS hook,
+ fix query stall and ResidencySetTracker
+
+---
+ src/d3d11/d3d11_context_imm.cpp     |  6 ++--
+ src/d3d11/d3d11_pipeline_cache.cpp  |  1 +
+ src/d3d11/d3d11_query.cpp           |  5 +++
+ src/dxmt/dxmt_residency.hpp         | 34 +++++++++++++++-----
+ src/dxmt/dxmt_tasks.hpp             | 49 ++++++++++++++++++++---------
+ src/winemetal/unix/winemetal_unix.c | 45 ++++++++++++++++++++++++--
+ src/winemetal/winemetal.h           |  2 ++
+ src/winemetal/winemetal_thunks.c    | 15 +++++++++
+ 8 files changed, 129 insertions(+), 28 deletions(-)
+
+diff --git a/src/d3d11/d3d11_context_imm.cpp b/src/d3d11/d3d11_context_imm.cpp
+index d682538517a9de7cf28d7c78e47f6c6d2e5053e7..37289c4c912b99c27889a252301e2165f6e8cc24 100644
+--- a/src/d3d11/d3d11_context_imm.cpp
++++ b/src/d3d11/d3d11_context_imm.cpp
+@@ -492,7 +492,7 @@ public:
+       uint64_t *data_ptr = pData ? (uint64_t *)pData : &null_data;
+       auto *query = static_cast<MTLD3D11OcclusionQuery *>(pAsync);
+       hr = query->GetData(data_ptr);
+-      if (hr == S_FALSE && query->CheckStall())
++      if (hr == S_FALSE && (GetDataFlags & D3D11_ASYNC_GETDATA_DONOTFLUSH) && query->CheckStall())
+         GetDataFlags &= ~D3D11_ASYNC_GETDATA_DONOTFLUSH;
+       break;
+     }
+@@ -501,7 +501,7 @@ public:
+       BOOL *data_ptr = pData ? (BOOL *)pData : &null_data;
+       auto *query = static_cast<MTLD3D11OcclusionQuery *>(pAsync);
+       hr = query->GetData(data_ptr);
+-      if (hr == S_FALSE && query->CheckStall())
++      if (hr == S_FALSE && (GetDataFlags & D3D11_ASYNC_GETDATA_DONOTFLUSH) && query->CheckStall())
+         GetDataFlags &= ~D3D11_ASYNC_GETDATA_DONOTFLUSH;
+       break;
+     }
+@@ -510,7 +510,7 @@ public:
+       uint64_t *data_ptr = pData ? (uint64_t *)pData : &null_data;
+       auto *query = static_cast<MTLD3D11TimestampQuery *>(pAsync);
+       hr = query->GetData(data_ptr);
+-      if (hr == S_FALSE && query->CheckStall())
++      if (hr == S_FALSE && (GetDataFlags & D3D11_ASYNC_GETDATA_DONOTFLUSH) && query->CheckStall())
+         GetDataFlags &= ~D3D11_ASYNC_GETDATA_DONOTFLUSH;
+       break;
+     }
+diff --git a/src/d3d11/d3d11_pipeline_cache.cpp b/src/d3d11/d3d11_pipeline_cache.cpp
+index 555c97320cc0f09db94568421673faf117f97f07..651e61a63720d74e8d8e2ce57bfa030ef8298f75 100644
+--- a/src/d3d11/d3d11_pipeline_cache.cpp
++++ b/src/d3d11/d3d11_pipeline_cache.cpp
+@@ -914,6 +914,7 @@ public:
+       device(pDevice),
+       blend_states(pDevice),
+       so_layouts(pDevice) {
++    SetLowPriorityCompileHook(&WMTSetLowPriorityCompile);
+     if (prewarm_enabled_) {
+       std::string catalog_path = resolveCatalogPath(pDevice->GetDXMTDevice().metalVersion());
+       if (!catalog_path.empty()) {
+diff --git a/src/d3d11/d3d11_query.cpp b/src/d3d11/d3d11_query.cpp
+index 6ed4a39e4ccae8078be54b8cc271a2b6d69695c3..d4b3fc43ada6631396a10fef25659c20520097f2 100644
+--- a/src/d3d11/d3d11_query.cpp
++++ b/src/d3d11/d3d11_query.cpp
+@@ -42,6 +42,7 @@ class OcclusionQuery : public MTLD3DQueryBase<MTLD3D11OcclusionQuery> {
+       stall_counter_++;
+       return false;
+     }
++    stall_counter_ = 0;
+     return true;
+   }
+ 
+@@ -49,11 +50,13 @@ class OcclusionQuery : public MTLD3DQueryBase<MTLD3D11OcclusionQuery> {
+   Begin() override {
+     if (state_ == QueryState::Signaled) {
+       state_ = QueryState::Building;
++      stall_counter_ = 0;
+       return query_.ptr();
+     }
+     if (state_ == QueryState::Issued) {
+       // discard previous issued query
+       state_ = QueryState::Building;
++      stall_counter_ = 0;
+       query_ = new VisibilityResultQuery();
+       return query_.ptr();
+     }
+@@ -72,6 +75,7 @@ class OcclusionQuery : public MTLD3DQueryBase<MTLD3D11OcclusionQuery> {
+       // FIXME: it's effectively ignoring End() after End()
+       return nullptr;
+     }
++    stall_counter_ = 0;
+     state_ = QueryState::Issued;
+     return query_.ptr();
+   };
+@@ -125,6 +129,7 @@ class MTLD3D11TimestampQueryImpl : public MTLD3DQueryBase<MTLD3D11TimestampQuery
+       stall_counter_++;
+       return false;
+     }
++    stall_counter_ = 0;
+     return true;
+   }
+ 
+diff --git a/src/dxmt/dxmt_residency.hpp b/src/dxmt/dxmt_residency.hpp
+index c6e71394c2a16dacf41f5a369991f771a8084d83..f089d794b8cad42bff6c907d04c260625e6a16c1 100644
+--- a/src/dxmt/dxmt_residency.hpp
++++ b/src/dxmt/dxmt_residency.hpp
+@@ -42,6 +42,7 @@ public:
+       pending_removals_ = 0;
+       pending_removal_bytes_ = 0;
+       idle_ticks_ = 0;
++      cb_ticks_without_flush_ = 0;
+       resident_bytes_ = 0;
+     }
+     if (set_) {
+@@ -52,7 +53,7 @@ public:
+ 
+   void
+   incRef() {
+-    refcount_.fetch_add(1u, std::memory_order_acquire);
++    refcount_.fetch_add(1u, std::memory_order_relaxed);
+   }
+ 
+   void
+@@ -70,10 +71,11 @@ public:
+     std::lock_guard<dxmt::mutex> lock(mutex_);
+     if (budget_.max_alloc_bytes && bytes > budget_.max_alloc_bytes)
+       return false;
+-    if (budget_.max_total_bytes && resident_bytes_ + bytes > budget_.max_total_bytes)
++    if (budget_.max_total_bytes &&
++        (bytes > budget_.max_total_bytes || resident_bytes_ > budget_.max_total_bytes - bytes))
+       return false;
+     pending_add_.push_back(allocation);
+-    resident_bytes_ += bytes;
++    resident_bytes_ = satAdd(resident_bytes_, bytes);
+     return true;
+   }
+ 
+@@ -83,7 +85,7 @@ public:
+       return;
+     std::lock_guard<dxmt::mutex> lock(mutex_);
+     pending_add_.push_back(allocation);
+-    resident_bytes_ += bytes;
++    resident_bytes_ = satAdd(resident_bytes_, bytes);
+   }
+ 
+   void
+@@ -117,7 +119,7 @@ public:
+       }
+       resident_bytes_ = resident_bytes_ >= bytes ? resident_bytes_ - bytes : 0;
+       ++pending_removals_;
+-      pending_removal_bytes_ += bytes;
++      pending_removal_bytes_ = satAdd(pending_removal_bytes_, bytes);
+       should_commit =
+           pending_removals_ >= kMaxDeferredRemovals ||
+           (budget_.max_pending_removal_bytes && pending_removal_bytes_ >= budget_.max_pending_removal_bytes);
+@@ -126,6 +128,7 @@ public:
+         pending_removals_ = 0;
+         pending_removal_bytes_ = 0;
+         idle_ticks_ = 0;
++        cb_ticks_without_flush_ = 0;
+       }
+     }
+     // Unlink synchronously while the Metal object is still alive, outside mutex_.
+@@ -143,12 +146,15 @@ public:
+     std::vector<WMT::Allocation> adds;
+     {
+       std::lock_guard<dxmt::mutex> lock(mutex_);
+-      if (pending_add_.empty() && pending_removals_ == 0)
++      if (pending_add_.empty() && pending_removals_ == 0) {
++        cb_ticks_without_flush_ = 0;
+         return;
++      }
+       adds.swap(pending_add_);
+       pending_removals_ = 0;
+       pending_removal_bytes_ = 0;
+       idle_ticks_ = 0;
++      cb_ticks_without_flush_ = 0;
+     }
+     if (!adds.empty())
+       set_.addAllocations(adds.data(), adds.size());
+@@ -163,15 +169,19 @@ public:
+     std::vector<WMT::Allocation> adds;
+     {
+       std::lock_guard<dxmt::mutex> lock(mutex_);
++      if (pending_removals_ == 0)
++        cb_ticks_without_flush_ = 0;
+       bool removal_flush =
+           pending_removals_ >= kMaxDeferredRemovals ||
+-          (budget_.max_pending_removal_bytes && pending_removal_bytes_ >= budget_.max_pending_removal_bytes);
++          (budget_.max_pending_removal_bytes && pending_removal_bytes_ >= budget_.max_pending_removal_bytes) ||
++          (pending_removals_ > 0 && ++cb_ticks_without_flush_ >= kMaxDeferredRemovals);
+       if (pending_add_.empty() && !removal_flush)
+         return;
+       adds.swap(pending_add_);
+       pending_removals_ = 0;
+       pending_removal_bytes_ = 0;
+       idle_ticks_ = 0;
++      cb_ticks_without_flush_ = 0;
+     }
+     if (!adds.empty())
+       set_.addAllocations(adds.data(), adds.size());
+@@ -188,18 +198,20 @@ public:
+       std::lock_guard<dxmt::mutex> lock(mutex_);
+       if (pending_add_.empty() && pending_removals_ == 0) {
+         idle_ticks_ = 0;
++        cb_ticks_without_flush_ = 0;
+         return;
+       }
+       bool removal_flush =
+           pending_removals_ >= kMaxDeferredRemovals ||
+           (budget_.max_pending_removal_bytes && pending_removal_bytes_ >= budget_.max_pending_removal_bytes) ||
+-          ++idle_ticks_ >= kIdleFlushInterval;
++          (pending_removals_ > 0 && ++idle_ticks_ >= kIdleFlushInterval);
+       if (pending_add_.empty() && !removal_flush)
+         return;
+       adds.swap(pending_add_);
+       pending_removals_ = 0;
+       pending_removal_bytes_ = 0;
+       idle_ticks_ = 0;
++      cb_ticks_without_flush_ = 0;
+     }
+     if (!adds.empty())
+       set_.addAllocations(adds.data(), adds.size());
+@@ -234,7 +246,13 @@ private:
+   uint32_t pending_removals_ = 0;
+   uint64_t pending_removal_bytes_ = 0;
+   uint64_t resident_bytes_ = 0;
++  static uint64_t
++  satAdd(uint64_t a, uint64_t b) noexcept {
++    return (UINT64_MAX - a < b) ? UINT64_MAX : (a + b);
++  }
++
+   uint32_t idle_ticks_ = 0;
++  uint32_t cb_ticks_without_flush_ = 0;
+ };
+ 
+ enum DXMT_RESOURCE_RESIDENCY : uint32_t {
+diff --git a/src/dxmt/dxmt_tasks.hpp b/src/dxmt/dxmt_tasks.hpp
+index 7b060ff2ae892afc7eac34775678b52894a172fe..c0764621c816a08c3d13c62fb5aa0aafb3e73eab 100644
+--- a/src/dxmt/dxmt_tasks.hpp
++++ b/src/dxmt/dxmt_tasks.hpp
+@@ -11,8 +11,16 @@
+ 
+ namespace dxmt {
+ 
++using LowPriorityCompileHook = void (*)(bool);
++
++inline std::atomic<LowPriorityCompileHook> g_low_priority_compile_hook{nullptr};
+ inline thread_local bool g_low_priority_compile_thread = false;
+ 
++inline void
++SetLowPriorityCompileHook(LowPriorityCompileHook hook) noexcept {
++  g_low_priority_compile_hook.store(hook, std::memory_order_release);
++}
++
+ inline bool
+ IsLowPriorityCompileThread() noexcept {
+   return g_low_priority_compile_thread;
+@@ -20,17 +28,25 @@ IsLowPriorityCompileThread() noexcept {
+ 
+ class ScopedLowPriorityCompile {
+ public:
+-  explicit ScopedLowPriorityCompile(bool low_priority) : prev_(g_low_priority_compile_thread) {
++  explicit ScopedLowPriorityCompile(bool low_priority) :
++      prev_(g_low_priority_compile_thread),
++      hook_(g_low_priority_compile_hook.load(std::memory_order_acquire)) {
+     g_low_priority_compile_thread = low_priority;
++    if (hook_ && low_priority != prev_)
++      hook_(low_priority);
+   }
+   ~ScopedLowPriorityCompile() {
++    bool cur = g_low_priority_compile_thread;
+     g_low_priority_compile_thread = prev_;
++    if (hook_ && prev_ != cur)
++      hook_(prev_);
+   }
+   ScopedLowPriorityCompile(const ScopedLowPriorityCompile &) = delete;
+   ScopedLowPriorityCompile &operator=(const ScopedLowPriorityCompile &) = delete;
+ 
+ private:
+   bool prev_;
++  LowPriorityCompileHook hook_;
+ };
+ 
+ template <typename Task> struct task_trait {
+@@ -182,9 +198,11 @@ task_scheduler<Task>::worker_func() {
+               continuation_buffer.push_back(entry);
+             }
+             task_continuation_.erase(range.first, range.second);
++            promoted_tasks_.erase(continuation);
+             task_trait.set_done(continuation);
+           }
+           if (!continuation_buffer.empty()) {
++            const size_t n_cont = continuation_buffer.size();
+             {
+               std::unique_lock<dxmt::mutex> lock(worker_mutex_);
+               for (auto &[cont_task, cont_low_prio] : continuation_buffer) {
+@@ -194,7 +212,10 @@ task_scheduler<Task>::worker_func() {
+                   task_continuation_queue_.push(cont_task);
+               }
+             }
+-            worker_cond_.notify_all();
++            if (n_cont == 1)
++              worker_cond_.notify_one();
++            else
++              worker_cond_.notify_all();
+             continuation_buffer.clear();
+           }
+         } else {
+@@ -253,6 +274,17 @@ task_scheduler<Task>::submit_low_priority(Task task) {
+ template <typename Task>
+ void
+ task_scheduler<Task>::promote(Task task) {
++  {
++    struct task_trait<Task> task_trait;
++    std::unique_lock<dxmt::mutex> lock(deps_mutex_);
++    if (task_trait.get_done(task))
++      return;
++    promoted_tasks_.insert(task);
++    for (auto &[dep, waiting] : task_continuation_) {
++      if (waiting.first == task)
++        waiting.second = false;
++    }
++  }
+   {
+     std::unique_lock<dxmt::mutex> lock(worker_mutex_);
+     if (destroyed.load())
+@@ -265,22 +297,11 @@ task_scheduler<Task>::promote(Task task) {
+           workers_.emplace_back([this]() { worker_func(); });
+           threads++;
+         }
+-        worker_cond_.notify_all();
++        worker_cond_.notify_one();
+         return;
+       }
+     }
+   }
+-  {
+-    struct task_trait<Task> task_trait;
+-    std::unique_lock<dxmt::mutex> lock(deps_mutex_);
+-    if (task_trait.get_done(task))
+-      return;
+-    promoted_tasks_.insert(task);
+-    for (auto &[dep, waiting] : task_continuation_) {
+-      if (waiting.first == task)
+-        waiting.second = false;
+-    }
+-  }
+ }
+ 
+ }; // namespace dxmt
+diff --git a/src/winemetal/unix/winemetal_unix.c b/src/winemetal/unix/winemetal_unix.c
+index 2e0912802da1493041cde9866436d5b3897cdee5..0d4d6f5b97eaf7afcaf62dec2dbcc2039eec4564 100644
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -24,6 +24,38 @@ typedef int NTSTATUS;
+ 
+ static pthread_mutex_t binary_archive_lock = PTHREAD_MUTEX_INITIALIZER;
+ 
++#define WMT_LOW_PRIORITY_COMPILE_MAGIC 0x574D544C5052494Full
++typedef void (*wmtr_set_low_priority_fn)(int);
++static wmtr_set_low_priority_fn g_wmtr_set_low_priority = NULL;
++static pthread_once_t g_wmtr_low_prio_once = PTHREAD_ONCE_INIT;
++static __thread int g_wmt_low_priority_compile = 0;
++
++static void
++wmt_resolve_low_priority_fn(void) {
++  g_wmtr_set_low_priority = (wmtr_set_low_priority_fn)dlsym(RTLD_DEFAULT, "wmtr_set_low_priority");
++}
++
++static NTSTATUS
++_WMTSetLowPriorityCompile(void *obj) {
++#ifdef __wine_unix_call_funcs
++  /* Built into wmtr_host (remoting server): slot 83 is a client-local TLS hook, not a wire call. */
++  (void)obj;
++  return 0xC00000BB; /* STATUS_NOT_SUPPORTED */
++#else
++  if (!obj)
++    return 0xC000000D; /* STATUS_INVALID_PARAMETER */
++  struct unixcall_generic_obj_uint64_noret *params = obj;
++  if (params->handle != WMT_LOW_PRIORITY_COMPILE_MAGIC)
++    return 0xC000000D; /* STATUS_INVALID_PARAMETER */
++  int low = params->arg ? 1 : 0;
++  g_wmt_low_priority_compile = low;
++  pthread_once(&g_wmtr_low_prio_once, wmt_resolve_low_priority_fn);
++  if (g_wmtr_set_low_priority)
++    g_wmtr_set_low_priority(low);
++  return STATUS_SUCCESS;
++#endif
++}
++
+ 
+ void
+ execute_on_main(dispatch_block_t block) {
+@@ -405,9 +437,12 @@ _MTLDevice_newComputePipelineState(void *obj) {
+   descriptor.threadGroupSizeIsMultipleOfThreadExecutionWidth = info->tgsize_is_multiple_of_sgwidth;
+   descriptor.supportIndirectCommandBuffers = info->support_indirect_command_buffers;
+   for (unsigned i = 0; i < 31; i++) {
+-    if (info->immutable_buffers & (1 << i))
++    if (info->immutable_buffers & (1u << i))
+       descriptor.buffers[i].mutability = MTLMutabilityImmutable;
+   }
++  bool low_priority =
++      g_wmt_low_priority_compile || ((info->immutable_buffers & WMT_IMMUTABLE_BUFFERS_LOW_PRIORITY) != 0);
++  (void)low_priority;
+   if (info->num_binary_archives_for_lookup && info->binary_archives_for_lookup.ptr)
+     descriptor.binaryArchives = [NSArray arrayWithObjects:(id<MTLBinaryArchive> *)info->binary_archives_for_lookup.ptr
+                                                     count:info->num_binary_archives_for_lookup];
+@@ -703,6 +738,8 @@ _MTLDevice_newRenderPipelineState(void *obj) {
+   descriptor.vertexFunction = (id<MTLFunction>)info->vertex_function;
+   descriptor.fragmentFunction = (id<MTLFunction>)info->fragment_function;
+   descriptor.supportIndirectCommandBuffers = info->support_indirect_command_buffers;
++  bool low_priority = g_wmt_low_priority_compile || ((info->compile_flags & WMT_COMPILE_FLAG_LOW_PRIORITY) != 0);
++  (void)low_priority;
+ 
+   if (info->num_binary_archives_for_lookup && info->binary_archives_for_lookup.ptr)
+     descriptor.binaryArchives = [NSArray arrayWithObjects:(id<MTLBinaryArchive> *)info->binary_archives_for_lookup.ptr
+@@ -773,6 +810,8 @@ _MTLDevice_newMeshRenderPipelineState(void *obj) {
+   descriptor.meshThreadgroupSizeIsMultipleOfThreadExecutionWidth = info->mesh_tgsize_is_multiple_of_sgwidth;
+   descriptor.objectThreadgroupSizeIsMultipleOfThreadExecutionWidth = info->object_tgsize_is_multiple_of_sgwidth;
+   descriptor.supportIndirectCommandBuffers = info->support_indirect_command_buffers;
++  bool low_priority = g_wmt_low_priority_compile || ((info->compile_flags & WMT_COMPILE_FLAG_LOW_PRIORITY) != 0);
++  (void)low_priority;
+ 
+   MTLPipelineOption options = MTLPipelineOptionNone;
+ #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
+@@ -3542,7 +3581,7 @@ const void *__wine_unix_call_funcs[] = {
+     &thunk_SM50FreeError,
+     &thunk_SM50CompileGeometryPipelineVertex,
+     &thunk_SM50CompileGeometryPipelineGeometry,
+-    NULL,
++    &_WMTSetLowPriorityCompile,
+     &thunk_SM50CompileTessellationPipelineHull,
+     &thunk_SM50CompileTessellationPipelineDomain,
+     &_MTLCommandEncoder_setLabel,
+@@ -3693,7 +3732,7 @@ const void *__wine_unix_call_wow64_funcs[] = {
+     &thunk_SM50FreeError,
+     &thunk32_SM50CompileGeometryPipelineVertex,
+     &thunk32_SM50CompileGeometryPipelineGeometry,
+-    NULL,
++    &_WMTSetLowPriorityCompile,
+     &thunk32_SM50CompileTessellationPipelineHull,
+     &thunk32_SM50CompileTessellationPipelineDomain,
+     &_MTLCommandEncoder_setLabel,
+diff --git a/src/winemetal/winemetal.h b/src/winemetal/winemetal.h
+index 56dd8815c1d8452c9736f02837875c57136c18d2..9516b7a03934b919e957c9c69ef43f6a972a3ba5 100644
+--- a/src/winemetal/winemetal.h
++++ b/src/winemetal/winemetal.h
+@@ -613,6 +613,8 @@ WINEMETAL_API obj_handle_t NSObject_description(obj_handle_t nserror);
+ #define WMT_COMPILE_FLAG_LOW_PRIORITY (1u << 0)
+ #define WMT_IMMUTABLE_BUFFERS_LOW_PRIORITY (1u << 31)
+ 
++WINEMETAL_API void WMTSetLowPriorityCompile(bool low_priority);
++
+ struct WMTComputePipelineInfo {
+   obj_handle_t compute_function;
+   struct WMTConstMemoryPointer binary_archives_for_lookup;
+diff --git a/src/winemetal/winemetal_thunks.c b/src/winemetal/winemetal_thunks.c
+index 77c89d3073b93591e27bac5a30947bafdca310d9..a932d48c543f3f89a0996171b6747f6550bd5248 100644
+--- a/src/winemetal/winemetal_thunks.c
++++ b/src/winemetal/winemetal_thunks.c
+@@ -296,6 +296,21 @@ NSObject_description(obj_handle_t nserror) {
+   return params.ret;
+ }
+ 
++#define WMT_LOW_PRIORITY_COMPILE_MAGIC 0x574D544C5052494Full
++
++WINEMETAL_API void
++WMTSetLowPriorityCompile(bool low_priority) {
++  static int slot_supported = 1;
++  if (!__atomic_load_n(&slot_supported, __ATOMIC_RELAXED))
++    return;
++  struct unixcall_generic_obj_uint64_noret params;
++  params.handle = WMT_LOW_PRIORITY_COMPILE_MAGIC;
++  params.arg = low_priority ? 1u : 0u;
++  NTSTATUS st = WINE_UNIX_CALL(83, &params);
++  if (st != 0)
++    __atomic_store_n(&slot_supported, 0, __ATOMIC_RELAXED);
++}
++
+ WINEMETAL_API obj_handle_t
+ MTLDevice_newComputePipelineState(
+     obj_handle_t device, const struct WMTComputePipelineInfo *info, obj_handle_t *err_out

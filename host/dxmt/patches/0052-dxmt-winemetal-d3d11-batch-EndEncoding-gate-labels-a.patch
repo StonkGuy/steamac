@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
 Date: Tue, 15 Dec 2026 23:02:37 +0100
-Subject: [PATCH 52/54] dxmt,winemetal,d3d11: batch EndEncoding, gate labels,
+Subject: [PATCH 52/85] dxmt,winemetal,d3d11: batch EndEncoding, gate labels,
  and persist pooled residency
 
 - Drop redundant nested WMT::MakeAutoreleasePool() in SwitchToRenderEncoder.

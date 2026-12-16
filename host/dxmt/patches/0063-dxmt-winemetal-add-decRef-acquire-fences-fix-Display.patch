@@ -1,0 +1,295 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 21:01:55 +0100
+Subject: [PATCH 63/85] dxmt,winemetal: add decRef acquire fences, fix
+ DisplaySettingPollThrottle race and visibility pool
+
+---
+ src/dxmt/dxmt_display_setting_cache.hpp | 33 +++++++++++++++++--------
+ src/dxmt/dxmt_occlusion_query.hpp       | 31 ++++++++++++++++-------
+ src/dxmt/dxmt_presenter.cpp             |  5 ++--
+ src/dxmt/dxmt_residency.hpp             |  4 ++-
+ src/winemetal/unix/cache.c              | 12 +++++++++
+ 5 files changed, 63 insertions(+), 22 deletions(-)
+
+diff --git a/src/dxmt/dxmt_display_setting_cache.hpp b/src/dxmt/dxmt_display_setting_cache.hpp
+index 04c84cc1db4b7989e9275f371f6caac054d296ee..706441d7e3bfdf7d8fff115eab400583ce03765c 100644
+--- a/src/dxmt/dxmt_display_setting_cache.hpp
++++ b/src/dxmt/dxmt_display_setting_cache.hpp
+@@ -1,5 +1,6 @@
+ #pragma once
+ 
++#include <atomic>
+ #include <cstdint>
+ 
+ namespace dxmt {
+@@ -19,22 +20,34 @@ public:
+   explicit DisplaySettingPollThrottle(uint64_t interval_ms = 1000) noexcept : interval_ms_(interval_ms) {}
+ 
+   bool
+-  shouldQuery(uint64_t now_ms) const noexcept {
+-    if (!queried_ || dirty_ || interval_ms_ == 0)
++  shouldQuery(uint64_t now_ms, uint64_t *out_query_gen = nullptr) const noexcept {
++    uint64_t dg = dirty_gen_.load(std::memory_order_acquire);
++    if (out_query_gen)
++      *out_query_gen = dg;
++    uint64_t qg = queried_gen_.load(std::memory_order_acquire);
++    if (qg != dg || interval_ms_ == 0)
+       return true;
+-    return now_ms >= last_query_ms_ && (now_ms - last_query_ms_) >= interval_ms_;
++    uint64_t last_ms = last_query_ms_.load(std::memory_order_relaxed);
++    return now_ms >= last_ms && (now_ms - last_ms) >= interval_ms_;
++  }
++
++  void
++  markQueried(uint64_t now_ms, uint64_t query_gen) noexcept {
++    last_query_ms_.store(now_ms, std::memory_order_relaxed);
++    uint64_t cur = queried_gen_.load(std::memory_order_acquire);
++    while (cur < query_gen &&
++           !queried_gen_.compare_exchange_weak(cur, query_gen, std::memory_order_release, std::memory_order_relaxed)) {
++    }
+   }
+ 
+   void
+   markQueried(uint64_t now_ms) noexcept {
+-    queried_ = true;
+-    dirty_ = false;
+-    last_query_ms_ = now_ms;
++    markQueried(now_ms, dirty_gen_.load(std::memory_order_acquire));
+   }
+ 
+   void
+   invalidate() noexcept {
+-    dirty_ = true;
++    dirty_gen_.fetch_add(1u, std::memory_order_acq_rel);
+   }
+ 
+   uint64_t
+@@ -44,9 +57,9 @@ public:
+ 
+ private:
+   uint64_t interval_ms_;
+-  uint64_t last_query_ms_ = 0;
+-  bool queried_ = false;
+-  bool dirty_ = false;
++  std::atomic<uint64_t> last_query_ms_{0};
++  std::atomic<uint64_t> dirty_gen_{1};
++  std::atomic<uint64_t> queried_gen_{0};
+ };
+ 
+ } // namespace dxmt
+diff --git a/src/dxmt/dxmt_occlusion_query.hpp b/src/dxmt/dxmt_occlusion_query.hpp
+index 30c029be7a0dc77c399669a33ccf0edfa5ced269..bb5d9f69fc337c264638f83fcbcf5fcb8a8ee69e 100644
+--- a/src/dxmt/dxmt_occlusion_query.hpp
++++ b/src/dxmt/dxmt_occlusion_query.hpp
+@@ -91,8 +91,10 @@ public:
+   }
+   void
+   decRef() {
+-    if (refcount_.fetch_sub(1u, std::memory_order_release) == 1u)
++    if (refcount_.fetch_sub(1u, std::memory_order_release) == 1u) {
++      std::atomic_thread_fence(std::memory_order_acquire);
+       delete this;
++    }
+   }
+ 
+   void
+@@ -206,8 +208,10 @@ public:
+ 
+   void
+   decRef() {
+-    if (refcount_.fetch_sub(1u, std::memory_order_release) == 1u)
++    if (refcount_.fetch_sub(1u, std::memory_order_release) == 1u) {
++      std::atomic_thread_fence(std::memory_order_acquire);
+       delete this;
++    }
+   }
+ 
+   static uint64_t
+@@ -223,7 +227,7 @@ public:
+   bool
+   acquire(uint64_t min_bytes, Entry &out) {
+     std::lock_guard<dxmt::mutex> lock(mutex_);
+-    if (!open_)
++    if (!open_.load(std::memory_order_acquire))
+       return false;
+     // Prefer the smallest cached buffer that fits min_bytes.
+     size_t best = entries_.size();
+@@ -245,13 +249,17 @@ public:
+ 
+   void
+   recycle(Entry &&entry, uint64_t used_bytes) {
++    if (!open_.load(std::memory_order_acquire) || entry.capacity == 0 || entry.capacity > kMaxPooledBytes) {
++      destroyEntry(entry);
++      return;
++    }
+     if (entry.mapped_memory && used_bytes > 0) {
+       std::memset(entry.mapped_memory, 0, used_bytes < entry.capacity ? used_bytes : entry.capacity);
+     }
+     std::vector<Entry> dropped;
+     {
+       std::lock_guard<dxmt::mutex> lock(mutex_);
+-      if (!open_ || entry.capacity == 0 || entry.capacity > kMaxPooledBytes) {
++      if (!open_.load(std::memory_order_acquire)) {
+         dropped.push_back(std::move(entry));
+       } else {
+         total_bytes_ += entry.capacity;
+@@ -272,7 +280,7 @@ public:
+     std::vector<Entry> drained;
+     {
+       std::lock_guard<dxmt::mutex> lock(mutex_);
+-      open_ = false;
++      open_.store(false, std::memory_order_release);
+       drained.swap(entries_);
+       total_bytes_ = 0;
+     }
+@@ -293,7 +301,7 @@ private:
+ 
+   std::atomic<uint32_t> refcount_ = {0u};
+   dxmt::mutex mutex_;
+-  bool open_ = true;
++  std::atomic<bool> open_{true};
+   uint64_t total_bytes_ = 0;
+   std::vector<Entry> entries_;
+   void (*free_placed_)(void *);
+@@ -327,6 +335,8 @@ public:
+             visibility_result_heap_info.length = alloc_len;
+ #ifdef __i386__
+             placed_memory_ = wsi::aligned_malloc(alloc_len, DXMT_PAGE_SIZE);
++            if (placed_memory_)
++              std::memset(placed_memory_, 0, alloc_len);
+             visibility_result_heap_info.memory.set(placed_memory_);
+ #endif
+             visibility_result_heap = device.newBuffer(visibility_result_heap_info);
+@@ -335,13 +345,14 @@ public:
+         }
+       }
+   ~VisibilityResultReadback() {
++    void *mapped = visibility_result_heap_info.memory.get_accessible_or_null();
+     for (auto query : queries) {
+-      query->issue(seq_id, (uint64_t *)visibility_result_heap_info.memory.get(), num_results);
++      query->issue(seq_id, static_cast<uint64_t *>(mapped), num_results);
+     }
+     if (pool_.ptr() && visibility_result_heap) {
+       VisibilityBufferPool::Entry entry;
+       entry.buffer = std::move(visibility_result_heap);
+-      entry.mapped_memory = visibility_result_heap_info.memory.get();
++      entry.mapped_memory = mapped;
+       entry.placed_memory = placed_memory_;
+       entry.capacity = pooled_capacity_;
+       placed_memory_ = nullptr;
+@@ -382,8 +393,10 @@ public:
+   }
+   void
+   decRef() {
+-    if (refcount_.fetch_sub(1u, std::memory_order_release) == 1u)
++    if (refcount_.fetch_sub(1u, std::memory_order_release) == 1u) {
++      std::atomic_thread_fence(std::memory_order_acquire);
+       delete this;
++    }
+   }
+ 
+   bool
+diff --git a/src/dxmt/dxmt_presenter.cpp b/src/dxmt/dxmt_presenter.cpp
+index 81e4cfaee49232d321d6fec8821328fcfeb2767a..a1b0a506f5e7ecd201ef8cc789929dbf3b697db4 100644
+--- a/src/dxmt/dxmt_presenter.cpp
++++ b/src/dxmt/dxmt_presenter.cpp
+@@ -119,12 +119,13 @@ Presenter::synchronizeLayerProperties() {
+       std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count()
+   );
+ 
+-  if (display_setting_throttle_.shouldQuery(now_ms)) {
++  uint64_t query_gen = 0;
++  if (display_setting_throttle_.shouldQuery(now_ms, &query_gen)) {
+     display_setting_version = 0;
+     WMTQueryDisplaySettingForLayer(
+         layer_.handle, &display_setting_version, &display_colorspace_, &display_hdr_metadata_, &display_edr_value_
+     );
+-    display_setting_throttle_.markQueried(now_ms);
++    display_setting_throttle_.markQueried(now_ms, query_gen);
+   }
+ 
+   if (display_setting_version != display_setting_version_) {
+diff --git a/src/dxmt/dxmt_residency.hpp b/src/dxmt/dxmt_residency.hpp
+index 97883dc8474d7d2a29d706e86e65066f914c1cd3..c6e71394c2a16dacf41f5a369991f771a8084d83 100644
+--- a/src/dxmt/dxmt_residency.hpp
++++ b/src/dxmt/dxmt_residency.hpp
+@@ -57,8 +57,10 @@ public:
+ 
+   void
+   decRef() {
+-    if (refcount_.fetch_sub(1u, std::memory_order_release) == 1u)
++    if (refcount_.fetch_sub(1u, std::memory_order_release) == 1u) {
++      std::atomic_thread_fence(std::memory_order_acquire);
+       delete this;
++    }
+   }
+ 
+   bool
+diff --git a/src/winemetal/unix/cache.c b/src/winemetal/unix/cache.c
+index 47fa75e53286f90b5292cf4b07a8a7327e9edf1a..bf5a36023ae6c7c77af0d158693489fcabadf8f9 100644
+--- a/src/winemetal/unix/cache.c
++++ b/src/winemetal/unix/cache.c
+@@ -49,6 +49,7 @@ resolve_cache_dir(NSString *path, bool path_is_file) {
+     NSString *dbPath = resolve_cache_dir(path, true);
+     if (!dbPath) {
+       NSLog(@"[CacheReader] Failed to resolve cache path");
++      [self release];
+       return nil;
+     }
+     NSString *tableName = [NSString stringWithFormat:@"cache_%llu", version];
+@@ -56,6 +57,8 @@ resolve_cache_dir(NSString *path, bool path_is_file) {
+         SQLITE_OK) {
+       NSLog(@"[CacheReader] Failed to open DB: %s", sqlite3_errmsg(_db));
+       sqlite3_close(_db);
++      _db = NULL;
++      [self release];
+       return nil;
+     }
+ 
+@@ -63,6 +66,8 @@ resolve_cache_dir(NSString *path, bool path_is_file) {
+     if (sqlite3_prepare_v2(_db, sqlGet.UTF8String, -1, &_stmt, NULL) != SQLITE_OK) {
+       NSLog(@"[CacheReader] Failed to prepare SELECT: %s", sqlite3_errmsg(_db));
+       sqlite3_close(_db);
++      _db = NULL;
++      [self release];
+       return nil;
+     }
+     pthread_mutex_init(&_lock, NULL);
+@@ -113,6 +118,7 @@ resolve_cache_dir(NSString *path, bool path_is_file) {
+     NSString *dbPath = resolve_cache_dir(path, true);
+     if (!dbPath) {
+       NSLog(@"[CacheWriter] Failed to resolve cache path");
++      [self release];
+       return nil;
+     }
+ 
+@@ -120,6 +126,7 @@ resolve_cache_dir(NSString *path, bool path_is_file) {
+     int fd = open([lockPath fileSystemRepresentation], O_RDWR | O_CREAT, 0666);
+     if (fd < 0) {
+       NSLog(@"[CacheWriter] Failed to open file for locking %@", lockPath);
++      [self release];
+       return nil;
+     }
+     flock(fd, LOCK_EX);
+@@ -129,8 +136,11 @@ resolve_cache_dir(NSString *path, bool path_is_file) {
+             SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_NOMUTEX, NULL
+         ) != SQLITE_OK) {
+       NSLog(@"[CacheWriter] Failed to open DB: %s", sqlite3_errmsg(_db));
++      sqlite3_close(_db);
++      _db = NULL;
+       flock(fd, LOCK_UN);
+       close(fd);
++      [self release];
+       return nil;
+     }
+ 
+@@ -156,6 +166,8 @@ resolve_cache_dir(NSString *path, bool path_is_file) {
+     if (sqlite3_prepare_v2(_db, sqlSet.UTF8String, -1, &_stmt, NULL) != SQLITE_OK) {
+       NSLog(@"[CacheWriter] Failed to prepare INSERT: %s", sqlite3_errmsg(_db));
+       sqlite3_close(_db);
++      _db = NULL;
++      [self release];
+       return nil;
+     }
+   }

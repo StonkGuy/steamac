@@ -1,0 +1,375 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 21:04:36 +0100
+Subject: [PATCH 64/85] dxmt,d3d11: guard RingBumpState null blocks, retry
+ ResourceInitializer flushes and cap warm command lists
+
+---
+ src/d3d11/d3d11_context_def.cpp        | 10 +++-
+ src/d3d11/d3d11_context_impl.cpp       |  9 +++-
+ src/dxmt/dxmt_resource_initializer.cpp | 75 ++++++++++++++++++--------
+ src/dxmt/dxmt_ring_bump_allocator.hpp  | 39 ++++++++++----
+ 4 files changed, 100 insertions(+), 33 deletions(-)
+
+diff --git a/src/d3d11/d3d11_context_def.cpp b/src/d3d11/d3d11_context_def.cpp
+index e48cd63e782c858085bb7ac93ed4d6b13b719358..84e8eff2792b122fad3ceedc3a61d57b2afc4a6c 100644
+--- a/src/d3d11/d3d11_context_def.cpp
++++ b/src/d3d11/d3d11_context_def.cpp
+@@ -500,8 +500,16 @@ public:
+ 
+   void
+   RecycleCommandList(ID3D11CommandList *cmdlist) override {
++    constexpr size_t kMaxWarmCommandLists = 8;
++    auto *cl = static_cast<MTLD3D11CommandList *>(cmdlist);
++    bool keep_warm = false;
++    {
++      std::unique_lock<dxmt::mutex> lock(mutex);
++      keep_warm = free_commandlist.size() < kMaxWarmCommandLists;
++    }
++    cl->Reset(keep_warm);
+     std::unique_lock<dxmt::mutex> lock(mutex);
+-    free_commandlist.push_back((MTLD3D11CommandList *)cmdlist);
++    free_commandlist.push_back(cl);
+   };
+ 
+   void
+diff --git a/src/d3d11/d3d11_context_impl.cpp b/src/d3d11/d3d11_context_impl.cpp
+index aead2a1dcdca3fa75f1bd49cf0f0daadda186704..617f73cd0bffbc03944f8cb347d17d7ff4ca75b3 100644
+--- a/src/d3d11/d3d11_context_impl.cpp
++++ b/src/d3d11/d3d11_context_impl.cpp
+@@ -1248,6 +1248,8 @@ public:
+          * one is legal; order the write with the rest of the GPU timeline by
+          * blitting it into the staging buffer, like a copy into staging */
+         auto [mapped, upload, upload_offset] = AllocateStagingBuffer(copy_len, 16);
++        if (unlikely(!upload))
++          return;
+         WriteStagingData(upload, upload_offset, mapped, IsStagingBufferManaged(), pSrcData, copy_len);
+         SwitchToBlitEncoder(CommandBufferState::UpdateBlitEncoderActive);
+         UseCopyDestination(staging);
+@@ -1265,6 +1267,8 @@ public:
+         promote_flush = true;
+       } else if (auto bindable = GetResourceCommon(pDstResource)) {
+         auto [mapped, staging_buffer, offset] = AllocateStagingBuffer(copy_len, 16);
++        if (unlikely(!staging_buffer))
++          return;
+         WriteStagingData(staging_buffer, offset, mapped, IsStagingBufferManaged(), pSrcData, copy_len);
+         SwitchToBlitEncoder(CommandBufferState::UpdateBlitEncoderActive);
+         EmitOP([staging_buffer, offset, dst = bindable->buffer(), copy_offset, copy_len](ArgumentEncodingContext &enc) {
+@@ -4384,6 +4388,8 @@ public:
+       auto bytes_per_depth_slice = cmd.EffectiveRows * cmd.EffectiveBytesPerRow;
+       auto total_bytes = bytes_per_depth_slice * cmd.DstSize.depth;
+       auto [mapped, staging_buffer, offset] = AllocateStagingBuffer(total_bytes, 16);
++      if (unlikely(!staging_buffer))
++        return;
+       WriteStagingData3D(
+           staging_buffer, offset, mapped, IsStagingBufferManaged(), pSrcData,
+           cmd.DstSize.depth, cmd.EffectiveRows, cmd.EffectiveBytesPerRow, bytes_per_depth_slice, SrcRowPitch,
+@@ -4415,6 +4421,8 @@ public:
+       const uint32_t dst_y = bc ? cmd.DstOrigin.y >> 2 : cmd.DstOrigin.y;
+       auto total_bytes = row_bytes * rows * depth;
+       auto [mapped, upload, upload_offset] = AllocateStagingBuffer(total_bytes, 16);
++      if (unlikely(!upload))
++        return;
+       WriteStagingData3D(
+           upload, upload_offset, mapped, IsStagingBufferManaged(), pSrcData, depth,
+           rows, row_bytes, row_bytes * rows, SrcRowPitch, SrcDepthPitch, row_bytes, row_bytes * rows, total_bytes
+@@ -5749,7 +5757,6 @@ public:
+   }
+ 
+   void Recycle() final {
+-    Reset(true);
+     cmdlist_pool->RecycleCommandList(this);
+   }
+ 
+diff --git a/src/dxmt/dxmt_resource_initializer.cpp b/src/dxmt/dxmt_resource_initializer.cpp
+index 7ca485be4ffad89c18b2214aca54abe6432d840a..f5d7db0aa83e50f81fdfb295f9847fe4d88a616f 100644
+--- a/src/dxmt/dxmt_resource_initializer.cpp
++++ b/src/dxmt/dxmt_resource_initializer.cpp
+@@ -41,10 +41,15 @@ namespace dxmt {
+ 
+ #define ALLOC_GPU(buffer, size)                                                                                        \
+   WMT::Buffer buffer;                                                                                                  \
+-  size_t buffer##_offset;                                                                                              \
++  size_t buffer##_offset = 0;                                                                                          \
+   void *buffer##_mapped = nullptr;                                                                                     \
+   if (!(buffer = allocateGpuHeap(size, buffer##_offset, buffer##_mapped))) {                                           \
+-    flushInternal();                                                                                                   \
++    uint64_t flushed = flushInternal();                                                                                \
++    if (flushed) {                                                                                                     \
++      upload_queue_event_.waitUntilSignaledValue(flushed, -1);                                                         \
++      cached_coherent_seq_id = std::max(cached_coherent_seq_id, upload_queue_event_.signaledValue());                  \
++      gpu_command_heap_allocator.free_blocks(cached_coherent_seq_id);                                                  \
++    }                                                                                                                  \
+     continue;                                                                                                          \
+   }
+ 
+@@ -82,7 +87,8 @@ uint64_t
+ ResourceInitializer::initWithZero(BufferAllocation *buffer, uint64_t offset, uint64_t length) {
+   std::lock_guard<dxmt::mutex> lock(mutex_);
+ 
+-  do {
++  bool succeeded = false;
++  for (int attempt = 0; attempt < 3; ++attempt) {
+     RETAIN(buffer);
+     ALLOC_BLIT(wmtcmd_blit_fillbuffer, fill);
+     fill->type = WMTBlitCommandFillBuffer;
+@@ -90,8 +96,11 @@ ResourceInitializer::initWithZero(BufferAllocation *buffer, uint64_t offset, uin
+     fill->offset = offset;
+     fill->length = length;
+     fill->value = 0;
+-
+-  } while (0);
++    succeeded = true;
++    break;
++  }
++  if (!succeeded)
++    ERR("ResourceInitializer::initWithZero(buffer): command allocation failed after retries");
+ 
+   return current_seq_id_;
+ }
+@@ -104,7 +113,8 @@ ResourceInitializer::initDepthStencilWithZero(
+   auto height_sub = std::max(1u, texture->height() >> level);
+ 
+   std::lock_guard<dxmt::mutex> lock(mutex_);
+-  do {
++  bool succeeded = false;
++  for (int attempt = 0; attempt < 3; ++attempt) {
+     RETAIN(allocation);
+     ALLOC_CLEAR(info);
+ 
+@@ -127,8 +137,11 @@ ResourceInitializer::initDepthStencilWithZero(
+       info->stencil.slice = slice;
+       info->stencil.level = level;
+     }
+-
+-  } while (0);
++    succeeded = true;
++    break;
++  }
++  if (!succeeded)
++    ERR("ResourceInitializer::initDepthStencilWithZero: command allocation failed after retries");
+ 
+   return current_seq_id_;
+ }
+@@ -141,7 +154,8 @@ ResourceInitializer::initRenderTargetWithZero(
+   auto height_sub = std::max(1u, texture->height() >> level);
+ 
+   std::lock_guard<dxmt::mutex> lock(mutex_);
+-  do {
++  bool succeeded = false;
++  for (int attempt = 0; attempt < 3; ++attempt) {
+     RETAIN(allocation);
+     ALLOC_CLEAR(info);
+ 
+@@ -154,8 +168,11 @@ ResourceInitializer::initRenderTargetWithZero(
+     info->colors[0].store_action = WMTStoreActionStore;
+     info->colors[0].slice = slice;
+     info->colors[0].level = level;
+-
+-  } while (0);
++    succeeded = true;
++    break;
++  }
++  if (!succeeded)
++    ERR("ResourceInitializer::initRenderTargetWithZero: command allocation failed after retries");
+ 
+   return current_seq_id_;
+ }
+@@ -206,7 +223,8 @@ ResourceInitializer::initWithZero(
+ 
+   std::lock_guard<dxmt::mutex> lock(mutex_);
+ 
+-  do {
++  bool succeeded = false;
++  for (int attempt = 0; attempt < 3; ++attempt) {
+     ALLOC_ZERO(zero, total_bytes_needed);
+     RETAIN(allocation);
+     ALLOC_BLIT(wmtcmd_blit_copy_from_buffer_to_texture, copy);
+@@ -221,8 +239,11 @@ ResourceInitializer::initWithZero(
+     copy->slice = slice;
+     copy->level = level;
+     copy->origin = {0, 0, 0};
+-
+-  } while (0);
++    succeeded = true;
++    break;
++  }
++  if (!succeeded)
++    ERR("ResourceInitializer::initWithZero(texture): command allocation failed after retries");
+ 
+   return current_seq_id_;
+ }
+@@ -275,7 +296,8 @@ ResourceInitializer::initWithData(
+   size_t total_bytes_needed = bytes_per_image_needed * depth_sub;
+ 
+   std::lock_guard<dxmt::mutex> lock(mutex_);
+-  do {
++  bool succeeded = false;
++  for (int attempt = 0; attempt < 3; ++attempt) {
+     RETAIN(allocation);
+     ALLOC_BLIT(wmtcmd_blit_copy_from_buffer_to_texture, copy);
+     ALLOC_GPU(temp, total_bytes_needed);
+@@ -298,8 +320,11 @@ ResourceInitializer::initWithData(
+     copy->slice = slice;
+     copy->level = level;
+     copy->origin = {0, 0, 0};
+-
+-  } while (0);
++    succeeded = true;
++    break;
++  }
++  if (!succeeded)
++    ERR("ResourceInitializer::initWithData: command allocation failed after retries");
+ 
+   return current_seq_id_;
+ }
+@@ -319,7 +344,8 @@ ResourceInitializer::initDepthStencilWithData(
+   size_t stencil_bytes_per_image = stencil_bytes_per_row * height_sub;
+ 
+   std::lock_guard<dxmt::mutex> lock(mutex_);
+-  do {
++  bool succeeded = false;
++  for (int attempt = 0; attempt < 3; ++attempt) {
+     RETAIN(allocation);
+     ALLOC_BLIT(wmtcmd_blit_copy_from_buffer_to_texture_withblitoption, depth_copy);
+     ALLOC_BLIT(wmtcmd_blit_copy_from_buffer_to_texture_withblitoption, stencil_copy);
+@@ -396,8 +422,11 @@ ResourceInitializer::initDepthStencilWithData(
+     stencil_copy->level = level;
+     stencil_copy->origin = {0, 0, 0};
+     stencil_copy->options = WMTBlitOptionStencilFromDepthStencil;
+-
+-  } while (0);
++    succeeded = true;
++    break;
++  }
++  if (!succeeded)
++    ERR("ResourceInitializer::initDepthStencilWithData: command allocation failed after retries");
+ 
+   return current_seq_id_;
+ }
+@@ -460,8 +489,12 @@ ResourceInitializer::encode(WMT::CommandBuffer cmdbuf) {
+ 
+   if (blit_cmd_head.next.ptr) {
+     auto b = cmdbuf.blitCommandEncoder();
++    wmtcmd_blit_nop end{};
++    end.type = WMTBlitCommandEndEncoding;
++    end.next.set(nullptr);
++    blit_cmd_tail->next.set(&end);
+     b.encodeCommands(&blit_cmd_head);
+-    b.endEncoding();
++    blit_cmd_tail->next.set(nullptr);
+   }
+ }
+ 
+diff --git a/src/dxmt/dxmt_ring_bump_allocator.hpp b/src/dxmt/dxmt_ring_bump_allocator.hpp
+index 3908fe2c99f5e953369feb99c5bd7d6998229be3..a045317ba68a7a4340ff4466313b0ea8f43a2f27 100644
+--- a/src/dxmt/dxmt_ring_bump_allocator.hpp
++++ b/src/dxmt/dxmt_ring_bump_allocator.hpp
+@@ -162,7 +162,7 @@ private:
+     Allocator::Block block;
+   };
+ 
+-  Allocation &allocate_or_reuse_block(uint64_t seq_id, uint64_t coherent_id, size_t block_size);
++  Allocation *allocate_or_reuse_block(uint64_t seq_id, uint64_t coherent_id, size_t block_size);
+ 
+   std::pair<typename Allocator::Block &, uint64_t>
+   suballocate(Allocation &allocation, size_t size, size_t alignment) {
+@@ -174,6 +174,7 @@ private:
+   std::queue<Allocation> fifo;
+   mutex mutex_;
+   Allocator allocator_;
++  typename Allocator::Block invalid_block_{};
+ };
+ 
+ class GpuPrivateBufferBlockAllocator {
+@@ -192,6 +193,11 @@ public:
+     Block() = default;
+     Block(const Block &copy) = delete;
+     Block(Block &&move) = default;
++
++    bool
++    is_valid() const noexcept {
++      return bool(buffer);
++    }
+   };
+ 
+   Block
+@@ -245,6 +251,11 @@ public:
+       move.mapped_address = nullptr;
+       move.placed_address = nullptr;
+     };
++
++    bool
++    is_valid() const noexcept {
++      return bool(buffer);
++    }
+   };
+ 
+   bool
+@@ -309,6 +320,11 @@ public:
+         ptr = nullptr;
+       }
+     };
++
++    bool
++    is_valid() const noexcept {
++      return ptr != nullptr;
++    }
+   };
+ 
+   Block
+@@ -333,12 +349,12 @@ RingBumpState<Allocator, BlockSize, mutex>::allocate(
+     latest.last_used_seq_id = seq_id;
+     return suballocate(latest, size, alignment);
+   }
+-  return suballocate(
+-      allocate_or_reuse_block(
++  if (Allocation *alloc = allocate_or_reuse_block(
+           seq_id, coherent_id, std::max(size, BlockSize) // in case required size is larger than block size
+-      ),
+-      size, alignment
+-  );
++      )) {
++    return suballocate(*alloc, size, alignment);
++  }
++  return {invalid_block_, 0};
+ };
+ 
+ template <typename Allocator, size_t BlockSize, class mutex>
+@@ -363,7 +379,7 @@ RingBumpState<Allocator, BlockSize, mutex>::free_blocks(uint64_t coherent_id) {
+ };
+ 
+ template <typename Allocator, size_t BlockSize, class mutex>
+-RingBumpState<Allocator, BlockSize, mutex>::Allocation &
++RingBumpState<Allocator, BlockSize, mutex>::Allocation *
+ RingBumpState<Allocator, BlockSize, mutex>::allocate_or_reuse_block(
+     uint64_t seq_id, uint64_t coherent_id, size_t block_size
+ ) {
+@@ -379,20 +395,23 @@ RingBumpState<Allocator, BlockSize, mutex>::allocate_or_reuse_block(
+         front.inc_time_to_live = 0;
+         fifo.push(std::move(front));
+         fifo.pop();
+-        return fifo.back();
++        return &fifo.back();
+       }
+       WARN("forced to allocate new block of size ", block_size);
+     }
+     break;
+   }
++  auto block = allocator_.allocate(block_size);
++  if (!block.is_valid())
++    return nullptr;
+   fifo.push({
+       .allocated_size = 0,
+       .total_size = block_size,
+       .last_used_seq_id = seq_id,
+       .inc_time_to_live = 0,
+-      .block = allocator_.allocate(block_size),
++      .block = std::move(block),
+   });
+-  return fifo.back();
++  return &fifo.back();
+ };
+ 
+ } // namespace dxmt
+\ No newline at end of file

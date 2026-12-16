@@ -1,0 +1,1142 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 21:09:19 +0100
+Subject: [PATCH 66/85] d3d11,winemetal: integrate MTLBinaryArchive caching,
+ canonical BlendState hash and shared_mutex caches
+
+---
+ src/d3d11/d3d11_input_layout.cpp    |  14 +-
+ src/d3d11/d3d11_pipeline.cpp        |  35 ++++-
+ src/d3d11/d3d11_pipeline.hpp        |  89 ++++++-------
+ src/d3d11/d3d11_pipeline_cache.cpp  | 196 ++++++++++++++++++++++++----
+ src/d3d11/d3d11_pipeline_gs.cpp     |  15 ++-
+ src/d3d11/d3d11_pipeline_ts.cpp     |  15 ++-
+ src/d3d11/d3d11_state_object.cpp    | 123 +++++++++++++++--
+ src/d3d11/d3d11_state_object.hpp    |   8 +-
+ src/winemetal/unix/winemetal_unix.c |  85 +++++++++---
+ 9 files changed, 466 insertions(+), 114 deletions(-)
+
+diff --git a/src/d3d11/d3d11_input_layout.cpp b/src/d3d11/d3d11_input_layout.cpp
+index 296da18e0da4dd3b13afbb4e59c0981b3cf20ce6..d2d0f1007673cb2d9e58020fd3b9bfaf94a7a76a 100644
+--- a/src/d3d11/d3d11_input_layout.cpp
++++ b/src/d3d11/d3d11_input_layout.cpp
+@@ -293,7 +293,6 @@ template <>
+ HRESULT StateObjectCache<MTL_STREAM_OUTPUT_DESC, IMTLD3D11StreamOutputLayout>::
+     CreateStateObject(const MTL_STREAM_OUTPUT_DESC *pSOLayoutDesc,
+                       IMTLD3D11StreamOutputLayout **ppSOLayout) {
+-  std::lock_guard<dxmt::mutex> lock(mutex_cache);
+   InitReturnPtr(ppSOLayout);
+ 
+   if (!pSOLayoutDesc)
+@@ -302,8 +301,17 @@ HRESULT StateObjectCache<MTL_STREAM_OUTPUT_DESC, IMTLD3D11StreamOutputLayout>::
+   if (!ppSOLayout)
+     return S_FALSE;
+ 
+-  if (cache.contains(*pSOLayoutDesc)) {
+-    cache.at(*pSOLayoutDesc)->QueryInterface(IID_PPV_ARGS(ppSOLayout));
++  {
++    std::shared_lock<dxmt::shared_mutex> shared_lock(mutex_cache);
++    if (auto it = cache.find(*pSOLayoutDesc); it != cache.end()) {
++      it->second->QueryInterface(IID_PPV_ARGS(ppSOLayout));
++      return S_OK;
++    }
++  }
++
++  std::unique_lock<dxmt::shared_mutex> lock(mutex_cache);
++  if (auto it = cache.find(*pSOLayoutDesc); it != cache.end()) {
++    it->second->QueryInterface(IID_PPV_ARGS(ppSOLayout));
+     return S_OK;
+   }
+ 
+diff --git a/src/d3d11/d3d11_pipeline.cpp b/src/d3d11/d3d11_pipeline.cpp
+index 09cce108ac0e6e15a60dfba04e41324fe162eeff..9204c29c5f333886de11b2d655aa1407c8880936 100644
+--- a/src/d3d11/d3d11_pipeline.cpp
++++ b/src/d3d11/d3d11_pipeline.cpp
+@@ -14,10 +14,12 @@ class MTLCompiledGraphicsPipelineImpl
+ public:
+   MTLCompiledGraphicsPipelineImpl(MTLD3D11Device *pDevice,
+                               MTL_GRAPHICS_PIPELINE_DESC *pDesc,
+-                              bool low_priority = false)
++                              bool low_priority = false,
++                              PipelineBinaryArchiveSink *archive_sink = nullptr)
+       : num_rtvs(pDesc->NumColorAttachments),
+         depth_stencil_format(pDesc->DepthStencilFormat),
+         topology_class(pDesc->TopologyClass), device_(pDevice),
++        archive_sink_(archive_sink),
+         pBlendState(pDesc->BlendState),
+         RasterizationEnabled(pDesc->RasterizationEnabled),
+         SampleCount(pDesc->SampleCount) {
+@@ -111,12 +113,17 @@ public:
+     if (IsLowPriorityCompileThread())
+       info.compile_flags |= WMT_COMPILE_FLAG_LOW_PRIORITY;
+ 
++    obj_handle_t lookup_archive = 0;
++    AttachBinaryArchives(info, archive_sink_, lookup_archive);
++
+     state_ = device_->GetMTLDevice().newRenderPipelineState(info, err);
+ 
+     if (state_ == nullptr) {
+       ERR("Failed to create PSO: ", err.description().getUTF8String());
+       return this;
+     }
++    if (archive_sink_)
++      archive_sink_->notifyCompiled();
+ 
+     TRACE("Compiled 1 PSO");
+ 
+@@ -137,6 +144,7 @@ private:
+   WMTPixelFormat depth_stencil_format;
+   WMTPrimitiveTopologyClass topology_class;
+   MTLD3D11Device *device_;
++  PipelineBinaryArchiveSink *archive_sink_;
+   std::atomic_bool ready_;
+   CompiledShader *VertexShader;
+   CompiledShader *PixelShader;
+@@ -149,15 +157,19 @@ private:
+ std::unique_ptr<MTLCompiledGraphicsPipeline>
+ CreateGraphicsPipeline(MTLD3D11Device *pDevice,
+                        MTL_GRAPHICS_PIPELINE_DESC *pDesc,
+-                       bool low_priority) {
+-  return std::make_unique<MTLCompiledGraphicsPipelineImpl>(pDevice, pDesc, low_priority);
++                       bool low_priority,
++                       PipelineBinaryArchiveSink *archive_sink) {
++  return std::make_unique<MTLCompiledGraphicsPipelineImpl>(pDevice, pDesc, low_priority, archive_sink);
+ }
+ 
+ class MTLCompiledComputePipelineImpl
+     : public MTLCompiledComputePipeline {
+ public:
+-  MTLCompiledComputePipelineImpl(MTLD3D11Device *pDevice, ManagedShader shader, bool low_priority = false)
+-      : device_(pDevice) {
++  MTLCompiledComputePipelineImpl(
++      MTLD3D11Device *pDevice, ManagedShader shader, bool low_priority = false,
++      PipelineBinaryArchiveSink *archive_sink = nullptr
++  )
++      : device_(pDevice), archive_sink_(archive_sink) {
+     ComputeShader = shader->get_shader(ShaderVariantDefault{}, low_priority);
+     uint32_t total_tgsize = shader->reflection().ThreadgroupSize[0] *
+                             shader->reflection().ThreadgroupSize[1] *
+@@ -190,12 +202,17 @@ public:
+     if (IsLowPriorityCompileThread())
+       info.immutable_buffers |= WMT_IMMUTABLE_BUFFERS_LOW_PRIORITY;
+ 
++    obj_handle_t lookup_archive = 0;
++    AttachBinaryArchives(info, archive_sink_, lookup_archive);
++
+     state_ = device_->GetMTLDevice().newComputePipelineState(info, err);
+ 
+     if (!state_) {
+       ERR("Failed to create compute PSO: ", err.description().getUTF8String());
+       return this;
+     }
++    if (archive_sink_)
++      archive_sink_->notifyCompiled();
+ 
+     TRACE("Compiled 1 PSO");
+ 
+@@ -211,6 +228,7 @@ public:
+ 
+ private:
+   MTLD3D11Device *device_;
++  PipelineBinaryArchiveSink *archive_sink_;
+   std::atomic_bool ready_;
+   CompiledShader *ComputeShader;
+   WMT::Reference<WMT::ComputePipelineState> state_;
+@@ -218,8 +236,11 @@ private:
+ };
+ 
+ std::unique_ptr<MTLCompiledComputePipeline>
+-CreateComputePipeline(MTLD3D11Device *pDevice, ManagedShader ComputeShader, bool low_priority) {
+-  return std::make_unique<MTLCompiledComputePipelineImpl>(pDevice, ComputeShader, low_priority);
++CreateComputePipeline(
++    MTLD3D11Device *pDevice, ManagedShader ComputeShader, bool low_priority,
++    PipelineBinaryArchiveSink *archive_sink
++) {
++  return std::make_unique<MTLCompiledComputePipelineImpl>(pDevice, ComputeShader, low_priority, archive_sink);
+ }
+ 
+ } // namespace dxmt
+\ No newline at end of file
+diff --git a/src/d3d11/d3d11_pipeline.hpp b/src/d3d11/d3d11_pipeline.hpp
+index 6d40e6f275c3b6ec955d530815c2ce2e72e95e27..386164d2d9ddbe76792a6e76b54d4f4bd1a1cc9b 100644
+--- a/src/d3d11/d3d11_pipeline.hpp
++++ b/src/d3d11/d3d11_pipeline.hpp
+@@ -58,8 +58,9 @@ template <> struct hash<MTL_GRAPHICS_PIPELINE_DESC> {
+     state.add((size_t)v.GeometryShader);
+     state.add((size_t)v.InputLayout);
+     state.add((size_t)v.SOLayout);
+-    /* don't add blend */
+-    // state.add((size_t)v.BlendState);
++    const unsigned num_color = std::min<unsigned>(v.NumColorAttachments, 8u);
++    if (v.BlendState)
++      state.add(v.BlendState->PipelineHash(num_color));
+     state.add((size_t)v.DepthStencilFormat);
+     state.add((size_t)v.TopologyClass);
+     state.add((size_t)v.IndexBufferFormat);
+@@ -67,7 +68,6 @@ template <> struct hash<MTL_GRAPHICS_PIPELINE_DESC> {
+     state.add((size_t)v.SampleMask);
+     state.add((size_t)v.GSPassthrough);
+     state.add((size_t)v.SampleCount);
+-    const unsigned num_color = std::min<unsigned>(v.NumColorAttachments, 8u);
+     state.add((size_t)num_color);
+     for (unsigned i = 0; i < num_color; i++) {
+       state.add(v.ColorAttachmentFormats[i]);
+@@ -87,44 +87,8 @@ template <> struct equal_to<MTL_GRAPHICS_PIPELINE_DESC> {
+         return false;
+     }
+     if (x.BlendState != y.BlendState) {
+-      D3D11_BLEND_DESC1 x_, y_;
+-      x.BlendState->GetDesc1(&x_);
+-      y.BlendState->GetDesc1(&y_);
+-      if (x_.IndependentBlendEnable != y_.IndependentBlendEnable)
+-        return false;
+-      if (x_.AlphaToCoverageEnable != y_.AlphaToCoverageEnable)
++      if (!x.BlendState || !y.BlendState || !x.BlendState->PipelineEquals(y.BlendState, num_color_x))
+         return false;
+-      uint32_t num_blend_target =
+-          x_.IndependentBlendEnable ? num_color_x : 1;
+-      for (unsigned i = 0; i < num_blend_target; i++) {
+-        auto &blend_target_x = x_.RenderTarget[i];
+-        auto &blend_target_y = y_.RenderTarget[i];
+-        if (blend_target_x.RenderTargetWriteMask !=
+-            blend_target_y.RenderTargetWriteMask)
+-          return false;
+-        if (blend_target_x.BlendEnable != blend_target_y.BlendEnable)
+-          return false;
+-        if (blend_target_x.LogicOpEnable != blend_target_y.LogicOpEnable)
+-          return false;
+-        if (blend_target_x.BlendEnable) {
+-          if (blend_target_x.BlendOp != blend_target_y.BlendOp)
+-            return false;
+-          if (blend_target_x.BlendOpAlpha != blend_target_y.BlendOpAlpha)
+-            return false;
+-          if (blend_target_x.SrcBlend != blend_target_y.SrcBlend)
+-            return false;
+-          if (blend_target_x.SrcBlendAlpha != blend_target_y.SrcBlendAlpha)
+-            return false;
+-          if (blend_target_x.DestBlend != blend_target_y.DestBlend)
+-            return false;
+-          if (blend_target_x.DestBlendAlpha != blend_target_y.DestBlendAlpha)
+-            return false;
+-        }
+-        if (blend_target_x.LogicOpEnable) {
+-          if (blend_target_x.LogicOp != blend_target_y.LogicOp)
+-            return false;
+-        }
+-      }
+     }
+     return (x.VertexShader == y.VertexShader) &&
+            (x.PixelShader == y.PixelShader) && (x.HullShader == y.HullShader) &&
+@@ -170,16 +134,53 @@ public:
+   virtual void GetPipeline(MTL_COMPILED_TESSELLATION_MESH_PIPELINE *pTessellationPipeline) = 0;
+ };
+ 
++class PipelineBinaryArchiveSink {
++public:
++  virtual ~PipelineBinaryArchiveSink() = default;
++  WMT::Reference<WMT::BinaryArchive> lookup_archive;
++  WMT::Reference<WMT::BinaryArchive> serialize_archive;
++  virtual void notifyCompiled() noexcept = 0;
++};
++
++template <typename PipelineInfo>
++inline void
++AttachBinaryArchives(
++    PipelineInfo &info, const PipelineBinaryArchiveSink *sink, obj_handle_t &lookup_handle_storage
++) noexcept {
++  if (!sink)
++    return;
++  if (sink->lookup_archive) {
++    lookup_handle_storage = sink->lookup_archive.handle;
++    info.binary_archives_for_lookup.set(&lookup_handle_storage);
++    info.num_binary_archives_for_lookup = 1;
++  }
++  if (sink->serialize_archive) {
++    info.binary_archive_for_serialization = sink->serialize_archive.handle;
++  }
++}
++
+ std::unique_ptr<MTLCompiledGraphicsPipeline>
+-CreateGraphicsPipeline(MTLD3D11Device *pDevice, MTL_GRAPHICS_PIPELINE_DESC *pDesc, bool low_priority = false);
++CreateGraphicsPipeline(
++    MTLD3D11Device *pDevice, MTL_GRAPHICS_PIPELINE_DESC *pDesc, bool low_priority = false,
++    PipelineBinaryArchiveSink *archive_sink = nullptr
++);
+ 
+ std::unique_ptr<MTLCompiledComputePipeline>
+-CreateComputePipeline(MTLD3D11Device *pDevice, ManagedShader ComputeShader, bool low_priority = false);
++CreateComputePipeline(
++    MTLD3D11Device *pDevice, ManagedShader ComputeShader, bool low_priority = false,
++    PipelineBinaryArchiveSink *archive_sink = nullptr
++);
+ 
+ std::unique_ptr<MTLCompiledGeometryPipeline>
+-CreateGeometryPipeline(MTLD3D11Device *pDevice, MTL_GRAPHICS_PIPELINE_DESC *pDesc);
++CreateGeometryPipeline(
++    MTLD3D11Device *pDevice, MTL_GRAPHICS_PIPELINE_DESC *pDesc,
++    PipelineBinaryArchiveSink *archive_sink = nullptr
++);
+ 
+ std::unique_ptr<MTLCompiledTessellationMeshPipeline>
+-CreateTessellationMeshPipeline(MTLD3D11Device *pDevice, MTL_GRAPHICS_PIPELINE_DESC *pDesc);
++CreateTessellationMeshPipeline(
++    MTLD3D11Device *pDevice, MTL_GRAPHICS_PIPELINE_DESC *pDesc,
++    PipelineBinaryArchiveSink *archive_sink = nullptr
++);
+ 
+ }; // namespace dxmt
+\ No newline at end of file
+diff --git a/src/d3d11/d3d11_pipeline_cache.cpp b/src/d3d11/d3d11_pipeline_cache.cpp
+index 92340965e83d54876b1217b0e2ca341ee50a737f..2fc89e4435f9d8ba22f88e400cb39cbd3f4f71d2 100644
+--- a/src/d3d11/d3d11_pipeline_cache.cpp
++++ b/src/d3d11/d3d11_pipeline_cache.cpp
+@@ -80,7 +80,7 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
+     Sha1Digest sha1_;
+     MTL_SHADER_REFLECTION reflection_;
+     MTL_SM50_SHADER_ARGUMENT *arguments_info_buffer;
+-    dxmt::mutex variants_mutex_;
++    dxmt::shared_mutex variants_mutex_;
+     std::unordered_map<ShaderVariant, std::unique_ptr<CompiledShader>> variants;
+ 
+   public:
+@@ -159,7 +159,13 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
+       return arguments_info_buffer + reflection_.NumConstantBuffers;
+     };
+     virtual CompiledShader *get_shader(ShaderVariant variant, bool low_priority = false) {
+-      std::lock_guard<dxmt::mutex> lock(variants_mutex_);
++      {
++        std::shared_lock<dxmt::shared_mutex> shared_lock(variants_mutex_);
++        if (auto it = variants.find(variant); it != variants.end()) {
++          return it->second.get();
++        }
++      }
++      std::unique_lock<dxmt::shared_mutex> lock(variants_mutex_);
+       auto c = variants.insert({variant, nullptr});
+       if (c.second) {
+         c.first->second = std::visit(
+@@ -235,9 +241,110 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
+     uint32_t input_slot_mask_;
+   };
+ 
++  class BinaryArchiveManager final : public PipelineBinaryArchiveSink {
++  public:
++    BinaryArchiveManager(WMT::Device mtl_device, WMTMetalVersion metal_version) {
++      if (env::getEnvVar("DXMT_SHADER_CACHE") == "0" ||
++          env::getEnvVar("DXMT_BINARY_ARCHIVE") == "0" ||
++          !Config::getInstance().getOption<bool>("d3d11.binaryArchive", true))
++        return;
++
++      std::string dir = env::getEnvVar("DXMT_BINARY_ARCHIVE_PATH");
++      if (dir.empty())
++        dir = env::getEnvVar("DXMT_SHADER_CACHE_PATH");
++      if (!dir.empty() && dir.starts_with("/")) {
++        if (!dir.ends_with('/'))
++          dir += "/";
++      } else {
++        dir = str::format("dxmt/", env::getExeName(), "/");
++      }
++      path_ = str::format(dir, "pipelines_", (unsigned int)metal_version, ".mtlarc");
++
++      WMT::Reference<WMT::Error> err;
++      lookup_archive = mtl_device.newBinaryArchive(path_.c_str(), err);
++      WMT::Reference<WMT::Error> ser_err;
++      if (lookup_archive) {
++        serialize_archive = mtl_device.newBinaryArchive(path_.c_str(), ser_err);
++      }
++      if (!serialize_archive) {
++        WMT::Reference<WMT::Error> empty_err;
++        serialize_archive = mtl_device.newBinaryArchive(nullptr, empty_err);
++      }
++      if (!serialize_archive)
++        return;
++
++      writer_thread_ = dxmt::thread([this]() { writerLoop(); });
++      writer_started_.store(true, std::memory_order_release);
++    }
++
++    ~BinaryArchiveManager() override {
++      shutdown();
++    }
++
++    void notifyCompiled() noexcept override {
++      uint32_t pending = pending_count_.fetch_add(1, std::memory_order_relaxed) + 1;
++      if (pending >= kFlushBatch && serialize_archive) {
++        std::lock_guard<dxmt::mutex> lock(mutex_);
++        flush_requested_ = true;
++        cv_.notify_one();
++      }
++    }
++
++    void shutdown() {
++      bool expected = true;
++      if (!writer_started_.compare_exchange_strong(expected, false))
++        return;
++      {
++        std::lock_guard<dxmt::mutex> lock(mutex_);
++        stop_ = true;
++        flush_requested_ = true;
++      }
++      cv_.notify_one();
++      if (writer_thread_.joinable())
++        writer_thread_.join();
++      flushNow();
++    }
++
++  private:
++    static constexpr uint32_t kFlushBatch = 16;
++
++    void flushNow() {
++      if (!serialize_archive || path_.empty())
++        return;
++      uint32_t pending = pending_count_.exchange(0, std::memory_order_acq_rel);
++      if (pending == 0)
++        return;
++      WMT::Reference<WMT::Error> err;
++      serialize_archive.serialize(path_.c_str(), err);
++    }
++
++    void writerLoop() {
++      for (;;) {
++        {
++          std::unique_lock<dxmt::mutex> lock(mutex_);
++          cv_.wait(lock, [this]() { return stop_ || flush_requested_; });
++          flush_requested_ = false;
++          if (stop_)
++            break;
++        }
++        flushNow();
++      }
++    }
++
++    std::string path_;
++    std::atomic<uint32_t> pending_count_{0};
++    std::atomic<bool> writer_started_{false};
++    dxmt::mutex mutex_;
++    dxmt::condition_variable cv_;
++    dxmt::thread writer_thread_;
++    bool flush_requested_ = false;
++    bool stop_ = false;
++  };
++
+   ShaderCache& scache_;
+   PipelineCatalog catalog_;
+   bool prewarm_enabled_ = false;
++  BinaryArchiveManager archive_manager_;
+ 
+   task_scheduler<ThreadpoolWork *> scheduler_;
+ 
+@@ -246,7 +353,7 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
+ 
+   std::unordered_map<MTL_INPUT_LAYOUT_DESC, std::unique_ptr<CachedInputLayout>> input_layouts;
+   std::unordered_map<Sha1Digest, CachedInputLayout *> input_layouts_by_sha1_;
+-  dxmt::mutex mutex_ia_;
++  dxmt::shared_mutex mutex_ia_;
+ 
+   StateObjectCache<MTL_STREAM_OUTPUT_DESC, IMTLD3D11StreamOutputLayout>
+       so_layouts;
+@@ -256,16 +363,16 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
+   std::shared_mutex mutex_shares;
+ 
+   std::unordered_map<MTL_GRAPHICS_PIPELINE_DESC, std::unique_ptr<MTLCompiledGraphicsPipeline>> pipelines_;
+-  dxmt::mutex mutex_;
++  dxmt::shared_mutex mutex_;
+ 
+   std::unordered_map<MTL_GRAPHICS_PIPELINE_DESC, std::unique_ptr<MTLCompiledGeometryPipeline>> pipelines_gs_;
+-  dxmt::mutex mutex_gs_;
++  dxmt::shared_mutex mutex_gs_;
+ 
+   std::unordered_map<MTL_GRAPHICS_PIPELINE_DESC, std::unique_ptr<MTLCompiledTessellationMeshPipeline>> pipelines_ts_;
+-  dxmt::mutex mutex_ts_;
++  dxmt::shared_mutex mutex_ts_;
+ 
+   std::unordered_map<ManagedShader, std::unique_ptr<MTLCompiledComputePipeline>> pipelines_cs_;
+-  dxmt::mutex mutex_cs_;
++  dxmt::shared_mutex mutex_cs_;
+ 
+   CachedSM50Shader *CreateShader(const void *pBytecode,
+                                  uint32_t BytecodeLength) {
+@@ -393,7 +500,7 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
+         }
+       }
+       if (r.has_il) {
+-        std::lock_guard<dxmt::mutex> lock(mutex_ia_);
++        std::shared_lock<dxmt::shared_mutex> lock(mutex_ia_);
+         auto it_il = input_layouts_by_sha1_.find(r.il_sha1);
+         if (it_il == input_layouts_by_sha1_.end())
+           continue;
+@@ -443,10 +550,15 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
+       desc.SampleMask = r.sample_mask;
+       desc.GSPassthrough = r.gs_passthrough;
+ 
+-      std::lock_guard<dxmt::mutex> lock(mutex_);
++      {
++        std::shared_lock<dxmt::shared_mutex> shared_lock(mutex_);
++        if (pipelines_.find(desc) != pipelines_.end())
++          continue;
++      }
++      std::unique_lock<dxmt::shared_mutex> lock(mutex_);
+       if (pipelines_.find(desc) != pipelines_.end())
+         continue;
+-      auto [iter, inserted] = pipelines_.insert({desc, CreateGraphicsPipeline(device, &desc, true)});
++      auto [iter, inserted] = pipelines_.insert({desc, CreateGraphicsPipeline(device, &desc, true, &archive_manager_)});
+       if (inserted)
+         scheduler_.submit_low_priority(iter->second.get());
+     }
+@@ -456,10 +568,15 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
+   prewarmComputeShader(ManagedShader shader) {
+     if (!prewarm_enabled_ || !shader)
+       return;
+-    std::lock_guard<dxmt::mutex> lock(mutex_cs_);
++    {
++      std::shared_lock<dxmt::shared_mutex> shared_lock(mutex_cs_);
++      if (pipelines_cs_.find(shader) != pipelines_cs_.end())
++        return;
++    }
++    std::unique_lock<dxmt::shared_mutex> lock(mutex_cs_);
+     if (pipelines_cs_.find(shader) != pipelines_cs_.end())
+       return;
+-    auto [iter, inserted] = pipelines_cs_.insert({shader, CreateComputePipeline(device, shader, true)});
++    auto [iter, inserted] = pipelines_cs_.insert({shader, CreateComputePipeline(device, shader, true, &archive_manager_)});
+     if (inserted)
+       scheduler_.submit_low_priority(iter->second.get());
+   }
+@@ -544,7 +661,7 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
+     CachedInputLayout *layout = nullptr;
+     HRESULT hr;
+     {
+-      std::lock_guard<dxmt::mutex> lock(mutex_ia_);
++      std::unique_lock<dxmt::shared_mutex> lock(mutex_ia_);
+       std::vector<MTL_SHADER_INPUT_LAYOUT_ELEMENT_DESC> buffer(NumElements);
+       uint32_t num_metal_ia_elements;
+       if (FAILED(hr = ExtractMTLInputLayoutElements(
+@@ -615,14 +732,22 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
+     desc.IndexBufferFormat = SM50_INDEX_BUFFER_FORMAT_NONE;
+     desc.GSStripTopology = false;
+ 
++    {
++      std::shared_lock<dxmt::shared_mutex> shared_lock(mutex_);
++      if (auto iter = pipelines_.find(desc); iter != pipelines_.end()) {
++        *ppPipeline = iter->second.get();
++        return;
++      }
++    }
++
+     bool inserted = false;
+     {
+-      std::lock_guard<dxmt::mutex> lock(mutex_);
++      std::unique_lock<dxmt::shared_mutex> lock(mutex_);
+       if (auto iter = pipelines_.find(desc); iter != pipelines_.end()) {
+         *ppPipeline = iter->second.get();
+         return;
+       }
+-      auto res = pipelines_.insert({desc, CreateGraphicsPipeline(device, &desc, low_priority)});
++      auto res = pipelines_.insert({desc, CreateGraphicsPipeline(device, &desc, low_priority, &archive_manager_)});
+       inserted = res.second;
+       if (!inserted) {
+         D3D11_ASSERT(0 && "duplicated graphics pipeline");
+@@ -644,13 +769,19 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
+   void GetGeometryPipeline(
+       MTL_GRAPHICS_PIPELINE_DESC *pDesc,
+       MTLCompiledGeometryPipeline **ppPipeline) override {
+-    std::lock_guard<dxmt::mutex> lock(mutex_gs_);
+-
++    {
++      std::shared_lock<dxmt::shared_mutex> shared_lock(mutex_gs_);
++      if (auto iter = pipelines_gs_.find(*pDesc); iter != pipelines_gs_.end()) {
++        *ppPipeline = iter->second.get();
++        return;
++      }
++    }
++    std::unique_lock<dxmt::shared_mutex> lock(mutex_gs_);
+     if (auto iter = pipelines_gs_.find(*pDesc); iter != pipelines_gs_.end()) {
+       *ppPipeline = iter->second.get();
+       return;
+     }
+-    auto [iter, inserted] = pipelines_gs_.insert({*pDesc, CreateGeometryPipeline(device, pDesc)});
++    auto [iter, inserted] = pipelines_gs_.insert({*pDesc, CreateGeometryPipeline(device, pDesc, &archive_manager_)});
+     if (!inserted) {
+       D3D11_ASSERT(0 && "duplicated geometry pipeline");
+     } else {
+@@ -662,13 +793,19 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
+   void GetTessellationPipeline(MTL_GRAPHICS_PIPELINE_DESC * pDesc,
+                                    MTLCompiledTessellationMeshPipeline *
+                                        *ppPipeline) override {
+-    std::lock_guard<dxmt::mutex> lock(mutex_ts_);
+-
++    {
++      std::shared_lock<dxmt::shared_mutex> shared_lock(mutex_ts_);
++      if (auto iter = pipelines_ts_.find(*pDesc); iter != pipelines_ts_.end()) {
++        *ppPipeline = iter->second.get();
++        return;
++      }
++    }
++    std::unique_lock<dxmt::shared_mutex> lock(mutex_ts_);
+     if (auto iter = pipelines_ts_.find(*pDesc); iter != pipelines_ts_.end()) {
+       *ppPipeline = iter->second.get();
+       return;
+     }
+-    auto [iter, inserted] = pipelines_ts_.insert({*pDesc, CreateTessellationMeshPipeline(device, pDesc)});
++    auto [iter, inserted] = pipelines_ts_.insert({*pDesc, CreateTessellationMeshPipeline(device, pDesc, &archive_manager_)});
+     if (!inserted) {
+       D3D11_ASSERT(0 && "duplicated tessellation pipeline");
+     } else {
+@@ -679,13 +816,19 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
+ 
+   void GetComputePipeline(MTL_COMPUTE_PIPELINE_DESC *pDesc,
+                                   MTLCompiledComputePipeline **ppPipeline) override {
+-   std::lock_guard<dxmt::mutex> lock(mutex_cs_);
+-
++    {
++      std::shared_lock<dxmt::shared_mutex> shared_lock(mutex_cs_);
++      if (auto iter = pipelines_cs_.find(pDesc->ComputeShader); iter != pipelines_cs_.end()) {
++        *ppPipeline = iter->second.get();
++        return;
++      }
++    }
++    std::unique_lock<dxmt::shared_mutex> lock(mutex_cs_);
+     if (auto iter = pipelines_cs_.find(pDesc->ComputeShader); iter != pipelines_cs_.end()) {
+       *ppPipeline = iter->second.get();
+       return;
+     }
+-    auto [iter, inserted] = pipelines_cs_.insert({pDesc->ComputeShader, CreateComputePipeline(device, pDesc->ComputeShader)});
++    auto [iter, inserted] = pipelines_cs_.insert({pDesc->ComputeShader, CreateComputePipeline(device, pDesc->ComputeShader, false, &archive_manager_)});
+     if (!inserted) {
+       D3D11_ASSERT(0 && "duplicated compute pipeline");
+     } else {
+@@ -697,8 +840,10 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
+ public:
+   ~PipelineCache() override {
+     // Members are destroyed in reverse declaration order. Join workers while
+-    // shader variants, pipelines and their dependencies are still alive.
++    // shader variants, pipelines, binary archive sink and their dependencies
++    // are still alive.
+     scheduler_.shutdown();
++    archive_manager_.shutdown();
+     if (prewarm_enabled_)
+       catalog_.flush();
+   }
+@@ -711,6 +856,7 @@ public:
+           Config::getInstance().getOption<bool>("d3d11.pipelinePrewarm", true) &&
+           env::getEnvVar("DXMT_SHADER_CACHE") != "0"
+       ),
++      archive_manager_(pDevice->GetMTLDevice(), pDevice->GetDXMTDevice().metalVersion()),
+       // A title that reports more CPUs than the machine has (Wine's WINE_CPU_TOPOLOGY) would otherwise get twice that
+       // many time-critical compile workers; d3d11.compilerThreads bounds them (0: upstream's twice the CPU count).
+       scheduler_(std::max(0, Config::getInstance().getOption<int>("d3d11.compilerThreads", 0))),
+diff --git a/src/d3d11/d3d11_pipeline_gs.cpp b/src/d3d11/d3d11_pipeline_gs.cpp
+index 4050ceb1b792125d162d87c8e84426bcd2e011b3..403fd9aa4678f080c594b6733e85f330ef7e7e01 100644
+--- a/src/d3d11/d3d11_pipeline_gs.cpp
++++ b/src/d3d11/d3d11_pipeline_gs.cpp
+@@ -29,9 +29,11 @@ class MTLCompiledGeometryPipelineImpl
+     : public MTLCompiledGeometryPipeline {
+ public:
+   MTLCompiledGeometryPipelineImpl(MTLD3D11Device *pDevice,
+-                              const MTL_GRAPHICS_PIPELINE_DESC *pDesc)
++                              const MTL_GRAPHICS_PIPELINE_DESC *pDesc,
++                              PipelineBinaryArchiveSink *archive_sink = nullptr)
+       : num_rtvs(pDesc->NumColorAttachments),
+         depth_stencil_format(pDesc->DepthStencilFormat), device_(pDevice),
++        archive_sink_(archive_sink),
+         pBlendState(pDesc->BlendState),
+         RasterizationEnabled(pDesc->RasterizationEnabled),
+         SampleCount(pDesc->SampleCount) {
+@@ -138,12 +140,17 @@ public:
+     if (IsLowPriorityCompileThread())
+       info.compile_flags |= WMT_COMPILE_FLAG_LOW_PRIORITY;
+ 
++    obj_handle_t lookup_archive = 0;
++    AttachBinaryArchives(info, archive_sink_, lookup_archive);
++
+     state_mesh_ = device_->GetMTLDevice().newRenderPipelineState(info, err);
+ 
+     if (state_mesh_ == nullptr) {
+       ERR("Failed to create mesh PSO: ", err.description().getUTF8String());
+       return this;
+     }
++    if (archive_sink_)
++      archive_sink_->notifyCompiled();
+     return this;
+   }
+ 
+@@ -160,6 +167,7 @@ private:
+   WMTPixelFormat rtv_formats[8];
+   WMTPixelFormat depth_stencil_format;
+   MTLD3D11Device *device_;
++  PipelineBinaryArchiveSink *archive_sink_;
+   std::atomic_bool ready_;
+   IMTLD3D11BlendState *pBlendState;
+   WMT::Reference<WMT::RenderPipelineState> state_mesh_;
+@@ -173,8 +181,9 @@ private:
+ 
+ std::unique_ptr<MTLCompiledGeometryPipeline>
+ CreateGeometryPipeline(MTLD3D11Device *pDevice,
+-                       MTL_GRAPHICS_PIPELINE_DESC *pDesc) {
+-  return std::make_unique<MTLCompiledGeometryPipelineImpl>(pDevice, pDesc);
++                       MTL_GRAPHICS_PIPELINE_DESC *pDesc,
++                       PipelineBinaryArchiveSink *archive_sink) {
++  return std::make_unique<MTLCompiledGeometryPipelineImpl>(pDevice, pDesc, archive_sink);
+ }
+ 
+ } // namespace dxmt
+\ No newline at end of file
+diff --git a/src/d3d11/d3d11_pipeline_ts.cpp b/src/d3d11/d3d11_pipeline_ts.cpp
+index d3e0b7cfe854e970bf1f50213c070b3c14f5975c..ba91ff490a8c7289060243b747131422a07cd793 100644
+--- a/src/d3d11/d3d11_pipeline_ts.cpp
++++ b/src/d3d11/d3d11_pipeline_ts.cpp
+@@ -33,9 +33,11 @@ static dxmt::mutex ts_global_mutex;
+ class MTLCompiledTessellationPipelineImpl: public MTLCompiledTessellationMeshPipeline {
+ public:
+   MTLCompiledTessellationPipelineImpl(MTLD3D11Device *pDevice,
+-                                  const MTL_GRAPHICS_PIPELINE_DESC *pDesc)
++                                  const MTL_GRAPHICS_PIPELINE_DESC *pDesc,
++                                  PipelineBinaryArchiveSink *archive_sink = nullptr)
+       : num_rtvs(pDesc->NumColorAttachments),
+         depth_stencil_format(pDesc->DepthStencilFormat), device_(pDevice),
++        archive_sink_(archive_sink),
+         pBlendState(pDesc->BlendState),
+         RasterizationEnabled(pDesc->RasterizationEnabled),
+         SampleCount(pDesc->SampleCount) {
+@@ -178,6 +180,9 @@ public:
+     if (IsLowPriorityCompileThread())
+       info.compile_flags |= WMT_COMPILE_FLAG_LOW_PRIORITY;
+ 
++    obj_handle_t lookup_archive = 0;
++    AttachBinaryArchives(info, archive_sink_, lookup_archive);
++
+     {
+       std::lock_guard<dxmt::mutex> lock(ts_global_mutex);
+       state_rasterization_ =
+@@ -186,6 +191,8 @@ public:
+     if (state_rasterization_ == nullptr) {
+       ERR("Failed to create tessellation raster PSO: ",
+           err.description().getUTF8String());
++    } else if (archive_sink_) {
++      archive_sink_->notifyCompiled();
+     }
+ 
+     return this;
+@@ -204,6 +211,7 @@ private:
+   WMTPixelFormat rtv_formats[8];
+   WMTPixelFormat depth_stencil_format;
+   MTLD3D11Device *device_;
++  PipelineBinaryArchiveSink *archive_sink_;
+   std::atomic_bool ready_;
+   IMTLD3D11BlendState *pBlendState;
+   WMT::Reference<WMT::RenderPipelineState> state_rasterization_;
+@@ -219,8 +227,9 @@ private:
+ 
+ std::unique_ptr<MTLCompiledTessellationMeshPipeline>
+ CreateTessellationMeshPipeline(MTLD3D11Device *pDevice,
+-                               MTL_GRAPHICS_PIPELINE_DESC *pDesc) {
+-  return std::make_unique<MTLCompiledTessellationPipelineImpl>(pDevice, pDesc);
++                               MTL_GRAPHICS_PIPELINE_DESC *pDesc,
++                               PipelineBinaryArchiveSink *archive_sink) {
++  return std::make_unique<MTLCompiledTessellationPipelineImpl>(pDevice, pDesc, archive_sink);
+ }
+ 
+ } // namespace dxmt
+\ No newline at end of file
+diff --git a/src/d3d11/d3d11_state_object.cpp b/src/d3d11/d3d11_state_object.cpp
+index f0a61f774aa24ea5276d4323f179142d9db1119b..c6ab0dc0078d77c8e54faaf6a9bfc1979d82c3eb 100644
+--- a/src/d3d11/d3d11_state_object.cpp
++++ b/src/d3d11/d3d11_state_object.cpp
+@@ -261,6 +261,29 @@ public:
+          desc_.RenderTarget[0].SrcBlendAlpha >= D3D11_BLEND_SRC1_COLOR ||
+          desc_.RenderTarget[0].DestBlendAlpha >= D3D11_BLEND_SRC1_COLOR ||
+          desc_.RenderTarget[0].DestBlend >= D3D11_BLEND_SRC1_COLOR);
++    for (uint32_t k = 0; k <= 8; ++k) {
++      dxmt::HashState hash;
++      hash.add(((uint32_t)bool(desc_.IndependentBlendEnable) << 1) | (uint32_t)bool(desc_.AlphaToCoverageEnable));
++      uint32_t num_blend_target = desc_.IndependentBlendEnable ? k : 1u;
++      for (uint32_t i = 0; i < num_blend_target; ++i) {
++        const auto &rt = desc_.RenderTarget[i];
++        hash.add(rt.RenderTargetWriteMask);
++        hash.add(bool(rt.BlendEnable));
++        hash.add(bool(rt.LogicOpEnable));
++        if (rt.BlendEnable) {
++          hash.add(rt.BlendOp);
++          hash.add(rt.BlendOpAlpha);
++          hash.add(rt.SrcBlend);
++          hash.add(rt.SrcBlendAlpha);
++          hash.add(rt.DestBlend);
++          hash.add(rt.DestBlendAlpha);
++        }
++        if (rt.LogicOpEnable) {
++          hash.add(rt.LogicOp);
++        }
++      }
++      pipeline_hash_[k] = hash;
++    }
+   }
+   ~MTLD3D11BlendState() {}
+ 
+@@ -314,6 +337,44 @@ public:
+ 
+   bool IsDualSourceBlending() { return dual_source_blending_; }
+ 
++  size_t PipelineHash(uint32_t num_rt) const noexcept final {
++    return pipeline_hash_[std::min(num_rt, 8u)];
++  }
++
++  const D3D11_BLEND_DESC1 &Desc1Ref() const noexcept final { return desc_; }
++
++  bool PipelineEquals(const IMTLD3D11BlendState *other, uint32_t num_rt) const noexcept final {
++    if (this == other)
++      return true;
++    if (!other)
++      return false;
++    const auto &y = other->Desc1Ref();
++    if (desc_.IndependentBlendEnable != y.IndependentBlendEnable)
++      return false;
++    if (desc_.AlphaToCoverageEnable != y.AlphaToCoverageEnable)
++      return false;
++    uint32_t num_blend_target = desc_.IndependentBlendEnable ? std::min(num_rt, 8u) : 1u;
++    for (uint32_t i = 0; i < num_blend_target; ++i) {
++      const auto &bx = desc_.RenderTarget[i];
++      const auto &by = y.RenderTarget[i];
++      if (bx.RenderTargetWriteMask != by.RenderTargetWriteMask)
++        return false;
++      if (bx.BlendEnable != by.BlendEnable)
++        return false;
++      if (bx.LogicOpEnable != by.LogicOpEnable)
++        return false;
++      if (bx.BlendEnable) {
++        if (bx.BlendOp != by.BlendOp || bx.BlendOpAlpha != by.BlendOpAlpha ||
++            bx.SrcBlend != by.SrcBlend || bx.SrcBlendAlpha != by.SrcBlendAlpha ||
++            bx.DestBlend != by.DestBlend || bx.DestBlendAlpha != by.DestBlendAlpha)
++          return false;
++      }
++      if (bx.LogicOpEnable && bx.LogicOp != by.LogicOp)
++        return false;
++    }
++    return true;
++  }
++
+   void SetupMetalPipelineDescriptor(WMTRenderPipelineBlendInfo *info, uint32_t num_rt, uint32_t valid_rt) {
+     for (unsigned rt = 0; rt < num_rt; rt++) {
+       if (!(valid_rt & (1 << rt)))
+@@ -356,6 +417,7 @@ public:
+ 
+ private:
+   const D3D11_BLEND_DESC1 desc_;
++  std::array<size_t, 9> pipeline_hash_{};
+   bool dual_source_blending_;
+   MTLD3D10BlendState d3d10_;
+ };
+@@ -558,7 +620,6 @@ template <>
+ HRESULT StateObjectCache<D3D11_DEPTH_STENCIL_DESC, IMTLD3D11DepthStencilState>::
+     CreateStateObject(const D3D11_DEPTH_STENCIL_DESC *pDesc,
+                       IMTLD3D11DepthStencilState **ppDepthStencilState) {
+-  std::lock_guard<dxmt::mutex> lock(mutex_cache);
+   InitReturnPtr(ppDepthStencilState);
+ 
+   // TODO: validation
+@@ -568,8 +629,17 @@ HRESULT StateObjectCache<D3D11_DEPTH_STENCIL_DESC, IMTLD3D11DepthStencilState>::
+   if (!ppDepthStencilState)
+     return S_FALSE;
+ 
+-  if (cache.contains(*pDesc)) {
+-    cache.at(*pDesc)->QueryInterface(IID_PPV_ARGS(ppDepthStencilState));
++  {
++    std::shared_lock<dxmt::shared_mutex> shared_lock(mutex_cache);
++    if (auto it = cache.find(*pDesc); it != cache.end()) {
++      it->second->QueryInterface(IID_PPV_ARGS(ppDepthStencilState));
++      return S_OK;
++    }
++  }
++
++  std::unique_lock<dxmt::shared_mutex> lock(mutex_cache);
++  if (auto it = cache.find(*pDesc); it != cache.end()) {
++    it->second->QueryInterface(IID_PPV_ARGS(ppDepthStencilState));
+     return S_OK;
+   }
+ 
+@@ -655,7 +725,6 @@ template <>
+ HRESULT StateObjectCache<D3D11_RASTERIZER_DESC2, IMTLD3D11RasterizerState>::
+     CreateStateObject(const D3D11_RASTERIZER_DESC2 *pRasterizerDesc,
+                       IMTLD3D11RasterizerState **ppRasterizerState) {
+-  std::lock_guard<dxmt::mutex> lock(mutex_cache);
+   InitReturnPtr(ppRasterizerState);
+ 
+   // TODO: validate
+@@ -665,8 +734,17 @@ HRESULT StateObjectCache<D3D11_RASTERIZER_DESC2, IMTLD3D11RasterizerState>::
+   if (!ppRasterizerState)
+     return S_FALSE;
+ 
+-  if (cache.contains(*pRasterizerDesc)) {
+-    cache.at(*pRasterizerDesc)->QueryInterface(IID_PPV_ARGS(ppRasterizerState));
++  {
++    std::shared_lock<dxmt::shared_mutex> shared_lock(mutex_cache);
++    if (auto it = cache.find(*pRasterizerDesc); it != cache.end()) {
++      it->second->QueryInterface(IID_PPV_ARGS(ppRasterizerState));
++      return S_OK;
++    }
++  }
++
++  std::unique_lock<dxmt::shared_mutex> lock(mutex_cache);
++  if (auto it = cache.find(*pRasterizerDesc); it != cache.end()) {
++    it->second->QueryInterface(IID_PPV_ARGS(ppRasterizerState));
+     return S_OK;
+   }
+ 
+@@ -682,8 +760,6 @@ HRESULT
+ StateObjectCache<D3D11_SAMPLER_DESC, D3D11SamplerState>::CreateStateObject(
+     const D3D11_SAMPLER_DESC *pSamplerDesc,
+     D3D11SamplerState **ppSamplerState) {
+-  std::lock_guard<dxmt::mutex> lock(mutex_cache);
+-
+   InitReturnPtr(ppSamplerState);
+ 
+   if (pSamplerDesc == nullptr)
+@@ -696,8 +772,17 @@ StateObjectCache<D3D11_SAMPLER_DESC, D3D11SamplerState>::CreateStateObject(
+   if (!ppSamplerState)
+     return S_FALSE;
+ 
+-  if (cache.contains(*pSamplerDesc)) {
+-    cache.at(*pSamplerDesc)->QueryInterface(__uuidof(ID3D11SamplerState), (void **)ppSamplerState);
++  {
++    std::shared_lock<dxmt::shared_mutex> shared_lock(mutex_cache);
++    if (auto it = cache.find(*pSamplerDesc); it != cache.end()) {
++      it->second->QueryInterface(__uuidof(ID3D11SamplerState), (void **)ppSamplerState);
++      return S_OK;
++    }
++  }
++
++  std::unique_lock<dxmt::shared_mutex> lock(mutex_cache);
++  if (auto it = cache.find(*pSamplerDesc); it != cache.end()) {
++    it->second->QueryInterface(__uuidof(ID3D11SamplerState), (void **)ppSamplerState);
+     return S_OK;
+   }
+ 
+@@ -796,7 +881,6 @@ HRESULT
+ StateObjectCache<D3D11_BLEND_DESC1, IMTLD3D11BlendState>::CreateStateObject(
+     const D3D11_BLEND_DESC1 *pBlendStateDesc,
+     IMTLD3D11BlendState **ppBlendState) {
+-  std::lock_guard<dxmt::mutex> lock(mutex_cache);
+   InitReturnPtr(ppBlendState);
+ 
+   if (!pBlendStateDesc)
+@@ -818,9 +902,22 @@ StateObjectCache<D3D11_BLEND_DESC1, IMTLD3D11BlendState>::CreateStateObject(
+       bool(desc_normalized.AlphaToCoverageEnable);
+   desc_normalized.IndependentBlendEnable =
+       bool(desc_normalized.IndependentBlendEnable);
++  for (unsigned i = 0; i < 8; ++i) {
++    desc_normalized.RenderTarget[i].BlendEnable = bool(desc_normalized.RenderTarget[i].BlendEnable);
++    desc_normalized.RenderTarget[i].LogicOpEnable = bool(desc_normalized.RenderTarget[i].LogicOpEnable);
++  }
++
++  {
++    std::shared_lock<dxmt::shared_mutex> shared_lock(mutex_cache);
++    if (auto it = cache.find(desc_normalized); it != cache.end()) {
++      it->second->QueryInterface(IID_PPV_ARGS(ppBlendState));
++      return S_OK;
++    }
++  }
+ 
+-  if (cache.contains(desc_normalized)) {
+-    cache.at(desc_normalized)->QueryInterface(IID_PPV_ARGS(ppBlendState));
++  std::unique_lock<dxmt::shared_mutex> lock(mutex_cache);
++  if (auto it = cache.find(desc_normalized); it != cache.end()) {
++    it->second->QueryInterface(IID_PPV_ARGS(ppBlendState));
+     return S_OK;
+   }
+ 
+diff --git a/src/d3d11/d3d11_state_object.hpp b/src/d3d11/d3d11_state_object.hpp
+index 0d5af9ffe8f27b8a4d325b361470dd47163b2467..dde0438266dce28d0540ac10eab56d987a56559d 100644
+--- a/src/d3d11/d3d11_state_object.hpp
++++ b/src/d3d11/d3d11_state_object.hpp
+@@ -7,6 +7,9 @@
+ #include "thread.hpp"
+ #include "util_hash.hpp"
+ #include "dxmt_sampler.hpp"
++#include <algorithm>
++#include <array>
++#include <shared_mutex>
+ 
+ DEFINE_COM_INTERFACE("03629ed8-bcdd-4582-8997-3817209a34f4",
+                      IMTLD3D11RasterizerState)
+@@ -28,6 +31,9 @@ DEFINE_COM_INTERFACE("279a1d66-2fc1-460c-a0a7-a7a5f2b7a48f",
+     : public ID3D11BlendState1 {
+   virtual bool IsDualSourceBlending() = 0;
+   virtual void SetupMetalPipelineDescriptor(WMTRenderPipelineBlendInfo* blend_info, uint32_t num_rt, uint32_t valid_rt) = 0;
++  virtual size_t PipelineHash(uint32_t num_rt) const noexcept = 0;
++  virtual const D3D11_BLEND_DESC1 &Desc1Ref() const noexcept = 0;
++  virtual bool PipelineEquals(const IMTLD3D11BlendState *other, uint32_t num_rt) const noexcept = 0;
+ };
+ 
+ namespace std {
+@@ -164,7 +170,7 @@ public:
+ private:
+   MTLD3D11Device *device;
+   std::unordered_map<DESC, std::unique_ptr<ManagedDeviceChild<Object>>> cache;
+-  dxmt::mutex mutex_cache;
++  dxmt::shared_mutex mutex_cache;
+ };
+ 
+ constexpr D3D11_RASTERIZER_DESC2 kDefaultRasterizerDesc = {
+diff --git a/src/winemetal/unix/winemetal_unix.c b/src/winemetal/unix/winemetal_unix.c
+index 8b978f2ee2bcf89ce0a2a088e9ccd447427569c0..ec18f81046991a084ceffb29600c139089b97709 100644
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -1,7 +1,10 @@
+ #include <stdatomic.h>
+ #include <dlfcn.h>
++#include <errno.h>
++#include <limits.h>
+ #include <pthread.h>
+ #include <stdlib.h>
++#include <unistd.h>
+ #import <Cocoa/Cocoa.h>
+ #import <ColorSync/ColorSync.h>
+ #import <CoreFoundation/CFRunLoop.h>
+@@ -19,6 +22,9 @@ typedef int NTSTATUS;
+ #define STATUS_SUCCESS 0
+ #define STATUS_UNSUCCESSFUL 0xC0000001
+ 
++static pthread_mutex_t binary_archive_lock = PTHREAD_MUTEX_INITIALIZER;
++
++
+ void
+ execute_on_main(dispatch_block_t block) {
+   if ([NSThread isMainThread]) {
+@@ -411,8 +417,11 @@ _MTLDevice_newComputePipelineState(void *obj) {
+       (obj_handle_t)[device newComputePipelineStateWithDescriptor:descriptor options:options reflection:nil error:&err];
+   params->ret_error = (obj_handle_t)[err retain];
+   if (!err && info->binary_archive_for_serialization) {
++    NSError *archive_err = NULL;
++    pthread_mutex_lock(&binary_archive_lock);
+     [(id<MTLBinaryArchive>)info->binary_archive_for_serialization addComputePipelineFunctionsWithDescriptor:descriptor
+-                                                                                                      error:&err];
++                                                                                                      error:&archive_err];
++    pthread_mutex_unlock(&binary_archive_lock);
+   }
+   [descriptor release];
+   return STATUS_SUCCESS;
+@@ -674,8 +683,11 @@ _MTLDevice_newRenderPipelineState(void *obj) {
+                                                                                                 error:&err];
+   params->ret_error = (obj_handle_t)[err retain];
+   if (!err && info->binary_archive_for_serialization) {
++    NSError *archive_err = NULL;
++    pthread_mutex_lock(&binary_archive_lock);
+     [(id<MTLBinaryArchive>)info->binary_archive_for_serialization addRenderPipelineFunctionsWithDescriptor:descriptor
+-                                                                                                     error:&err];
++                                                                                                     error:&archive_err];
++    pthread_mutex_unlock(&binary_archive_lock);
+   }
+   [descriptor release];
+   return STATUS_SUCCESS;
+@@ -747,9 +759,12 @@ _MTLDevice_newMeshRenderPipelineState(void *obj) {
+ #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
+   if (@available(macOS 15, *)) {
+     if (!err && info->binary_archive_for_serialization) {
++      NSError *archive_err = NULL;
++      pthread_mutex_lock(&binary_archive_lock);
+       [(id<MTLBinaryArchive>)info->binary_archive_for_serialization
+           addMeshRenderPipelineFunctionsWithDescriptor:descriptor
+-                                                 error:&err];
++                                                 error:&archive_err];
++      pthread_mutex_unlock(&binary_archive_lock);
+     }
+   }
+ #endif
+@@ -2846,16 +2861,39 @@ _WMTGetOSVersion(void *obj) {
+   return STATUS_SUCCESS;
+ }
+ 
++static NSString *
++resolve_binary_archive_path(const char *path) {
++  if (!path || !*path)
++    return nil;
++  NSString *ns_path = [NSString stringWithUTF8String:path];
++  if (!ns_path)
++    return nil;
++  if (![ns_path hasPrefix:@"/"]) {
++    char buf[PATH_MAX];
++    size_t len = confstr(_CS_DARWIN_USER_CACHE_DIR, buf, sizeof(buf));
++    if (!len)
++      return nil;
++    NSString *base = [NSString stringWithUTF8String:buf];
++    ns_path = [base stringByAppendingPathComponent:ns_path];
++  }
++  [[NSFileManager defaultManager] createDirectoryAtPath:[ns_path stringByDeletingLastPathComponent]
++                            withIntermediateDirectories:YES
++                                             attributes:nil
++                                                  error:nil];
++  return ns_path;
++}
++
+ static NTSTATUS
+ _MTLDevice_newBinaryArchive(void *obj) {
+   struct unixcall_mtldevice_newbinaryarchive *params = obj;
+-  NSString *path_str = NULL;
+   NSURL *url = NULL;
+   MTLBinaryArchiveDescriptor *desc = [[MTLBinaryArchiveDescriptor alloc] init];
+   if (params->url.ptr != NULL) {
+-    path_str = [[NSString alloc] initWithCString:params->url.ptr encoding:NSUTF8StringEncoding];
+-    url = [[NSURL alloc] initFileURLWithPath:path_str];
+-    desc.url = url;
++    NSString *resolved = resolve_binary_archive_path(params->url.ptr);
++    if (resolved) {
++      url = [[NSURL alloc] initFileURLWithPath:resolved];
++      desc.url = url;
++    }
+   }
+   NSError *err = NULL;
+   params->ret_archive = (obj_handle_t)[(id<MTLDevice>)params->device newBinaryArchiveWithDescriptor:desc error:&err];
+@@ -2863,21 +2901,35 @@ _MTLDevice_newBinaryArchive(void *obj) {
+   [desc release];
+   if (url)
+     [url release];
+-  if (path_str)
+-    [path_str release];
+   return STATUS_SUCCESS;
+ }
+ 
+ static NTSTATUS
+ _MTLBinaryArchive_serialize(void *obj) {
+   struct unixcall_mtlbinaryarchive_serialize *params = obj;
+-  NSString *path_str = [[NSString alloc] initWithCString:params->url.ptr encoding:NSUTF8StringEncoding];
+-  NSURL *url = [[NSURL alloc] initFileURLWithPath:path_str];
++  NSString *resolved = resolve_binary_archive_path(params->url.ptr);
++  if (!resolved) {
++    params->ret_error = 0;
++    return STATUS_UNSUCCESSFUL;
++  }
++  static atomic_uint_fast64_t tmp_seq = 0;
++  uint64_t seq = atomic_fetch_add_explicit(&tmp_seq, 1, memory_order_relaxed);
++  NSString *tmp_path = [NSString stringWithFormat:@"%@.tmp.%d.%llu", resolved, (int)getpid(), (unsigned long long)seq];
++  NSURL *tmp_url = [[NSURL alloc] initFileURLWithPath:tmp_path];
+   NSError *err = NULL;
+-  [(id<MTLBinaryArchive>)params->archive serializeToURL:url error:&err];
++  pthread_mutex_lock(&binary_archive_lock);
++  BOOL ok = [(id<MTLBinaryArchive>)params->archive serializeToURL:tmp_url error:&err];
++  if (ok) {
++    if (rename([tmp_path fileSystemRepresentation], [resolved fileSystemRepresentation]) != 0) {
++      unlink([tmp_path fileSystemRepresentation]);
++      err = [NSError errorWithDomain:NSPOSIXErrorDomain code:errno userInfo:nil];
++    }
++  } else {
++    unlink([tmp_path fileSystemRepresentation]);
++  }
++  pthread_mutex_unlock(&binary_archive_lock);
+   params->ret_error = (obj_handle_t)[err retain];
+-  [url release];
+-  [path_str release];
++  [tmp_url release];
+   return STATUS_SUCCESS;
+ }
+ 
+@@ -3127,9 +3179,12 @@ _MTLDevice_newTileRenderPipelineState(void *obj) {
+ #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
+   if (@available(macOS 15, *)) {
+     if (!err && info->binary_archive_for_serialization) {
++      NSError *archive_err = NULL;
++      pthread_mutex_lock(&binary_archive_lock);
+       [(id<MTLBinaryArchive>)info->binary_archive_for_serialization
+           addTileRenderPipelineFunctionsWithDescriptor:descriptor
+-                                                 error:&err];
++                                                 error:&archive_err];
++      pthread_mutex_unlock(&binary_archive_lock);
+     }
+   }
+ #endif

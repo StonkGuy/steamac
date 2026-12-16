@@ -1,0 +1,731 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 20:34:47 +0100
+Subject: [PATCH 59/85] dxmt,d3d11,winemetal: optimize shared buffers, encoder
+ merging, query flushes and pool zero-init
+
+---
+ src/d3d11/d3d11_buffer.cpp          |  17 +++-
+ src/d3d11/d3d11_context_def.cpp     |   3 -
+ src/d3d11/d3d11_context_imm.cpp     |  18 ++--
+ src/d3d11/d3d11_query.cpp           |  24 +++++
+ src/d3d11/d3d11_query.hpp           |   2 +
+ src/dxmt/dxmt_buffer.cpp            |  12 ++-
+ src/dxmt/dxmt_buffer.hpp            |   1 +
+ src/dxmt/dxmt_buffer_pool.hpp       |  13 +--
+ src/dxmt/dxmt_command_batch.hpp     |   3 +-
+ src/dxmt/dxmt_context.cpp           | 103 ++++++++++++++++++--
+ src/dxmt/dxmt_context.hpp           |  13 +++
+ src/dxmt/dxmt_dynamic.cpp           |   7 +-
+ src/winemetal/unix/winemetal_unix.c | 142 ++++++++++++++++++++++------
+ 13 files changed, 293 insertions(+), 65 deletions(-)
+
+diff --git a/src/d3d11/d3d11_buffer.cpp b/src/d3d11/d3d11_buffer.cpp
+index 138c94013211944aefe153d801cb4be729a49064..cade3fa2533a2527632ed7beb36e1331bdea1ebd 100644
+--- a/src/d3d11/d3d11_buffer.cpp
++++ b/src/d3d11/d3d11_buffer.cpp
+@@ -83,19 +83,28 @@ public:
+   D3D11Buffer(const tag_buffer::DESC1 *pDesc, const D3D11_SUBRESOURCE_DATA *pInitialData, MTLD3D11Device *device) :
+       TResourceBase<tag_buffer>(*pDesc, device) {
+     buffer_ = new Buffer(pDesc->ByteWidth, device->GetMTLDevice());
++    bool shared_small_default =
++        pDesc->Usage == D3D11_USAGE_DEFAULT &&
++        !(pDesc->BindFlags & kD3D11OutputBindFlags) &&
++        device->GetMTLDevice().hasUnifiedMemory() &&
++        ((pDesc->BindFlags & D3D11_BIND_CONSTANT_BUFFER) || pDesc->ByteWidth <= 65536);
+     Flags<BufferAllocationFlag> flags;
+-    if (!m_parent->IsTraced() && pDesc->Usage == D3D11_USAGE_DYNAMIC && !CpuCachedDynamicResources())
++    if (!m_parent->IsTraced() && (pDesc->Usage == D3D11_USAGE_DYNAMIC || shared_small_default) &&
++        !CpuCachedDynamicResources())
+       flags.set(BufferAllocationFlag::CpuWriteCombined);
+     // if (pDesc->Usage != D3D11_USAGE_DEFAULT)
+     if (pDesc->Usage == D3D11_USAGE_IMMUTABLE)
+       flags.set(BufferAllocationFlag::GpuReadonly);
+     if (pDesc->Usage != D3D11_USAGE_DYNAMIC) {
+-      if (pInitialData)
++      if (shared_small_default) {
++        flags.set(BufferAllocationFlag::SuballocateFromOnePage);
++      } else if (pInitialData) {
+         flags.set(BufferAllocationFlag::GpuManaged);
+-      else if (pDesc->BindFlags & kD3D11OutputBindFlags)
++      } else if (pDesc->BindFlags & kD3D11OutputBindFlags) {
+         flags.set(BufferAllocationFlag::GpuPrivate);
+-      else
++      } else {
+         flags.set(BufferAllocationFlag::GpuManaged);
++      }
+     } else {
+       flags.set(BufferAllocationFlag::SuballocateFromOnePage);
+       flags.set(BufferAllocationFlag::TransientUpload);
+diff --git a/src/d3d11/d3d11_context_def.cpp b/src/d3d11/d3d11_context_def.cpp
+index 907949b37b388cb75bd0527ab28838fe599684b5..e48cd63e782c858085bb7ac93ed4d6b13b719358 100644
+--- a/src/d3d11/d3d11_context_def.cpp
++++ b/src/d3d11/d3d11_context_def.cpp
+@@ -340,11 +340,9 @@ public:
+     switch (desc.Query) {
+     case D3D11_QUERY_EVENT:
+     case D3D11_QUERY_TIMESTAMP_DISJOINT:
+-      promote_flush = true;
+       ctx_state.current_cmdlist->issued_event_query.push_back(static_cast<MTLD3D11EventQuery *>(pAsync));
+       break;
+     case D3D11_QUERY_TIMESTAMP: {
+-      promote_flush = true;
+       ctx_state.current_cmdlist->issued_timestamp_query.push_back(static_cast<MTLD3D11TimestampQuery *>(pAsync));
+       break;
+     }
+@@ -358,7 +356,6 @@ public:
+         WARN("DeferredContext: An occclusion query End() is called without corresponding Begin()");
+         return;
+       }
+-      promote_flush = true;
+       EmitST([query_id = building_query->second.second](ArgumentEncodingContext &enc) mutable {
+         enc.endVisibilityResultQuery(enc.currentDeferredVisibilityQuery(query_id));
+       });
+diff --git a/src/d3d11/d3d11_context_imm.cpp b/src/d3d11/d3d11_context_imm.cpp
+index f2cfb12b683e710409af031d4fe49b859a8dfa21..58abd64d65803141476f83cd14a105b6bc14b3e0 100644
+--- a/src/d3d11/d3d11_context_imm.cpp
++++ b/src/d3d11/d3d11_context_imm.cpp
+@@ -380,7 +380,6 @@ public:
+         EmitOP([event_id](ArgumentEncodingContext &enc) mutable {
+           enc.signalEvent(event_id);
+         });
+-        promote_flush = true;
+         ctx_state.has_dirty_op_since_last_event = false;
+       } else {
+         static_cast<MTLD3D11EventQuery *>(pAsync)->Issue(cmd_queue.GetCurrentEventSeqId());
+@@ -393,7 +392,6 @@ public:
+         EmitOP([query = Rc(query)](ArgumentEncodingContext &enc) mutable {
+           enc.sampleTimestamp(std::move(query));
+         });
+-        promote_flush = true;
+       }
+       break;
+     }
+@@ -403,7 +401,6 @@ public:
+         EmitST([query = Rc(query)](ArgumentEncodingContext &enc) mutable {
+           enc.endVisibilityResultQuery(std::move(query));
+         });
+-      promote_flush = true;
+       break;
+     }
+     case D3D11_QUERY_PIPELINE_STATISTICS:
+@@ -461,19 +458,28 @@ public:
+     case D3D11_QUERY_OCCLUSION: {
+       uint64_t null_data;
+       uint64_t *data_ptr = pData ? (uint64_t *)pData : &null_data;
+-      hr = static_cast<MTLD3D11OcclusionQuery *>(pAsync)->GetData(data_ptr);
++      auto *query = static_cast<MTLD3D11OcclusionQuery *>(pAsync);
++      hr = query->GetData(data_ptr);
++      if (hr == S_FALSE && query->CheckStall())
++        GetDataFlags &= ~D3D11_ASYNC_GETDATA_DONOTFLUSH;
+       break;
+     }
+     case D3D11_QUERY_OCCLUSION_PREDICATE: {
+       BOOL null_data;
+       BOOL *data_ptr = pData ? (BOOL *)pData : &null_data;
+-      hr = static_cast<MTLD3D11OcclusionQuery *>(pAsync)->GetData(data_ptr);
++      auto *query = static_cast<MTLD3D11OcclusionQuery *>(pAsync);
++      hr = query->GetData(data_ptr);
++      if (hr == S_FALSE && query->CheckStall())
++        GetDataFlags &= ~D3D11_ASYNC_GETDATA_DONOTFLUSH;
+       break;
+     }
+     case D3D11_QUERY_TIMESTAMP: {
+       uint64_t null_data;
+       uint64_t *data_ptr = pData ? (uint64_t *)pData : &null_data;
+-      hr = static_cast<MTLD3D11TimestampQuery *>(pAsync)->GetData(data_ptr);
++      auto *query = static_cast<MTLD3D11TimestampQuery *>(pAsync);
++      hr = query->GetData(data_ptr);
++      if (hr == S_FALSE && query->CheckStall())
++        GetDataFlags &= ~D3D11_ASYNC_GETDATA_DONOTFLUSH;
+       break;
+     }
+     case D3D11_QUERY_TIMESTAMP_DISJOINT: {
+diff --git a/src/d3d11/d3d11_query.cpp b/src/d3d11/d3d11_query.cpp
+index fd44ebd7521a6441116cba67b4f6342d810b8601..6ed4a39e4ccae8078be54b8cc271a2b6d69695c3 100644
+--- a/src/d3d11/d3d11_query.cpp
++++ b/src/d3d11/d3d11_query.cpp
+@@ -10,6 +10,7 @@ class OcclusionQuery : public MTLD3DQueryBase<MTLD3D11OcclusionQuery> {
+ 
+   Rc<VisibilityResultQuery> query_ = new VisibilityResultQuery();
+   uint64_t accumulated_value_ = 0;
++  uint32_t stall_counter_ = 0;
+ 
+   virtual UINT STDMETHODCALLTYPE
+   GetDataSize() override {
+@@ -29,11 +30,21 @@ class OcclusionQuery : public MTLD3DQueryBase<MTLD3D11OcclusionQuery> {
+       }
+       query_ = new VisibilityResultQuery();
+       state_ = QueryState::Signaled;
++      stall_counter_ = 0;
+       return S_OK;
+     }
+     return S_FALSE;
+   }
+ 
++  virtual bool
++  CheckStall() override {
++    if (stall_counter_ < kEventStallThreshold) {
++      stall_counter_++;
++      return false;
++    }
++    return true;
++  }
++
+   virtual VisibilityResultQuery *
+   Begin() override {
+     if (state_ == QueryState::Signaled) {
+@@ -67,6 +78,7 @@ class OcclusionQuery : public MTLD3DQueryBase<MTLD3D11OcclusionQuery> {
+ 
+   virtual void DoDeferredQuery(VisibilityResultQuery *deferred_query) override{
+     accumulated_value_ = 0;
++    stall_counter_ = 0;
+     state_ = QueryState::Issued;
+     query_ = deferred_query;
+   };
+@@ -88,6 +100,7 @@ class MTLD3D11TimestampQueryImpl : public MTLD3DQueryBase<MTLD3D11TimestampQuery
+ 
+   Rc<TimestampQuery> query_ = new TimestampQuery();
+   uint64_t latest_value_ = 0;
++  uint32_t stall_counter_ = 0;
+ 
+   virtual UINT STDMETHODCALLTYPE
+   GetDataSize() override {
+@@ -100,17 +113,28 @@ class MTLD3D11TimestampQueryImpl : public MTLD3DQueryBase<MTLD3D11TimestampQuery
+       *((uint64_t *)data) = latest_value_;
+       query_ = new TimestampQuery();
+       state_ = QueryState::Signaled;
++      stall_counter_ = 0;
+       return S_OK;
+     }
+     return S_FALSE;
+   }
+ 
++  virtual bool
++  CheckStall() override {
++    if (stall_counter_ < kEventStallThreshold) {
++      stall_counter_++;
++      return false;
++    }
++    return true;
++  }
++
+   virtual TimestampQuery *
+   End() override {
+     if (state_ == QueryState::Issued) {
+       // discard previous query
+       query_ = new TimestampQuery();
+     }
++    stall_counter_ = 0;
+     state_ = QueryState::Issued;
+     return query_.ptr();
+   };
+diff --git a/src/d3d11/d3d11_query.hpp b/src/d3d11/d3d11_query.hpp
+index 9b7f2c2c51a39c24bb2f437b0f2fcfed0db41702..2e05fb079cfcfad22b612628600e415e61642270 100644
+--- a/src/d3d11/d3d11_query.hpp
++++ b/src/d3d11/d3d11_query.hpp
+@@ -163,6 +163,7 @@ private:
+ class MTLD3D11OcclusionQuery : public ID3D11Query1 {
+ public:
+   virtual HRESULT GetData(void *data) = 0;
++  virtual bool CheckStall() = 0;
+   virtual VisibilityResultQuery *Begin() = 0;
+   virtual VisibilityResultQuery *End() = 0;
+   virtual void DoDeferredQuery(VisibilityResultQuery *deferred_query) = 0;
+@@ -175,6 +176,7 @@ HRESULT CreateOcclusionQuery(MTLD3D11Device *pDevice,
+ class MTLD3D11TimestampQuery : public ID3D11Query1 {
+ public:
+   virtual HRESULT GetData(void *data) = 0;
++  virtual bool CheckStall() = 0;
+   virtual TimestampQuery *End() = 0;
+ };
+ 
+diff --git a/src/dxmt/dxmt_buffer.cpp b/src/dxmt/dxmt_buffer.cpp
+index 4b70fb90044f4ebd6e91bbf0aa36197115e251c2..b1c2d14a2ff29f8d7c786d95ea2411b5636e4be9 100644
+--- a/src/dxmt/dxmt_buffer.cpp
++++ b/src/dxmt/dxmt_buffer.cpp
+@@ -57,10 +57,14 @@ BufferAllocation::BufferAllocation(WMT::Device device, const WMTBufferInfo &info
+   // (sub)allocate a minimum of 256B buffer so that texture can be created
+   info_.length = std::max(info_.length, 256ull);
+   suballocation_size_ = info_.length;
+-  if (flags_.test(BufferAllocationFlag::SuballocateFromOnePage) && suballocation_size_ <= DXMT_PAGE_SIZE) {
++  constexpr uint64_t kMaxSuballocBufferBytes = 256 * 1024;
++  constexpr uint64_t kMaxSuballocSlabBytes = 1024 * 1024;
++  if (flags_.test(BufferAllocationFlag::SuballocateFromOnePage) && suballocation_size_ <= kMaxSuballocBufferBytes) {
+     suballocation_size_ = align(info_.length, 16);
+-    suballocation_count_ = DXMT_PAGE_SIZE / suballocation_size_;
+-    info_.length = DXMT_PAGE_SIZE;
++    uint64_t slab_bytes = std::max<uint64_t>(DXMT_PAGE_SIZE, align(suballocation_size_ * 4, DXMT_PAGE_SIZE));
++    slab_bytes = std::min<uint64_t>(slab_bytes, kMaxSuballocSlabBytes);
++    suballocation_count_ = slab_bytes / suballocation_size_;
++    info_.length = slab_bytes;
+   }
+   fenceTrackers.resize(suballocation_count_);
+   if (flags_.test(BufferAllocationFlag::TransientUpload))
+@@ -75,7 +79,7 @@ BufferAllocation::BufferAllocation(WMT::Device device, const WMTBufferInfo &info
+   if (flags_.test(BufferAllocationFlag::CpuPlaced) ||
+       !GlobalBufferPool().acquire(
+           device_.handle, info_.length, info_.options, obj_, gpuAddress_, mappedMemory_, residency_set,
+-          residency_object, &residency_bytes
++          residency_object, &residency_bytes, !flags_.test(BufferAllocationFlag::NoZeroInit)
+       )) {
+     obj_ = device.newBuffer(info_);
+     gpuAddress_ = info_.gpu_address;
+diff --git a/src/dxmt/dxmt_buffer.hpp b/src/dxmt/dxmt_buffer.hpp
+index 397152c4bff0229c784ef99c52a66212dffa67da..6d29204a25a358e397b12a5b6d2ea6b40e7e66c0 100644
+--- a/src/dxmt/dxmt_buffer.hpp
++++ b/src/dxmt/dxmt_buffer.hpp
+@@ -42,6 +42,7 @@ enum class BufferAllocationFlag : uint32_t {
+   CpuPlaced = 6,
+   AllocatedOnHeap = 7,
+   TransientUpload = 8,
++  NoZeroInit = 9,
+ };
+ 
+ struct BufferViewKey {
+diff --git a/src/dxmt/dxmt_buffer_pool.hpp b/src/dxmt/dxmt_buffer_pool.hpp
+index 80ea504b75d9fbed15498280696d06d94950ce6e..3c9eb1def9764c2dfee15929ade34514a25c24ae 100644
+--- a/src/dxmt/dxmt_buffer_pool.hpp
++++ b/src/dxmt/dxmt_buffer_pool.hpp
+@@ -97,10 +97,10 @@ public:
+   bool
+   acquire(
+       uint64_t device_key, uint64_t length, uint64_t options, BufferRef &out_buf, uint64_t &out_gpu_addr,
+-      void *&out_mapped
++      void *&out_mapped, bool zero_fill = true
+   ) {
+     detail::BufferPoolResidency<ResidencyTracker> residency;
+-    if (!acquireImpl(device_key, length, options, out_buf, out_gpu_addr, out_mapped, residency))
++    if (!acquireImpl(device_key, length, options, out_buf, out_gpu_addr, out_mapped, residency, zero_fill))
+       return false;
+     if constexpr (!std::is_void_v<ResidencyTracker>) {
+       if (residency.set.ptr()) {
+@@ -117,10 +117,10 @@ public:
+   acquire(
+       uint64_t device_key, uint64_t length, uint64_t options, BufferRef &out_buf, uint64_t &out_gpu_addr,
+       void *&out_mapped, Rc<T> &out_residency_set, WMT::Allocation &out_residency_object,
+-      uint64_t *out_residency_bytes = nullptr
++      uint64_t *out_residency_bytes = nullptr, bool zero_fill = true
+   ) {
+     detail::BufferPoolResidency<ResidencyTracker> residency;
+-    if (!acquireImpl(device_key, length, options, out_buf, out_gpu_addr, out_mapped, residency))
++    if (!acquireImpl(device_key, length, options, out_buf, out_gpu_addr, out_mapped, residency, zero_fill))
+       return false;
+     out_residency_set = std::move(residency.set);
+     out_residency_object = residency.object;
+@@ -166,7 +166,7 @@ private:
+   bool
+   acquireImpl(
+       uint64_t device_key, uint64_t length, uint64_t options, BufferRef &out_buf, uint64_t &out_gpu_addr,
+-      void *&out_mapped, detail::BufferPoolResidency<ResidencyTracker> &out_residency
++      void *&out_mapped, detail::BufferPoolResidency<ResidencyTracker> &out_residency, bool zero_fill
+   ) {
+     if (!enabled_ || length == 0 || length > max_entry_bytes_)
+       return false;
+@@ -189,7 +189,8 @@ private:
+       entries_.erase(entries_.begin() + (i - 1));
+     }
+     /* outside the lock: a large fill must not block other threads' allocations */
+-    std::memset(out_mapped, 0, static_cast<size_t>(length));
++    if (zero_fill)
++      std::memset(out_mapped, 0, static_cast<size_t>(length));
+     return true;
+   }
+ 
+diff --git a/src/dxmt/dxmt_command_batch.hpp b/src/dxmt/dxmt_command_batch.hpp
+index 0f587e6bcb4bec85239b4447fbd204f4b50c9bf0..1deb114e05da01c63e234e7456536f00c182756f 100644
+--- a/src/dxmt/dxmt_command_batch.hpp
++++ b/src/dxmt/dxmt_command_batch.hpp
+@@ -60,8 +60,9 @@ private:
+  * encoder's command list while maintaining latter's cmd_tail invariant even
+  * when latter had no commands of its own.
+  */
++template <typename NopCmd>
+ inline void
+-PrependCommandList(wmtcmd_render_nop &former_head, wmtcmd_base *&former_tail, wmtcmd_render_nop &latter_head,
++PrependCommandList(NopCmd &former_head, wmtcmd_base *&former_tail, NopCmd &latter_head,
+                    wmtcmd_base *&latter_tail) {
+   if (reinterpret_cast<void *>(former_tail) == &former_head)
+     return;
+diff --git a/src/dxmt/dxmt_context.cpp b/src/dxmt/dxmt_context.cpp
+index 171ea0a12e1bf89a6e031d64a22029e66517f523..09523ea87a6a2e45104f68c68ad07ab249f878df 100644
+--- a/src/dxmt/dxmt_context.cpp
++++ b/src/dxmt/dxmt_context.cpp
+@@ -1064,6 +1064,7 @@ ArgumentEncodingContext::startRenderPass(
+   encoder_info->render_target_count = render_target_count;
+   auto [gpu_buffer_contents, gpu_buffer_, offset] = queue_.AllocateArgumentBuffer(seq_id_, encoder_argbuf_size);
+   encoder_info->allocated_argbuf = gpu_buffer_;
++  encoder_info->tail_argbuf = gpu_buffer_;
+   encoder_info->allocated_argbuf_offset = offset;
+   encoder_info->allocated_argbuf_mapping = gpu_buffer_contents;
+   encoder_current = encoder_info;
+@@ -1088,6 +1089,7 @@ ArgumentEncodingContext::startComputePass(uint64_t encoder_argbuf_size) {
+   encoder_info->cmd_tail = (wmtcmd_base *)&encoder_info->cmd_head;
+   auto [gpu_buffer_contents, gpu_buffer_, offset] = queue_.AllocateArgumentBuffer(seq_id_, encoder_argbuf_size);
+   encoder_info->allocated_argbuf = gpu_buffer_;
++  encoder_info->tail_argbuf = gpu_buffer_;
+   encoder_info->allocated_argbuf_offset = offset;
+   encoder_info->allocated_argbuf_mapping = gpu_buffer_contents;
+   encoder_current = encoder_info;
+@@ -1312,6 +1314,62 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
+     }
+   }
+ 
++  if (encoder_count > 1) {
++    EncoderData *prev = nullptr;
++    for (unsigned idx = 0; idx < encoder_count; idx++) {
++      EncoderData *cur = encoders[idx];
++      if (cur->type == EncoderType::Null)
++        continue;
++      if (prev && prev->type == cur->type && !hasDataDependency(cur, prev)) {
++        if (cur->type == EncoderType::Blit) {
++          auto b0 = static_cast<BlitEncoderData *>(prev);
++          auto b1 = static_cast<BlitEncoderData *>(cur);
++          PrependCommandList(b0->cmd_head, b0->cmd_tail, b1->cmd_head, b1->cmd_tail);
++          b1->fence_update.merge(b0->fence_update);
++          b1->fence_wait.merge(b0->fence_wait);
++          b1->fence_wait.subtract(b0->fence_update);
++          b0->~BlitEncoderData();
++          b0->next = nullptr;
++          b0->type = EncoderType::Null;
++          prev = cur;
++          continue;
++        }
++        if (cur->type == EncoderType::Compute) {
++          auto c0 = static_cast<ComputeEncoderData *>(prev);
++          auto c1 = static_cast<ComputeEncoderData *>(cur);
++          bool c0_has_cmds = c0->cmd_head.next.get() != nullptr;
++          bool c1_has_cmds = c1->cmd_head.next.get() != nullptr;
++          if (c0_has_cmds) {
++            if (c1_has_cmds && c0->tail_argbuf != c1->allocated_argbuf) {
++              auto splice_compute_buf = [&](uint8_t index) {
++                auto &cmd = appendCommand<wmtcmd_compute_setbuffer>(c0);
++                cmd.type = WMTComputeCommandSetBuffer;
++                cmd.buffer = c1->allocated_argbuf;
++                cmd.offset = 0;
++                cmd.index = index;
++              };
++              splice_compute_buf(SM50_BINDING_INDEX_CONSTANT_BUFFER);
++              splice_compute_buf(SM50_BINDING_INDEX_ARGUMENT_TABLE);
++            }
++            PrependCommandList(c0->cmd_head, c0->cmd_tail, c1->cmd_head, c1->cmd_tail);
++            c1->allocated_argbuf = c0->allocated_argbuf;
++            if (!c1_has_cmds)
++              c1->tail_argbuf = c0->tail_argbuf;
++          }
++          c1->fence_update.merge(c0->fence_update);
++          c1->fence_wait.merge(c0->fence_wait);
++          c1->fence_wait.subtract(c0->fence_update);
++          c0->~ComputeEncoderData();
++          c0->next = nullptr;
++          c0->type = EncoderType::Null;
++          prev = cur;
++          continue;
++        }
++      }
++      prev = cur;
++    }
++  }
++
+   QueryReadbacks readbacks{};
+ 
+   const auto visibility_count = vro_state_.reset();
+@@ -1931,7 +1989,42 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
+       r1->stencil.load_action = r0->stencil.load_action;
+       r1->stencil.clear_stencil = r0->stencil.clear_stencil;
+ 
+-      PrependCommandList(r0->cmd_head, r0->cmd_tail, r1->cmd_head, r1->cmd_tail);
++      bool r0_has_cmds = r0->cmd_head.next.get() != nullptr;
++      bool r1_has_cmds = r1->cmd_head.next.get() != nullptr;
++      if (r0_has_cmds) {
++        if (r1_has_cmds && r0->tail_argbuf != r1->allocated_argbuf) {
++          auto splice_render_buf = [&](WMTRenderCommandType type, uint8_t index) {
++            auto &cmd = appendCommand<wmtcmd_render_setbuffer>(r0);
++            cmd.type = type;
++            cmd.buffer = r1->allocated_argbuf;
++            cmd.offset = 0;
++            cmd.index = index;
++          };
++          splice_render_buf(WMTRenderCommandSetVertexBuffer, SM50_BINDING_INDEX_VERTEX_BUFFER);
++          splice_render_buf(WMTRenderCommandSetVertexBuffer, SM50_BINDING_INDEX_CONSTANT_BUFFER);
++          splice_render_buf(WMTRenderCommandSetVertexBuffer, SM50_BINDING_INDEX_ARGUMENT_TABLE);
++          if (r1->use_emulated_so)
++            splice_render_buf(WMTRenderCommandSetVertexBuffer, SM50_BINDING_INDEX_STREAM_OUTPUT0);
++          splice_render_buf(WMTRenderCommandSetFragmentBuffer, SM50_BINDING_INDEX_CONSTANT_BUFFER);
++          splice_render_buf(WMTRenderCommandSetFragmentBuffer, SM50_BINDING_INDEX_ARGUMENT_TABLE);
++          if (r1->use_geometry || r1->use_tessellation) {
++            splice_render_buf(WMTRenderCommandSetObjectBuffer, SM50_BINDING_INDEX_VERTEX_BUFFER);
++            splice_render_buf(WMTRenderCommandSetObjectBuffer, SM50_BINDING_INDEX_DRAW_ARGUMENTS);
++            if (r1->use_tessellation) {
++              splice_render_buf(WMTRenderCommandSetObjectBuffer, SM50_BINDING_INDEX_CONSTANT_BUFFER2);
++              splice_render_buf(WMTRenderCommandSetObjectBuffer, SM50_BINDING_INDEX_ARGUMENT_TABLE2);
++            }
++            splice_render_buf(WMTRenderCommandSetObjectBuffer, SM50_BINDING_INDEX_CONSTANT_BUFFER);
++            splice_render_buf(WMTRenderCommandSetObjectBuffer, SM50_BINDING_INDEX_ARGUMENT_TABLE);
++            splice_render_buf(WMTRenderCommandSetMeshBuffer, SM50_BINDING_INDEX_CONSTANT_BUFFER);
++            splice_render_buf(WMTRenderCommandSetMeshBuffer, SM50_BINDING_INDEX_ARGUMENT_TABLE);
++          }
++        }
++        PrependCommandList(r0->cmd_head, r0->cmd_tail, r1->cmd_head, r1->cmd_tail);
++        r1->allocated_argbuf = r0->allocated_argbuf;
++        if (!r1_has_cmds)
++          r1->tail_argbuf = r0->tail_argbuf;
++      }
+       r1->use_tessellation = r0->use_tessellation || r1->use_tessellation;
+       r1->use_geometry = r0->use_geometry || r1->use_geometry;
+       r1->use_emulated_so = r0->use_emulated_so || r1->use_emulated_so;
+@@ -2011,13 +2104,7 @@ ArgumentEncodingContext::isEncoderSignatureMatched(RenderEncoderData *r0, Render
+     return false;
+   if (r0->render_target_array_length != r1->render_target_array_length)
+     return false;
+-  /**
+-  In case two encoder has different argument buffer
+-  It can be further optimized by inserting extra setBuffer() calls
+-  but let's just simplify it, as it's a rather rare case.
+-  */
+-  if (r0->allocated_argbuf != r1->allocated_argbuf)
+-    return false;
++
+   if (r0->dsv_planar_flags & 1) {
+     if (r0->depth.attachment != r1->depth.attachment)
+       return false;
+diff --git a/src/dxmt/dxmt_context.hpp b/src/dxmt/dxmt_context.hpp
+index f3dab0c5c3bfc8f1e1a7bd081957238cc36dadd9..797f0eeb1ea8162ecb8def772236f4a61886b425 100644
+--- a/src/dxmt/dxmt_context.hpp
++++ b/src/dxmt/dxmt_context.hpp
+@@ -197,6 +197,7 @@ struct RenderEncoderData : EncoderData {
+   wmtcmd_render_nop cmd_head;
+   wmtcmd_base *cmd_tail;
+   WMT::Buffer allocated_argbuf;
++  WMT::Buffer tail_argbuf;
+   uint64_t allocated_argbuf_offset;
+   uint64_t encoder_id_vertex;
+   FenceSet fence_wait_vertex;
+@@ -217,6 +218,7 @@ struct ComputeEncoderData : EncoderData {
+   wmtcmd_compute_nop cmd_head;
+   wmtcmd_base *cmd_tail;
+   WMT::Buffer allocated_argbuf;
++  WMT::Buffer tail_argbuf;
+   uint64_t allocated_argbuf_offset;
+   void *allocated_argbuf_mapping;
+ };
+@@ -645,6 +647,17 @@ public:
+     };
+   }
+ 
++  template <typename cmd_struct, typename EncoderT>
++  cmd_struct &
++  appendCommand(EncoderT *encoder) {
++    auto storage = (cmd_struct *)allocate_cpu_heap(sizeof(cmd_struct), 16);
++    *storage = {};
++    encoder->cmd_tail->next.set(storage);
++    encoder->cmd_tail = (wmtcmd_base *)storage;
++    storage->next.set(nullptr);
++    return *storage;
++  }
++
+   template <typename cmd_struct>
+   cmd_struct &
+   encodeRenderCommand() {
+diff --git a/src/dxmt/dxmt_dynamic.cpp b/src/dxmt/dxmt_dynamic.cpp
+index ce7941eaa99b9cb48608e023200bed65a40fe99f..b21dd9d2c344b91c30cd10bfef8b29155a24d83c 100644
+--- a/src/dxmt/dxmt_dynamic.cpp
++++ b/src/dxmt/dxmt_dynamic.cpp
+@@ -34,8 +34,11 @@ DynamicBuffer::allocate(uint64_t coherent_seq_id) {
+     fifo.pop();
+     break;
+   }
+-  if (!ret.ptr())
+-    ret = buffer->allocate(flags_);
++  if (!ret.ptr()) {
++    auto alloc_flags = flags_;
++    alloc_flags.set(BufferAllocationFlag::NoZeroInit);
++    ret = buffer->allocate(alloc_flags);
++  }
+   return ret;
+ }
+ 
+diff --git a/src/winemetal/unix/winemetal_unix.c b/src/winemetal/unix/winemetal_unix.c
+index 70a9c9e966c3a19aa34ff21de8645f4fd511e3a2..8b978f2ee2bcf89ce0a2a088e9ccd447427569c0 100644
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -1,5 +1,7 @@
+ #include <stdatomic.h>
+ #include <dlfcn.h>
++#include <pthread.h>
++#include <stdlib.h>
+ #import <Cocoa/Cocoa.h>
+ #import <ColorSync/ColorSync.h>
+ #import <CoreFoundation/CFRunLoop.h>
+@@ -431,62 +433,140 @@ _MTLCommandBuffer_computeCommandEncoder(void *obj) {
+   return STATUS_SUCCESS;
+ }
+ 
++struct wmt_tls_render_pass_desc {
++  MTLRenderPassDescriptor *desc;
++};
++
++static pthread_key_t wmt_render_pass_desc_key;
++static pthread_once_t wmt_render_pass_desc_once = PTHREAD_ONCE_INIT;
++
++static void
++wmt_destroy_tls_render_pass_desc(void *ptr) {
++  struct wmt_tls_render_pass_desc *state = (struct wmt_tls_render_pass_desc *)ptr;
++  if (state) {
++    [state->desc release];
++    free(state);
++  }
++}
++
++static void
++wmt_init_render_pass_desc_key(void) {
++  pthread_key_create(&wmt_render_pass_desc_key, wmt_destroy_tls_render_pass_desc);
++}
++
++static MTLRenderPassDescriptor *
++wmt_acquire_tls_render_pass_desc(BOOL *out_owned) {
++  pthread_once(&wmt_render_pass_desc_once, wmt_init_render_pass_desc_key);
++  struct wmt_tls_render_pass_desc *state =
++      (struct wmt_tls_render_pass_desc *)pthread_getspecific(wmt_render_pass_desc_key);
++  if (!state) {
++    state = (struct wmt_tls_render_pass_desc *)calloc(1, sizeof(*state));
++    if (!state) {
++      *out_owned = YES;
++      return [[MTLRenderPassDescriptor alloc] init];
++    }
++    state->desc = [[MTLRenderPassDescriptor alloc] init];
++    pthread_setspecific(wmt_render_pass_desc_key, state);
++  }
++  *out_owned = NO;
++  return state->desc;
++}
++
+ static NTSTATUS
+ _MTLCommandBuffer_renderCommandEncoder(void *obj) {
+   struct unixcall_generic_obj_uint64_obj_ret *params = obj;
+   struct WMTRenderPassInfo *info = (struct WMTRenderPassInfo *)params->arg;
+-  MTLRenderPassDescriptor *descriptor = [[MTLRenderPassDescriptor alloc] init];
++  BOOL owned = NO;
++  MTLRenderPassDescriptor *descriptor = wmt_acquire_tls_render_pass_desc(&owned);
++  uint8_t active_colors = 0;
++  uint8_t active_resolves = 0;
+   for (unsigned i = 0; i < 8; i++) {
+-    descriptor.colorAttachments[i].clearColor = MTLClearColorMake(
++    if (!info->colors[i].texture && !info->colors[i].resolve_texture)
++      continue;
++    active_colors |= (uint8_t)(1u << i);
++    MTLRenderPassColorAttachmentDescriptor *att = descriptor.colorAttachments[i];
++    att.clearColor = MTLClearColorMake(
+         info->colors[i].clear_color.r, info->colors[i].clear_color.g, info->colors[i].clear_color.b,
+         info->colors[i].clear_color.a
+     );
+-    descriptor.colorAttachments[i].level = info->colors[i].level;
+-    descriptor.colorAttachments[i].slice = info->colors[i].slice;
+-    descriptor.colorAttachments[i].depthPlane = info->colors[i].depth_plane;
+-    descriptor.colorAttachments[i].texture = (id<MTLTexture>)info->colors[i].texture;
+-    descriptor.colorAttachments[i].loadAction = (MTLLoadAction)info->colors[i].load_action;
+-    descriptor.colorAttachments[i].storeAction = (MTLStoreAction)info->colors[i].store_action;
+-    descriptor.colorAttachments[i].resolveTexture = (id<MTLTexture>)info->colors[i].resolve_texture;
+-    descriptor.colorAttachments[i].resolveLevel = info->colors[i].resolve_level;
+-    descriptor.colorAttachments[i].resolveSlice = info->colors[i].resolve_slice;
+-    descriptor.colorAttachments[i].resolveDepthPlane = info->colors[i].resolve_depth_plane;
++    att.level = info->colors[i].level;
++    att.slice = info->colors[i].slice;
++    att.depthPlane = info->colors[i].depth_plane;
++    att.texture = (id<MTLTexture>)info->colors[i].texture;
++    att.loadAction = (MTLLoadAction)info->colors[i].load_action;
++    att.storeAction = (MTLStoreAction)info->colors[i].store_action;
++    if (info->colors[i].resolve_texture) {
++      active_resolves |= (uint8_t)(1u << i);
++      att.resolveTexture = (id<MTLTexture>)info->colors[i].resolve_texture;
++      att.resolveLevel = info->colors[i].resolve_level;
++      att.resolveSlice = info->colors[i].resolve_slice;
++      att.resolveDepthPlane = info->colors[i].resolve_depth_plane;
++    }
+   }
+ 
+-  if (info->depth.texture) {
+-    descriptor.depthAttachment.clearDepth = info->depth.clear_depth;
+-    descriptor.depthAttachment.depthPlane = info->depth.depth_plane;
+-    descriptor.depthAttachment.level = info->depth.level;
+-    descriptor.depthAttachment.slice = info->depth.slice;
+-    descriptor.depthAttachment.texture = (id<MTLTexture>)info->depth.texture;
+-    descriptor.depthAttachment.loadAction = (MTLLoadAction)info->depth.load_action;
+-    descriptor.depthAttachment.storeAction = (MTLStoreAction)info->depth.store_action;
++  BOOL has_depth = info->depth.texture != 0;
++  if (has_depth) {
++    MTLRenderPassDepthAttachmentDescriptor *depth = descriptor.depthAttachment;
++    depth.clearDepth = info->depth.clear_depth;
++    depth.depthPlane = info->depth.depth_plane;
++    depth.level = info->depth.level;
++    depth.slice = info->depth.slice;
++    depth.texture = (id<MTLTexture>)info->depth.texture;
++    depth.loadAction = (MTLLoadAction)info->depth.load_action;
++    depth.storeAction = (MTLStoreAction)info->depth.store_action;
+   }
+ 
+-  if (info->stencil.texture) {
+-    descriptor.stencilAttachment.clearStencil = info->stencil.clear_stencil;
+-    descriptor.stencilAttachment.depthPlane = info->stencil.depth_plane;
+-    descriptor.stencilAttachment.level = info->stencil.level;
+-    descriptor.stencilAttachment.slice = info->stencil.slice;
+-    descriptor.stencilAttachment.texture = (id<MTLTexture>)info->stencil.texture;
+-    descriptor.stencilAttachment.loadAction = (MTLLoadAction)info->stencil.load_action;
+-    descriptor.stencilAttachment.storeAction = (MTLStoreAction)info->stencil.store_action;
++  BOOL has_stencil = info->stencil.texture != 0;
++  if (has_stencil) {
++    MTLRenderPassStencilAttachmentDescriptor *stencil = descriptor.stencilAttachment;
++    stencil.clearStencil = info->stencil.clear_stencil;
++    stencil.depthPlane = info->stencil.depth_plane;
++    stencil.level = info->stencil.level;
++    stencil.slice = info->stencil.slice;
++    stencil.texture = (id<MTLTexture>)info->stencil.texture;
++    stencil.loadAction = (MTLLoadAction)info->stencil.load_action;
++    stencil.storeAction = (MTLStoreAction)info->stencil.store_action;
+   }
+ 
+   descriptor.defaultRasterSampleCount = info->default_raster_sample_count;
+   descriptor.renderTargetArrayLength = info->render_target_array_length;
+   descriptor.renderTargetHeight = info->render_target_height;
+   descriptor.renderTargetWidth = info->render_target_width;
+-  descriptor.visibilityResultBuffer = (id<MTLBuffer>)info->visibility_buffer;
++  BOOL has_vis = info->visibility_buffer != 0;
++  if (has_vis)
++    descriptor.visibilityResultBuffer = (id<MTLBuffer>)info->visibility_buffer;
+ 
+-  if (info->tile_height && info->tile_width) {
++  BOOL has_tile = info->tile_height && info->tile_width;
++  if (has_tile) {
+     descriptor.tileWidth = info->tile_width;
+     descriptor.tileHeight = info->tile_height;
+   }
+ 
+   params->ret = (obj_handle_t)[(id<MTLCommandBuffer>)params->handle renderCommandEncoderWithDescriptor:descriptor];
+ 
+-  [descriptor release];
++  if (owned) {
++    [descriptor release];
++  } else {
++    unsigned m = active_colors;
++    while (m) {
++      unsigned i = (unsigned)__builtin_ctz(m);
++      m &= m - 1;
++      MTLRenderPassColorAttachmentDescriptor *att = descriptor.colorAttachments[i];
++      att.texture = nil;
++      if (active_resolves & (1u << i))
++        att.resolveTexture = nil;
++    }
++    if (has_depth)
++      descriptor.depthAttachment.texture = nil;
++    if (has_stencil)
++      descriptor.stencilAttachment.texture = nil;
++    if (has_vis)
++      descriptor.visibilityResultBuffer = nil;
++    if (has_tile) {
++      descriptor.tileWidth = 0;
++      descriptor.tileHeight = 0;
++    }
++  }
+   return STATUS_SUCCESS;
+ }
+ 

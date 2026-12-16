@@ -1,0 +1,308 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 21:13:15 +0100
+Subject: [PATCH 68/85] d3d11,dxmt: fix deferred-PFV on
+ OMSetRenderTargets/Discard/prepareAllocationViews and discard pass opt
+
+---
+ src/d3d11/d3d11_context_impl.cpp  | 43 ++++++++++++++++++++++++++-----
+ src/dxmt/dxmt_context.cpp         | 27 +++++++++++++++----
+ src/dxmt/dxmt_context.hpp         | 10 ++++++-
+ src/dxmt/dxmt_deptrack.hpp        |  5 ++++
+ src/dxmt/dxmt_render_pass_opt.hpp | 38 ++++++++++++++++++++++++---
+ src/dxmt/dxmt_texture.cpp         | 15 ++++++-----
+ 6 files changed, 115 insertions(+), 23 deletions(-)
+
+diff --git a/src/d3d11/d3d11_context_impl.cpp b/src/d3d11/d3d11_context_impl.cpp
+index a415087756cb9103d610e231dd3fdbc5587ce700..6d750282eee75b7dec2c5c25256eb215876c58b5 100644
+--- a/src/d3d11/d3d11_context_impl.cpp
++++ b/src/d3d11/d3d11_context_impl.cpp
+@@ -1306,7 +1306,8 @@ public:
+     if (auto tex = common->texture()) {
+       if (tex->textureType() == WMTTextureType3D)
+         return;
+-      InvalidateCurrentPass(true);
++      if (IsTextureBoundToCurrentPass(tex.ptr()))
++        InvalidateCurrentPass(true);
+       EmitOP([texture = std::move(tex)](ArgumentEncodingContext &enc) mutable {
+         auto full_view = texture->fullView;
+         enc.discardTexture(forward_rc(texture), full_view, 3, true);
+@@ -1343,11 +1344,13 @@ public:
+         return;
+       if (!coversFullArea(rtv->description().Width, rtv->description().Height))
+         return;
+-      PromotePixelFormatView(tex.ptr(), CanSkipCopyForRTV(rtv));
+-      InvalidateCurrentPass(true);
+-      EmitOP([texture = std::move(tex), view = rtv->viewId()](ArgumentEncodingContext &enc) mutable {
++      if (IsTextureBoundToCurrentPass(tex.ptr()))
++        InvalidateCurrentPass(true);
++      bool skip_copy = CanSkipCopyForRTV(rtv);
++      EmitOP([texture = tex, view = rtv->viewId()](ArgumentEncodingContext &enc) mutable {
+         enc.discardTexture(forward_rc(texture), view, 1, false);
+       });
++      PromotePixelFormatView(tex.ptr(), skip_copy);
+       return;
+     }
+ 
+@@ -1361,7 +1364,8 @@ public:
+       unsigned planes = DepthStencilPlanarFlags(dsv->pixelFormat());
+       if (!planes)
+         return;
+-      InvalidateCurrentPass(true);
++      if (IsTextureBoundToCurrentPass(tex.ptr()))
++        InvalidateCurrentPass(true);
+       EmitOP([texture = std::move(tex), view = dsv->viewId(), planes](ArgumentEncodingContext &enc) mutable {
+         enc.discardTexture(forward_rc(texture), view, planes, false);
+       });
+@@ -1375,7 +1379,8 @@ public:
+         return;
+       if (!coversFullArea(tex->width(uav->viewId()), tex->height(uav->viewId())))
+         return;
+-      InvalidateCurrentPass(true);
++      if (IsTextureBoundToCurrentPass(tex.ptr()))
++        InvalidateCurrentPass(true);
+       EmitOP([texture = std::move(tex), view = uav->viewId()](ArgumentEncodingContext &enc) mutable {
+         enc.discardTexture(forward_rc(texture), view, 1, false);
+       });
+@@ -2959,7 +2964,6 @@ public:
+           auto rtv = static_cast<D3D11RenderTargetView *>(ppRenderTargetViews[rtv_index]);
+           if (BoundRTVs[rtv_index].ptr() == rtv)
+             continue;
+-          PromotePixelFormatView(rtv->texturePtr());
+           BoundRTVs[rtv_index] = rtv;
+           should_invalidate_pass = true;
+           OMResolveSRVHazard(rtv);
+@@ -5436,6 +5440,31 @@ public:
+   Emits `ArgumentEncodingContext::promotePixelFormatView` once per command stream for a texture whose deferred
+   pixel-format-view usage became necessary (see `Texture::deferPixelFormatView()`), before any use of the view.
+   */
++  bool
++  IsTextureBoundToCurrentPass(Texture *texture) const noexcept {
++    if (!texture || cmdbuf_state == CommandBufferState::Idle)
++      return false;
++    if (cmdbuf_state == CommandBufferState::ComputeEncoderActive ||
++        cmdbuf_state == CommandBufferState::ComputePipelineReady) {
++      for (const auto &[slot, entry] : state_.ComputeStageUAV.UAVs) {
++        if (entry.View && entry.View->texturePtr() == texture)
++          return true;
++      }
++      return false;
++    }
++    for (unsigned i = 0; i < state_.OutputMerger.NumRTVs; ++i) {
++      if (state_.OutputMerger.RTVs[i] && state_.OutputMerger.RTVs[i]->texturePtr() == texture)
++        return true;
++    }
++    if (state_.OutputMerger.DSV && state_.OutputMerger.DSV->texturePtr() == texture)
++      return true;
++    for (const auto &[slot, entry] : state_.OutputMerger.UAVs) {
++      if (entry.View && entry.View->texturePtr() == texture)
++        return true;
++    }
++    return false;
++  }
++
+   void
+   PromotePixelFormatView(Texture *texture, bool skip_copy = false) {
+     if (likely(!texture || !texture->pixelFormatViewPending()))
+diff --git a/src/dxmt/dxmt_context.cpp b/src/dxmt/dxmt_context.cpp
+index 09523ea87a6a2e45104f68c68ad07ab249f878df..d6b406ad439d5a1d156dadc63670ccd6a86de6fa 100644
+--- a/src/dxmt/dxmt_context.cpp
++++ b/src/dxmt/dxmt_context.cpp
+@@ -859,6 +859,11 @@ ArgumentEncodingContext::promotePixelFormatView(Rc<Texture> &&texture, bool skip
+   auto new_allocation = texture->allocate(flags);
+ 
+   if (skip_copy) {
++    const size_t n = std::min(old_allocation->fenceTrackers.size(), new_allocation->fenceTrackers.size());
++    for (size_t i = 0; i < n; ++i) {
++      if (uint8_t planes = old_allocation->fenceTrackers[i].discardedPlanes())
++        new_allocation->fenceTrackers[i].markDiscarded(planes);
++    }
+     texture->rename(std::move(new_allocation));
+     texture->markPixelFormatViewPromoted();
+     return;
+@@ -886,7 +891,6 @@ void
+ ArgumentEncodingContext::discardTexture(
+     Rc<Texture> &&texture, uint64_t viewId, unsigned planeMask, bool fullResource
+ ) {
+-  assert(!encoder_current);
+   if (!texture || !viewId || !planeMask)
+     return;
+   if (texture->textureType() == WMTTextureType3D)
+@@ -908,14 +912,17 @@ ArgumentEncodingContext::discardTexture(
+   retainAllocation(allocation);
+   auto encoder_info = allocate<DiscardEncoderData>();
+   encoder_info->type = EncoderType::Discard;
++  encoder_info->next = nullptr;
+   encoder_info->id = ~0ull;
+   encoder_info->fence_wait = {};
+   encoder_info->fence_update = {};
+-  encoder_info->attachment = texture->view(viewId, allocation);
++  encoder_info->attachment = DiscardTarget{allocation, view};
+   encoder_info->discard_planes = planeMask;
+   encoder_info->full_resource = fullResource;
+-  encoder_current = encoder_info;
+-  endPass();
++  // Append to completed encoders directly without ending an unrelated active encoder.
++  encoder_last->next = encoder_info;
++  encoder_last = encoder_info;
++  encoder_count_++;
+ }
+ 
+ bool
+@@ -1882,10 +1889,20 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
+   if (former->type == EncoderType::Discard)
+     return DXMT_ENCODER_LIST_OP_SWAP;
+   if (latter->type == EncoderType::Discard) {
++    auto discard = reinterpret_cast<DiscardEncoderData *>(latter);
+     if (former->type == EncoderType::Render) {
+       auto render = reinterpret_cast<RenderEncoderData *>(former);
+-      auto discard = reinterpret_cast<DiscardEncoderData *>(latter);
+       OptimizeRenderToDiscardStoreActions(render, discard);
++    } else if (former->type == EncoderType::Clear) {
++      auto clear = reinterpret_cast<ClearEncoderData *>(former);
++      if (clear->fence_wait.empty() && clear->fence_update.empty() &&
++          OptimizeClearToDiscard(clear, discard)) {
++        currentFrameStatistics().clear_pass_optimized++;
++        clear->~ClearEncoderData();
++        clear->next = nullptr;
++        clear->type = EncoderType::Null;
++        return DXMT_ENCODER_LIST_OP_SYNCHRONIZE;
++      }
+     }
+     return DXMT_ENCODER_LIST_OP_SWAP;
+   }
+diff --git a/src/dxmt/dxmt_context.hpp b/src/dxmt/dxmt_context.hpp
+index afe6c184701891936129717fe604ec91bed420bc..5291e7f5e8b8b2ef9fe9ee3e2544fd2a42a66650 100644
+--- a/src/dxmt/dxmt_context.hpp
++++ b/src/dxmt/dxmt_context.hpp
+@@ -247,8 +247,16 @@ struct ResolveEncoderData : EncoderData {
+   TextureViewRef dst;
+ };
+ 
++struct DiscardTarget {
++  TextureAllocation *allocation = nullptr;
++  TextureViewKey key{};
++
++  const DiscardTarget *operator->() const noexcept { return this; }
++  explicit operator bool() const noexcept { return allocation != nullptr; }
++};
++
+ struct DiscardEncoderData : EncoderData {
+-  TextureViewRef attachment;
++  DiscardTarget attachment;
+   unsigned discard_planes;
+   bool full_resource;
+ };
+diff --git a/src/dxmt/dxmt_deptrack.hpp b/src/dxmt/dxmt_deptrack.hpp
+index 63c8bc87dd1ccab97b47a8a2e59614ca1fcdb450..0a25355af18302913632a034e0582dbdac497870 100644
+--- a/src/dxmt/dxmt_deptrack.hpp
++++ b/src/dxmt/dxmt_deptrack.hpp
+@@ -286,6 +286,11 @@ public:
+     return mask != 0 && (discardedMask & mask) == mask;
+   }
+ 
++  uint8_t
++  discardedPlanes() const noexcept {
++    return static_cast<uint8_t>(discardedMask);
++  }
++
+   void
+   clearDiscarded() {
+     discardedMask = 0;
+diff --git a/src/dxmt/dxmt_render_pass_opt.hpp b/src/dxmt/dxmt_render_pass_opt.hpp
+index a39bcb3c6229675e1a5c4712e0e2442d227d8b4b..8b4c12eeddee2330625c0bfaab90d0046dbd209b 100644
+--- a/src/dxmt/dxmt_render_pass_opt.hpp
++++ b/src/dxmt/dxmt_render_pass_opt.hpp
+@@ -1,6 +1,7 @@
+ #pragma once
+ 
+ #include "winemetal.h"
++#include <type_traits>
+ 
+ namespace dxmt {
+ 
+@@ -28,13 +29,15 @@ IsSameAttachmentSubresource(const ViewRef &a, const ViewRef &b) {
+          a->key.array_end == b->key.array_end;
+ }
+ 
+-template <typename ViewRef>
++template <typename AttViewRef, typename ContainerViewRef>
+ inline bool
+-IsAttachmentContainedInView(const ViewRef &att, const ViewRef &container) {
++IsAttachmentContainedInView(const AttViewRef &att, const ContainerViewRef &container) {
+   if (!att || !container)
+     return false;
+-  if (att == container)
+-    return true;
++  if constexpr (std::is_same_v<AttViewRef, ContainerViewRef>) {
++    if (att == container)
++      return true;
++  }
+   return att->allocation == container->allocation &&
+          container->key.mip_start <= att->key.mip_start &&
+          container->key.mip_end >= att->key.mip_end &&
+@@ -152,4 +155,31 @@ OptimizeRenderToDiscardStoreActions(RenderData *render, const DiscardData *disca
+   }
+ }
+ 
++/**
++ * When a DiscardView/DiscardResource follows a Clear encoder covering the
++ * discarded subresource and planes, clear the redundant Clear planes and return
++ * true when the entire Clear encoder has been superseded.
++ */
++template <typename ClearData, typename DiscardData>
++inline bool
++OptimizeClearToDiscard(ClearData *clear, const DiscardData *discard) {
++  if (!discard->attachment || !discard->discard_planes || !clear->attachment)
++    return false;
++  if (!IsAttachmentContainedInView(clear->attachment, discard->attachment))
++    return false;
++  if (clear->clear_dsv) {
++    clear->clear_dsv &= ~discard->discard_planes;
++    if (clear->clear_dsv == 0) {
++      clear->attachment = nullptr;
++      return true;
++    }
++    return false;
++  }
++  if (discard->discard_planes & 1) {
++    clear->attachment = nullptr;
++    return true;
++  }
++  return false;
++}
++
+ } // namespace dxmt
+diff --git a/src/dxmt/dxmt_texture.cpp b/src/dxmt/dxmt_texture.cpp
+index 11d96465208ce3ddcc3c2abbde2f907aee90e580..0fb23e448ab83068693f32cc7ad0128905a629b9 100644
+--- a/src/dxmt/dxmt_texture.cpp
++++ b/src/dxmt/dxmt_texture.cpp
+@@ -195,11 +195,8 @@ TextureView::TextureView(TextureAllocation *allocation, unsigned index, TextureV
+           !(allocation->usage() & WMTTextureUsagePixelFormatView) &&
+           TextureViewNeedsPixelFormatView(allocation->descriptor->pixelFormat(), descriptor.format)
+       )) {
+-    // Deferred pixel-format-view texture: this view only becomes valid on the promoted allocation, so don't create
+-    // an invalid Metal view on this one. Using it before promotion is a bug.
+-    static std::atomic<bool> reported = false;
+-    if (!reported.exchange(true))
+-      ERR("TextureView: view format ", descriptor.format, " requested before pixel-format-view promotion");
++    // Deferred pixel-format-view texture: prepareAllocationViews() pre-creates all view slots eagerly;
++    // leave this slot null on unpromoted allocations without logging until/unless actually bound.
+     return;
+   }
+   auto parent = allocation->texture();
+@@ -486,7 +483,13 @@ Texture::view(TextureViewKey key, TextureAllocation* allocation) {
+   if (unlikely(allocation->version_ != version_)) {
+     prepareAllocationViews(allocation);
+   }
+-  return *allocation->cached_view_[key.index];
++  auto &v = *allocation->cached_view_[key.index];
++  if (unlikely(!v.texture && defer_pixel_format_view_ && !(allocation->usage() & WMTTextureUsagePixelFormatView))) {
++    static std::atomic<bool> reported = false;
++    if (!reported.exchange(true))
++      ERR("Texture::view: format-reinterpreting view used before pixel-format-view promotion");
++  }
++  return v;
+ }
+ 
+ TextureViewKey Texture::checkViewUseArray(TextureViewKey key, bool isArray) {

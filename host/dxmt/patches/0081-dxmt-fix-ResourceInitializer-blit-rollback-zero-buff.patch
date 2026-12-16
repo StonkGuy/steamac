@@ -1,0 +1,179 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 22:04:25 +0100
+Subject: [PATCH 81/85] dxmt: fix ResourceInitializer blit rollback,
+ zero-buffer double-flush and RingBumpState reuse
+
+---
+ src/dxmt/dxmt_resource_initializer.cpp | 60 ++++++++++++++++++++------
+ src/dxmt/dxmt_resource_initializer.hpp | 15 +++++--
+ src/dxmt/dxmt_ring_bump_allocator.hpp  |  2 +-
+ 3 files changed, 60 insertions(+), 17 deletions(-)
+
+diff --git a/src/dxmt/dxmt_resource_initializer.cpp b/src/dxmt/dxmt_resource_initializer.cpp
+index f5d7db0aa83e50f81fdfb295f9847fe4d88a616f..37f8d68fe087b7c2a43dff9e595d4a7973d39e19 100644
+--- a/src/dxmt/dxmt_resource_initializer.cpp
++++ b/src/dxmt/dxmt_resource_initializer.cpp
+@@ -44,9 +44,9 @@ namespace dxmt {
+   size_t buffer##_offset = 0;                                                                                          \
+   void *buffer##_mapped = nullptr;                                                                                     \
+   if (!(buffer = allocateGpuHeap(size, buffer##_offset, buffer##_mapped))) {                                           \
+-    uint64_t flushed = flushInternal();                                                                                \
+-    if (flushed) {                                                                                                     \
+-      upload_queue_event_.waitUntilSignaledValue(flushed, -1);                                                         \
++    uint64_t wait_seq = !idle() ? flushInternal() : (current_seq_id_ - 1);                                             \
++    if (wait_seq) {                                                                                                    \
++      upload_queue_event_.waitUntilSignaledValue(wait_seq, -1);                                                        \
+       cached_coherent_seq_id = std::max(cached_coherent_seq_id, upload_queue_event_.signaledValue());                  \
+       gpu_command_heap_allocator.free_blocks(cached_coherent_seq_id);                                                  \
+     }                                                                                                                  \
+@@ -56,7 +56,13 @@ namespace dxmt {
+ #define ALLOC_ZERO(buffer, size)                                                                                       \
+   WMT::Buffer buffer;                                                                                                  \
+   if (!(buffer = allocateZeroBuffer(size))) {                                                                          \
+-    flushInternal();                                                                                                   \
++    if (!idle()) {                                                                                                     \
++      flushInternal();                                                                                                 \
++    } else if (current_seq_id_ > 1) {                                                                                  \
++      upload_queue_event_.waitUntilSignaledValue(current_seq_id_ - 1, -1);                                             \
++      cached_coherent_seq_id = std::max(cached_coherent_seq_id, upload_queue_event_.signaledValue());                  \
++      gpu_command_heap_allocator.free_blocks(cached_coherent_seq_id);                                                  \
++    }                                                                                                                  \
+     continue;                                                                                                          \
+   }
+ 
+@@ -299,8 +305,8 @@ ResourceInitializer::initWithData(
+   bool succeeded = false;
+   for (int attempt = 0; attempt < 3; ++attempt) {
+     RETAIN(allocation);
+-    ALLOC_BLIT(wmtcmd_blit_copy_from_buffer_to_texture, copy);
+     ALLOC_GPU(temp, total_bytes_needed);
++    ALLOC_BLIT(wmtcmd_blit_copy_from_buffer_to_texture, copy);
+ 
+     WriteStagingData3D(
+         temp, temp_offset, temp_mapped, gpu_command_heap_allocator.allocator().is_managed(), data,
+@@ -345,12 +351,26 @@ ResourceInitializer::initDepthStencilWithData(
+ 
+   std::lock_guard<dxmt::mutex> lock(mutex_);
+   bool succeeded = false;
++  size_t depth_staging_size = align(depth_bytes_per_image, kResourceInitializerGpuUploadHeapAlignment);
+   for (int attempt = 0; attempt < 3; ++attempt) {
+     RETAIN(allocation);
+-    ALLOC_BLIT(wmtcmd_blit_copy_from_buffer_to_texture_withblitoption, depth_copy);
+-    ALLOC_BLIT(wmtcmd_blit_copy_from_buffer_to_texture_withblitoption, stencil_copy);
+-    ALLOC_GPU(depth_buf, depth_bytes_per_image);
+-    ALLOC_GPU(stencil_buf, stencil_bytes_per_image);
++    ALLOC_GPU(staging_buf, depth_staging_size + stencil_bytes_per_image);
++    WMT::Buffer depth_buf = staging_buf;
++    size_t depth_buf_offset = staging_buf_offset;
++    void *depth_buf_mapped = staging_buf_mapped;
++    WMT::Buffer stencil_buf = staging_buf;
++    size_t stencil_buf_offset = staging_buf_offset + depth_staging_size;
++    void *stencil_buf_mapped = staging_buf_mapped ? ptr_add(staging_buf_mapped, depth_staging_size) : nullptr;
++
++    size_t saved_cpu_offset = cpu_command_heap_offset;
++    wmtcmd_base *saved_blit_tail = blit_cmd_tail;
++    wmtcmd_blit_copy_from_buffer_to_texture_withblitoption *depth_copy = nullptr;
++    wmtcmd_blit_copy_from_buffer_to_texture_withblitoption *stencil_copy = nullptr;
++    if (!allocateBlit(&depth_copy) || !allocateBlit(&stencil_copy)) {
++      rollbackBlit(saved_blit_tail, saved_cpu_offset);
++      flushInternal();
++      continue;
++    }
+ 
+     auto copy_depth_stencil = [&](auto &&write_depth, auto &&write_stencil) {
+       for (auto row = 0u; row < height_sub; row++) {
+@@ -441,6 +461,8 @@ ResourceInitializer::flushInternal() {
+   cmdbuf.encodeSignalEvent(upload_queue_event_, seq_id);
+   cmdbuf.commit();
+   reset();
++  if (zero_buffer_size_ == 0)
++    zero_buffer_ = nullptr;
+   cached_coherent_seq_id = upload_queue_event_.signaledValue();
+   gpu_command_heap_allocator.free_blocks(cached_coherent_seq_id);
+   return seq_id;
+@@ -524,22 +546,34 @@ WMT::Buffer
+ ResourceInitializer::allocateZeroBuffer(size_t size) {
+   if (zero_buffer_size_ < size) {
+     if (zero_buffer_size_) {
+-      flushInternal(); // keep a reference of old zero buffer
++      if (!idle()) {
++        // Defer releasing old zero_buffer_ until ALLOC_ZERO's single flushInternal()
++        // commits pending blits referencing it.
++        zero_buffer_size_ = 0;
++        return {};
++      }
++      zero_buffer_ = nullptr;
+       zero_buffer_size_ = 0;
+-      return {};
+     }
+ 
++    size_t saved_cpu_offset = cpu_command_heap_offset;
++    wmtcmd_base *saved_blit_tail = blit_cmd_tail;
+     wmtcmd_blit_fillbuffer *fill = nullptr;
+     if (!allocateBlit(&fill)) {
+       return {};
+     }
+ 
+-    WMTBufferInfo buffer_info;
++    WMTBufferInfo buffer_info{};
+     buffer_info.gpu_address = 0;
+     buffer_info.length = size;
+     buffer_info.memory.set(nullptr);
+     buffer_info.options = WMTResourceStorageModePrivate | WMTResourceHazardTrackingModeUntracked;
+-    zero_buffer_ = device_.newBuffer(buffer_info);
++    auto new_buf = device_.newBuffer(buffer_info);
++    if (!new_buf) {
++      rollbackBlit(saved_blit_tail, saved_cpu_offset);
++      return {};
++    }
++    zero_buffer_ = std::move(new_buf);
+     zero_buffer_size_ = size;
+ 
+     fill->type = WMTBlitCommandFillBuffer;
+diff --git a/src/dxmt/dxmt_resource_initializer.hpp b/src/dxmt/dxmt_resource_initializer.hpp
+index 27fd975edacb8484a52ccc359acbd5092bf93599..1a53a823f836d05eb0f1a3947086d7cb6568cc83 100644
+--- a/src/dxmt/dxmt_resource_initializer.hpp
++++ b/src/dxmt/dxmt_resource_initializer.hpp
+@@ -110,16 +110,25 @@ private:
+   template <typename T>
+   bool
+   allocateBlit(T **p) {
+-    if (auto ptr = (wmtcmd_base *)allocateCpuHeap<T>()) {
++    if (auto cmd = allocateCpuHeap<T>()) {
++      cmd->type = WMTBlitCommandNop;
++      cmd->next.set(nullptr);
++      auto ptr = reinterpret_cast<wmtcmd_base *>(cmd);
+       blit_cmd_tail->next.set(ptr);
+       blit_cmd_tail = ptr;
+-      ptr->next.set(nullptr);
+-      *p = (T *)ptr;
++      *p = cmd;
+       return true;
+     }
+     return false;
+   }
+ 
++  void
++  rollbackBlit(wmtcmd_base *saved_tail, size_t saved_cpu_offset) noexcept {
++    blit_cmd_tail = saved_tail;
++    blit_cmd_tail->next.set(nullptr);
++    cpu_command_heap_offset = saved_cpu_offset;
++  }
++
+   bool
+   allocateClear(WMTRenderPassInfo **p) {
+     if (auto ptr = allocateCpuHeap<ClearRenderPassInfo>()) {
+diff --git a/src/dxmt/dxmt_ring_bump_allocator.hpp b/src/dxmt/dxmt_ring_bump_allocator.hpp
+index a045317ba68a7a4340ff4466313b0ea8f43a2f27..bb9663e9ac00b47049fda93e7d2ca773078c0d5a 100644
+--- a/src/dxmt/dxmt_ring_bump_allocator.hpp
++++ b/src/dxmt/dxmt_ring_bump_allocator.hpp
+@@ -385,7 +385,7 @@ RingBumpState<Allocator, BlockSize, mutex>::allocate_or_reuse_block(
+ ) {
+   while (!fifo.empty()) {
+     auto &front = fifo.front();
+-    if (front.last_used_seq_id < coherent_id) {
++    if (front.last_used_seq_id <= coherent_id) {
+       if (front.total_size != BlockSize) {
+         fifo.pop();
+         continue;

@@ -1,0 +1,182 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 20:17:19 +0100
+Subject: [PATCH 55/85] dxmt: enable dxgi.framebufferOnly by default and batch
+ presenter fences
+
+---
+ src/dxmt/dxmt_context.cpp   |  19 ++++---
+ src/dxmt/dxmt_presenter.cpp | 102 +++++++++++++++++++++++++++++++++++-
+ src/dxmt/dxmt_presenter.hpp |   7 +++
+ 3 files changed, 121 insertions(+), 7 deletions(-)
+
+diff --git a/src/dxmt/dxmt_context.cpp b/src/dxmt/dxmt_context.cpp
+index 23f53422933c5b5f16deda2e416a717191603452..2225c036ba18ed72e04a6a55faa19b14668eba49 100644
+--- a/src/dxmt/dxmt_context.cpp
++++ b/src/dxmt/dxmt_context.cpp
+@@ -1408,14 +1408,21 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
+     case EncoderType::Present: {
+       auto data = static_cast<PresentData *>(current);
+       auto t0 = clock::now();
++      std::array<obj_handle_t, 64> wait_fences;
++      size_t num_wait_fences = 0;
++      data->fence_wait.forEach([&](auto id) {
++        if (num_wait_fences < wait_fences.size())
++          wait_fences[num_wait_fences++] = fence_pool_[id].handle;
++      });
++      std::array<obj_handle_t, 64> update_fences;
++      size_t num_update_fences = 0;
++      data->fence_update.forEach([&](auto id) {
++        if (num_update_fences < update_fences.size())
++          update_fences[num_update_fences++] = fence_pool_[id].handle;
++      });
+       auto drawable = data->presenter->encodeCommands(
+           cmdbuf, data->backbuffer, data->backbuffer_width, data->backbuffer_height, data->metadata,
+-          [&](WMT::RenderCommandEncoder encoder) {
+-            data->fence_wait.forEach([&](auto id) { encoder.waitForFence(fence_pool_[id], WMTRenderStageFragment); });
+-          },
+-          [&](WMT::RenderCommandEncoder encoder) {
+-            data->fence_update.forEach([&](auto id) { encoder.updateFence(fence_pool_[id], WMTRenderStageFragment); });
+-          }
++          wait_fences.data(), num_wait_fences, update_fences.data(), num_update_fences
+       );
+       auto t1 = clock::now();
+       currentFrameStatistics().drawable_blocking_interval += (t1 - t0);
+diff --git a/src/dxmt/dxmt_presenter.cpp b/src/dxmt/dxmt_presenter.cpp
+index 6117ff65d2818a724bf765912fbf6d7c8ca39bb3..81e4cfaee49232d321d6fec8821328fcfeb2767a 100644
+--- a/src/dxmt/dxmt_presenter.cpp
++++ b/src/dxmt/dxmt_presenter.cpp
+@@ -23,7 +23,7 @@ Presenter::Presenter(WMT::Device device, WMT::MetalLayer layer, InternalCommandL
+   layer_props_.device = device;
+   layer_props_.opaque = true;
+   layer_props_.display_sync_enabled = false;
+-  layer_props_.framebuffer_only = false; // how strangely setting it true results in worse performance
++  layer_props_.framebuffer_only = Config::getInstance().getOption<bool>("dxgi.framebufferOnly", true);
+   layer_props_.contents_scale = layer_props_.contents_scale * scale_factor;
+ 
+   WMTTextureInfo texture_info;
+@@ -168,6 +168,106 @@ Presenter::synchronizeLayerProperties() {
+   return {metadata, ++frame_requested_, this};
+ }
+ 
++WMT::MetalDrawable
++Presenter::encodeCommands(
++    WMT::CommandBuffer cmdbuf, WMT::Texture backbuffer, uint32_t backbuffer_width, uint32_t backbuffer_height,
++    DXMTPresentMetadata metadata,
++    const obj_handle_t *wait_fences, size_t num_wait_fences,
++    const obj_handle_t *update_fences, size_t num_update_fences
++) {
++  auto drawable = layer_.nextDrawable();
++
++  WMTRenderPassInfo info;
++  WMT::InitializeRenderPassInfo(info);
++  info.colors[0].load_action = WMTLoadActionDontCare;
++  info.colors[0].store_action = WMTStoreActionStore;
++  info.colors[0].texture = drawable.texture();
++  auto encoder = cmdbuf.renderCommandEncoder(info);
++
++  double width = layer_props_.drawable_width;
++  double height = layer_props_.drawable_height;
++
++  wmtcmd_render_nop head{};
++  head.type = WMTRenderCommandNop;
++  wmtcmd_base *tail = reinterpret_cast<wmtcmd_base *>(&head);
++  auto append_cmd = [&](auto &cmd) {
++    tail->next.set(&cmd);
++    tail = reinterpret_cast<wmtcmd_base *>(&cmd);
++  };
++
++  constexpr size_t kMaxInlineFences = 64;
++  std::vector<wmtcmd_render_fence_op> overflow_wait;
++  wmtcmd_render_fence_op inline_wait[kMaxInlineFences];
++  wmtcmd_render_fence_op *wait_cmds = inline_wait;
++  if (num_wait_fences > kMaxInlineFences) {
++    overflow_wait.resize(num_wait_fences);
++    wait_cmds = overflow_wait.data();
++  }
++  for (size_t i = 0; i < num_wait_fences; i++) {
++    wait_cmds[i] = {};
++    wait_cmds[i].type = WMTRenderCommandWaitForFence;
++    wait_cmds[i].fence = wait_fences[i];
++    wait_cmds[i].stages = WMTRenderStageFragment;
++    append_cmd(wait_cmds[i]);
++  }
++
++  wmtcmd_render_settexture tex0{};
++  tex0.type = WMTRenderCommandSetFragmentTexture;
++  tex0.texture = backbuffer;
++  tex0.index = 0;
++  append_cmd(tex0);
++  wmtcmd_render_settexture tex1{};
++  tex1.type = WMTRenderCommandSetFragmentTexture;
++  tex1.texture = gamma_lut_texture_;
++  tex1.index = 1;
++  append_cmd(tex1);
++  wmtcmd_render_setbytes bytes{};
++  bytes.type = WMTRenderCommandSetFragmentBytes;
++  bytes.bytes.set(&metadata);
++  bytes.length = sizeof(metadata);
++  bytes.index = 0;
++  append_cmd(bytes);
++  wmtcmd_render_setpso pso{};
++  pso.type = WMTRenderCommandSetPSO;
++  pso.pso = PresentIsUnscaled(backbuffer_width, backbuffer_height, width, height) ? present_blit_ : present_scale_;
++  append_cmd(pso);
++  wmtcmd_render_setviewport vp{};
++  vp.type = WMTRenderCommandSetViewport;
++  vp.viewport = {0, 0, width, height, 0, 1};
++  append_cmd(vp);
++  wmtcmd_render_draw draw{};
++  draw.type = WMTRenderCommandDraw;
++  draw.primitive_type = WMTPrimitiveTypeTriangle;
++  draw.vertex_start = 0;
++  draw.vertex_count = 3;
++  draw.base_instance = 0;
++  draw.instance_count = 1;
++  append_cmd(draw);
++
++  std::vector<wmtcmd_render_fence_op> overflow_update;
++  wmtcmd_render_fence_op inline_update[kMaxInlineFences];
++  wmtcmd_render_fence_op *update_cmds = inline_update;
++  if (num_update_fences > kMaxInlineFences) {
++    overflow_update.resize(num_update_fences);
++    update_cmds = overflow_update.data();
++  }
++  for (size_t i = 0; i < num_update_fences; i++) {
++    update_cmds[i] = {};
++    update_cmds[i].type = WMTRenderCommandUpdateFence;
++    update_cmds[i].fence = update_fences[i];
++    update_cmds[i].stages = WMTRenderStageFragment;
++    append_cmd(update_cmds[i]);
++  }
++
++  wmtcmd_render_nop end{};
++  end.type = WMTRenderCommandEndEncoding;
++  append_cmd(end);
++  tail->next.set(nullptr);
++  encoder.encodeCommands(&head);
++
++  return drawable;
++}
++
+ WMT::MetalDrawable
+ Presenter::encodeCommands(
+     WMT::CommandBuffer cmdbuf, WMT::Texture backbuffer, uint32_t backbuffer_width, uint32_t backbuffer_height,
+diff --git a/src/dxmt/dxmt_presenter.hpp b/src/dxmt/dxmt_presenter.hpp
+index f1f02489e314bceba07ea40d5931f5366ad22bd1..4f06bfa21abdb3c969afa984474cf49d6c1d1f33 100644
+--- a/src/dxmt/dxmt_presenter.hpp
++++ b/src/dxmt/dxmt_presenter.hpp
+@@ -66,6 +66,13 @@ public:
+ 
+   PresentState synchronizeLayerProperties();
+ 
++  WMT::MetalDrawable encodeCommands(
++      WMT::CommandBuffer cmdbuf, WMT::Texture backbuffer, uint32_t backbuffer_width, uint32_t backbuffer_height,
++      DXMTPresentMetadata metadata,
++      const obj_handle_t *wait_fences, size_t num_wait_fences,
++      const obj_handle_t *update_fences, size_t num_update_fences
++  );
++
+   WMT::MetalDrawable encodeCommands(
+       WMT::CommandBuffer cmdbuf, WMT::Texture backbuffer, uint32_t backbuffer_width, uint32_t backbuffer_height,
+       DXMTPresentMetadata metadata,

@@ -1,0 +1,863 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 21:43:55 +0100
+Subject: [PATCH 78/85] tests: add w6c regression coverage for C1-C4, H1-H6 and
+ M1-M4
+
+---
+ .../regression/encoder_end_encoding_metal.mm  | 210 ++++++++++
+ tests/regression/meson.build                  |   9 +
+ tests/regression/residency_budget_guard.cpp   |  93 +++++
+ tests/regression/residency_set_batch.cpp      |  26 ++
+ tests/regression/sm50_ir_reclaim.cpp          |  61 ++-
+ tests/regression/w6c_fixes.cpp                | 369 ++++++++++++++++++
+ 6 files changed, 767 insertions(+), 1 deletion(-)
+ create mode 100644 tests/regression/w6c_fixes.cpp
+
+diff --git a/tests/regression/encoder_end_encoding_metal.mm b/tests/regression/encoder_end_encoding_metal.mm
+index de62cd5cb829f17ed147cc6308f7901527755091..6ac0c43fcba45d517e04618f4d973fc2dd811178 100644
+--- a/tests/regression/encoder_end_encoding_metal.mm
++++ b/tests/regression/encoder_end_encoding_metal.mm
+@@ -153,6 +153,12 @@ vertex VOut vs_tri(uint id [[vertex_id]]) {
+ fragment float4 fs_solid() {
+   return float4(0.0f, 1.0f, 0.0f, 1.0f);
+ }
++struct FOut1 { float4 c1 [[color(1)]]; };
++fragment FOut1 fs_solid1() {
++  FOut1 o;
++  o.c1 = float4(0.0f, 1.0f, 0.0f, 1.0f);
++  return o;
++}
+ )";
+ 
+ } // namespace
+@@ -172,6 +178,10 @@ fragment float4 fs_solid() {
+     assert(src.find("case WMTComputeCommandEndEncoding:") != std::string::npos);
+     assert(src.find("case WMTRenderCommandEndEncoding:") != std::string::npos);
+     assert(src.find("_MTLCommandEncoder_endEncoding") != std::string::npos);
++    assert(src.find("@try") != std::string::npos);
++    assert(src.find("@finally") != std::string::npos);
++    assert(src.find("MTLLoadActionDontCare") != std::string::npos);
++    assert(src.find("MTLStoreActionDontCare") != std::string::npos);
+   }
+ 
+   @autoreleasepool {
+@@ -336,6 +346,206 @@ fragment float4 fs_solid() {
+     [rt_tex getBytes:pixel bytesPerRow:8 * 4 fromRegion:MTLRegionMake2D(4, 4, 1, 1) mipmapLevel:0];
+     assert(pixel[0] == 0 && pixel[1] == 255 && pixel[2] == 0 && pixel[3] == 255);
+ 
++    // 6. C1 real-Metal validation: StorageModeShared replaceRegion zero-init across all 7 non-MSAA
++    //    dummy types + StorageModePrivate Depth32Float clears across all 6 Metal-legal depth types.
++    {
++      id<MTLCommandBuffer> c1_cb = [queue commandBuffer];
++      struct SharedDummyCase {
++        MTLTextureType type;
++        uint32_t slices;
++        NSUInteger bytes_per_row;
++        NSUInteger bytes_per_image;
++      } shared_cases[] = {
++          {MTLTextureType1D, 1, 0, 0},
++          {MTLTextureType1DArray, 1, 0, 0},
++          {MTLTextureType2D, 1, 4, 0},
++          {MTLTextureType2DArray, 1, 4, 0},
++          {MTLTextureType3D, 1, 4, 4},
++          {MTLTextureTypeCube, 6, 4, 0},
++          {MTLTextureTypeCubeArray, 6, 4, 0},
++      };
++      for (const auto &sc : shared_cases) {
++        MTLTextureDescriptor *td = [MTLTextureDescriptor new];
++        td.textureType = sc.type;
++        td.pixelFormat = MTLPixelFormatRGBA8Unorm;
++        td.width = 1;
++        td.height = 1;
++        td.depth = 1;
++        td.mipmapLevelCount = 1;
++        td.arrayLength = 1;
++        td.sampleCount = 1;
++        td.usage = MTLTextureUsageShaderRead;
++        td.storageMode = MTLStorageModeShared;
++        id<MTLTexture> tex = [device newTextureWithDescriptor:td];
++        assert(tex);
++
++        uint32_t zero_pixel = 0;
++        for (uint32_t slice = 0; slice < sc.slices; ++slice) {
++          [tex replaceRegion:MTLRegionMake3D(0, 0, 0, 1, 1, 1)
++                 mipmapLevel:0
++                       slice:slice
++                   withBytes:&zero_pixel
++                 bytesPerRow:sc.bytes_per_row
++               bytesPerImage:sc.bytes_per_image];
++        }
++        for (uint32_t slice = 0; slice < sc.slices; ++slice) {
++          uint32_t read_back = 0xDEADBEEFu;
++          [tex getBytes:&read_back
++               bytesPerRow:sc.bytes_per_row
++             bytesPerImage:sc.bytes_per_image
++                fromRegion:MTLRegionMake3D(0, 0, 0, 1, 1, 1)
++               mipmapLevel:0
++                     slice:slice];
++          assert(read_back == 0);
++        }
++      }
++
++      struct DepthDummyCase {
++        MTLTextureType type;
++        NSUInteger samples;
++        uint32_t slices;
++      } depth_cases[] = {
++          {MTLTextureType2D, 1, 1},
++          {MTLTextureType2DArray, 1, 1},
++          {MTLTextureType2DMultisample, 4, 1},
++          {MTLTextureType2DMultisampleArray, 4, 1},
++          {MTLTextureTypeCube, 1, 6},
++          {MTLTextureTypeCubeArray, 1, 6},
++      };
++      for (const auto &dc : depth_cases) {
++        if (dc.samples > 1 && ![device supportsTextureSampleCount:dc.samples])
++          continue;
++        MTLTextureDescriptor *dd = [MTLTextureDescriptor new];
++        dd.textureType = dc.type;
++        dd.pixelFormat = MTLPixelFormatDepth32Float;
++        dd.width = 1;
++        dd.height = 1;
++        dd.depth = 1;
++        dd.mipmapLevelCount = 1;
++        dd.arrayLength = 1;
++        dd.sampleCount = dc.samples;
++        dd.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
++        dd.storageMode = MTLStorageModePrivate;
++        id<MTLTexture> dtex = [device newTextureWithDescriptor:dd];
++        assert(dtex);
++        for (uint32_t slice = 0; slice < dc.slices; ++slice) {
++          MTLRenderPassDescriptor *dp = [MTLRenderPassDescriptor renderPassDescriptor];
++          dp.depthAttachment.texture = dtex;
++          dp.depthAttachment.slice = slice;
++          dp.depthAttachment.clearDepth = 0.0;
++          dp.depthAttachment.loadAction = MTLLoadActionClear;
++          dp.depthAttachment.storeAction = MTLStoreActionStore;
++          dp.renderTargetWidth = 1;
++          dp.renderTargetHeight = 1;
++          id<MTLRenderCommandEncoder> enc = [c1_cb renderCommandEncoderWithDescriptor:dp];
++          wmtcmd_render_nop end{};
++          end.type = WMTRenderCommandEndEncoding;
++          dispatch_render_commands(enc, reinterpret_cast<const struct wmtcmd_base *>(&end));
++        }
++      }
++      [c1_cb commit];
++      [c1_cb waitUntilCompleted];
++      assert(c1_cb.status == MTLCommandBufferStatusCompleted && !c1_cb.error);
++    }
++
++    // 7. C3 real-Metal validation: TLS MTLRenderPassDescriptor non-texture attachment field reset
++    //    prevents stale resolve/level/slice/depth/visibility state from poisoning the next pass.
++    if ([device supportsTextureSampleCount:4]) {
++      MTLTextureDescriptor *msaa_desc =
++          [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
++                                                             width:8
++                                                            height:8
++                                                         mipmapped:NO];
++      msaa_desc.textureType = MTLTextureType2DMultisample;
++      msaa_desc.sampleCount = 4;
++      msaa_desc.storageMode = MTLStorageModePrivate;
++      msaa_desc.usage = MTLTextureUsageRenderTarget;
++      id<MTLTexture> msaa_tex = [device newTextureWithDescriptor:msaa_desc];
++      assert(msaa_tex);
++
++      MTLTextureDescriptor *depth_desc =
++          [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float
++                                                             width:8
++                                                            height:8
++                                                         mipmapped:NO];
++      depth_desc.textureType = MTLTextureType2DMultisample;
++      depth_desc.sampleCount = 4;
++      depth_desc.storageMode = MTLStorageModePrivate;
++      depth_desc.usage = MTLTextureUsageRenderTarget;
++      id<MTLTexture> depth_msaa_tex = [device newTextureWithDescriptor:depth_desc];
++      assert(depth_msaa_tex);
++
++      id<MTLTexture> resolve_dst = [device newTextureWithDescriptor:rt_desc];
++      id<MTLTexture> slot1_dst = [device newTextureWithDescriptor:rt_desc];
++      assert(resolve_dst && slot1_dst);
++      id<MTLBuffer> vis_buf = [device newBufferWithLength:64 options:MTLResourceStorageModeShared];
++      assert(vis_buf);
++
++      MTLRenderPipelineDescriptor *slot1_pso_desc = [MTLRenderPipelineDescriptor new];
++      slot1_pso_desc.vertexFunction = [lib newFunctionWithName:@"vs_tri"];
++      slot1_pso_desc.fragmentFunction = [lib newFunctionWithName:@"fs_solid1"];
++      slot1_pso_desc.colorAttachments[0].pixelFormat = MTLPixelFormatInvalid;
++      slot1_pso_desc.colorAttachments[1].pixelFormat = MTLPixelFormatRGBA8Unorm;
++      id<MTLRenderPipelineState> slot1_pso = [device newRenderPipelineStateWithDescriptor:slot1_pso_desc error:&error];
++      assert(slot1_pso && !error);
++
++      id<MTLCommandBuffer> c3_cb = [queue commandBuffer];
++      MTLRenderPassDescriptor *reused = [MTLRenderPassDescriptor renderPassDescriptor];
++
++      // Pass A: configure color[0] MSAA resolve, depth attachment, and visibilityResultBuffer.
++      reused.colorAttachments[0].texture = msaa_tex;
++      reused.colorAttachments[0].loadAction = MTLLoadActionClear;
++      reused.colorAttachments[0].storeAction = MTLStoreActionMultisampleResolve;
++      reused.colorAttachments[0].resolveTexture = resolve_dst;
++      reused.depthAttachment.texture = depth_msaa_tex;
++      reused.depthAttachment.loadAction = MTLLoadActionClear;
++      reused.depthAttachment.storeAction = MTLStoreActionDontCare;
++      reused.visibilityResultBuffer = vis_buf;
++      reused.renderTargetWidth = 8;
++      reused.renderTargetHeight = 8;
++      id<MTLRenderCommandEncoder> enc_a = [c3_cb renderCommandEncoderWithDescriptor:reused];
++      [enc_a endEncoding];
++
++      // Mirror winemetal_unix.c @finally cleanup.
++      reused.colorAttachments[0].texture = nil;
++      reused.colorAttachments[0].loadAction = MTLLoadActionDontCare;
++      reused.colorAttachments[0].storeAction = MTLStoreActionDontCare;
++      reused.colorAttachments[0].level = 0;
++      reused.colorAttachments[0].slice = 0;
++      reused.colorAttachments[0].depthPlane = 0;
++      reused.colorAttachments[0].resolveTexture = nil;
++      reused.colorAttachments[0].resolveLevel = 0;
++      reused.colorAttachments[0].resolveSlice = 0;
++      reused.colorAttachments[0].resolveDepthPlane = 0;
++      reused.depthAttachment.texture = nil;
++      reused.depthAttachment.loadAction = MTLLoadActionDontCare;
++      reused.depthAttachment.storeAction = MTLStoreActionDontCare;
++      reused.depthAttachment.level = 0;
++      reused.depthAttachment.slice = 0;
++      reused.depthAttachment.depthPlane = 0;
++      reused.visibilityResultBuffer = nil;
++
++      // Pass B: reuse the same descriptor on color[1] only (color[0] completely unused).
++      reused.colorAttachments[1].texture = slot1_dst;
++      reused.colorAttachments[1].loadAction = MTLLoadActionClear;
++      reused.colorAttachments[1].storeAction = MTLStoreActionStore;
++      reused.renderTargetWidth = 8;
++      reused.renderTargetHeight = 8;
++      id<MTLRenderCommandEncoder> enc_b = [c3_cb renderCommandEncoderWithDescriptor:reused];
++      [enc_b setRenderPipelineState:slot1_pso];
++      [enc_b setViewport:{0.0, 0.0, 8.0, 8.0, 0.0, 1.0}];
++      [enc_b drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
++      [enc_b endEncoding];
++
++      [c3_cb commit];
++      [c3_cb waitUntilCompleted];
++      assert(c3_cb.status == MTLCommandBufferStatusCompleted && !c3_cb.error);
++
++      uint8_t s1_px[4]{};
++      [slot1_dst getBytes:s1_px bytesPerRow:8 * 4 fromRegion:MTLRegionMake2D(4, 4, 1, 1) mipmapLevel:0];
++      assert(s1_px[0] == 0 && s1_px[1] == 255 && s1_px[2] == 0 && s1_px[3] == 255);
++    }
++
+     std::puts("encoder-end-encoding-metal: ok");
+   }
+   return 0;
+diff --git a/tests/regression/meson.build b/tests/regression/meson.build
+index 00c4479a2e9b0a0f154c0daf555cfbb4ce28f41b..b34c0dae85eca344f9b890c672abb1997feccbf7 100644
+--- a/tests/regression/meson.build
++++ b/tests/regression/meson.build
+@@ -100,6 +100,15 @@ test('w6b-bone-fixes', executable('w6b-bone-fixes',
+      'w6b_bone_fixes.cpp',
+      include_directories: [inc, include_directories('../../include')],
+      dependencies: threads), timeout: 30)
++test('w6c-fixes', executable('w6c-fixes',
++     'w6c_fixes.cpp',
++     '../../src/dxmt/dxmt_buffer.cpp',
++     '../../src/dxmt/dxmt_texture.cpp',
++     '../../src/dxmt/dxmt_allocation.cpp',
++     '../../src/dxmt/dxmt_dynamic.cpp',
++     include_directories: [inc, include_directories('../../include'), include_directories('../../src/airconv')],
++     cpp_args: ['-DDXMT_PAGE_SIZE=4096'],
++     dependencies: threads), timeout: 30)
+ if host_machine.system() == 'darwin' and add_languages('objcpp', required: false, native: false)
+   metal_dep = dependency('appleframeworks', modules: ['Metal', 'Foundation'])
+   test('pixel-format-view-metal', executable('pixel-format-view-metal', 'pixel_format_view_metal.mm',
+diff --git a/tests/regression/residency_budget_guard.cpp b/tests/regression/residency_budget_guard.cpp
+index 70f5af67ea70efa45899aa0525cb2e01356afc99..5fcc9cc2d4c93c966ec40820d98e23f89f58548c 100644
+--- a/tests/regression/residency_budget_guard.cpp
++++ b/tests/regression/residency_budget_guard.cpp
+@@ -389,5 +389,98 @@ main() {
+     assert(pool_tracker->residentBytes() == 0);
+   }
+ 
++  // 4. Pooled TransientUpload buffer & linear texture bypass guard (H1):
++  //    Reacquiring a previously-resident pooled buffer as TransientUpload must remove it
++  //    from the old ResidencySetTracker and never carry residency into TransientUpload.
++  {
++    WMT::Device h1_buf_dev{obj_handle_t(9001)};
++    WMT::Device h1_tex_dev{obj_handle_t(9002)};
++    ResidencyBudget h1_budget{
++        .max_alloc_bytes = 65536,
++        .max_total_bytes = 65536,
++        .max_pending_removal_bytes = 65536,
++    };
++    Rc<ResidencySetTracker> h1_tracker =
++        new ResidencySetTracker(WMT::Reference<WMT::ResidencySet>(obj_handle_t(2003)), h1_budget);
++
++    Rc<Buffer> pool_buf = new Buffer(4096, h1_buf_dev);
++    {
++      auto persistent = pool_buf->allocate(Flags<BufferAllocationFlag>{});
++      assert(persistent->tryUseResidencySet(h1_tracker.ptr(), persistent->buffer(), persistent->length()));
++      assert(h1_tracker->residentBytes() == 4096);
++    }
++    // Persistent buffer is now sitting in GlobalBufferPool while still resident in h1_tracker.
++    assert(h1_tracker->residentBytes() == 4096);
++
++    Flags<BufferAllocationFlag> transient_flags;
++    transient_flags.set(BufferAllocationFlag::TransientUpload);
++    auto reacquired_transient = pool_buf->allocate(transient_flags);
++    assert(reacquired_transient->residencyHint() == ResidencyHint::TransientUpload);
++    assert(!reacquired_transient->isResidentIn(h1_tracker.ptr()));
++    assert(h1_tracker->residentBytes() == 0);
++    assert(!reacquired_transient->tryUseResidencySet(
++        h1_tracker.ptr(), reacquired_transient->buffer(), reacquired_transient->length()
++    ));
++    assert(h1_tracker->residentBytes() == 0);
++    reacquired_transient = nullptr;
++
++    // Same pooled TransientUpload check for linear TextureAllocation.
++    WMTTextureInfo lin_info{};
++    lin_info.type = WMTTextureType2D;
++    lin_info.pixel_format = WMTPixelFormatRGBA8Unorm;
++    lin_info.width = 32;
++    lin_info.height = 32;
++    lin_info.depth = 1;
++    lin_info.array_length = 1;
++    lin_info.mipmap_level_count = 1;
++    lin_info.sample_count = 1;
++    lin_info.usage = WMTTextureUsageShaderRead;
++    lin_info.options = WMTResourceStorageModeShared;
++    Rc<Texture> lin_tex = new Texture(4096, 128, lin_info, h1_tex_dev);
++    {
++      auto persistent_lin = lin_tex->allocate(Flags<TextureAllocationFlag>{});
++      assert(persistent_lin->tryUseResidencySet(
++          h1_tracker.ptr(), persistent_lin->residencyObject(), persistent_lin->estimatedBytes()
++      ));
++      assert(h1_tracker->residentBytes() == 4096);
++    }
++    assert(h1_tracker->residentBytes() == 4096);
++
++    Flags<TextureAllocationFlag> lin_transient_flags;
++    lin_transient_flags.set(TextureAllocationFlag::TransientUpload);
++    auto reacquired_lin = lin_tex->allocate(lin_transient_flags);
++    assert(reacquired_lin->residencyHint() == ResidencyHint::TransientUpload);
++    assert(!reacquired_lin->isResidentIn(h1_tracker.ptr()));
++    assert(h1_tracker->residentBytes() == 0);
++    assert(!reacquired_lin->tryUseResidencySet(
++        h1_tracker.ptr(), reacquired_lin->residencyObject(), reacquired_lin->estimatedBytes()
++    ));
++    assert(h1_tracker->residentBytes() == 0);
++    reacquired_lin = nullptr;
++  }
++
++  // 5. Cross-queue tryUseResidencySet() budget failure must detach the old tracker (H1).
++  {
++    ResidencyBudget big_budget{.max_alloc_bytes = 65536, .max_total_bytes = 65536, .max_pending_removal_bytes = 65536};
++    ResidencyBudget tiny_budget{.max_alloc_bytes = 1024, .max_total_bytes = 1024, .max_pending_removal_bytes = 1024};
++    Rc<ResidencySetTracker> tracker_a =
++        new ResidencySetTracker(WMT::Reference<WMT::ResidencySet>(obj_handle_t(2004)), big_budget);
++    Rc<ResidencySetTracker> tracker_b =
++        new ResidencySetTracker(WMT::Reference<WMT::ResidencySet>(obj_handle_t(2005)), tiny_budget);
++
++    Rc<Buffer> xq_buf = new Buffer(4096, dev);
++    auto alloc = xq_buf->allocate(Flags<BufferAllocationFlag>{});
++    assert(alloc->tryUseResidencySet(tracker_a.ptr(), alloc->buffer(), alloc->length()));
++    assert(tracker_a->residentBytes() == 4096);
++    assert(alloc->isResidentIn(tracker_a.ptr()));
++
++    // Moving to tracker_b fails budget, but must detach tracker_a immediately.
++    assert(!alloc->tryUseResidencySet(tracker_b.ptr(), alloc->buffer(), alloc->length()));
++    assert(!alloc->isResidentIn(tracker_a.ptr()));
++    assert(!alloc->isResidentIn(tracker_b.ptr()));
++    assert(tracker_a->residentBytes() == 0);
++    assert(tracker_b->residentBytes() == 0);
++  }
++
+   return 0;
+ }
+diff --git a/tests/regression/residency_set_batch.cpp b/tests/regression/residency_set_batch.cpp
+index 465df3429d2a5b8f367845bbfbef71a95417d56d..1b9a74bd69eb54b82e14ad42da51d763d484fc00 100644
+--- a/tests/regression/residency_set_batch.cpp
++++ b/tests/regression/residency_set_batch.cpp
+@@ -154,4 +154,30 @@ int main() {
+     reentrant_hook = nullptr;
+     active_tracker = nullptr;
+   }
++
++  // M3: tryAdd unsigned overflow protection, saturated pendingRemovalBytes, and
++  // periodic flush under continuous commitBeforeCommandBuffer() without idle drains.
++  {
++    dxmt::ResidencyBudget ovf_budget{
++        .max_alloc_bytes = 0,
++        .max_total_bytes = 4096,
++        .max_pending_removal_bytes = 0,
++    };
++    dxmt::ResidencySetTracker ovf(WMT::Reference<WMT::ResidencySet>(obj_handle_t(3)), ovf_budget);
++    assert(ovf.tryAdd(WMT::Allocation(400), 2048));
++    assert(!ovf.tryAdd(WMT::Allocation(401), UINT64_MAX - 512));
++    assert(!ovf.tryAdd(WMT::Allocation(402), UINT64_MAX));
++    assert(ovf.residentBytes() == 2048);
++
++    ovf.commit();
++    unsigned commits_before_remove = commit_calls;
++    ovf.remove(WMT::Allocation(400), 2048);
++    assert(commit_calls == commits_before_remove);
++    for (unsigned i = 0; i < dxmt::ResidencySetTracker::kMaxDeferredRemovals - 1; ++i) {
++      ovf.commitBeforeCommandBuffer();
++      assert(commit_calls == commits_before_remove);
++    }
++    ovf.commitBeforeCommandBuffer();
++    assert(commit_calls == commits_before_remove + 1);
++  }
+ }
+diff --git a/tests/regression/sm50_ir_reclaim.cpp b/tests/regression/sm50_ir_reclaim.cpp
+index 071ecb2ee824850088b108c498a80c32303efd9c..361d3d4dd4a51ea027c3b7f72b7b0095e1cf364b 100644
+--- a/tests/regression/sm50_ir_reclaim.cpp
++++ b/tests/regression/sm50_ir_reclaim.cpp
+@@ -8,8 +8,26 @@
+ #include <fstream>
+ #include <sstream>
+ #include <string>
++#include <vector>
+ 
+-static_assert(AIRCONV_FORK_REVISION >= 3, "shader cache version must bump for AIR changes");
++static_assert(AIRCONV_FORK_REVISION >= 4, "shader cache version must bump for AIR/SO layout changes");
++
++static unsigned g_sm50_get_error_calls = 0;
++
++extern "C" size_t
++SM50GetErrorMessage(sm50_error_t pError, char *pBuffer, size_t BufferSize) {
++  ++g_sm50_get_error_calls;
++  if (!pError)
++    return 0;
++  const char *msg = reinterpret_cast<const char *>(pError);
++  size_t len = std::strlen(msg);
++  if (pBuffer && BufferSize > 0) {
++    size_t copy_len = len < BufferSize - 1 ? len : BufferSize - 1;
++    std::memcpy(pBuffer, msg, copy_len);
++    pBuffer[copy_len] = '\0';
++  }
++  return len;
++}
+ static_assert(WMT_COMPILE_FLAG_LOW_PRIORITY == (1u << 0));
+ static_assert(WMT_IMMUTABLE_BUFFERS_LOW_PRIORITY == (1u << 31),
+               "bit 31 must stay outside Metal immutable buffer slots 0..30");
+@@ -95,5 +113,46 @@ main(int argc, char **argv) {
+     assert(shader_src.find("SM50_SHADER_FLAG_LOW_PRIORITY") != std::string::npos);
+   }
+ 
++  // 4. Low-priority compile hook transition-only & nested scope checks (C4).
++  {
++    static std::vector<bool> hook_events;
++    hook_events.clear();
++    dxmt::SetLowPriorityCompileHook([](bool low_priority) { hook_events.push_back(low_priority); });
++    {
++      dxmt::ScopedLowPriorityCompile same_false(false);
++      assert(hook_events.empty());
++    }
++    {
++      dxmt::ScopedLowPriorityCompile outer_true(true);
++      assert(hook_events.size() == 1 && hook_events[0] == true);
++      {
++        dxmt::ScopedLowPriorityCompile inner_same_true(true);
++        assert(hook_events.size() == 1);
++      }
++      assert(hook_events.size() == 1);
++      {
++        dxmt::ScopedLowPriorityCompile inner_false(false);
++        assert(hook_events.size() == 2 && hook_events[1] == false);
++      }
++      assert(hook_events.size() == 3 && hook_events[2] == true);
++    }
++    assert(hook_events.size() == 4 && hook_events[3] == false);
++    dxmt::SetLowPriorityCompileHook(nullptr);
++  }
++
++  // 5. SM50GetErrorMessageString(nullptr) & SM50GetErrorMessage NULL guards (H6).
++  {
++    g_sm50_get_error_calls = 0;
++    assert(SM50GetErrorMessageString(nullptr) == "<null>");
++    assert(g_sm50_get_error_calls == 0);
++
++    sm50_error_t fake_err = reinterpret_cast<sm50_error_t>(const_cast<char *>("mock error"));
++    assert(SM50GetErrorMessageString(fake_err) == "mock error");
++    assert(g_sm50_get_error_calls == 1);
++
++    char small_buf[8] = "keep";
++    assert(SM50GetErrorMessage(nullptr, small_buf, sizeof(small_buf)) == 0);
++  }
++
+   return 0;
+ }
+diff --git a/tests/regression/w6c_fixes.cpp b/tests/regression/w6c_fixes.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..d3cc26c2e406d66ce99f8c574347dcfc6598d232
+--- /dev/null
++++ b/tests/regression/w6c_fixes.cpp
+@@ -0,0 +1,369 @@
++#include "../../src/dxmt/dxmt_buffer.hpp"
++#include "../../src/dxmt/dxmt_buffer_pool.hpp"
++#include "../../src/dxmt/dxmt_context.hpp"
++#include "../../src/dxmt/dxmt_dynamic.hpp"
++#include "../../src/dxmt/dxmt_occlusion_query.hpp"
++#include "../../src/dxmt/dxmt_pipeline_catalog.hpp"
++#include "../../src/dxmt/dxmt_tasks.hpp"
++#include "../../src/dxmt/dxmt_texture.hpp"
++#include "../../src/util/config/config.hpp"
++#include "../../src/util/log/log.hpp"
++#include "../../src/util/wsi_platform.hpp"
++#include <algorithm>
++#include <atomic>
++#include <cassert>
++#include <cstdint>
++#include <cstdlib>
++#include <cstring>
++#include <thread>
++#include <unordered_map>
++#include <vector>
++
++namespace {
++
++enum class ObjKind {
++  Buffer,
++  Texture,
++  View,
++};
++
++struct MockObj {
++  ObjKind kind;
++  uint32_t refcount = 1;
++  std::vector<uint8_t> storage;
++  uint64_t gpu_address = 0;
++};
++
++static uint64_t g_next_handle = 500;
++static std::unordered_map<obj_handle_t, MockObj> g_mock_objects;
++
++} // namespace
++
++namespace dxmt {
++
++void
++Logger::warn(const std::string &) {}
++void
++Logger::err(const std::string &) {}
++
++Config::Config() = default;
++Config::~Config() = default;
++
++Config &
++Config::getInstance() {
++  static Config instance;
++  return instance;
++}
++
++std::string
++Config::getOptionValue(const char *) const {
++  return "";
++}
++
++bool
++Config::parseOptionValue(const std::string &, bool &) {
++  return false;
++}
++
++uint32_t
++MTLGetTexelSize(WMTPixelFormat) {
++  return 4;
++}
++
++namespace wsi {
++
++void *
++aligned_malloc(size_t size, size_t alignment) {
++  void *ptr = nullptr;
++  if (posix_memalign(&ptr, alignment < sizeof(void *) ? sizeof(void *) : alignment, size) != 0)
++    return nullptr;
++  return ptr;
++}
++
++void
++aligned_free(void *ptr) {
++  std::free(ptr);
++}
++
++} // namespace wsi
++
++} // namespace dxmt
++
++extern "C" bool
++MTLDevice_supportsFamily(obj_handle_t, enum WMTGPUFamily) {
++  return true;
++}
++
++extern "C" void
++NSObject_retain(obj_handle_t obj) {
++  if (!obj)
++    return;
++  auto it = g_mock_objects.find(obj);
++  if (it != g_mock_objects.end())
++    ++it->second.refcount;
++}
++
++extern "C" void
++NSObject_release(obj_handle_t obj) {
++  if (!obj)
++    return;
++  auto it = g_mock_objects.find(obj);
++  if (it == g_mock_objects.end())
++    return;
++  assert(it->second.refcount > 0);
++  if (--it->second.refcount == 0)
++    g_mock_objects.erase(it);
++}
++
++extern "C" obj_handle_t
++MTLDevice_newBuffer(obj_handle_t, struct WMTBufferInfo *info) {
++  obj_handle_t handle = g_next_handle++;
++  MockObj obj{ObjKind::Buffer, 1, {}, handle << 12};
++  void *mapped = info->memory.get_accessible_or_null();
++  if (!mapped && !(info->options & WMTResourceStorageModePrivate)) {
++    obj.storage.assign(info->length, 0xA5);
++    mapped = obj.storage.data();
++  }
++  info->gpu_address = obj.gpu_address;
++  info->memory.set(mapped);
++  g_mock_objects.emplace(handle, std::move(obj));
++  return handle;
++}
++
++extern "C" obj_handle_t
++MTLHeap_newBuffer(obj_handle_t, struct WMTBufferInfo *info, uint64_t) {
++  return MTLDevice_newBuffer(0, info);
++}
++
++extern "C" void
++MTLBuffer_didModifyRange(obj_handle_t, uint64_t, uint64_t) {}
++
++extern "C" obj_handle_t
++MTLBuffer_newTexture(obj_handle_t, struct WMTTextureInfo *info, uint64_t, uint64_t) {
++  obj_handle_t handle = g_next_handle++;
++  info->gpu_resource_id = handle;
++  g_mock_objects.emplace(handle, MockObj{ObjKind::View, 1, {}, handle << 12});
++  return handle;
++}
++
++extern "C" obj_handle_t
++MTLDevice_newTexture(obj_handle_t, struct WMTTextureInfo *info) {
++  obj_handle_t handle = g_next_handle++;
++  info->gpu_resource_id = handle;
++  g_mock_objects.emplace(handle, MockObj{ObjKind::Texture, 1, {}, handle << 12});
++  return handle;
++}
++
++extern "C" obj_handle_t
++MTLHeap_newTexture(obj_handle_t, struct WMTTextureInfo *info, uint64_t) {
++  return MTLDevice_newTexture(0, info);
++}
++
++extern "C" obj_handle_t
++MTLDevice_newSharedTexture(obj_handle_t, struct WMTTextureInfo *info) {
++  return MTLDevice_newTexture(0, info);
++}
++
++extern "C" obj_handle_t
++MTLTexture_newTextureView(
++    obj_handle_t, enum WMTPixelFormat, enum WMTTextureType, uint16_t, uint16_t, uint16_t, uint16_t,
++    struct WMTTextureSwizzleChannels, uint64_t *gpu_resource_id
++) {
++  obj_handle_t handle = g_next_handle++;
++  if (gpu_resource_id)
++    *gpu_resource_id = handle;
++  g_mock_objects.emplace(handle, MockObj{ObjKind::View, 1, {}, handle << 12});
++  return handle;
++}
++
++extern "C" void
++MTLTexture_replaceRegion(
++    obj_handle_t, struct WMTOrigin, struct WMTSize, uint64_t, uint64_t, struct WMTMemoryPointer, uint64_t, uint64_t
++) {}
++
++extern "C" void
++MTLResidencySet_addAllocations(obj_handle_t, const obj_handle_t *, uint64_t) {}
++
++extern "C" void
++MTLResidencySet_removeAllocations(obj_handle_t, const obj_handle_t *, uint64_t) {}
++
++extern "C" void
++MTLResidencySet_removeAllAllocations(obj_handle_t) {}
++
++extern "C" void
++MTLResidencySet_commit(obj_handle_t) {}
++
++namespace {
++
++struct PromoteTestTask {
++  std::atomic<bool> done{false};
++  std::atomic<bool> block{false};
++  std::atomic<bool> ran{false};
++  PromoteTestTask *dep = nullptr;
++};
++
++} // namespace
++
++namespace dxmt {
++
++template <> struct task_trait<PromoteTestTask *> {
++  PromoteTestTask *
++  run_task(PromoteTestTask *t) {
++    while (t->block.load(std::memory_order_acquire))
++      std::this_thread::yield();
++    if (t->dep && !t->dep->done.load(std::memory_order_acquire))
++      return t->dep;
++    t->ran.store(true, std::memory_order_release);
++    return t;
++  }
++  bool
++  get_done(PromoteTestTask *t) {
++    return t->done.load(std::memory_order_acquire);
++  }
++  void
++  set_done(PromoteTestTask *t) {
++    t->done.store(true, std::memory_order_release);
++  }
++};
++
++} // namespace dxmt
++
++int
++main() {
++  using namespace dxmt;
++  WMT::Device dev{obj_handle_t(1)};
++
++  // 1. H2: Static non-CB <= 64 KiB buffer non-bloat + DynamicBuffer lazy suballoc promotion + 256 KiB cap.
++  {
++    Rc<Buffer> static_64k = new Buffer(65536, dev);
++    auto static_alloc = static_64k->allocate(Flags<BufferAllocationFlag>{});
++    static_64k->rename(Rc(static_alloc));
++    assert(static_alloc->length() == 65536);
++    assert(static_alloc->backingLength() == 65536);
++    assert(static_alloc->hasSuballocatoin(0));
++    assert(!static_alloc->hasSuballocatoin(1));
++
++    // Lazy promotion via DynamicBuffer (with SuballocateFromOnePage on DynamicBuffer).
++    Flags<BufferAllocationFlag> dyn_flags;
++    dyn_flags.set(BufferAllocationFlag::SuballocateFromOnePage);
++    Rc<DynamicBuffer> dyn = new DynamicBuffer(static_64k.ptr(), dyn_flags);
++    assert(dyn->nextSuballocation() == 0); // initial static alloc has only 1 slot
++
++    auto promoted = dyn->allocate(0);
++    assert(promoted->length() == 131072); // 64 KiB * 2
++    assert(promoted->hasSuballocatoin(0));
++    assert(promoted->hasSuballocatoin(1));
++    assert(!promoted->hasSuballocatoin(2));
++    dyn->updateImmediateName(1, std::move(promoted), 0, false);
++    assert(dyn->nextSuballocation() == 1);
++
++    // 256 KiB buffer with SuballocateFromOnePage caps at 256 KiB slab (1 slot).
++    Rc<Buffer> cap_buf = new Buffer(256 * 1024, dev);
++    auto cap_alloc = cap_buf->allocate(dyn_flags);
++    assert(cap_alloc->length() == 256 * 1024);
++    assert(cap_alloc->hasSuballocatoin(0));
++    assert(!cap_alloc->hasSuballocatoin(1));
++
++    // 1 KiB buffer with SuballocateFromOnePage uses 16 KiB floor (16 slots), or 64 KiB with SuballocLargeSlab.
++    Rc<Buffer> small_buf = new Buffer(1024, dev);
++    auto small_alloc = small_buf->allocate(dyn_flags);
++    assert(small_alloc->length() == 16 * 1024);
++    assert(small_alloc->hasSuballocatoin(15));
++    assert(!small_alloc->hasSuballocatoin(16));
++
++    Flags<BufferAllocationFlag> large_slab_flags = dyn_flags;
++    large_slab_flags.set(BufferAllocationFlag::SuballocLargeSlab);
++    auto large_slab_alloc = small_buf->allocate(large_slab_flags);
++    assert(large_slab_alloc->length() == 64 * 1024);
++    assert(large_slab_alloc->hasSuballocatoin(63));
++    assert(!large_slab_alloc->hasSuballocatoin(64));
++  }
++
++  // 2. C2 & M1: RenderEncoderData clobbers_argbuf_bindings default and kParityLane == 256.
++  {
++    RenderEncoderData red{};
++    assert(red.clobbers_argbuf_bindings == false);
++    red.clobbers_argbuf_bindings = true;
++    assert(red.clobbers_argbuf_bindings == true);
++    static_assert(kParityLane == 256);
++  }
++
++  // 3. H5: SO persistent write offset across unbind/rebind, multi-slot cursor clamping, and 16B layout.
++  {
++    struct ExpectedSOBufferEntry {
++      uint64_t buffer_handle;
++      uint32_t remaining_bytes;
++      uint32_t vertices_per_instance;
++    };
++    static_assert(sizeof(ExpectedSOBufferEntry) == 16);
++
++    Rc<Buffer> so_slots[4];
++    for (unsigned s = 0; s < 4; ++s) {
++      so_slots[s] = new Buffer(256 + s * 64, dev);
++      assert(so_slots[s]->streamOutputOffset() == 0);
++      so_slots[s]->setStreamOutputOffset(128 + s * 16);
++      // Drop external slot reference & rebind via same Buffer (simulates pOffsets[slot] == ~0u rebind).
++      Rc<Buffer> rebound = so_slots[s];
++      assert(rebound->streamOutputOffset() == 128 + s * 16);
++
++      // Verify saturated advancement clamping to buffer length across all 4 slots.
++      uint64_t cur = rebound->streamOutputOffset();
++      uint64_t advance = 1000000ull * 32ull;
++      uint64_t next = cur + advance;
++      if (next < cur || next > rebound->length())
++        next = rebound->length();
++      rebound->setStreamOutputOffset(static_cast<uint32_t>(std::min<uint64_t>(next, UINT32_MAX)));
++      assert(rebound->streamOutputOffset() == rebound->length());
++    }
++  }
++
++  // 4. H4: PipelineCatalog writerLoop exits cleanly without spin on persistent write failure.
++  {
++    PipelineCatalog fail_cat(/*cache_version=*/4, /*metal_version=*/320);
++    fail_cat.setPath("/nonexistent_dir_w6c_test/catalog.bin");
++    for (uint32_t i = 0; i < PipelineCatalog::kFlushBatch + 2; ++i) {
++      PipelineRecipe r{};
++      r.vs_sha1.data[0] = static_cast<uint8_t>(i & 0xffu);
++      r.vs_sha1.data[1] = static_cast<uint8_t>((i >> 8) & 0xffu);
++      r.num_color_attachments = 1;
++      r.sample_count = 1;
++      assert(fail_cat.record(r));
++    }
++    // ~PipelineCatalog joins writerLoop cleanly even though rename/fopen fail.
++  }
++
++  // 5. H3: task_scheduler::promote on a continuation task blocked behind a dependency.
++  {
++    task_scheduler<PromoteTestTask *> sched(2, 1);
++    PromoteTestTask dep{};
++    dep.block.store(true, std::memory_order_release);
++    PromoteTestTask child{};
++    child.dep = &dep;
++    PromoteTestTask filler{};
++    filler.block.store(true, std::memory_order_release);
++
++    sched.submit(&dep);
++    sched.submit_low_priority(&filler);
++    sched.submit_low_priority(&child);
++    // Yield briefly so child runs once, sees dep incomplete, and parks in task_continuation_.
++    for (int i = 0; i < 200; ++i)
++      std::this_thread::yield();
++
++    sched.promote(&child);
++    dep.block.store(false, std::memory_order_release);
++    filler.block.store(false, std::memory_order_release);
++
++    while (!child.done.load(std::memory_order_acquire))
++      std::this_thread::yield();
++    assert(child.ran.load(std::memory_order_acquire));
++  }
++
++  // 6. C1/H1 query refcount basic smoke on modified dxmt_occlusion_query.hpp.
++  {
++    Rc<VisibilityResultQuery> q = new VisibilityResultQuery();
++    Rc<TimestampQuery> tq = new TimestampQuery();
++    assert(q.ptr() && tq.ptr());
++  }
++
++  return 0;
++}

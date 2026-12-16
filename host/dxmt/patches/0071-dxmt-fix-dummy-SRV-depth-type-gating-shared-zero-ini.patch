@@ -1,0 +1,65 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 21:34:07 +0100
+Subject: [PATCH 71/85] dxmt: fix dummy SRV depth-type gating, shared zero-init
+ and clear barrier
+
+---
+ src/dxmt/dxmt_context.cpp | 23 ++++++++++++++++++++++-
+ 1 file changed, 22 insertions(+), 1 deletion(-)
+
+diff --git a/src/dxmt/dxmt_context.cpp b/src/dxmt/dxmt_context.cpp
+index 358bdaefc4af86d6f882589ebfc45b7f5646ca81..4ccc0b5a940bb8f0a12005a786b06a8a8f4b818a 100644
+--- a/src/dxmt/dxmt_context.cpp
++++ b/src/dxmt/dxmt_context.cpp
+@@ -177,6 +177,13 @@ ArgumentEncodingContext::getDummySRVTexture(uint32_t arg_flags) {
+   if (scalar >= kDummySRVScalarCount)
+     scalar = 0;
+ 
++  // Match air_signature.hpp to_air_resource_type(): only 2D/2DArray/2DMS/2DMSArray/Cube/CubeArray
++  // are legal depth textures in Metal; 1D/1DArray/3D/TextureBuffer fall back to non-depth RGBA8Unorm.
++  const bool supports_depth =
++      tex_type == 3 || tex_type == 4 || tex_type == 5 || tex_type == 6 || tex_type == 8 || tex_type == 9;
++  if (scalar == 3 && !supports_depth)
++    scalar = 0;
++
+   DummySRVTexture &entry = dummy_srv_textures_[tex_type * kDummySRVScalarCount + scalar];
+   if (entry.texture)
+     return entry;
+@@ -270,7 +277,7 @@ ArgumentEncodingContext::getDummySRVTexture(uint32_t arg_flags) {
+   }
+ 
+   if (is_msaa || is_depth) {
+-    info.options = WMTResourceStorageModePrivate | WMTResourceHazardTrackingModeUntracked;
++    info.options = WMTResourceStorageModePrivate;
+     info.usage = WMTTextureUsage(WMTTextureUsageShaderRead | WMTTextureUsageRenderTarget);
+     if (is_msaa)
+       info.sample_count = 4;
+@@ -285,6 +292,19 @@ ArgumentEncodingContext::getDummySRVTexture(uint32_t arg_flags) {
+   if ((is_msaa || is_depth) && entry.texture) {
+     uint32_t slice_count = (info.type == WMTTextureTypeCube || info.type == WMTTextureTypeCubeArray) ? 6u : 1u;
+     pending_dummy_clears_.push_back({entry.texture, is_depth, slice_count});
++  } else if (entry.texture) {
++    static constexpr uint32_t zero_pixel = 0;
++    const uint32_t slice_count = (info.type == WMTTextureTypeCube || info.type == WMTTextureTypeCubeArray) ? 6u : 1u;
++    uint64_t bytes_per_row = 4;
++    uint64_t bytes_per_image = 0;
++    if (info.type == WMTTextureType1D || info.type == WMTTextureType1DArray) {
++      bytes_per_row = 0;
++    } else if (info.type == WMTTextureType3D) {
++      bytes_per_image = 4;
++    }
++    for (uint32_t slice = 0; slice < slice_count; ++slice) {
++      entry.texture.replaceRegion({0, 0, 0}, {1, 1, 1}, 0, slice, &zero_pixel, bytes_per_row, bytes_per_image);
++    }
+   }
+   return entry;
+ }
+@@ -319,6 +339,7 @@ ArgumentEncodingContext::flushPendingDummyClears(WMT::CommandBuffer cmdbuf) {
+     }
+   }
+   pending_dummy_clears_.clear();
++  barrierOnQueue(cmdbuf);
+ }
+ 
+ template void ArgumentEncodingContext::encodeVertexBuffers<PipelineKind::Ordinary>(uint32_t slot_mask, uint64_t argument_buffer_offset);

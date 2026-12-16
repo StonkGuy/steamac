@@ -1,0 +1,367 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 21:00:57 +0100
+Subject: [PATCH 62/85] dxmt: detach BufferPool residency on queue teardown,
+ clear CounterPool first, and add slack buckets
+
+---
+ src/dxmt/dxmt_buffer.cpp        |  6 ++-
+ src/dxmt/dxmt_buffer.hpp        |  6 +++
+ src/dxmt/dxmt_buffer_pool.hpp   | 77 ++++++++++++++++++++++++++++-----
+ src/dxmt/dxmt_command_queue.cpp |  7 ++-
+ src/dxmt/dxmt_context.hpp       |  2 +-
+ src/dxmt/dxmt_counter.cpp       |  8 ++++
+ src/dxmt/dxmt_counter.hpp       |  2 +
+ src/dxmt/dxmt_texture.cpp       | 20 +++++----
+ src/dxmt/dxmt_texture.hpp       |  4 +-
+ 9 files changed, 105 insertions(+), 27 deletions(-)
+
+diff --git a/src/dxmt/dxmt_buffer.cpp b/src/dxmt/dxmt_buffer.cpp
+index b1c2d14a2ff29f8d7c786d95ea2411b5636e4be9..97dc94843814244f04ff05eaeca91d4cc505b865 100644
+--- a/src/dxmt/dxmt_buffer.cpp
++++ b/src/dxmt/dxmt_buffer.cpp
+@@ -73,13 +73,14 @@ BufferAllocation::BufferAllocation(WMT::Device device, const WMTBufferInfo &info
+     placed_buffer = wsi::aligned_malloc(info_.length, DXMT_PAGE_SIZE);
+     info_.memory.set(placed_buffer);
+   }
++  backing_length_ = info_.length;
+   Rc<ResidencySetTracker> residency_set;
+   WMT::Allocation residency_object;
+   uint64_t residency_bytes = 0;
+   if (flags_.test(BufferAllocationFlag::CpuPlaced) ||
+       !GlobalBufferPool().acquire(
+           device_.handle, info_.length, info_.options, obj_, gpuAddress_, mappedMemory_, residency_set,
+-          residency_object, &residency_bytes, !flags_.test(BufferAllocationFlag::NoZeroInit)
++          residency_object, &residency_bytes, !flags_.test(BufferAllocationFlag::NoZeroInit), &backing_length_
+       )) {
+     obj_ = device.newBuffer(info_);
+     gpuAddress_ = info_.gpu_address;
+@@ -94,6 +95,7 @@ BufferAllocation::BufferAllocation(
+     uint64_t heap_offset
+ ) :
+     info_(info),
++    backing_length_(info.length),
+     flags_(flags) {
+   info_.length = info_.length;
+   suballocation_size_ = info_.length;
+@@ -115,7 +117,7 @@ BufferAllocation::free() {
+     cached_view_.clear();
+     auto [residency_set, residency_object, residency_bytes] = takeResidency();
+     GlobalBufferPool().release(
+-        device_.handle, info_.length, info_.options, std::move(obj_), gpuAddress_, mappedMemory_,
++        device_.handle, backing_length_, info_.options, std::move(obj_), gpuAddress_, mappedMemory_,
+         std::move(residency_set), residency_object, residency_bytes
+     );
+   } else {
+diff --git a/src/dxmt/dxmt_buffer.hpp b/src/dxmt/dxmt_buffer.hpp
+index 6d29204a25a358e397b12a5b6d2ea6b40e7e66c0..220906776cd922277af754f05e3cfbc79e848cd9 100644
+--- a/src/dxmt/dxmt_buffer.hpp
++++ b/src/dxmt/dxmt_buffer.hpp
+@@ -117,6 +117,11 @@ public:
+     return info_.length;
+   }
+ 
++  uint64_t
++  backingLength() const noexcept {
++    return backing_length_;
++  }
++
+   void
+   useSuballocation(uint32_t suballocation) noexcept {
+     current_suballocation_ = suballocation;
+@@ -167,6 +172,7 @@ private:
+   WMT::Reference<WMT::Buffer> obj_;
+   WMT::Device device_;
+   WMTBufferInfo info_;
++  uint64_t backing_length_ = 0;
+   uint32_t version_ = 0;
+   Flags<BufferAllocationFlag> flags_;
+   small_vector<std::unique_ptr<BufferView>, 1> cached_view_;
+diff --git a/src/dxmt/dxmt_buffer_pool.hpp b/src/dxmt/dxmt_buffer_pool.hpp
+index 3c9eb1def9764c2dfee15929ade34514a25c24ae..69c28b7b75f36b8bf0359127b6f1788316209def 100644
+--- a/src/dxmt/dxmt_buffer_pool.hpp
++++ b/src/dxmt/dxmt_buffer_pool.hpp
+@@ -97,10 +97,12 @@ public:
+   bool
+   acquire(
+       uint64_t device_key, uint64_t length, uint64_t options, BufferRef &out_buf, uint64_t &out_gpu_addr,
+-      void *&out_mapped, bool zero_fill = true
++      void *&out_mapped, bool zero_fill = true, uint64_t *out_actual_length = nullptr
+   ) {
+     detail::BufferPoolResidency<ResidencyTracker> residency;
+-    if (!acquireImpl(device_key, length, options, out_buf, out_gpu_addr, out_mapped, residency, zero_fill))
++    if (!acquireImpl(
++            device_key, length, options, out_buf, out_gpu_addr, out_mapped, residency, zero_fill, out_actual_length
++        ))
+       return false;
+     if constexpr (!std::is_void_v<ResidencyTracker>) {
+       if (residency.set.ptr()) {
+@@ -117,10 +119,12 @@ public:
+   acquire(
+       uint64_t device_key, uint64_t length, uint64_t options, BufferRef &out_buf, uint64_t &out_gpu_addr,
+       void *&out_mapped, Rc<T> &out_residency_set, WMT::Allocation &out_residency_object,
+-      uint64_t *out_residency_bytes = nullptr, bool zero_fill = true
++      uint64_t *out_residency_bytes = nullptr, bool zero_fill = true, uint64_t *out_actual_length = nullptr
+   ) {
+     detail::BufferPoolResidency<ResidencyTracker> residency;
+-    if (!acquireImpl(device_key, length, options, out_buf, out_gpu_addr, out_mapped, residency, zero_fill))
++    if (!acquireImpl(
++            device_key, length, options, out_buf, out_gpu_addr, out_mapped, residency, zero_fill, out_actual_length
++        ))
+       return false;
+     out_residency_set = std::move(residency.set);
+     out_residency_object = residency.object;
+@@ -129,6 +133,40 @@ public:
+     return true;
+   }
+ 
++  template <typename T = ResidencyTracker>
++    requires(!std::is_void_v<T>)
++  void
++  detachResidencySet(const T *target) {
++    if (!target)
++      return;
++    struct Detached {
++      BufferRef buffer;
++      Rc<T> set;
++      WMT::Allocation object;
++      uint64_t bytes;
++    };
++    std::vector<Detached> detached;
++    {
++      std::lock_guard<Mutex> lock(mutex_);
++      for (auto &e : entries_) {
++        if (e.residency.set.ptr() == target) {
++          BufferRef pinned{};
++          if constexpr (std::is_copy_constructible_v<BufferRef>)
++            pinned = e.buffer;
++          detached.push_back(Detached{
++              std::move(pinned), std::move(e.residency.set), e.residency.object, e.residency.bytes
++          });
++          e.residency.object = {};
++          e.residency.bytes = 0;
++        }
++      }
++    }
++    for (auto &d : detached) {
++      d.set->remove(d.object, d.bytes);
++      d.set = nullptr;
++    }
++  }
++
+   void
+   release(
+       uint64_t device_key, uint64_t length, uint64_t options, BufferRef &&buf, uint64_t gpu_addr, void *mapped
+@@ -166,27 +204,42 @@ private:
+   bool
+   acquireImpl(
+       uint64_t device_key, uint64_t length, uint64_t options, BufferRef &out_buf, uint64_t &out_gpu_addr,
+-      void *&out_mapped, detail::BufferPoolResidency<ResidencyTracker> &out_residency, bool zero_fill
++      void *&out_mapped, detail::BufferPoolResidency<ResidencyTracker> &out_residency, bool zero_fill,
++      uint64_t *out_actual_length
+   ) {
+     if (!enabled_ || length == 0 || length > max_entry_bytes_)
+       return false;
+     {
+       std::lock_guard<Mutex> lock(mutex_);
+-      size_t i = entries_.size();
+-      for (; i > 0; --i) {
+-        auto &e = entries_[i - 1];
+-        if (e.device_key == device_key && e.length == length && e.options == options)
++      const uint64_t max_slack_length =
++          length <= (UINT64_MAX - (length >> 2)) ? (length + (length >> 2)) : UINT64_MAX;
++      size_t best_idx = 0;
++      uint64_t best_length = UINT64_MAX;
++      for (size_t i = entries_.size(); i > 0; --i) {
++        const auto &e = entries_[i - 1];
++        if (e.device_key != device_key || e.options != options)
++          continue;
++        if (e.length == length) {
++          best_idx = i;
++          best_length = e.length;
+           break;
++        }
++        if (e.length > length && e.length <= max_slack_length && e.length < best_length) {
++          best_idx = i;
++          best_length = e.length;
++        }
+       }
+-      if (i == 0)
++      if (best_idx == 0)
+         return false;
+-      auto &e = entries_[i - 1];
++      auto &e = entries_[best_idx - 1];
+       out_buf = std::move(e.buffer);
+       out_gpu_addr = e.gpu_address;
+       out_mapped = e.mapped_memory;
+       out_residency = std::move(e.residency);
++      if (out_actual_length)
++        *out_actual_length = e.length;
+       total_bytes_ -= static_cast<size_t>(e.length);
+-      entries_.erase(entries_.begin() + (i - 1));
++      entries_.erase(entries_.begin() + (best_idx - 1));
+     }
+     /* outside the lock: a large fill must not block other threads' allocations */
+     if (zero_fill)
+diff --git a/src/dxmt/dxmt_command_queue.cpp b/src/dxmt/dxmt_command_queue.cpp
+index d0d49d1d62112b5cb45ccdec777430d2a5173a80..1505a667c1024bb819cfd9f1b950f934bd1940a2 100644
+--- a/src/dxmt/dxmt_command_queue.cpp
++++ b/src/dxmt/dxmt_command_queue.cpp
+@@ -18,6 +18,7 @@
+  */
+ 
+ #include "dxmt_command_queue.hpp"
++#include "dxmt_buffer_pool.hpp"
+ #include "dxmt_command_buffer_finish.hpp"
+ #include "Metal.hpp"
+ #include "dxmt_statistics.hpp"
+@@ -144,8 +145,12 @@ CommandQueue::~CommandQueue() {
+   };
+   if (visibility_pool_.ptr())
+     visibility_pool_->shutdown();
+-  if (residency_set.ptr())
++  counter_pool.clear();
++  argument_encoding_ctx.setResidencySet(nullptr);
++  if (residency_set.ptr()) {
++    GlobalBufferPool().detachResidencySet(residency_set.ptr());
+     residency_set->commit();
++  }
+   event_listener_thread.join();
+   TRACE("Destructed command queue");
+ }
+diff --git a/src/dxmt/dxmt_context.hpp b/src/dxmt/dxmt_context.hpp
+index 797f0eeb1ea8162ecb8def772236f4a61886b425..afe6c184701891936129717fe604ec91bed420bc 100644
+--- a/src/dxmt/dxmt_context.hpp
++++ b/src/dxmt/dxmt_context.hpp
+@@ -569,7 +569,7 @@ public:
+       return false;
+     if (likely(allocation->isResidentIn(residency_set_)))
+       return true;
+-    return allocation->tryUseResidencySet(residency_set_, allocation->buffer(), allocation->length());
++    return allocation->tryUseResidencySet(residency_set_, allocation->buffer(), allocation->backingLength());
+   }
+ 
+   bool
+diff --git a/src/dxmt/dxmt_counter.cpp b/src/dxmt/dxmt_counter.cpp
+index ef5a07064f32990f5fc442ac45dd787005b2bb56..eede3dabe4cce25e49cadfec4fb61246cabf1243 100644
+--- a/src/dxmt/dxmt_counter.cpp
++++ b/src/dxmt/dxmt_counter.cpp
+@@ -97,6 +97,14 @@ CounterPool::updateCounter(const Rc<Counter> &counter, uint32_t new_value) {
+   counter->current_ = allocate(new_value);
+ }
+ 
++void
++CounterPool::clear() {
++  std::lock_guard<dxmt::mutex> lock(mutex_);
++  counter_sets_.clear();
++  buffer_ = nullptr;
++  next_set_index_ = 0;
++}
++
+ void
+ Counter::incRef() {
+   refcount_.fetch_add(1u, std::memory_order_acquire);
+diff --git a/src/dxmt/dxmt_counter.hpp b/src/dxmt/dxmt_counter.hpp
+index a93b12cba03c054859db451eca8321e2bff28f9a..2e6760734a23d54ae3c7efdce2d1eb1cb5fdc47e 100644
+--- a/src/dxmt/dxmt_counter.hpp
++++ b/src/dxmt/dxmt_counter.hpp
+@@ -100,6 +100,8 @@ public:
+ 
+   void updateCounter(const Rc<Counter> &counter, uint32_t new_value);
+ 
++  void clear();
++
+ private:
+   Rc<CounterAllocation> allocate(uint32_t initial_value);
+ 
+diff --git a/src/dxmt/dxmt_texture.cpp b/src/dxmt/dxmt_texture.cpp
+index 06d92f7a18b0f411dfca2c079a6b636e4cd9bfa4..11d96465208ce3ddcc3c2abbde2f907aee90e580 100644
+--- a/src/dxmt/dxmt_texture.cpp
++++ b/src/dxmt/dxmt_texture.cpp
+@@ -212,7 +212,7 @@ TextureView::TextureView(TextureAllocation *allocation, unsigned index, TextureV
+ 
+ TextureAllocation::TextureAllocation(
+     Texture *descriptor, WMT::Device device, WMT::Reference<WMT::Buffer> &&buffer, void *mapped_buffer,
+-    uint64_t buffer_gpu_address, uint64_t buffer_length, uint64_t buffer_options, bool placed_buffer,
++    uint64_t buffer_gpu_address, uint64_t buffer_length, uint64_t buffer_options, void *placed_buffer,
+     const WMTTextureInfo &info, unsigned bytes_per_row, Flags<TextureAllocationFlag> flags
+ ) :
+     descriptor(descriptor),
+@@ -261,7 +261,7 @@ void
+ TextureAllocation::free(){
+   cached_view_.clear();
+   if (buffer_ && device_ &&
+-      LinearTextureBufferPoolable(flags_, placed_buffer_, PoolLinearTextureBuffers())) {
++      LinearTextureBufferPoolable(flags_, placed_buffer_ != nullptr, PoolLinearTextureBuffers())) {
+     obj_ = nullptr;
+     auto [residency_set, residency_object, residency_bytes] = takeResidency();
+     GlobalBufferPool().release(
+@@ -275,7 +275,8 @@ TextureAllocation::free(){
+ #ifdef __i386__
+   if (placed_buffer_) {
+     buffer_ = nullptr;
+-    wsi::aligned_free(mappedMemory);
++    wsi::aligned_free(placed_buffer_);
++    placed_buffer_ = nullptr;
+   }
+ #endif
+   delete this;
+@@ -394,29 +395,30 @@ Texture::allocate(Flags<TextureAllocationFlag> flags) {
+     buffer_info.length = bytes_per_image_;
+     buffer_info.options = options;
+     buffer_info.memory.set(nullptr);
+-    bool placed_buffer = false;
++    void *placed_buffer = nullptr;
+ #ifdef __i386__
+-    placed_buffer = true;
+-    buffer_info.memory.set(wsi::aligned_malloc(bytes_per_image_, DXMT_PAGE_SIZE));
++    placed_buffer = wsi::aligned_malloc(bytes_per_image_, DXMT_PAGE_SIZE);
++    buffer_info.memory.set(placed_buffer);
+ #endif
+     WMT::Reference<WMT::Buffer> buffer;
+     uint64_t gpu_address = 0;
+     void *mapped = nullptr;
++    uint64_t buffer_length = buffer_info.length;
+     Rc<ResidencySetTracker> residency_set;
+     WMT::Allocation residency_object;
+     uint64_t residency_bytes = 0;
+-    bool poolable = LinearTextureBufferPoolable(flags, placed_buffer, PoolLinearTextureBuffers());
++    bool poolable = LinearTextureBufferPoolable(flags, placed_buffer != nullptr, PoolLinearTextureBuffers());
+     if (!poolable ||
+         !GlobalBufferPool().acquire(
+             device_.handle, buffer_info.length, buffer_info.options, buffer, gpu_address, mapped, residency_set,
+-            residency_object, &residency_bytes
++            residency_object, &residency_bytes, true, &buffer_length
+         )) {
+       buffer = device_.newBuffer(buffer_info);
+       gpu_address = buffer_info.gpu_address;
+       mapped = buffer_info.memory.get_accessible_or_null();
+     }
+     auto *allocation = new TextureAllocation(
+-        this, device_, std::move(buffer), mapped, gpu_address, buffer_info.length, buffer_info.options,
++        this, device_, std::move(buffer), mapped, gpu_address, buffer_length, buffer_info.options,
+         placed_buffer, info, bytes_per_row_, flags
+     );
+     if (residency_set.ptr())
+diff --git a/src/dxmt/dxmt_texture.hpp b/src/dxmt/dxmt_texture.hpp
+index b60d89dbbb4fadb6c4515b60a91545b55afb273a..99e40b63dcbeb5dc788f30f5120f010e49b20eb8 100644
+--- a/src/dxmt/dxmt_texture.hpp
++++ b/src/dxmt/dxmt_texture.hpp
+@@ -188,7 +188,7 @@ public:
+ private:
+   TextureAllocation(
+       Texture *descriptor, WMT::Device device, WMT::Reference<WMT::Buffer> &&buffer, void *mapped_buffer,
+-      uint64_t buffer_gpu_address, uint64_t buffer_length, uint64_t buffer_options, bool placed_buffer,
++      uint64_t buffer_gpu_address, uint64_t buffer_length, uint64_t buffer_options, void *placed_buffer,
+       const WMTTextureInfo &info, unsigned bytes_per_row, Flags<TextureAllocationFlag> flags
+   );
+   TextureAllocation(
+@@ -207,7 +207,7 @@ private:
+   uint64_t buffer_length_ = 0;
+   uint64_t buffer_options_ = 0;
+   uint64_t buffer_gpu_address_ = 0;
+-  bool placed_buffer_ = false;
++  void *placed_buffer_ = nullptr;
+   uint32_t version_ = 0;
+   Flags<TextureAllocationFlag> flags_;
+   uint64_t estimated_bytes_ = 0;

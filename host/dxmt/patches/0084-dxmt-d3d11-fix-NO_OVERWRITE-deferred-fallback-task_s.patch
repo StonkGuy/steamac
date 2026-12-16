@@ -1,0 +1,1077 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 22:08:44 +0100
+Subject: [PATCH 84/85] dxmt,d3d11: fix NO_OVERWRITE deferred fallback,
+ task_scheduler promote/scaling, allocator/query null guards, cmdlist pool,
+ mutex and state pointer ABA
+
+---
+ src/d3d11/d3d11_context_def.cpp   |  27 +++--
+ src/d3d11/d3d11_context_imm.cpp   |   2 +
+ src/d3d11/d3d11_context_impl.cpp  | 119 +++++++++++++--------
+ src/d3d11/d3d11_context_state.hpp |  10 +-
+ src/d3d11/d3d11_multithread.cpp   |  19 +++-
+ src/d3d11/d3d11_multithread.hpp   |   6 +-
+ src/dxmt/dxmt_buffer_pool.hpp     |   8 +-
+ src/dxmt/dxmt_command_list.hpp    |   2 +
+ src/dxmt/dxmt_command_queue.cpp   |   4 +
+ src/dxmt/dxmt_command_queue.hpp   |   4 +-
+ src/dxmt/dxmt_context.cpp         | 111 ++++++++++++--------
+ src/dxmt/dxmt_context.hpp         |  11 +-
+ src/dxmt/dxmt_occlusion_query.hpp |  11 +-
+ src/dxmt/dxmt_tasks.hpp           | 169 +++++++++++++++++++-----------
+ 14 files changed, 316 insertions(+), 187 deletions(-)
+
+diff --git a/src/d3d11/d3d11_context_def.cpp b/src/d3d11/d3d11_context_def.cpp
+index c7a8932c1017d0e6d60919ee8267649a34694e6d..e89b07a7b3c48406022e36601497cc37bb9ed46f 100644
+--- a/src/d3d11/d3d11_context_def.cpp
++++ b/src/d3d11/d3d11_context_def.cpp
+@@ -557,19 +557,32 @@ public:
+     bool keep_warm = false;
+     {
+       std::unique_lock<dxmt::mutex> lock(mutex);
+-      keep_warm = free_commandlist.size() < kMaxWarmCommandLists;
++      if (warm_commandlist.size() + warm_in_flight < kMaxWarmCommandLists) {
++        keep_warm = true;
++        ++warm_in_flight;
++      }
+     }
+     cl->Reset(keep_warm);
+     std::unique_lock<dxmt::mutex> lock(mutex);
+-    free_commandlist.push_back(cl);
++    if (keep_warm) {
++      --warm_in_flight;
++      warm_commandlist.push_back(cl);
++    } else {
++      cold_commandlist.push_back(cl);
++    }
+   };
+ 
+   void
+   CreateCommandList(ID3D11CommandList **ppCommandList) override {
+     std::unique_lock<dxmt::mutex> lock(mutex);
+-    if (!free_commandlist.empty()) {
+-      free_commandlist.back()->QueryInterface(IID_PPV_ARGS(ppCommandList));
+-      free_commandlist.pop_back();
++    if (!warm_commandlist.empty()) {
++      warm_commandlist.back()->QueryInterface(IID_PPV_ARGS(ppCommandList));
++      warm_commandlist.pop_back();
++      return;
++    }
++    if (!cold_commandlist.empty()) {
++      cold_commandlist.back()->QueryInterface(IID_PPV_ARGS(ppCommandList));
++      cold_commandlist.pop_back();
+       return;
+     }
+     auto instance = std::make_unique<MTLD3D11CommandList>(device, this, 0);
+@@ -579,7 +592,9 @@ public:
+   };
+ 
+ private:
+-  std::vector<MTLD3D11CommandList *> free_commandlist;
++  std::vector<MTLD3D11CommandList *> warm_commandlist;
++  std::vector<MTLD3D11CommandList *> cold_commandlist;
++  size_t warm_in_flight = 0;
+   std::vector<std::unique_ptr<MTLD3D11CommandList>> instances;
+   MTLD3D11Device *device;
+   dxmt::mutex mutex;
+diff --git a/src/d3d11/d3d11_context_imm.cpp b/src/d3d11/d3d11_context_imm.cpp
+index 37289c4c912b99c27889a252301e2165f6e8cc24..d4aa98bcf36bd34b6c34929e22450587a419e02a 100644
+--- a/src/d3d11/d3d11_context_imm.cpp
++++ b/src/d3d11/d3d11_context_imm.cpp
+@@ -610,6 +610,8 @@ public:
+     promote_flush = cmdlist->promote_flush;
+ 
+     auto query_list = AllocateCommandData<Rc<VisibilityResultQuery>>(cmdlist->visibility_query_count);
++    if (unlikely(cmdlist->visibility_query_count && !query_list.data()))
++      return;
+     for (const auto &[query, index] : cmdlist->issued_visibility_query) {
+       query_list[index] = new VisibilityResultQuery();
+       query->DoDeferredQuery(query_list[index].ptr());
+diff --git a/src/d3d11/d3d11_context_impl.cpp b/src/d3d11/d3d11_context_impl.cpp
+index 71f0d5bb6d6b4272112f3d02c429ed164b58fd27..f0391c9e0cd09e2ab19afb1468b3fdfbdfb8552e 100644
+--- a/src/d3d11/d3d11_context_impl.cpp
++++ b/src/d3d11/d3d11_context_impl.cpp
+@@ -704,7 +704,8 @@ public:
+   STDMETHODCALLTYPE
+   ClearUnorderedAccessViewUint(D3D11UnorderedAccessView *pUAV, const UINT Values[4]) {
+     InvalidateCurrentPass(true);
+-    SwitchToComputeEncoder();
++    if (!SwitchToComputeEncoder())
++      return;
+     D3D11_UNORDERED_ACCESS_VIEW_DESC desc;
+     pUAV->GetDesc(&desc);
+     if (desc.ViewDimension == D3D11_UAV_DIMENSION_BUFFER)
+@@ -774,7 +775,8 @@ public:
+   STDMETHODCALLTYPE
+   ClearUnorderedAccessViewFloat(D3D11UnorderedAccessView *pUAV, const FLOAT Values[4])  {
+     InvalidateCurrentPass(true);
+-    SwitchToComputeEncoder();
++    if (!SwitchToComputeEncoder())
++      return;
+     D3D11_UNORDERED_ACCESS_VIEW_DESC desc;
+     pUAV->GetDesc(&desc);
+     if (desc.ViewDimension == D3D11_UAV_DIMENSION_BUFFER)
+@@ -1239,9 +1241,10 @@ public:
+         }
+         if (CopyFlags & D3D11_COPY_NO_OVERWRITE) {
+           auto [allocation, sub] = TryGetDynamicBufferAllocation(dynamic);
+-          if (likely(allocation != nullptr))
++          if (likely(allocation != nullptr)) {
+             allocation->updateContents(copy_offset, pSrcData, copy_len, sub);
+-          return;
++            return;
++          }
+         }
+       }
+       if (auto staging = GetStagingResource(pDstResource, DstSubresource); unlikely(staging)) {
+@@ -1572,6 +1575,8 @@ public:
+     auto max_object_threadgroups = max_object_threadgroups_;
+     EmitOP([=](ArgumentEncodingContext &enc) {
+       DXMT_DRAW_ARGUMENTS *draw_argument = enc.getMappedArgumentBuffer<DXMT_DRAW_ARGUMENTS>(draw_arguments_offset);
++      if (unlikely(!draw_argument))
++        return;
+       draw_argument->StartVertex = StartVertexLocation;
+       draw_argument->VertexCount = VertexCountPerInstance;
+       draw_argument->InstanceCount = InstanceCount;
+@@ -1612,6 +1617,8 @@ public:
+     auto max_object_threadgroups = max_object_threadgroups_;
+     EmitOP([=](ArgumentEncodingContext &enc) {
+       DXMT_DRAW_INDEXED_ARGUMENTS *draw_argument = enc.getMappedArgumentBuffer<DXMT_DRAW_INDEXED_ARGUMENTS>(draw_arguments_offset);
++      if (unlikely(!draw_argument))
++        return;
+       draw_argument->BaseVertex = BaseVertexLocation;
+       draw_argument->IndexCount = IndexCountPerInstance;
+       draw_argument->StartIndex = StartIndexLocation;
+@@ -1655,6 +1662,8 @@ public:
+     auto max_object_threadgroups = max_object_threadgroups_;
+     EmitOP([=, topo = state_.InputAssembler.Topology](ArgumentEncodingContext &enc) {
+       DXMT_DRAW_ARGUMENTS *draw_argument = enc.getMappedArgumentBuffer<DXMT_DRAW_ARGUMENTS>(draw_arguments_offset);
++      if (unlikely(!draw_argument))
++        return;
+       draw_argument->StartVertex = StartVertexLocation;
+       draw_argument->VertexCount = VertexCountPerInstance;
+       draw_argument->InstanceCount = InstanceCount;
+@@ -1689,6 +1698,8 @@ public:
+     auto max_object_threadgroups = max_object_threadgroups_;
+     EmitOP([=, topo = state_.InputAssembler.Topology](ArgumentEncodingContext &enc) {
+       DXMT_DRAW_INDEXED_ARGUMENTS *draw_argument = enc.getMappedArgumentBuffer<DXMT_DRAW_INDEXED_ARGUMENTS>(draw_arguments_offset);
++      if (unlikely(!draw_argument))
++        return;
+       draw_argument->BaseVertex = BaseVertexLocation;
+       draw_argument->IndexCount = IndexCountPerInstance;
+       draw_argument->StartIndex = StartIndexLocation;
+@@ -2030,10 +2041,11 @@ public:
+   IASetInputLayout(ID3D11InputLayout *pInputLayout) override {
+     std::lock_guard<mutex_t> lock(mutex);
+ 
+-    if (ShouldSkipInputLayoutUpdate(state_.InputAssembler.RawInputLayoutPointer, pInputLayout, optimize_state_updates_)) {
++    if (ShouldSkipInputLayoutUpdate(
++            static_cast<ID3D11InputLayout *>(state_.InputAssembler.InputLayout.ptr()), pInputLayout, optimize_state_updates_
++        )) {
+       return;
+     }
+-    state_.InputAssembler.RawInputLayoutPointer = pInputLayout;
+     Com<IMTLD3D11InputLayout> target;
+     if (auto expected = com_cast<IMTLD3D11InputLayout>(pInputLayout)) {
+       target = std::move(expected);
+@@ -3091,8 +3103,7 @@ public:
+     std::lock_guard<mutex_t> lock(mutex);
+ 
+     bool should_invalidate_pipeline = false;
+-    if (!optimize_state_updates_ || state_.OutputMerger.RawBlendStatePointer != pBlendState) {
+-      state_.OutputMerger.RawBlendStatePointer = pBlendState;
++    if (!optimize_state_updates_ || static_cast<ID3D11BlendState *>(state_.OutputMerger.BlendState) != pBlendState) {
+       if (auto expected = com_cast<IMTLD3D11BlendState>(pBlendState)) {
+         if (expected.ptr() != state_.OutputMerger.BlendState) {
+           state_.OutputMerger.BlendState = expected.ptr();
+@@ -3142,8 +3153,8 @@ public:
+     std::lock_guard<mutex_t> lock(mutex);
+ 
+     IMTLD3D11DepthStencilState *target = state_.OutputMerger.DepthStencilState;
+-    if (!optimize_state_updates_ || state_.OutputMerger.RawDepthStencilStatePointer != pDepthStencilState) {
+-      state_.OutputMerger.RawDepthStencilStatePointer = pDepthStencilState;
++    if (!optimize_state_updates_ ||
++        static_cast<ID3D11DepthStencilState *>(state_.OutputMerger.DepthStencilState) != pDepthStencilState) {
+       target = nullptr;
+       if (auto expected = com_cast<IMTLD3D11DepthStencilState>(pDepthStencilState)) {
+         target = expected.ptr();
+@@ -3189,10 +3200,10 @@ public:
+   RSSetState(ID3D11RasterizerState *pRasterizerState) override {
+     std::lock_guard<mutex_t> lock(mutex);
+ 
+-    if (optimize_state_updates_ && state_.Rasterizer.RawRasterizerStatePointer == pRasterizerState) {
++    if (optimize_state_updates_ &&
++        static_cast<ID3D11RasterizerState *>(state_.Rasterizer.RasterizerState) == pRasterizerState) {
+       return;
+     }
+-    state_.Rasterizer.RawRasterizerStatePointer = pRasterizerState;
+     if (pRasterizerState) {
+       if (auto expected = com_cast<IMTLD3D11RasterizerState>(pRasterizerState)) {
+         if (state_.Rasterizer.RasterizerState == expected.ptr())
+@@ -3547,7 +3558,8 @@ public:
+ 
+     auto &ShaderStage = state_.ShaderStages[stage];
+ 
+-    if (optimize_state_updates_ && ShaderStage.RawShaderPointer == pShader) {
++    if (optimize_state_updates_ &&
++        ((pShader == nullptr && !ShaderStage.Shader) || (pShader != nullptr && ShaderStage.RawShaderPointer == pShader))) {
+       if (NumClassInstances)
+         ERR("Class instances not supported");
+       return;
+@@ -3555,7 +3567,8 @@ public:
+ 
+     if (pShader) {
+       if (auto expected = com_cast<IMTLD3D11Shader>(pShader)) {
+-        ShaderStage.RawShaderPointer = pShader;
++        auto canonical = com_cast<IShader>(expected.ptr());
++        ShaderStage.RawShaderPointer = (canonical.ptr() == pShader) ? pShader : nullptr;
+         if (ShaderStage.Shader.ptr() == expected.ptr()) {
+           return;
+         }
+@@ -4701,6 +4714,8 @@ public:
+           PromotePixelFormatView(rtv->texturePtr());
+       }
+       auto rtvs = AllocateCommandData<RENDER_TARGET_STATE>(state_.OutputMerger.NumRTVs);
++      if (unlikely(state_.OutputMerger.NumRTVs && !rtvs.data()))
++        return false;
+       for (unsigned i = 0; i < state_.OutputMerger.NumRTVs; i++) {
+         auto &rtv = state_.OutputMerger.RTVs[i];
+         if (rtv) {
+@@ -4758,6 +4773,8 @@ public:
+       }
+ 
+       auto allocated_encoder_argbuf_size = AllocateCommandData<uint64_t>(1);
++      if (unlikely(!allocated_encoder_argbuf_size.data()))
++        return false;
+       allocated_encoder_argbuf_size[0] = 0;
+       allocated_encoder_argbuf_size_ = allocated_encoder_argbuf_size.data();
+ 
+@@ -4839,12 +4856,12 @@ public:
+   /**
+   Switch to compute encoder and set all states (expect for pipeline state)
+   */
+-  void
++  bool
+   SwitchToComputeEncoder() {
+     if (cmdbuf_state == CommandBufferState::ComputePipelineReady)
+-      return;
++      return true;
+     if (cmdbuf_state == CommandBufferState::ComputeEncoderActive)
+-      return;
++      return true;
+     InvalidateCurrentPass();
+ 
+     // set dirty state
+@@ -4854,6 +4871,8 @@ public:
+     state_.ComputeStageUAV.UAVs.set_dirty();
+ 
+     auto allocated_encoder_argbuf_size = AllocateCommandData<uint64_t>(1);
++    if (unlikely(!allocated_encoder_argbuf_size.data()))
++      return false;
+     allocated_encoder_argbuf_size[0] = 0;
+     allocated_encoder_argbuf_size_ = allocated_encoder_argbuf_size.data();
+ 
+@@ -4863,6 +4882,7 @@ public:
+     });
+ 
+     cmdbuf_state = CommandBufferState::ComputeEncoderActive;
++    return true;
+   }
+ 
+   template <PipelineStage Type>
+@@ -5191,17 +5211,19 @@ public:
+     bool allow_scissor = current_rs->IsScissorEnabled();
+     if (dirty_state.any(DirtyState::Viewport)) {
+       auto viewports = AllocateCommandData<WMTViewport>(state_.Rasterizer.NumViewports);
+-      for (unsigned i = 0; i < state_.Rasterizer.NumViewports; i++) {
+-        auto &d3dViewport = state_.Rasterizer.viewports[i];
+-        viewports[i] = {d3dViewport.TopLeftX, d3dViewport.TopLeftY, d3dViewport.Width,
+-                        d3dViewport.Height,   d3dViewport.MinDepth, d3dViewport.MaxDepth};
++      if (likely(viewports.data() || state_.Rasterizer.NumViewports == 0)) {
++        for (unsigned i = 0; i < state_.Rasterizer.NumViewports; i++) {
++          auto &d3dViewport = state_.Rasterizer.viewports[i];
++          viewports[i] = {d3dViewport.TopLeftX, d3dViewport.TopLeftY, d3dViewport.Width,
++                          d3dViewport.Height,   d3dViewport.MinDepth, d3dViewport.MaxDepth};
++        }
++        EmitST([viewports = std::move(viewports)](ArgumentEncodingContext& enc) {
++          auto &cmd = enc.encodeRenderCommand<wmtcmd_render_setviewports>();
++          cmd.type = WMTRenderCommandSetViewports;
++          cmd.viewports.set(viewports.data());
++          cmd.viewport_count = viewports.size();
++        });
+       }
+-      EmitST([viewports = std::move(viewports)](ArgumentEncodingContext& enc) {
+-        auto &cmd = enc.encodeRenderCommand<wmtcmd_render_setviewports>();
+-        cmd.type = WMTRenderCommandSetViewports;
+-        cmd.viewports.set(viewports.data());
+-        cmd.viewport_count = viewports.size();
+-      });
+     }
+     if (dirty_state.any(DirtyState::Scissors)) {
+       auto render_target_width = state_.OutputMerger.RenderTargetWidth == 0
+@@ -5211,28 +5233,30 @@ public:
+                                       ? (UINT)state_.Rasterizer.viewports[0].Height
+                                       : state_.OutputMerger.RenderTargetHeight;
+       auto scissors = AllocateCommandData<WMTScissorRect>(state_.Rasterizer.NumViewports);
+-      for (unsigned i = 0; i < state_.Rasterizer.NumViewports; i++) {
+-        if (allow_scissor) {
+-          if (i < state_.Rasterizer.NumScissorRects) {
+-            auto &d3d_rect = state_.Rasterizer.scissor_rects[i];
+-            LONG left = std::clamp(d3d_rect.left, (LONG)0, (LONG)render_target_width);
+-            LONG top = std::clamp(d3d_rect.top, (LONG)0, (LONG)render_target_height);
+-            LONG right = std::clamp(d3d_rect.right, left, (LONG)render_target_width);
+-            LONG bottom = std::clamp(d3d_rect.bottom, top, (LONG)render_target_height);
+-            scissors[i] = {uint32_t(left), uint32_t(top), uint32_t(right - left), uint32_t(bottom - top)};
++      if (likely(scissors.data() || state_.Rasterizer.NumViewports == 0)) {
++        for (unsigned i = 0; i < state_.Rasterizer.NumViewports; i++) {
++          if (allow_scissor) {
++            if (i < state_.Rasterizer.NumScissorRects) {
++              auto &d3d_rect = state_.Rasterizer.scissor_rects[i];
++              LONG left = std::clamp(d3d_rect.left, (LONG)0, (LONG)render_target_width);
++              LONG top = std::clamp(d3d_rect.top, (LONG)0, (LONG)render_target_height);
++              LONG right = std::clamp(d3d_rect.right, left, (LONG)render_target_width);
++              LONG bottom = std::clamp(d3d_rect.bottom, top, (LONG)render_target_height);
++              scissors[i] = {uint32_t(left), uint32_t(top), uint32_t(right - left), uint32_t(bottom - top)};
++            } else {
++              scissors[i] = {0, 0, 0, 0};
++            }
+           } else {
+-            scissors[i] = {0, 0, 0, 0};
++            scissors[i] = {0, 0, render_target_width, render_target_height};
+           }
+-        } else {
+-          scissors[i] = {0, 0, render_target_width, render_target_height};
+         }
++        EmitST([scissors = std::move(scissors)](ArgumentEncodingContext& enc) {
++          auto &cmd = enc.encodeRenderCommand<wmtcmd_render_setscissorrects>();
++          cmd.type = WMTRenderCommandSetScissorRects;
++          cmd.scissor_rects.set(scissors.data());
++          cmd.rect_count = scissors.size();
++        });
+       }
+-      EmitST([scissors = std::move(scissors)](ArgumentEncodingContext& enc) {
+-        auto &cmd = enc.encodeRenderCommand<wmtcmd_render_setscissorrects>();
+-        cmd.type = WMTRenderCommandSetScissorRects;
+-        cmd.scissor_rects.set(scissors.data());
+-        cmd.rect_count = scissors.size();
+-      });
+     }
+     dirty_state.clrAll();
+     if (cmdbuf_state == CommandBufferState::TessellationRenderPipelineReady) {
+@@ -5260,7 +5284,8 @@ public:
+     if (cmdbuf_state == CommandBufferState::ComputePipelineReady)
+       return true;
+ 
+-    SwitchToComputeEncoder();
++    if (!SwitchToComputeEncoder())
++      return false;
+ 
+     auto CS = GetManagedShader<PipelineStage::Compute>();
+ 
+@@ -5930,6 +5955,8 @@ public:
+   void *
+   allocate_cpu_heap(size_t size, size_t alignment) {
+     auto [block, offset] = cpu_command_allocator.allocate(1, 0, size, alignment);
++    if (unlikely(!block.ptr))
++      return nullptr;
+     return ptr_add(block.ptr, offset);
+   }
+ 
+diff --git a/src/d3d11/d3d11_context_state.hpp b/src/d3d11/d3d11_context_state.hpp
+index ffb124218a5f360b475e1b879700537467a743b4..7344c35031f9129265af6e2b89d620bac2aa7aba 100644
+--- a/src/d3d11/d3d11_context_state.hpp
++++ b/src/d3d11/d3d11_context_state.hpp
+@@ -95,7 +95,6 @@ template <> struct redundant_binding_trait<VERTEX_BUFFER_B> {
+ };
+ 
+ struct D3D11InputAssemblerStageState {
+-  ID3D11InputLayout *RawInputLayoutPointer = nullptr;
+   Com<IMTLD3D11InputLayout> InputLayout;
+   BindingSet<VERTEX_BUFFER_B, D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT> VertexBuffers;
+   Com<D3D11ResourceCommon, false> IndexBuffer;
+@@ -116,12 +115,10 @@ struct D3D11OutputMergerStageState {
+   UINT MinUAVBinding = D3D11_1_UAV_SLOT_COUNT;
+   UINT MaxUAVBinding = 0;
+ 
+-  ID3D11DepthStencilState *RawDepthStencilStatePointer = nullptr;
+-  IMTLD3D11DepthStencilState* DepthStencilState;
++  IMTLD3D11DepthStencilState* DepthStencilState = nullptr;
+   UINT StencilRef;
+ 
+-  ID3D11BlendState *RawBlendStatePointer = nullptr;
+-  IMTLD3D11BlendState* BlendState;
++  IMTLD3D11BlendState* BlendState = nullptr;
+   FLOAT BlendFactor[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+ 
+   UINT SampleMask = 0xffffffff;
+@@ -159,8 +156,7 @@ struct D3D11RasterizerStageState {
+   viewports[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] = {{}};
+   UINT NumScissorRects;
+   UINT NumViewports;
+-  ID3D11RasterizerState *RawRasterizerStatePointer = nullptr;
+-  IMTLD3D11RasterizerState* RasterizerState;
++  IMTLD3D11RasterizerState* RasterizerState = nullptr;
+ };
+ 
+ template <typename T> class D3D11StagesState: public std::array<T, 6> {
+diff --git a/src/d3d11/d3d11_multithread.cpp b/src/d3d11/d3d11_multithread.cpp
+index e7d7f20d3a0fe6527ac096f161f0cbfb5ce57c81..20e12cf419716405057be239f3cc307cf0aebc92 100644
+--- a/src/d3d11/d3d11_multithread.cpp
++++ b/src/d3d11/d3d11_multithread.cpp
+@@ -27,20 +27,29 @@ void d3d11_device_mutex::lock_slow() {
+   counter_++;
+ }
+ void d3d11_device_mutex::unlock_slow() noexcept {
++  uint32_t tid = dxmt::this_thread::get_id();
++  if (unlikely(owner_.load(std::memory_order_relaxed) != tid))
++    return;
++  if (unlikely(counter_ == 0)) {
++    owner_.store(0, std::memory_order_release);
++    return;
++  }
+   counter_--;
+   if (likely(counter_ == 0))
+     owner_.store(0, std::memory_order_release);
+ }
+ 
+ bool d3d11_device_mutex::set_protected(bool Protected) {
+-  bool ret = protected_;
+-  protected_ = Protected;
++  bool ret = protected_.exchange(Protected, std::memory_order_acq_rel);
+   if (ret && !Protected) {
+-    counter_ = 0;
+-    owner_.store(0, std::memory_order_release);
++    uint32_t tid = dxmt::this_thread::get_id();
++    if (owner_.load(std::memory_order_acquire) == tid) {
++      counter_ = 0;
++      owner_.store(0, std::memory_order_release);
++    }
+   }
+   return ret;
+ }
+-bool d3d11_device_mutex::get_protected() { return protected_; }
++bool d3d11_device_mutex::get_protected() { return protected_.load(std::memory_order_acquire); }
+ 
+ }; // namespace dxmt
+\ No newline at end of file
+diff --git a/src/d3d11/d3d11_multithread.hpp b/src/d3d11/d3d11_multithread.hpp
+index 847525a469131819d17df81b39cde1b6b2dd6f0b..7ed875408b1251873b7c5ac575f14853002a230c 100644
+--- a/src/d3d11/d3d11_multithread.hpp
++++ b/src/d3d11/d3d11_multithread.hpp
+@@ -9,13 +9,13 @@ class d3d11_device_mutex {
+ public:
+   void
+   lock() {
+-    if (likely(!protected_))
++    if (likely(!protected_.load(std::memory_order_acquire)))
+       return;
+     lock_slow();
+   }
+   void
+   unlock() noexcept {
+-    if (likely(!protected_))
++    if (likely(!protected_.load(std::memory_order_acquire) && owner_.load(std::memory_order_relaxed) == 0))
+       return;
+     unlock_slow();
+   }
+@@ -27,7 +27,7 @@ private:
+   void lock_slow();
+   void unlock_slow() noexcept;
+ 
+-  bool protected_ = false;
++  std::atomic<bool> protected_{false};
+   std::atomic_uint32_t owner_ = 0;
+   uint32_t counter_ = 0;
+ };
+diff --git a/src/dxmt/dxmt_buffer_pool.hpp b/src/dxmt/dxmt_buffer_pool.hpp
+index 69c28b7b75f36b8bf0359127b6f1788316209def..a2189ee31186f88b483bc52c2457852e73798724 100644
+--- a/src/dxmt/dxmt_buffer_pool.hpp
++++ b/src/dxmt/dxmt_buffer_pool.hpp
+@@ -209,6 +209,7 @@ private:
+   ) {
+     if (!enabled_ || length == 0 || length > max_entry_bytes_)
+       return false;
++    uint64_t actual_length = 0;
+     {
+       std::lock_guard<Mutex> lock(mutex_);
+       const uint64_t max_slack_length =
+@@ -232,18 +233,19 @@ private:
+       if (best_idx == 0)
+         return false;
+       auto &e = entries_[best_idx - 1];
++      actual_length = e.length;
+       out_buf = std::move(e.buffer);
+       out_gpu_addr = e.gpu_address;
+       out_mapped = e.mapped_memory;
+       out_residency = std::move(e.residency);
+       if (out_actual_length)
+-        *out_actual_length = e.length;
+-      total_bytes_ -= static_cast<size_t>(e.length);
++        *out_actual_length = actual_length;
++      total_bytes_ -= static_cast<size_t>(actual_length);
+       entries_.erase(entries_.begin() + (best_idx - 1));
+     }
+     /* outside the lock: a large fill must not block other threads' allocations */
+     if (zero_fill)
+-      std::memset(out_mapped, 0, static_cast<size_t>(length));
++      std::memset(out_mapped, 0, static_cast<size_t>(actual_length));
+     return true;
+   }
+ 
+diff --git a/src/dxmt/dxmt_command_list.hpp b/src/dxmt/dxmt_command_list.hpp
+index 5aac8200eccb93e6dad55be1d1f1a68839c559e7..3f4beb475d4955c2f6736e264548e80b3e85baea 100644
+--- a/src/dxmt/dxmt_command_list.hpp
++++ b/src/dxmt/dxmt_command_list.hpp
+@@ -98,6 +98,8 @@ public:
+   template <CommandWithContext<Context> Fn>
+   unsigned
+   emit(Fn &&cmd, void *buffer) {
++    if (!buffer)
++      return 0;
+     using command_t = impl::LambdaCommand<Context, Fn>;
+     auto cmd_h = new (buffer) command_t(std::forward<Fn>(cmd));
+     list_end->next = cmd_h;
+diff --git a/src/dxmt/dxmt_command_queue.cpp b/src/dxmt/dxmt_command_queue.cpp
+index d71c3323402366acd18cc5fd69d27f52191940d9..d66e73eeec3ed90182cb976463a8b10a720df798 100644
+--- a/src/dxmt/dxmt_command_queue.cpp
++++ b/src/dxmt/dxmt_command_queue.cpp
+@@ -315,6 +315,10 @@ void CommandQueue::Retain(uint64_t seq, Allocation* allocation) {
+   constexpr size_t block_size = decltype(reftracker_storage_allocator)::block_size;
+   while (unlikely(!tracker.track(allocation))) {
+     auto [temp_buffer, _] = reftracker_storage_allocator.allocate(seq, cpu_coherent.signaledValue(), block_size, 1);
++    if (unlikely(!temp_buffer.ptr)) {
++      ERR("CommandQueue::Retain: failed to allocate reftracker storage");
++      break;
++    }
+     tracker.addStorage(temp_buffer.ptr, block_size);
+   }
+ };
+diff --git a/src/dxmt/dxmt_command_queue.hpp b/src/dxmt/dxmt_command_queue.hpp
+index 843326b6b94d71af40a5cede9fc0e36b7bca6041..46ba4c23eed6c9129e2033ddb2a35c9695e2cec6 100644
+--- a/src/dxmt/dxmt_command_queue.hpp
++++ b/src/dxmt/dxmt_command_queue.hpp
+@@ -45,7 +45,7 @@ namespace dxmt {
+ 
+ template <typename T> class moveonly_list {
+ public:
+-  moveonly_list(T *storage, size_t size) : storage(storage), size_(size) {
++  moveonly_list(T *storage, size_t size) : storage(storage), size_(storage ? size : 0) {
+     for (unsigned i = 0; i < size_; i++) {
+       new (storage + i) T();
+     }
+@@ -330,6 +330,8 @@ public:
+   AllocateCommandData(size_t size, size_t alignment) {
+     auto [block, offset] =
+         cpu_command_allocator.allocate(ready_for_encode, cpu_coherent.signaledValue(), size, alignment);
++    if (unlikely(!block.ptr))
++      return nullptr;
+     return ptr_add(block.ptr, offset);
+   }
+ 
+diff --git a/src/dxmt/dxmt_context.cpp b/src/dxmt/dxmt_context.cpp
+index 2d0b9ae65b20952dcb4d8acc3fb62f3a38880f53..e2b068c0c691e5c0d207e6fddf59e613d131bbc8 100644
+--- a/src/dxmt/dxmt_context.cpp
++++ b/src/dxmt/dxmt_context.cpp
+@@ -357,6 +357,8 @@ ArgumentEncodingContext::encodeVertexBuffers(uint32_t slot_mask, uint64_t offset
+   uint32_t max_slot = 32 - __builtin_clz(slot_mask);
+ 
+   VERTEX_BUFFER_ENTRY *entries = getMappedArgumentBuffer<VERTEX_BUFFER_ENTRY>(offset);
++  if (unlikely(!entries))
++    return;
+ 
+   for (unsigned slot = 0, index = 0; slot < max_slot; slot++) {
+     if (!(slot_mask & (1 << slot)))
+@@ -400,6 +402,8 @@ void
+ ArgumentEncodingContext::encodeStreamOutputBuffers<PipelineKind::Ordinary>(uint64_t offset) {
+ 
+   SO_BUFFER_ENTRY *entries = getMappedArgumentBuffer<SO_BUFFER_ENTRY>(offset);
++  if (unlikely(!entries))
++    return;
+ 
+   for (unsigned slot = 0; slot < kStreamOutputSlots; slot++) {
+     auto &state = so_[slot];
+@@ -485,6 +489,8 @@ ArgumentEncodingContext::encodeConstantBuffers(const MTL_SHADER_REFLECTION *refl
+   if (!reflection)
+     return;
+   uint64_t *encoded_buffer = getMappedArgumentBuffer<uint64_t, stage == PipelineStage::Compute>(offset);
++  if (unlikely(!encoded_buffer))
++    return;
+ 
+   if (constant_buffers) {
+     for (unsigned i = 0; i < reflection->NumConstantBuffers; i++) {
+@@ -656,6 +662,8 @@ ArgumentEncodingContext::encodeShaderResources(
+ ) {
+   auto BindingCount = reflection->NumArguments;
+   uint64_t *encoded_buffer = getMappedArgumentBuffer<uint64_t, stage == PipelineStage::Compute>(offset);
++  if (unlikely(!encoded_buffer))
++    return;
+ 
+   auto &UAVBindingSet = stage == PipelineStage::Compute ? cs_uav_ : om_uav_;
+ 
+@@ -1147,6 +1155,8 @@ ArgumentEncodingContext::startRenderPass(
+   encoder_info->dsv_readonly_flags = dsv_readonly_flags;
+   encoder_info->render_target_count = render_target_count;
+   auto [gpu_buffer_contents, gpu_buffer_, offset] = queue_.AllocateArgumentBuffer(seq_id_, encoder_argbuf_size);
++  if (unlikely(encoder_argbuf_size > 0 && (!gpu_buffer_ || !gpu_buffer_contents)))
++    ERR("startRenderPass: failed to allocate argument buffer of size ", encoder_argbuf_size);
+   encoder_info->allocated_argbuf = gpu_buffer_;
+   encoder_info->tail_argbuf = gpu_buffer_;
+   encoder_info->allocated_argbuf_offset = offset;
+@@ -1172,6 +1182,8 @@ ArgumentEncodingContext::startComputePass(uint64_t encoder_argbuf_size) {
+   encoder_info->cmd_head.next.set(0);
+   encoder_info->cmd_tail = (wmtcmd_base *)&encoder_info->cmd_head;
+   auto [gpu_buffer_contents, gpu_buffer_, offset] = queue_.AllocateArgumentBuffer(seq_id_, encoder_argbuf_size);
++  if (unlikely(encoder_argbuf_size > 0 && (!gpu_buffer_ || !gpu_buffer_contents)))
++    ERR("startComputePass: failed to allocate argument buffer of size ", encoder_argbuf_size);
+   encoder_info->allocated_argbuf = gpu_buffer_;
+   encoder_info->tail_argbuf = gpu_buffer_;
+   encoder_info->allocated_argbuf_offset = offset;
+@@ -1616,24 +1628,26 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
+           [&](auto id) { append_render_fence(batch, WMTRenderCommandWaitForFence, id, WMTRenderStagePreRaster); },
+           [&](auto id) { append_render_fence(batch, WMTRenderCommandWaitForFence, id, WMTRenderStageFragment); }
+       );
+-      append_render_buf(batch, WMTRenderCommandSetVertexBuffer, SM50_BINDING_INDEX_VERTEX_BUFFER);
+-      append_render_buf(batch, WMTRenderCommandSetVertexBuffer, SM50_BINDING_INDEX_CONSTANT_BUFFER);
+-      append_render_buf(batch, WMTRenderCommandSetVertexBuffer, SM50_BINDING_INDEX_ARGUMENT_TABLE);
+-      if (data->use_emulated_so)
+-        append_render_buf(batch, WMTRenderCommandSetVertexBuffer, SM50_BINDING_INDEX_STREAM_OUTPUT0);
+-      append_render_buf(batch, WMTRenderCommandSetFragmentBuffer, SM50_BINDING_INDEX_CONSTANT_BUFFER);
+-      append_render_buf(batch, WMTRenderCommandSetFragmentBuffer, SM50_BINDING_INDEX_ARGUMENT_TABLE);
+-      if (data->use_geometry || data->use_tessellation) {
+-        append_render_buf(batch, WMTRenderCommandSetObjectBuffer, SM50_BINDING_INDEX_VERTEX_BUFFER);
+-        append_render_buf(batch, WMTRenderCommandSetObjectBuffer, SM50_BINDING_INDEX_DRAW_ARGUMENTS);
+-        if (data->use_tessellation) {
+-          append_render_buf(batch, WMTRenderCommandSetObjectBuffer, SM50_BINDING_INDEX_CONSTANT_BUFFER2);
+-          append_render_buf(batch, WMTRenderCommandSetObjectBuffer, SM50_BINDING_INDEX_ARGUMENT_TABLE2);
++      if (gpu_buffer_) {
++        append_render_buf(batch, WMTRenderCommandSetVertexBuffer, SM50_BINDING_INDEX_VERTEX_BUFFER);
++        append_render_buf(batch, WMTRenderCommandSetVertexBuffer, SM50_BINDING_INDEX_CONSTANT_BUFFER);
++        append_render_buf(batch, WMTRenderCommandSetVertexBuffer, SM50_BINDING_INDEX_ARGUMENT_TABLE);
++        if (data->use_emulated_so)
++          append_render_buf(batch, WMTRenderCommandSetVertexBuffer, SM50_BINDING_INDEX_STREAM_OUTPUT0);
++        append_render_buf(batch, WMTRenderCommandSetFragmentBuffer, SM50_BINDING_INDEX_CONSTANT_BUFFER);
++        append_render_buf(batch, WMTRenderCommandSetFragmentBuffer, SM50_BINDING_INDEX_ARGUMENT_TABLE);
++        if (data->use_geometry || data->use_tessellation) {
++          append_render_buf(batch, WMTRenderCommandSetObjectBuffer, SM50_BINDING_INDEX_VERTEX_BUFFER);
++          append_render_buf(batch, WMTRenderCommandSetObjectBuffer, SM50_BINDING_INDEX_DRAW_ARGUMENTS);
++          if (data->use_tessellation) {
++            append_render_buf(batch, WMTRenderCommandSetObjectBuffer, SM50_BINDING_INDEX_CONSTANT_BUFFER2);
++            append_render_buf(batch, WMTRenderCommandSetObjectBuffer, SM50_BINDING_INDEX_ARGUMENT_TABLE2);
++          }
++          append_render_buf(batch, WMTRenderCommandSetObjectBuffer, SM50_BINDING_INDEX_CONSTANT_BUFFER);
++          append_render_buf(batch, WMTRenderCommandSetObjectBuffer, SM50_BINDING_INDEX_ARGUMENT_TABLE);
++          append_render_buf(batch, WMTRenderCommandSetMeshBuffer, SM50_BINDING_INDEX_CONSTANT_BUFFER);
++          append_render_buf(batch, WMTRenderCommandSetMeshBuffer, SM50_BINDING_INDEX_ARGUMENT_TABLE);
+         }
+-        append_render_buf(batch, WMTRenderCommandSetObjectBuffer, SM50_BINDING_INDEX_CONSTANT_BUFFER);
+-        append_render_buf(batch, WMTRenderCommandSetObjectBuffer, SM50_BINDING_INDEX_ARGUMENT_TABLE);
+-        append_render_buf(batch, WMTRenderCommandSetMeshBuffer, SM50_BINDING_INDEX_CONSTANT_BUFFER);
+-        append_render_buf(batch, WMTRenderCommandSetMeshBuffer, SM50_BINDING_INDEX_ARGUMENT_TABLE);
+       }
+       if (data->gs_arg_marshal_tasks.size() > 0 || data->ts_arg_marshal_tasks.size() > 0) {
+         encoder.encodeCommands(batch.head());
+@@ -1648,19 +1662,21 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
+           };
+           auto [mapped_task_data, task_data_buffer, task_data_buffer_offset] =
+               queue_.AllocateArgumentBuffer(seq_id_, sizeof(GS_MARSHAL_TASK) * task_count);
+-          auto tasks_data = (GS_MARSHAL_TASK *)mapped_task_data;
+-          for (unsigned i = 0; i < task_count; i++) {
+-            auto &task = data->gs_arg_marshal_tasks[i];
+-            tasks_data[i].draw_args = task.draw_arguments_va;
+-            tasks_data[i].dispatch_args_out = task.dispatch_arguments_va;
+-            tasks_data[i].max_object_threadgroups = task.max_object_threadgroups;
+-            tasks_data[i].vertex_count_per_warp = task.vertex_count_per_warp;
+-            tasks_data[i].end_of_command = 0;
+-            encoder.useResource(task.draw_arguments, WMTResourceUsageRead, WMTRenderStageVertex);
+-            encoder.useResource(task.dispatch_arguments_buffer, WMTResourceUsageWrite, WMTRenderStageVertex);
++          if (likely(mapped_task_data && task_data_buffer)) {
++            auto tasks_data = (GS_MARSHAL_TASK *)mapped_task_data;
++            for (unsigned i = 0; i < task_count; i++) {
++              auto &task = data->gs_arg_marshal_tasks[i];
++              tasks_data[i].draw_args = task.draw_arguments_va;
++              tasks_data[i].dispatch_args_out = task.dispatch_arguments_va;
++              tasks_data[i].max_object_threadgroups = task.max_object_threadgroups;
++              tasks_data[i].vertex_count_per_warp = task.vertex_count_per_warp;
++              tasks_data[i].end_of_command = 0;
++              encoder.useResource(task.draw_arguments, WMTResourceUsageRead, WMTRenderStageVertex);
++              encoder.useResource(task.dispatch_arguments_buffer, WMTResourceUsageWrite, WMTRenderStageVertex);
++            }
++            tasks_data[task_count - 1].end_of_command = 1;
++            emulated_cmd.MarshalGSDispatchArguments(encoder, task_data_buffer, task_data_buffer_offset);
+           }
+-          tasks_data[task_count - 1].end_of_command = 1;
+-          emulated_cmd.MarshalGSDispatchArguments(encoder, task_data_buffer, task_data_buffer_offset);
+         }
+         if (data->ts_arg_marshal_tasks.size()) {
+           auto task_count = data->ts_arg_marshal_tasks.size();
+@@ -1674,27 +1690,30 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
+           };
+           auto [mapped_task_data, task_data_buffer, task_data_buffer_offset] =
+               queue_.AllocateArgumentBuffer(seq_id_, sizeof(TS_MARSHAL_TASK) * task_count);
+-          auto tasks_data = (TS_MARSHAL_TASK *)mapped_task_data;
+-          for (unsigned i = 0; i < task_count; i++) {
+-            auto &task = data->ts_arg_marshal_tasks[i];
+-            tasks_data[i].draw_args = task.draw_arguments_va;
+-            tasks_data[i].dispatch_args_out = task.dispatch_arguments_va;
+-            tasks_data[i].max_object_threadgroups = task.max_object_threadgroups;
+-            tasks_data[i].control_point_count = task.control_point_count;
+-            tasks_data[i].patch_per_group = task.patch_per_group;
+-            tasks_data[i].end_of_command = 0;
+-            encoder.useResource(task.draw_arguments, WMTResourceUsageRead, WMTRenderStageVertex);
+-            encoder.useResource(task.dispatch_arguments_buffer, WMTResourceUsageWrite, WMTRenderStageVertex);
++          if (likely(mapped_task_data && task_data_buffer)) {
++            auto tasks_data = (TS_MARSHAL_TASK *)mapped_task_data;
++            for (unsigned i = 0; i < task_count; i++) {
++              auto &task = data->ts_arg_marshal_tasks[i];
++              tasks_data[i].draw_args = task.draw_arguments_va;
++              tasks_data[i].dispatch_args_out = task.dispatch_arguments_va;
++              tasks_data[i].max_object_threadgroups = task.max_object_threadgroups;
++              tasks_data[i].control_point_count = task.control_point_count;
++              tasks_data[i].patch_per_group = task.patch_per_group;
++              tasks_data[i].end_of_command = 0;
++              encoder.useResource(task.draw_arguments, WMTResourceUsageRead, WMTRenderStageVertex);
++              encoder.useResource(task.dispatch_arguments_buffer, WMTResourceUsageWrite, WMTRenderStageVertex);
++            }
++            tasks_data[task_count - 1].end_of_command = 1;
++            emulated_cmd.MarshalTSDispatchArguments(encoder, task_data_buffer, task_data_buffer_offset);
+           }
+-          tasks_data[task_count - 1].end_of_command = 1;
+-          emulated_cmd.MarshalTSDispatchArguments(encoder, task_data_buffer, task_data_buffer_offset);
+         }
+         encoder.memoryBarrier(
+             WMTBarrierScopeBuffers, WMTRenderStageVertex,
+             WMTRenderStageVertex | WMTRenderStageMesh | WMTRenderStageObject
+         );
+         CommandListBatch<wmtcmd_render_nop, decltype(alloc)> tail_batch(alloc);
+-        append_render_buf(tail_batch, WMTRenderCommandSetVertexBuffer, kCustomBufferArgumentIndex0);
++        if (gpu_buffer_)
++          append_render_buf(tail_batch, WMTRenderCommandSetVertexBuffer, kCustomBufferArgumentIndex0);
+         tail_batch.splice(data->cmd_head, data->cmd_tail);
+         data->fence_update_vertex.forEach(
+             data->fence_update, // if a fence is updated at fragment, no need to update again pre-raster
+@@ -1735,8 +1754,10 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
+         cmd.offset = 0;
+         cmd.index = index;
+       };
+-      append_compute_buf(SM50_BINDING_INDEX_CONSTANT_BUFFER);
+-      append_compute_buf(SM50_BINDING_INDEX_ARGUMENT_TABLE);
++      if (data->allocated_argbuf) {
++        append_compute_buf(SM50_BINDING_INDEX_CONSTANT_BUFFER);
++        append_compute_buf(SM50_BINDING_INDEX_ARGUMENT_TABLE);
++      }
+       batch.splice(data->cmd_head, data->cmd_tail);
+       data->fence_update.forEach([&](auto id) {
+         auto &cmd = batch.append<wmtcmd_compute_fence_op>();
+diff --git a/src/dxmt/dxmt_context.hpp b/src/dxmt/dxmt_context.hpp
+index de0305c3df3860cbdd97e6d367623f4bd97c7fce..e1dab2474d87012aba949758fb38bb168124755b 100644
+--- a/src/dxmt/dxmt_context.hpp
++++ b/src/dxmt/dxmt_context.hpp
+@@ -835,13 +835,10 @@ public:
+   template <typename T, bool ComputeCommandEncoder = false>
+   T *
+   getMappedArgumentBuffer(size_t offset) {
+-    if constexpr (ComputeCommandEncoder)
+-      return reinterpret_cast<T *>(
+-          (char *)static_cast<ComputeEncoderData *>(encoder_current)->allocated_argbuf_mapping + offset
+-      );
+-    return reinterpret_cast<T *>(
+-        (char *)static_cast<RenderEncoderData *>(encoder_current)->allocated_argbuf_mapping + offset
+-    );
++    void *base = ComputeCommandEncoder
++                     ? static_cast<ComputeEncoderData *>(encoder_current)->allocated_argbuf_mapping
++                     : static_cast<RenderEncoderData *>(encoder_current)->allocated_argbuf_mapping;
++    return base ? reinterpret_cast<T *>(static_cast<char *>(base) + offset) : nullptr;
+   }
+ 
+   template <bool ComputeCommandEncoder = false>
+diff --git a/src/dxmt/dxmt_occlusion_query.hpp b/src/dxmt/dxmt_occlusion_query.hpp
+index 9f34a1f7fce41a66bcdea0949c3ab90a1aae3c74..68b67f4d8f359450a3dbcdfaa089bb44bd0063d3 100644
+--- a/src/dxmt/dxmt_occlusion_query.hpp
++++ b/src/dxmt/dxmt_occlusion_query.hpp
+@@ -129,7 +129,7 @@ public:
+      * no visibility-result samples. The completion-only chunk must still
+      * advance seq_id_issued once that command buffer has completed.
+      */
+-    if (numResults == 0) {
++    if (numResults == 0 || !readbackBuffer) {
+       seq_id_issued = seqId;
+       return;
+     }
+@@ -346,10 +346,11 @@ public:
+       }
+   ~VisibilityResultReadback() {
+     void *mapped = visibility_result_heap_info.memory.get_accessible_or_null();
++    const uint64_t effective_results = mapped ? num_results : 0;
+     for (auto query : queries) {
+-      query->issue(seq_id, static_cast<uint64_t *>(mapped), num_results);
++      query->issue(seq_id, static_cast<uint64_t *>(mapped), effective_results);
+     }
+-    if (pool_.ptr() && visibility_result_heap) {
++    if (pool_.ptr() && visibility_result_heap && mapped) {
+       VisibilityBufferPool::Entry entry;
+       entry.buffer = std::move(visibility_result_heap);
+       entry.mapped_memory = mapped;
+@@ -360,8 +361,10 @@ public:
+     } else {
+       visibility_result_heap = nullptr;
+ #ifdef __i386__
+-      if (placed_memory_)
++      if (placed_memory_) {
+         wsi::aligned_free(placed_memory_);
++        placed_memory_ = nullptr;
++      }
+ #endif
+     }
+   }
+diff --git a/src/dxmt/dxmt_tasks.hpp b/src/dxmt/dxmt_tasks.hpp
+index c0764621c816a08c3d13c62fb5aa0aafb3e73eab..4f7b6a4dbd37d6d4c0cc01cf8b05e185f35d9e63 100644
+--- a/src/dxmt/dxmt_tasks.hpp
++++ b/src/dxmt/dxmt_tasks.hpp
+@@ -78,8 +78,15 @@ public:
+     return running.load(std::memory_order_relaxed);
+   }
+ 
++  size_t
++  promoted_task_count() {
++    std::lock_guard<dxmt::mutex> lock(worker_mutex_);
++    return promoted_tasks_.size();
++  }
++
+ private:
+   void worker_func();
++  void maybe_spawn_worker_locked(uint64_t limit, uint64_t desired_threads);
+ 
+   dxmt::mutex worker_mutex_;
+   dxmt::condition_variable worker_cond_;
+@@ -87,9 +94,11 @@ private:
+   std::queue<Task> task_continuation_queue_;
+   std::deque<Task> low_priority_queue_;
+ 
++  // Lock order: deps_mutex_ -> worker_mutex_ (never the reverse).
++  std::unordered_set<Task> promoted_tasks_;
++
+   dxmt::mutex deps_mutex_;
+   std::unordered_multimap<Task, std::pair<Task, bool>> task_continuation_;
+-  std::unordered_set<Task> promoted_tasks_;
+ 
+   std::vector<dxmt::thread> workers_;
+ 
+@@ -176,48 +185,76 @@ task_scheduler<Task>::worker_func() {
+       } else {
+         continue;
+       }
++      running.fetch_add(1, std::memory_order_relaxed);
+     }
+     int desired_priority = is_low_priority ? THREAD_PRIORITY_BELOW_NORMAL : THREAD_PRIORITY_ABOVE_NORMAL;
+     if (desired_priority != current_priority) {
+       SetThreadPriority(GetCurrentThread(), desired_priority);
+       current_priority = desired_priority;
+     }
+-    running.fetch_add(1, std::memory_order_relaxed);
++    bool accounted_done = false;
+     {
+       ScopedLowPriorityCompile low_prio_scope(is_low_priority);
+       while (true) {
+         Task continuation = task_trait.run_task(task);
+         if (continuation == task) {
+-          {
+-            std::unique_lock<dxmt::mutex> lock(deps_mutex_);
+-            auto range = task_continuation_.equal_range(continuation);
+-            for (auto itr = range.first; itr != range.second; ++itr) {
+-              auto entry = itr->second;
+-              if (promoted_tasks_.erase(entry.first) > 0)
+-                entry.second = false;
+-              continuation_buffer.push_back(entry);
+-            }
+-            task_continuation_.erase(range.first, range.second);
+-            promoted_tasks_.erase(continuation);
+-            task_trait.set_done(continuation);
++          std::unique_lock<dxmt::mutex> deps_lock(deps_mutex_);
++          auto range = task_continuation_.equal_range(continuation);
++          for (auto itr = range.first; itr != range.second; ++itr) {
++            continuation_buffer.push_back(itr->second);
++          }
++          task_continuation_.erase(range.first, range.second);
++          task_trait.set_done(continuation);
++
++          std::unique_lock<dxmt::mutex> worker_lock(worker_mutex_);
++          promoted_tasks_.erase(continuation);
++          for (auto &[cont_task, cont_low_prio] : continuation_buffer) {
++            if (promoted_tasks_.erase(cont_task) > 0)
++              cont_low_prio = false;
++          }
++          deps_lock.unlock();
++
++          if (is_low_priority) {
++            --low_priority_running_;
++            is_low_priority = false;
+           }
++          const uint64_t cur_running = running.fetch_sub(1, std::memory_order_relaxed) - 1;
++          accounted_done = true;
++
++          size_t pushed_high = 0;
++          size_t pushed_low = 0;
+           if (!continuation_buffer.empty()) {
+-            const size_t n_cont = continuation_buffer.size();
+-            {
+-              std::unique_lock<dxmt::mutex> lock(worker_mutex_);
+-              for (auto &[cont_task, cont_low_prio] : continuation_buffer) {
+-                if (cont_low_prio)
+-                  low_priority_queue_.push_back(cont_task);
+-                else
+-                  task_continuation_queue_.push(cont_task);
++            for (auto &[cont_task, cont_low_prio] : continuation_buffer) {
++              if (cont_low_prio) {
++                low_priority_queue_.push_back(cont_task);
++                ++pushed_low;
++              } else {
++                task_continuation_queue_.push(cont_task);
++                ++pushed_high;
+               }
+             }
+-            if (n_cont == 1)
+-              worker_cond_.notify_one();
+-            else
+-              worker_cond_.notify_all();
+             continuation_buffer.clear();
++            if (pushed_high > 0) {
++              maybe_spawn_worker_locked(
++                  max_threads, cur_running + task_continuation_queue_.size() + task_queue_.size()
++              );
++            } else if (pushed_low > 0) {
++              const uint64_t low_avail =
++                  low_priority_running_ < max_low_priority_inflight_
++                      ? (max_low_priority_inflight_ - low_priority_running_)
++                      : 0;
++              const uint64_t pending_low = std::min<uint64_t>(low_priority_queue_.size(), low_avail);
++              maybe_spawn_worker_locked(
++                  std::min(max_threads, max_low_priority_inflight_), cur_running + pending_low
++              );
++            }
+           }
++          const size_t total_wake = pushed_high + pushed_low + (!low_priority_queue_.empty() ? 1u : 0u);
++          worker_lock.unlock();
++          if (total_wake == 1)
++            worker_cond_.notify_one();
++          else if (total_wake > 1)
++            worker_cond_.notify_all();
+         } else {
+           std::unique_lock<dxmt::mutex> lock(deps_mutex_);
+           // spurious dependency
+@@ -229,16 +266,34 @@ task_scheduler<Task>::worker_func() {
+         break;
+       }
+     }
+-    if (is_low_priority) {
+-      std::lock_guard<dxmt::mutex> lock(worker_mutex_);
+-      --low_priority_running_;
+-      if (!low_priority_queue_.empty())
++    if (!accounted_done) {
++      bool notify_low = false;
++      {
++        std::lock_guard<dxmt::mutex> lock(worker_mutex_);
++        if (is_low_priority) {
++          --low_priority_running_;
++          notify_low = !low_priority_queue_.empty();
++        }
++        running.fetch_sub(1, std::memory_order_relaxed);
++      }
++      if (notify_low)
+         worker_cond_.notify_one();
+     }
+-    running.fetch_sub(1, std::memory_order_relaxed);
+   }
+ };
+ 
++template <typename Task>
++void
++task_scheduler<Task>::maybe_spawn_worker_locked(uint64_t limit, uint64_t desired_threads) {
++  if (destroyed.load())
++    return;
++  const uint64_t target = std::min(limit, desired_threads);
++  while (threads < target) {
++    workers_.emplace_back([this]() { worker_func(); });
++    threads++;
++  }
++}
++
+ template <typename Task>
+ void
+ task_scheduler<Task>::submit(Task task) {
+@@ -248,8 +303,7 @@ task_scheduler<Task>::submit(Task task) {
+   task_queue_.push(task);
+ 
+   if (running.load(std::memory_order_relaxed) == threads && threads < max_threads) {
+-    workers_.emplace_back([this]() { worker_func(); });
+-    threads++;
++    maybe_spawn_worker_locked(max_threads, threads + 1);
+   }
+ 
+   worker_cond_.notify_one();
+@@ -263,9 +317,9 @@ task_scheduler<Task>::submit_low_priority(Task task) {
+     return;
+   low_priority_queue_.push_back(task);
+ 
+-  if (running.load(std::memory_order_relaxed) == threads && threads < std::min(max_threads, max_low_priority_inflight_)) {
+-    workers_.emplace_back([this]() { worker_func(); });
+-    threads++;
++  const uint64_t limit = std::min(max_threads, max_low_priority_inflight_);
++  if (running.load(std::memory_order_relaxed) == threads && threads < limit) {
++    maybe_spawn_worker_locked(limit, threads + 1);
+   }
+ 
+   worker_cond_.notify_one();
+@@ -274,33 +328,28 @@ task_scheduler<Task>::submit_low_priority(Task task) {
+ template <typename Task>
+ void
+ task_scheduler<Task>::promote(Task task) {
+-  {
+-    struct task_trait<Task> task_trait;
+-    std::unique_lock<dxmt::mutex> lock(deps_mutex_);
+-    if (task_trait.get_done(task))
++  struct task_trait<Task> task_trait;
++  std::unique_lock<dxmt::mutex> deps_lock(deps_mutex_);
++  if (task_trait.get_done(task))
++    return;
++  std::unique_lock<dxmt::mutex> worker_lock(worker_mutex_);
++  if (destroyed.load())
++    return;
++  for (auto it = low_priority_queue_.begin(); it != low_priority_queue_.end(); ++it) {
++    if (*it == task) {
++      low_priority_queue_.erase(it);
++      task_queue_.push(task);
++      if (running.load(std::memory_order_relaxed) == threads && threads < max_threads) {
++        maybe_spawn_worker_locked(max_threads, threads + 1);
++      }
++      worker_cond_.notify_one();
+       return;
+-    promoted_tasks_.insert(task);
+-    for (auto &[dep, waiting] : task_continuation_) {
+-      if (waiting.first == task)
+-        waiting.second = false;
+     }
+   }
+-  {
+-    std::unique_lock<dxmt::mutex> lock(worker_mutex_);
+-    if (destroyed.load())
+-      return;
+-    for (auto it = low_priority_queue_.begin(); it != low_priority_queue_.end(); ++it) {
+-      if (*it == task) {
+-        low_priority_queue_.erase(it);
+-        task_queue_.push(task);
+-        if (running.load(std::memory_order_relaxed) == threads && threads < max_threads) {
+-          workers_.emplace_back([this]() { worker_func(); });
+-          threads++;
+-        }
+-        worker_cond_.notify_one();
+-        return;
+-      }
+-    }
++  promoted_tasks_.insert(task);
++  for (auto &[dep, waiting] : task_continuation_) {
++    if (waiting.first == task)
++      waiting.second = false;
+   }
+ }
+ 

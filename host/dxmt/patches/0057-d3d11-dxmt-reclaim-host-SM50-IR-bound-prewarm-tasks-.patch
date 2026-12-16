@@ -1,0 +1,1115 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 20:25:12 +0100
+Subject: [PATCH 57/85] d3d11,dxmt: reclaim host SM50 IR, bound prewarm tasks,
+ async catalog & local PSO cache
+
+---
+ src/airconv/airconv_public.h       |   3 +-
+ src/d3d11/d3d11_context_impl.cpp   |  34 +++++++-
+ src/d3d11/d3d11_device.cpp         |   5 +-
+ src/d3d11/d3d11_device.hpp         |   6 +-
+ src/d3d11/d3d11_pipeline.cpp       |  12 +++
+ src/d3d11/d3d11_pipeline.hpp       |   3 +
+ src/d3d11/d3d11_pipeline_cache.cpp |  93 ++++++++++++++-------
+ src/d3d11/d3d11_pipeline_cache.hpp |   6 +-
+ src/d3d11/d3d11_pipeline_gs.cpp    |   3 +
+ src/d3d11/d3d11_pipeline_ts.cpp    |   3 +
+ src/d3d11/d3d11_shader.cpp         |  70 +++++++++++++---
+ src/d3d11/d3d11_shader.hpp         |  44 +++++++++-
+ src/dxmt/dxmt_pipeline_catalog.hpp |  82 ++++++++++++++++---
+ src/dxmt/dxmt_tasks.hpp            | 126 ++++++++++++++++++++---------
+ src/util/util_win32_compat.h       |   3 +
+ src/winemetal/Metal.hpp            |   6 ++
+ src/winemetal/winemetal.h          |   9 ++-
+ 17 files changed, 406 insertions(+), 102 deletions(-)
+
+diff --git a/src/airconv/airconv_public.h b/src/airconv/airconv_public.h
+index ba450cf7f9c1db62056c64c5848d53f1c027ea93..a8a9ba187b2f1f00f6b77e704db03216b1ebbd3d 100644
+--- a/src/airconv/airconv_public.h
++++ b/src/airconv/airconv_public.h
+@@ -9,7 +9,7 @@
+ /* Codegen revisions of this fork on top of upstream's AIRCONV_VERSION (bump with each fork change to airconv's
+    output). Only the shader cache version mixes it in, above upstream's range, so a cache written by this fork never
+    shares a version with an upstream build: upstream keeps numbering AIRCONV_VERSION on its own. */
+-#define AIRCONV_FORK_REVISION 2
++#define AIRCONV_FORK_REVISION 3
+ #define AIRCONV_CACHE_VERSION (AIRCONV_VERSION | (AIRCONV_FORK_REVISION << 16))
+ 
+ #ifdef __cplusplus
+@@ -242,6 +242,7 @@ enum SM50_SHADER_METAL_VERSION {
+ enum SM50_SHADER_FLAG {
+   SM50_SHADER_FLAG_SAMPLE_NAN_TO_ZERO = 1 << 0,
+   SM50_SHADER_FLAG_DEFUSE_FMA = 1 << 1,
++  SM50_SHADER_FLAG_LOW_PRIORITY = 1 << 30,
+ };
+ 
+ struct SM50_SHADER_COMMON_DATA {
+diff --git a/src/d3d11/d3d11_context_impl.cpp b/src/d3d11/d3d11_context_impl.cpp
+index 2f39f1e8735fcb8db3920fafff893e4c10f8d15f..c3fe9c6600191d50c2e2750dac24581f3aa401c0 100644
+--- a/src/d3d11/d3d11_context_impl.cpp
++++ b/src/d3d11/d3d11_context_impl.cpp
+@@ -42,7 +42,9 @@
+ #include "dxmt_texture.hpp"
+ #include "util_flags.hpp"
+ #include "util_math.hpp"
++#include "util_env.hpp"
+ #include "util_win32_compat.h"
++#include <array>
+ 
+ namespace dxmt {
+ 
+@@ -5023,15 +5025,31 @@ public:
+       return DrawCallStatus::Invalid;
+     }
+ 
+-    MTLCompiledGraphicsPipeline *pipeline;
++    MTLCompiledGraphicsPipeline *pipeline = nullptr;
+ 
+     MTL_GRAPHICS_PIPELINE_DESC pipelineDesc;
+     InitializeGraphicsPipelineDesc<IndexedDraw>(pipelineDesc);
+ 
+-    device->CreateGraphicsPipeline(&pipelineDesc, &pipeline);
+-    EmitST([pso = std::move(pipeline)](ArgumentEncodingContext& enc) {
++    const size_t cache_hash =
++        std::hash<MTL_GRAPHICS_PIPELINE_DESC>{}(pipelineDesc) ^
++        (reinterpret_cast<size_t>(pipelineDesc.BlendState) * 0x9e3779b97f4a7c15ull) ^
++        (reinterpret_cast<size_t>(pipelineDesc.SOLayout) * 0x517cc1b727220a95ull);
++    auto &local_entry = local_graphics_pso_cache_[cache_hash & (local_graphics_pso_cache_.size() - 1)];
++    if (likely(local_entry.valid && std::equal_to<MTL_GRAPHICS_PIPELINE_DESC>{}(local_entry.key, pipelineDesc))) {
++      pipeline = local_entry.pipeline;
++    } else {
++      device->CreateGraphicsPipeline(&pipelineDesc, &pipeline, async_pipelines_enabled_);
++      local_entry.key = pipelineDesc;
++      local_entry.pipeline = pipeline;
++      local_entry.valid = true;
++    }
++    EmitST([pso = std::move(pipeline), async = async_pipelines_enabled_](ArgumentEncodingContext& enc) {
+       MTL_COMPILED_GRAPHICS_PIPELINE GraphicsPipeline{};
+-      pso->GetPipeline(&GraphicsPipeline); // may block
++      if (async) {
++        (void)pso->TryGetPipeline(&GraphicsPipeline);
++      } else {
++        pso->GetPipeline(&GraphicsPipeline); // may block
++      }
+       auto &cmd = enc.encodeRenderCommand<wmtcmd_render_setpso>();
+       cmd.type = WMTRenderCommandSetPSO;
+       cmd.pso = GraphicsPipeline.PipelineState;
+@@ -5388,8 +5406,15 @@ protected:
+   D3D11UserDefinedAnnotation annotation_;
+   MTLD3D11ContextExt<ContextInternalState> ext_;
+   uint64_t max_object_threadgroups_;
++  struct LocalGraphicsPSOCacheEntry {
++    MTL_GRAPHICS_PIPELINE_DESC key{};
++    MTLCompiledGraphicsPipeline *pipeline = nullptr;
++    bool valid = false;
++  };
++  std::array<LocalGraphicsPSOCacheEntry, 64> local_graphics_pso_cache_{};
+   bool optimize_state_updates_;
+   bool skip_copy_on_clear_deferred_pfv_;
++  bool async_pipelines_enabled_ = false;
+   std::array<uint64_t, 5> non_pixel_uav_dirty_mask_ = {};
+ 
+ public:
+@@ -5414,6 +5439,7 @@ public:
+     max_object_threadgroups_ = m_parent->GetDXMTDevice().maxObjectThreadgroups();
+     optimize_state_updates_ = Config::getInstance().getOption<bool>("d3d11.optimizeStateUpdates", true);
+     skip_copy_on_clear_deferred_pfv_ = Config::getInstance().getOption<bool>("d3d11.skipCopyOnClearDeferredPFV", true);
++    async_pipelines_enabled_ = env::getEnvVar("DXMT_ASYNC_PIPELINES") == "1";
+   }
+ };
+ 
+diff --git a/src/d3d11/d3d11_device.cpp b/src/d3d11/d3d11_device.cpp
+index a2d00efc49e173b1e865206ebe1ca469327a0854..a9fbe59c44313b1e4aea22345221857cd0379fb8 100644
+--- a/src/d3d11/d3d11_device.cpp
++++ b/src/d3d11/d3d11_device.cpp
+@@ -1034,8 +1034,9 @@ public:
+ 
+   HRESULT
+   CreateGraphicsPipeline(MTL_GRAPHICS_PIPELINE_DESC *pDesc,
+-                         MTLCompiledGraphicsPipeline **ppPipeline) override {
+-    pipeline_cache_->GetGraphicsPipeline(pDesc, ppPipeline);
++                         MTLCompiledGraphicsPipeline **ppPipeline,
++                         bool low_priority = false) override {
++    pipeline_cache_->GetGraphicsPipeline(pDesc, ppPipeline, low_priority);
+     return S_OK;
+   };
+ 
+diff --git a/src/d3d11/d3d11_device.hpp b/src/d3d11/d3d11_device.hpp
+index b9292707720485cd9e536bcfe0bc6839a8ab202e..b709ddff76b998197c1872bea50420bae6a35742 100644
+--- a/src/d3d11/d3d11_device.hpp
++++ b/src/d3d11/d3d11_device.hpp
+@@ -38,9 +38,9 @@ public:
+ 
+   virtual D3DKMT_HANDLE STDMETHODCALLTYPE GetLocalD3DKMT() = 0;
+ 
+-  virtual HRESULT CreateGraphicsPipeline(MTL_GRAPHICS_PIPELINE_DESC * pDesc,
+-                                         MTLCompiledGraphicsPipeline *
+-                                             *ppPipeline) = 0;
++  virtual HRESULT CreateGraphicsPipeline(MTL_GRAPHICS_PIPELINE_DESC *pDesc,
++                                         MTLCompiledGraphicsPipeline **ppPipeline,
++                                         bool low_priority = false) = 0;
+ 
+   virtual HRESULT CreateComputePipeline(MTL_COMPUTE_PIPELINE_DESC * pDesc,
+                                         MTLCompiledComputePipeline *
+diff --git a/src/d3d11/d3d11_pipeline.cpp b/src/d3d11/d3d11_pipeline.cpp
+index 2f93cf2110fc63b412ff1aefeac41a0b15ec2eb5..09cce108ac0e6e15a60dfba04e41324fe162eeff 100644
+--- a/src/d3d11/d3d11_pipeline.cpp
++++ b/src/d3d11/d3d11_pipeline.cpp
+@@ -4,6 +4,7 @@
+ #include "d3d11_device.hpp"
+ #include "d3d11_shader.hpp"
+ #include "log/log.hpp"
++#include "dxmt_tasks.hpp"
+ #include <atomic>
+ 
+ namespace dxmt {
+@@ -56,6 +57,13 @@ public:
+     *pPipeline = {state_};
+   }
+ 
++  bool TryGetPipeline(MTL_COMPILED_GRAPHICS_PIPELINE *pPipeline) final {
++    if (!ready_.load(std::memory_order_acquire))
++      return false;
++    *pPipeline = {state_};
++    return true;
++  }
++
+   ThreadpoolWork *RunThreadpoolWork() {
+ 
+     TRACE("Start compiling 1 PSO");
+@@ -100,6 +108,8 @@ public:
+     info.raster_sample_count = SampleCount;
+     info.immutable_vertex_buffers = (1 << 16) | (1 << 29) | (1 << 30);
+     info.immutable_fragment_buffers = (1 << 29) | (1 << 30);
++    if (IsLowPriorityCompileThread())
++      info.compile_flags |= WMT_COMPILE_FLAG_LOW_PRIORITY;
+ 
+     state_ = device_->GetMTLDevice().newRenderPipelineState(info, err);
+ 
+@@ -177,6 +187,8 @@ public:
+     info.compute_function = cs.Function;
+     info.tgsize_is_multiple_of_sgwidth = tgsize_is_multiple_of_sgwidth;
+     info.immutable_buffers = (1 << 29) | (1 << 30);
++    if (IsLowPriorityCompileThread())
++      info.immutable_buffers |= WMT_IMMUTABLE_BUFFERS_LOW_PRIORITY;
+ 
+     state_ = device_->GetMTLDevice().newComputePipelineState(info, err);
+ 
+diff --git a/src/d3d11/d3d11_pipeline.hpp b/src/d3d11/d3d11_pipeline.hpp
+index 1babfa83597b019de8da13ea3d1a94423b8495ea..d319abdeabb49a575ef0be36ac85a6ea0a2d4778 100644
+--- a/src/d3d11/d3d11_pipeline.hpp
++++ b/src/d3d11/d3d11_pipeline.hpp
+@@ -56,6 +56,7 @@ template <> struct hash<MTL_GRAPHICS_PIPELINE_DESC> {
+     state.add((size_t)v.DomainShader);
+     state.add((size_t)v.GeometryShader);
+     state.add((size_t)v.InputLayout);
++    state.add((size_t)v.SOLayout);
+     /* don't add blend */
+     // state.add((size_t)v.BlendState);
+     state.add((size_t)v.DepthStencilFormat);
+@@ -126,6 +127,7 @@ template <> struct equal_to<MTL_GRAPHICS_PIPELINE_DESC> {
+            (x.DomainShader == y.DomainShader) && 
+            (x.GeometryShader == y.GeometryShader) &&
+            (x.InputLayout == y.InputLayout) &&
++           (x.SOLayout == y.SOLayout) &&
+            (x.DepthStencilFormat == y.DepthStencilFormat) &&
+            (x.TopologyClass == y.TopologyClass) &&
+            (x.RasterizationEnabled == y.RasterizationEnabled) &&
+@@ -146,6 +148,7 @@ public:
+   NOTE: the current thread is blocked if it's not ready
+    */
+   virtual void GetPipeline(MTL_COMPILED_GRAPHICS_PIPELINE *pGraphicsPipeline) = 0;
++  virtual bool TryGetPipeline(MTL_COMPILED_GRAPHICS_PIPELINE *pGraphicsPipeline) = 0;
+ };
+ 
+ class MTLCompiledComputePipeline : public ThreadpoolWork {
+diff --git a/src/d3d11/d3d11_pipeline_cache.cpp b/src/d3d11/d3d11_pipeline_cache.cpp
+index 4c5ebf6bda6189444f6c786cb331d6d42372201a..53c70405b3144e9684989a4b7548be46fa446213 100644
+--- a/src/d3d11/d3d11_pipeline_cache.cpp
++++ b/src/d3d11/d3d11_pipeline_cache.cpp
+@@ -73,7 +73,10 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
+ 
+   class CachedSM50Shader final : public Shader {
+     PipelineCache *cache;
++    dxmt::mutex sm50_mutex_;
+     sm50_shader_t shader = nullptr;
++    uint32_t sm50_refcount_ = 0;
++    std::vector<uint8_t> bytecode_;
+     Sha1Digest sha1_;
+     MTL_SHADER_REFLECTION reflection_;
+     MTL_SM50_SHADER_ARGUMENT *arguments_info_buffer;
+@@ -81,35 +84,73 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
+     std::unordered_map<ShaderVariant, std::unique_ptr<CompiledShader>> variants;
+ 
+   public:
+-    CachedSM50Shader(PipelineCache *cache, sm50_shader_t shader_transferred,
+-                     const Sha1Digest &hash, MTL_SHADER_REFLECTION &reflection)
+-        : cache(cache), shader(shader_transferred), sha1_(hash),
+-          reflection_(reflection) {
++    CachedSM50Shader(
++        PipelineCache *cache, sm50_shader_t shader_transferred, const void *pBytecode, uint32_t BytecodeLength,
++        const Sha1Digest &hash, MTL_SHADER_REFLECTION &reflection
++    ) :
++        cache(cache),
++        bytecode_(
++            static_cast<const uint8_t *>(pBytecode), static_cast<const uint8_t *>(pBytecode) + BytecodeLength
++        ),
++        sha1_(hash),
++        reflection_(reflection) {
+       if (reflection_.NumConstantBuffers + reflection_.NumArguments) {
+-        arguments_info_buffer = (MTL_SM50_SHADER_ARGUMENT *)malloc(
+-            sizeof(MTL_SM50_SHADER_ARGUMENT) *
+-            (reflection_.NumConstantBuffers + reflection_.NumArguments));
+-        SM50GetArgumentsInfo(shader, arguments_info_buffer,
+-                             arguments_info_buffer +
+-                                 reflection_.NumConstantBuffers);
++        arguments_info_buffer = (MTL_SM50_SHADER_ARGUMENT *)calloc(
++            reflection_.NumConstantBuffers + reflection_.NumArguments, sizeof(MTL_SM50_SHADER_ARGUMENT)
++        );
++        SM50GetArgumentsInfo(
++            shader_transferred, arguments_info_buffer, arguments_info_buffer + reflection_.NumConstantBuffers
++        );
+       } else {
+         arguments_info_buffer = nullptr;
+       }
++      if (shader_transferred)
++        SM50Destroy(shader_transferred);
+     }
+ 
+     ~CachedSM50Shader() {
+       if (shader) {
+         SM50Destroy(shader);
+-        if (arguments_info_buffer)
+-          free(arguments_info_buffer);
+         shader = nullptr;
+       }
++      if (arguments_info_buffer) {
++        free(arguments_info_buffer);
++        arguments_info_buffer = nullptr;
++      }
+     };
+ 
+     CachedSM50Shader(CachedSM50Shader &&moved) = delete;
+     CachedSM50Shader(const CachedSM50Shader &copy) = delete;
+ 
+-    virtual sm50_shader_t handle() { return shader; };
++    virtual ScopedSM50Handle
++    acquire_sm50() override {
++      std::lock_guard<dxmt::mutex> lock(sm50_mutex_);
++      if (!shader) {
++        sm50_error_t err = nullptr;
++        MTL_SHADER_REFLECTION dummy_refl{};
++        if (SM50Initialize(bytecode_.data(), bytecode_.size(), &shader, &dummy_refl, &err)) {
++          ERR("Failed to re-initialize shader: ", SM50GetErrorMessageString(err));
++          SM50FreeError(err);
++          return {};
++        }
++      }
++      ++sm50_refcount_;
++      return ScopedSM50Handle(this, shader);
++    }
++
++    virtual void
++    release_sm50() override {
++      sm50_shader_t to_destroy = nullptr;
++      {
++        std::lock_guard<dxmt::mutex> lock(sm50_mutex_);
++        if (sm50_refcount_ == 0 || --sm50_refcount_ > 0)
++          return;
++        to_destroy = shader;
++        shader = nullptr;
++      }
++      if (to_destroy)
++        SM50Destroy(to_destroy);
++    }
+     virtual MTL_SHADER_REFLECTION &reflection() { return reflection_; }
+     virtual MTL_SM50_SHADER_ARGUMENT *constant_buffers_info() {
+       return arguments_info_buffer;
+@@ -136,15 +177,12 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
+     virtual const Sha1Digest &sha1() { return sha1_; };
+ 
+ #ifdef DXMT_DEBUG
+-    void *bytecode;
+-    size_t bytecode_length;
+-
+     virtual void dump() {
+       std::fstream dump_out;
+       dump_out.open("shader_dump_" + sha1_.string() + ".cso",
+                     std::ios::out | std::ios::binary);
+       if (dump_out) {
+-        dump_out.write((char *)bytecode, bytecode_length);
++        dump_out.write(reinterpret_cast<const char *>(bytecode_.data()), bytecode_.size());
+       }
+       dump_out.close();
+       WARN("shader dumped to ./shader_dump_" + sha1_.string() + ".cso");
+@@ -236,7 +274,7 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
+       std::shared_lock<std::shared_mutex> lock(mutex_shares);
+       auto result = shaders_.find(sha1);
+       if (result != shaders_.end()) {
+-        return shaders_.at(sha1).get();
++        return result->second.get();
+       }
+     }
+     sm50_error_t err;
+@@ -247,18 +285,13 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
+       SM50FreeError(err);
+       return nullptr;
+     }
+-    auto shader = std::make_unique<CachedSM50Shader>(this, sm50, sha1, reflection);
++    auto shader = std::make_unique<CachedSM50Shader>(this, sm50, pBytecode, BytecodeLength, sha1, reflection);
+     {
+       std::unique_lock<std::shared_mutex> lock(mutex_shares);
+       auto result = shaders_.find(sha1);
+       if (result != shaders_.end()) {
+-        return shaders_.at(sha1).get();
++        return result->second.get();
+       }
+-#ifdef DXMT_DEBUG
+-      shader->bytecode = malloc(BytecodeLength);
+-      shader->bytecode_length = BytecodeLength;
+-      memcpy(shader->bytecode, pBytecode, BytecodeLength);
+-#endif
+       return shaders_.emplace(sha1, std::move(shader)).first->second.get();
+     }
+   }
+@@ -559,7 +592,8 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
+   }
+ 
+   void GetGraphicsPipeline(MTL_GRAPHICS_PIPELINE_DESC *pDesc,
+-                           MTLCompiledGraphicsPipeline **ppPipeline) override {
++                           MTLCompiledGraphicsPipeline **ppPipeline,
++                           bool low_priority = false) override {
+     bool inserted = false;
+     {
+       std::lock_guard<dxmt::mutex> lock(mutex_);
+@@ -567,12 +601,15 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
+         *ppPipeline = iter->second.get();
+         return;
+       }
+-      auto res = pipelines_.insert({*pDesc, CreateGraphicsPipeline(device, pDesc)});
++      auto res = pipelines_.insert({*pDesc, CreateGraphicsPipeline(device, pDesc, low_priority)});
+       inserted = res.second;
+       if (!inserted) {
+         D3D11_ASSERT(0 && "duplicated graphics pipeline");
+       } else {
+-        scheduler_.submit(res.first->second.get());
++        if (low_priority)
++          scheduler_.submit_low_priority(res.first->second.get());
++        else
++          scheduler_.submit(res.first->second.get());
+       }
+       *ppPipeline = res.first->second.get();
+     }
+diff --git a/src/d3d11/d3d11_pipeline_cache.hpp b/src/d3d11/d3d11_pipeline_cache.hpp
+index 5439520cfc3cdce177ccacbc9845776367d34906..ddcf9e2bcdfcd0f51248f5495affb0616f1e175b 100644
+--- a/src/d3d11/d3d11_pipeline_cache.hpp
++++ b/src/d3d11/d3d11_pipeline_cache.hpp
+@@ -23,8 +23,10 @@ public:
+       const UINT *pStrides, UINT RasterizedStream, IMTLD3D11StreamOutputLayout **ppSOLayout
+   ) = 0;
+   virtual HRESULT AddBlendState(const D3D11_BLEND_DESC1 *pBlendDesc, IMTLD3D11BlendState **ppBlendState) = 0;
+-  virtual void
+-  GetGraphicsPipeline(MTL_GRAPHICS_PIPELINE_DESC *pPipelineDesc, MTLCompiledGraphicsPipeline **ppPipeline) = 0;
++  virtual void GetGraphicsPipeline(
++      MTL_GRAPHICS_PIPELINE_DESC *pPipelineDesc, MTLCompiledGraphicsPipeline **ppPipeline,
++      bool low_priority = false
++  ) = 0;
+   virtual void GetGeometryPipeline(MTL_GRAPHICS_PIPELINE_DESC *pDesc, MTLCompiledGeometryPipeline **ppPipeline) = 0;
+   virtual void
+   GetTessellationPipeline(MTL_GRAPHICS_PIPELINE_DESC *pDesc, MTLCompiledTessellationMeshPipeline **ppPipeline) = 0;
+diff --git a/src/d3d11/d3d11_pipeline_gs.cpp b/src/d3d11/d3d11_pipeline_gs.cpp
+index 4fa7b5c1f960ca1f26f402cb425757db5e4b8e9b..4050ceb1b792125d162d87c8e84426bcd2e011b3 100644
+--- a/src/d3d11/d3d11_pipeline_gs.cpp
++++ b/src/d3d11/d3d11_pipeline_gs.cpp
+@@ -21,6 +21,7 @@
+ #include "d3d11_device.hpp"
+ #include "d3d11_pipeline.hpp"
+ #include "log/log.hpp"
++#include "dxmt_tasks.hpp"
+ 
+ namespace dxmt {
+ 
+@@ -134,6 +135,8 @@ public:
+     }
+ 
+     info.raster_sample_count = SampleCount;
++    if (IsLowPriorityCompileThread())
++      info.compile_flags |= WMT_COMPILE_FLAG_LOW_PRIORITY;
+ 
+     state_mesh_ = device_->GetMTLDevice().newRenderPipelineState(info, err);
+ 
+diff --git a/src/d3d11/d3d11_pipeline_ts.cpp b/src/d3d11/d3d11_pipeline_ts.cpp
+index 784fa445fcefaba5fc66d2b764f0405dee2b7fcf..d3e0b7cfe854e970bf1f50213c070b3c14f5975c 100644
+--- a/src/d3d11/d3d11_pipeline_ts.cpp
++++ b/src/d3d11/d3d11_pipeline_ts.cpp
+@@ -23,6 +23,7 @@
+ #include "d3d11_pipeline.hpp"
+ #include "d3d11_shader.hpp"
+ #include "log/log.hpp"
++#include "dxmt_tasks.hpp"
+ #include "thread.hpp"
+ 
+ namespace dxmt {
+@@ -174,6 +175,8 @@ public:
+     // total threads is 32
+     // FIXME: might be different on AMD GPU, if it's ever supported
+     info.object_tgsize_is_multiple_of_sgwidth = true;
++    if (IsLowPriorityCompileThread())
++      info.compile_flags |= WMT_COMPILE_FLAG_LOW_PRIORITY;
+ 
+     {
+       std::lock_guard<dxmt::mutex> lock(ts_global_mutex);
+diff --git a/src/d3d11/d3d11_shader.cpp b/src/d3d11/d3d11_shader.cpp
+index 17057f1b340fffba145627642e0adab36edbbaeb..38274d405b93eb263223fbcc34d103ea3d781893 100644
+--- a/src/d3d11/d3d11_shader.cpp
++++ b/src/d3d11/d3d11_shader.cpp
+@@ -4,6 +4,7 @@
+ #include "airconv_public.h"
+ #include "config/config.hpp"
+ #include "d3d11_input_layout.hpp"
++#include "dxmt_tasks.hpp"
+ #include "sha1/sha1_util.hpp"
+ #include <mutex>
+ 
+@@ -73,7 +74,10 @@ public:
+ 
+     if (!lib_data) {
+       SM50_COMPILED_BITCODE bitcode;
+-      sm50_bitcode_t compile_result = proc(func_name.c_str(), &sm50_common);
++      SM50_SHADER_COMMON_DATA local_common = sm50_common;
++      if (IsLowPriorityCompileThread())
++        local_common.flags = static_cast<SM50_SHADER_FLAG>(local_common.flags | SM50_SHADER_FLAG_LOW_PRIORITY);
++      sm50_bitcode_t compile_result = proc(func_name.c_str(), &local_common);
+ 
+       if (!compile_result)
+         return this;
+@@ -118,6 +122,26 @@ private:
+   WMT::Reference<WMT::Function> function_;
+ };
+ 
++namespace {
++
++std::pair<ScopedSM50Handle, ScopedSM50Handle>
++acquire_sm50_pair(ManagedShader a, ManagedShader b) {
++  if (a == b) {
++    auto first = a->acquire_sm50();
++    return {std::move(first), ScopedSM50Handle{}};
++  }
++  if (a < b) {
++    auto ha = a->acquire_sm50();
++    auto hb = b->acquire_sm50();
++    return {std::move(ha), std::move(hb)};
++  }
++  auto hb = b->acquire_sm50();
++  auto ha = a->acquire_sm50();
++  return {std::move(ha), std::move(hb)};
++}
++
++} // namespace
++
+ template <>
+ std::unique_ptr<CompiledShader>
+ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
+@@ -148,10 +172,13 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
+           (MTL_SHADER_INPUT_LAYOUT_ELEMENT_DESC **)&data_ia_layout.elements);
+     }
+ 
++    auto sm50_handle = shader->acquire_sm50();
++    if (!sm50_handle)
++      return nullptr;
+     sm50_bitcode_t compile_result = nullptr;
+     sm50_error_t sm50_err = nullptr;
+     if (SM50Compile(
+-            shader->handle(),
++            sm50_handle.get(),
+             (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&data_gs_passthrough,
+             func_name, &compile_result, &sm50_err)) {
+       ERR("Failed to compile shader: ", SM50GetErrorMessageString(sm50_err));
+@@ -191,9 +218,12 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
+     data.unorm_output_reg_mask = variant.unorm_output_reg_mask;
+     memcpy(data.pixel_formats, variant.integer_rt_formats, sizeof(data.pixel_formats));
+ 
++    auto sm50_handle = shader->acquire_sm50();
++    if (!sm50_handle)
++      return nullptr;
+     sm50_bitcode_t compile_result = nullptr;
+     sm50_error_t sm50_err = nullptr;
+-    if (SM50Compile(shader->handle(),
++    if (SM50Compile(sm50_handle.get(),
+                                (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&data,
+                                func_name, &compile_result, &sm50_err)) {
+       ERR("Failed to compile shader: ", SM50GetErrorMessageString(sm50_err));
+@@ -215,9 +245,12 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
+   auto variant_digest = h.final();
+   std::string func_name = "cs_" + shader->sha1().string().substr(0, 8) + "_" + variant_digest.string();
+   auto proc = [=](const char *func_name, SM50_SHADER_COMMON_DATA *common) -> sm50_bitcode_t  {
++    auto sm50_handle = shader->acquire_sm50();
++    if (!sm50_handle)
++      return nullptr;
+     sm50_bitcode_t compile_result = nullptr;
+     sm50_error_t sm50_err = nullptr;
+-    if (SM50Compile(shader->handle(), (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)common, func_name,
++    if (SM50Compile(sm50_handle.get(), (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)common, func_name,
+                                &compile_result, &sm50_err)) {
+       ERR("Failed to compile shader: ", SM50GetErrorMessageString(sm50_err));
+       SM50FreeError(sm50_err);
+@@ -261,10 +294,14 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
+     pso_tess.next = common;
+     pso_tess.max_potential_tess_factor = variant.max_potential_tess_factor;
+ 
++    auto [vs_sm50, hs_sm50] = acquire_sm50_pair(variant.vertex_shader_handle, shader);
++    sm50_shader_t hs_raw = variant.vertex_shader_handle == shader ? vs_sm50.get() : hs_sm50.get();
++    if (!vs_sm50 || !hs_raw)
++      return nullptr;
+     sm50_bitcode_t compile_result = nullptr;
+     sm50_error_t sm50_err = nullptr;
+     if (SM50CompileTessellationPipelineHull(
+-            variant.vertex_shader_handle->handle(), shader->handle(), 
++            vs_sm50.get(), hs_raw,
+             (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&ia_layout, func_name,
+             &compile_result, &sm50_err)) {
+       ERR("Failed to compile shader: ", SM50GetErrorMessageString(sm50_err));
+@@ -300,10 +337,14 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
+     pso_tess.next = common;
+     pso_tess.max_potential_tess_factor = variant.max_potential_tess_factor;
+ 
++    auto [hs_sm50, ds_sm50] = acquire_sm50_pair(variant.hull_shader_handle, shader);
++    sm50_shader_t ds_raw = variant.hull_shader_handle == shader ? hs_sm50.get() : ds_sm50.get();
++    if (!hs_sm50 || !ds_raw)
++      return nullptr;
+     sm50_bitcode_t compile_result = nullptr;
+     sm50_error_t sm50_err = nullptr;
+     if (SM50CompileTessellationPipelineDomain(
+-            variant.hull_shader_handle->handle(), shader->handle(),
++            hs_sm50.get(), ds_raw,
+             (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&gs_passthrough, func_name,
+             &compile_result, &sm50_err)) {
+       ERR("Failed to compile shader: ", SM50GetErrorMessageString(sm50_err));
+@@ -351,10 +392,13 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
+                   .elements);
+     }
+ 
++    auto sm50_handle = shader->acquire_sm50();
++    if (!sm50_handle)
++      return nullptr;
+     sm50_bitcode_t compile_result = nullptr;
+     sm50_error_t sm50_err = nullptr;
+     if (SM50Compile(
+-            shader->handle(), (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&data_so,
++            sm50_handle.get(), (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&data_so,
+             func_name, &compile_result, &sm50_err)) {
+       ERR("Failed to compile shader: ", SM50GetErrorMessageString(sm50_err));
+       SM50FreeError(sm50_err);
+@@ -400,10 +444,14 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
+     geometry.next = &ia_layout;
+     geometry.strip_topology = variant.strip_topology;
+ 
++    auto [vs_sm50, gs_sm50] = acquire_sm50_pair(shader, variant.geometry_shader_handle);
++    sm50_shader_t gs_raw = shader == variant.geometry_shader_handle ? vs_sm50.get() : gs_sm50.get();
++    if (!vs_sm50 || !gs_raw)
++      return nullptr;
+     sm50_bitcode_t compile_result = nullptr;
+     sm50_error_t sm50_err = nullptr;
+     if (SM50CompileGeometryPipelineVertex(
+-            shader->handle(), variant.geometry_shader_handle->handle(),
++            vs_sm50.get(), gs_raw,
+             (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&geometry, func_name,
+             &compile_result, &sm50_err)) {
+       ERR("Failed to compile shader: ", SM50GetErrorMessageString(sm50_err));
+@@ -432,10 +480,14 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
+     geometry.next = common;
+     geometry.strip_topology = variant.strip_topology;
+ 
++    auto [vs_sm50, gs_sm50] = acquire_sm50_pair(variant.vertex_shader_handle, shader);
++    sm50_shader_t gs_raw = variant.vertex_shader_handle == shader ? vs_sm50.get() : gs_sm50.get();
++    if (!vs_sm50 || !gs_raw)
++      return nullptr;
+     sm50_bitcode_t compile_result = nullptr;
+     sm50_error_t sm50_err = nullptr;
+     if (SM50CompileGeometryPipelineGeometry(
+-            variant.vertex_shader_handle->handle(), shader->handle(),
++            vs_sm50.get(), gs_raw,
+             (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&geometry, func_name,
+             &compile_result, &sm50_err)) {
+       ERR("Failed to compile shader: ", SM50GetErrorMessageString(sm50_err));
+diff --git a/src/d3d11/d3d11_shader.hpp b/src/d3d11/d3d11_shader.hpp
+index c5b251c0196f6cb045fac720e5748fb17e74df90..87891db5bf12f9b87a8f3ce2473c1133ade1d1fa 100644
+--- a/src/d3d11/d3d11_shader.hpp
++++ b/src/d3d11/d3d11_shader.hpp
+@@ -207,11 +207,45 @@ public:
+   virtual bool GetShader(MTL_COMPILED_SHADER *pShaderData) = 0;
+ };
+ 
++class Shader;
++
++class ScopedSM50Handle {
++public:
++  ScopedSM50Handle() = default;
++  ScopedSM50Handle(Shader *owner, sm50_shader_t handle) : owner_(owner), handle_(handle) {}
++  ScopedSM50Handle(const ScopedSM50Handle &) = delete;
++  ScopedSM50Handle &operator=(const ScopedSM50Handle &) = delete;
++  ScopedSM50Handle(ScopedSM50Handle &&other) noexcept : owner_(other.owner_), handle_(other.handle_) {
++    other.owner_ = nullptr;
++    other.handle_ = nullptr;
++  }
++  ScopedSM50Handle &operator=(ScopedSM50Handle &&other) noexcept {
++    if (this != &other) {
++      reset();
++      owner_ = other.owner_;
++      handle_ = other.handle_;
++      other.owner_ = nullptr;
++      other.handle_ = nullptr;
++    }
++    return *this;
++  }
++  ~ScopedSM50Handle() { reset(); }
++
++  void reset();
++  explicit operator bool() const noexcept { return handle_ != nullptr; }
++  sm50_shader_t get() const noexcept { return handle_; }
++
++private:
++  Shader *owner_ = nullptr;
++  sm50_shader_t handle_ = nullptr;
++};
++
+ class Shader {
+ public:
+   virtual ~Shader() {};
+   /* FIXME: exposed implementation detail */
+-  virtual sm50_shader_t handle() = 0;
++  virtual ScopedSM50Handle acquire_sm50() = 0;
++  virtual void release_sm50() = 0;
+   /* FIXME: exposed implementation detail */
+   virtual MTL_SHADER_REFLECTION &reflection() = 0;
+   virtual MTL_SM50_SHADER_ARGUMENT *constant_buffers_info() = 0;
+@@ -224,6 +258,14 @@ public:
+   virtual void update_cached_variant(Sha1Digest &key, WMT::DispatchData data) = 0;
+ };
+ 
++inline void ScopedSM50Handle::reset() {
++  if (owner_) {
++    owner_->release_sm50();
++    owner_ = nullptr;
++    handle_ = nullptr;
++  }
++}
++
+ template <typename Variant>
+ std::unique_ptr<CompiledShader>
+ CreateVariantShader(MTLD3D11Device *, ManagedShader, Variant);
+diff --git a/src/dxmt/dxmt_pipeline_catalog.hpp b/src/dxmt/dxmt_pipeline_catalog.hpp
+index 9190505aa2ecab098c1266ff5956e729cb824df7..1d549c820812bf15be1179b2342e1e9d8498af86 100644
+--- a/src/dxmt/dxmt_pipeline_catalog.hpp
++++ b/src/dxmt/dxmt_pipeline_catalog.hpp
+@@ -101,6 +101,19 @@ public:
+       cache_version_(cache_version),
+       metal_version_(metal_version) {}
+ 
++  ~PipelineCatalog() {
++    if (writer_started_) {
++      {
++        std::lock_guard<dxmt::mutex> lock(mutex_);
++        stop_writer_ = true;
++      }
++      writer_cv_.notify_one();
++      if (writer_thread_.joinable())
++        writer_thread_.join();
++    }
++    flush();
++  }
++
+   bool
+   loadFromFile(const std::string &path) {
+     std::lock_guard<dxmt::mutex> lock(mutex_);
+@@ -148,8 +161,8 @@ public:
+   // new recipes when a path is set.
+   bool
+   record(const PipelineRecipe &recipe) {
+-    bool should_flush = false;
+     bool added = false;
++    bool notify_writer = false;
+     {
+       std::lock_guard<dxmt::mutex> lock(mutex_);
+       if (recipes_.size() >= kMaxRecipes)
+@@ -157,12 +170,18 @@ public:
+       added = addRecipeLocked(recipe, /*from_disk=*/false);
+       if (added) {
+         ++dirty_count_;
+-        if (!path_.empty() && dirty_count_ >= kFlushBatch)
+-          should_flush = true;
++        if (!path_.empty() && dirty_count_ >= kFlushBatch) {
++          if (!writer_started_) {
++            writer_started_ = true;
++            writer_thread_ = dxmt::thread([this]() { writerLoop(); });
++          }
++          flush_requested_ = true;
++          notify_writer = true;
++        }
+       }
+     }
+-    if (should_flush)
+-      flush();
++    if (notify_writer)
++      writer_cv_.notify_one();
+     return added;
+   }
+ 
+@@ -192,6 +211,7 @@ public:
+ 
+   bool
+   flush() {
++    std::lock_guard<dxmt::mutex> write_lock(write_mutex_);
+     std::string path;
+     std::vector<PipelineRecipe> snapshot;
+     {
+@@ -201,8 +221,47 @@ public:
+       path = path_;
+       snapshot = recipes_;
+       dirty_count_ = 0;
++      flush_requested_ = false;
+     }
++    return writeSnapshot(path, snapshot);
++  }
++
++  size_t
++  size() {
++    std::lock_guard<dxmt::mutex> lock(mutex_);
++    return recipes_.size();
++  }
+ 
++private:
++  void
++  writerLoop() {
++    for (;;) {
++      std::string path;
++      std::vector<PipelineRecipe> snapshot;
++      {
++        std::unique_lock<dxmt::mutex> lock(mutex_);
++        writer_cv_.wait(lock, [this]() { return stop_writer_ || flush_requested_; });
++        if (stop_writer_ && dirty_count_ == 0)
++          break;
++        flush_requested_ = false;
++        if (!path_.empty() && dirty_count_ > 0) {
++          path = path_;
++          snapshot = recipes_;
++          dirty_count_ = 0;
++        }
++      }
++      if (!path.empty()) {
++        std::lock_guard<dxmt::mutex> write_lock(write_mutex_);
++        (void)writeSnapshot(path, snapshot);
++      }
++      std::lock_guard<dxmt::mutex> lock(mutex_);
++      if (stop_writer_ && dirty_count_ == 0)
++        break;
++    }
++  }
++
++  bool
++  writeSnapshot(const std::string &path, const std::vector<PipelineRecipe> &snapshot) {
+     FileHeader hdr{};
+     hdr.magic = kMagic;
+     hdr.format_version = kFormatVersion;
+@@ -239,13 +298,6 @@ public:
+     return true;
+   }
+ 
+-  size_t
+-  size() {
+-    std::lock_guard<dxmt::mutex> lock(mutex_);
+-    return recipes_.size();
+-  }
+-
+-private:
+   static uint64_t
+   computeChecksum(const PipelineRecipe *data, size_t count) noexcept {
+     const auto *p = reinterpret_cast<const uint8_t *>(data);
+@@ -316,6 +368,12 @@ private:
+   std::unordered_set<Sha1Digest> loaded_ps_;
+   std::unordered_set<Sha1Digest> loaded_il_;
+   uint32_t dirty_count_ = 0;
++  dxmt::mutex write_mutex_;
++  dxmt::condition_variable writer_cv_;
++  dxmt::thread writer_thread_;
++  bool flush_requested_ = false;
++  bool stop_writer_ = false;
++  bool writer_started_ = false;
+ };
+ 
+ } // namespace dxmt
+diff --git a/src/dxmt/dxmt_tasks.hpp b/src/dxmt/dxmt_tasks.hpp
+index 12e0875aa823238d940059172f222cb48c1d8fd3..2d97f762db22dc6615d9e9a7ce8cc6c45352da12 100644
+--- a/src/dxmt/dxmt_tasks.hpp
++++ b/src/dxmt/dxmt_tasks.hpp
+@@ -9,6 +9,28 @@
+ 
+ namespace dxmt {
+ 
++inline thread_local bool g_low_priority_compile_thread = false;
++
++inline bool
++IsLowPriorityCompileThread() noexcept {
++  return g_low_priority_compile_thread;
++}
++
++class ScopedLowPriorityCompile {
++public:
++  explicit ScopedLowPriorityCompile(bool low_priority) : prev_(g_low_priority_compile_thread) {
++    g_low_priority_compile_thread = low_priority;
++  }
++  ~ScopedLowPriorityCompile() {
++    g_low_priority_compile_thread = prev_;
++  }
++  ScopedLowPriorityCompile(const ScopedLowPriorityCompile &) = delete;
++  ScopedLowPriorityCompile &operator=(const ScopedLowPriorityCompile &) = delete;
++
++private:
++  bool prev_;
++};
++
+ template <typename Task> struct task_trait {
+   Task run_task(Task task);
+   bool get_done(Task task);
+@@ -17,12 +39,14 @@ template <typename Task> struct task_trait {
+ 
+ template <typename Task> class task_scheduler {
+ public:
++  static constexpr uint64_t kMaxPrewarmInFlight = 3;
++
+   void submit(Task task);
+   void submit_low_priority(Task task);
+ 
+   /* thread_limit: most compile workers; 0 = twice the CPUs the process sees (upstream's choice) */
+ 
+-  explicit task_scheduler(uint64_t thread_limit = 0);
++  explicit task_scheduler(uint64_t thread_limit = 0, uint64_t max_low_priority_inflight = kMaxPrewarmInFlight);
+ 
+   uint64_t thread_count();
+   ~task_scheduler();
+@@ -45,18 +69,23 @@ private:
+   std::queue<Task> low_priority_queue_;
+ 
+   dxmt::mutex deps_mutex_;
+-  std::unordered_multimap<Task, Task> task_continuation_;
++  std::unordered_multimap<Task, std::pair<Task, bool>> task_continuation_;
+ 
+   std::vector<dxmt::thread> workers_;
+ 
+   std::atomic_bool destroyed = false;
+   std::atomic_uint64_t running = 0;
++  uint64_t low_priority_running_ = 0;
+   uint64_t threads;
+   uint64_t max_threads;
++  uint64_t max_low_priority_inflight_;
+ };
+ 
+-template <typename Task> task_scheduler<Task>::task_scheduler(uint64_t thread_limit) {
++template <typename Task>
++task_scheduler<Task>::task_scheduler(uint64_t thread_limit, uint64_t max_low_priority_inflight) {
+   max_threads = thread_limit ? thread_limit : dxmt::thread::hardware_concurrency() * 2;
++  max_low_priority_inflight_ =
++      std::min<uint64_t>(max_low_priority_inflight ? max_low_priority_inflight : max_threads, max_threads);
+   workers_.reserve(max_threads);
+   threads = std::min<uint64_t>(2, max_threads);
+ 
+@@ -93,18 +122,20 @@ template <typename Task>
+ void
+ task_scheduler<Task>::worker_func() {
+   struct task_trait<Task> task_trait;
+-  std::vector<Task> continuation_buffer;
+-  SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
++  std::vector<std::pair<Task, bool>> continuation_buffer;
++  int current_priority = THREAD_PRIORITY_NORMAL;
+   while (!destroyed.load()) {
+     Task task;
++    bool is_low_priority = false;
+     {
+       std::unique_lock<dxmt::mutex> lock(worker_mutex_);
+ 
+-      if (task_queue_.empty() && task_continuation_queue_.empty() && low_priority_queue_.empty()) {
+-        worker_cond_.wait(lock, [this]() {
+-          return task_queue_.size() || task_continuation_queue_.size() ||
+-                 low_priority_queue_.size() || destroyed.load();
+-        });
++      auto has_work = [this]() {
++        return destroyed.load() || !task_continuation_queue_.empty() || !task_queue_.empty() ||
++               (!low_priority_queue_.empty() && low_priority_running_ < max_low_priority_inflight_);
++      };
++      if (!has_work()) {
++        worker_cond_.wait(lock, has_work);
+       }
+ 
+       if (destroyed.load())
+@@ -116,43 +147,62 @@ task_scheduler<Task>::worker_func() {
+       } else if (!task_queue_.empty()) {
+         task = task_queue_.front();
+         task_queue_.pop();
+-      } else if (!low_priority_queue_.empty()) {
++      } else if (!low_priority_queue_.empty() && low_priority_running_ < max_low_priority_inflight_) {
+         task = low_priority_queue_.front();
+         low_priority_queue_.pop();
++        is_low_priority = true;
++        ++low_priority_running_;
+       } else {
+-        break;
++        continue;
+       }
+     }
++    int desired_priority = is_low_priority ? THREAD_PRIORITY_BELOW_NORMAL : THREAD_PRIORITY_ABOVE_NORMAL;
++    if (desired_priority != current_priority) {
++      SetThreadPriority(GetCurrentThread(), desired_priority);
++      current_priority = desired_priority;
++    }
+     running.fetch_add(1, std::memory_order_relaxed);
+-    while (true) {
+-      Task continuation = task_trait.run_task(task);
+-      if (continuation == task) {
+-        {
+-          std::unique_lock<dxmt::mutex> lock(deps_mutex_);
+-          auto range = task_continuation_.equal_range(continuation);
+-          for (auto itr = range.first; itr != range.second; ++itr) {
+-            continuation_buffer.push_back(itr->second);
++    {
++      ScopedLowPriorityCompile low_prio_scope(is_low_priority);
++      while (true) {
++        Task continuation = task_trait.run_task(task);
++        if (continuation == task) {
++          {
++            std::unique_lock<dxmt::mutex> lock(deps_mutex_);
++            auto range = task_continuation_.equal_range(continuation);
++            for (auto itr = range.first; itr != range.second; ++itr) {
++              continuation_buffer.push_back(itr->second);
++            }
++            task_continuation_.erase(range.first, range.second);
++            task_trait.set_done(continuation);
+           }
+-          task_continuation_.erase(range.first, range.second);
+-          task_trait.set_done(continuation);
+-        }
+-        {
+-          std::unique_lock<dxmt::mutex> lock(worker_mutex_);
+-          for (auto &task : continuation_buffer) {
+-            task_continuation_queue_.push(task);
++          if (!continuation_buffer.empty()) {
++            std::unique_lock<dxmt::mutex> lock(worker_mutex_);
++            for (auto &[cont_task, cont_low_prio] : continuation_buffer) {
++              if (cont_low_prio)
++                low_priority_queue_.push(cont_task);
++              else
++                task_continuation_queue_.push(cont_task);
++            }
+           }
++          worker_cond_.notify_all();
++          continuation_buffer.clear();
++        } else {
++          std::unique_lock<dxmt::mutex> lock(deps_mutex_);
++          // spurious dependency
++          if (task_trait.get_done(continuation)) {
++            continue;
++          }
++          task_continuation_.insert({continuation, {task, is_low_priority}});
+         }
+-        worker_cond_.notify_all();
+-        continuation_buffer.clear();
+-      } else {
+-        std::unique_lock<dxmt::mutex> lock(deps_mutex_);
+-        // spurious dependency
+-        if (task_trait.get_done(continuation)) {
+-          continue;
+-        }
+-        task_continuation_.insert({continuation, task});
++        break;
+       }
+-      break;
++    }
++    if (is_low_priority) {
++      std::lock_guard<dxmt::mutex> lock(worker_mutex_);
++      --low_priority_running_;
++      if (!low_priority_queue_.empty())
++        worker_cond_.notify_one();
+     }
+     running.fetch_sub(1, std::memory_order_relaxed);
+   }
+@@ -182,7 +232,7 @@ task_scheduler<Task>::submit_low_priority(Task task) {
+     return;
+   low_priority_queue_.push(task);
+ 
+-  if (running.load(std::memory_order_relaxed) == threads && threads < max_threads) {
++  if (running.load(std::memory_order_relaxed) == threads && threads < std::min(max_threads, max_low_priority_inflight_)) {
+     workers_.emplace_back([this]() { worker_func(); });
+     threads++;
+   }
+diff --git a/src/util/util_win32_compat.h b/src/util/util_win32_compat.h
+index 87c8505974d908c0607c922069d19f06a2e20f3a..72a23cffea1385e23bdf33590226acc25b59069b 100644
+--- a/src/util/util_win32_compat.h
++++ b/src/util/util_win32_compat.h
+@@ -7,6 +7,9 @@
+ #include "log/log.hpp"
+ 
+ #define THREAD_PRIORITY_TIME_CRITICAL 15
++#define THREAD_PRIORITY_ABOVE_NORMAL 1
++#define THREAD_PRIORITY_NORMAL 0
++#define THREAD_PRIORITY_BELOW_NORMAL (-1)
+ 
+ inline HANDLE GetCurrentProcess() {
+   dxmt::Logger::warn("GetCurrentProcess not implemented.");
+diff --git a/src/winemetal/Metal.hpp b/src/winemetal/Metal.hpp
+index 57cc35c0a2fc1ed34324759cf0254a3b348cfb62..25d87692fa0c1931fb84c6dca21e7f263c1d9948 100644
+--- a/src/winemetal/Metal.hpp
++++ b/src/winemetal/Metal.hpp
+@@ -1172,6 +1172,9 @@ InitializeRenderPipelineInfo(WMTRenderPipelineInfo &info) {
+   info.num_binary_archives_for_lookup = 0;
+   info.fail_on_binary_archive_miss = false;
+   info.support_indirect_command_buffers = false;
++  info.compile_flags = 0;
++  for (unsigned i = 0; i < 4; i++)
++    info.padding[i] = 0;
+ }
+ 
+ inline void
+@@ -1221,6 +1224,9 @@ InitializeMeshRenderPipelineInfo(WMTMeshRenderPipelineInfo &info) {
+   info.num_binary_archives_for_lookup = 0;
+   info.fail_on_binary_archive_miss = false;
+   info.support_indirect_command_buffers = false;
++  info.compile_flags = 0;
++  for (unsigned i = 0; i < 4; i++)
++    info.padding[i] = 0;
+ }
+ 
+ inline void
+diff --git a/src/winemetal/winemetal.h b/src/winemetal/winemetal.h
+index 646e21dac247fabe0d97315a12a667fa9bbcfc9a..41606a8602f8702d0181687257d103a2dc0b7a3e 100644
+--- a/src/winemetal/winemetal.h
++++ b/src/winemetal/winemetal.h
+@@ -610,6 +610,9 @@ WINEMETAL_API uint64_t NSString_lengthOfBytesUsingEncoding(obj_handle_t str, enu
+ 
+ WINEMETAL_API obj_handle_t NSObject_description(obj_handle_t nserror);
+ 
++#define WMT_COMPILE_FLAG_LOW_PRIORITY (1u << 0)
++#define WMT_IMMUTABLE_BUFFERS_LOW_PRIORITY (1u << 31)
++
+ struct WMTComputePipelineInfo {
+   obj_handle_t compute_function;
+   struct WMTConstMemoryPointer binary_archives_for_lookup;
+@@ -828,7 +831,8 @@ struct WMTRenderPipelineInfo {
+   uint8_t num_binary_archives_for_lookup;
+   bool fail_on_binary_archive_miss;
+   bool support_indirect_command_buffers;
+-  uint8_t padding[5];
++  uint8_t compile_flags;
++  uint8_t padding[4];
+ };
+ 
+ struct WMTMeshRenderPipelineInfo {
+@@ -854,7 +858,8 @@ struct WMTMeshRenderPipelineInfo {
+   uint8_t num_binary_archives_for_lookup;
+   bool fail_on_binary_archive_miss;
+   bool support_indirect_command_buffers;
+-  uint8_t padding[5];
++  uint8_t compile_flags;
++  uint8_t padding[4];
+ };
+ 
+ WINEMETAL_API obj_handle_t

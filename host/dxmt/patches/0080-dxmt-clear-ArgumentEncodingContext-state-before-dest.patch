@@ -1,0 +1,50 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 22:03:51 +0100
+Subject: [PATCH 80/85] dxmt: clear ArgumentEncodingContext state before
+ destroying CounterPool and ResidencySet
+
+---
+ src/dxmt/dxmt_command_queue.cpp | 1 +
+ src/dxmt/dxmt_context.hpp       | 9 ++++++++-
+ 2 files changed, 9 insertions(+), 1 deletion(-)
+
+diff --git a/src/dxmt/dxmt_command_queue.cpp b/src/dxmt/dxmt_command_queue.cpp
+index 22b39a0d947ab4f458a74cfcf839da9ce9904bab..d71c3323402366acd18cc5fd69d27f52191940d9 100644
+--- a/src/dxmt/dxmt_command_queue.cpp
++++ b/src/dxmt/dxmt_command_queue.cpp
+@@ -144,6 +144,7 @@ CommandQueue::~CommandQueue() {
+     auto &chunk = chunks[i];
+     chunk.reset();
+   };
++  argument_encoding_ctx.clearState(true);
+   if (visibility_pool_.ptr())
+     visibility_pool_->shutdown();
+   counter_pool.clear();
+diff --git a/src/dxmt/dxmt_context.hpp b/src/dxmt/dxmt_context.hpp
+index c7b6ea2e054bc7ca2226f8a2eabf753f69b98dd5..3611ffcd398fcf0e95b632246dde80244973f29c 100644
+--- a/src/dxmt/dxmt_context.hpp
++++ b/src/dxmt/dxmt_context.hpp
+@@ -537,7 +537,7 @@ public:
+     return {ibuf_alloc->buffer(), offset};
+   };
+ 
+-  void clearState() {
++  void clearState(bool release_queries = false) {
+     vbuf_ = {{}};
+     ibuf_ = {};
+     cbuf_ = {{}};
+@@ -545,6 +545,13 @@ public:
+     resview_ = {{}};
+     om_uav_ = {{}};
+     cs_uav_ = {{}};
++    so_ = {{}};
++    so_vertices_per_instance_ = 0;
++    if (release_queries) {
++      pending_queries_.clear();
++      active_visibility_query_count_ = 0;
++      deferred_visibility_query_stack_.clear();
++    }
+   }
+ 
+   template <PipelineKind kind> void encodeVertexBuffers(uint32_t ia_slot_mask, uint64_t argument_buffer_offset);

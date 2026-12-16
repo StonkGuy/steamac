@@ -1,0 +1,1123 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 20:32:20 +0100
+Subject: [PATCH 58/85] airconv,d3d11,dxmt,winemetal: harden vertex puller,
+ dummy SRVs, passthrough SO, capture and fault info
+
+---
+ src/airconv/airconv_public.h         |  18 ++
+ src/airconv/dxbc_converter.cpp       |  97 +++++++++--
+ src/airconv/nt/air_vertex_puller.cpp |  79 ++++++++-
+ src/airconv/nt/air_vertex_puller.hpp |   6 +-
+ src/airconv/nt/dxbc_io_helper.cpp    |  32 +++-
+ src/airconv/nt/dxbc_io_helper.hpp    |   4 +-
+ src/d3d11/d3d11_context_impl.cpp     |  78 +++++++--
+ src/d3d11/d3d11_context_state.hpp    |   1 +
+ src/d3d11/d3d11_device.cpp           |   6 +-
+ src/d3d11/d3d11_input_layout.cpp     |  41 ++++-
+ src/d3d11/d3d11_input_layout.hpp     |   2 +
+ src/d3d11/d3d11_shader.cpp           |  23 ++-
+ src/dxmt/dxmt_command_queue.cpp      |   5 +-
+ src/dxmt/dxmt_context.cpp            | 244 +++++++++++++++++++++++++--
+ src/dxmt/dxmt_context.hpp            |  38 +++--
+ src/winemetal/unix/winemetal_unix.c  |  36 +++-
+ 16 files changed, 624 insertions(+), 86 deletions(-)
+
+diff --git a/src/airconv/airconv_public.h b/src/airconv/airconv_public.h
+index a8a9ba187b2f1f00f6b77e704db03216b1ebbd3d..226705a4fe8d6798e56b580cd1528761d3d88036 100644
+--- a/src/airconv/airconv_public.h
++++ b/src/airconv/airconv_public.h
+@@ -51,6 +51,24 @@ enum MTL_SM50_SHADER_ARGUMENT_FLAG : uint32_t {
+   MTL_SM50_SHADER_ARGUMENT_TEXTURE_ARRAY = 1 << 6,
+   MTL_SM50_SHADER_ARGUMENT_READ_ACCESS = 1 << 10,
+   MTL_SM50_SHADER_ARGUMENT_WRITE_ACCESS = 1 << 11,
++  MTL_SM50_SHADER_ARGUMENT_TEX_TYPE_SHIFT = 12,
++  MTL_SM50_SHADER_ARGUMENT_TEX_TYPE_MASK = 0xFu << 12,
++  MTL_SM50_SHADER_ARGUMENT_TEX_1D = 1u << 12,
++  MTL_SM50_SHADER_ARGUMENT_TEX_1D_ARRAY = 2u << 12,
++  MTL_SM50_SHADER_ARGUMENT_TEX_2D = 3u << 12,
++  MTL_SM50_SHADER_ARGUMENT_TEX_2D_ARRAY = 4u << 12,
++  MTL_SM50_SHADER_ARGUMENT_TEX_2D_MS = 5u << 12,
++  MTL_SM50_SHADER_ARGUMENT_TEX_2D_MS_ARRAY = 6u << 12,
++  MTL_SM50_SHADER_ARGUMENT_TEX_3D = 7u << 12,
++  MTL_SM50_SHADER_ARGUMENT_TEX_CUBE = 8u << 12,
++  MTL_SM50_SHADER_ARGUMENT_TEX_CUBE_ARRAY = 9u << 12,
++  MTL_SM50_SHADER_ARGUMENT_TEX_BUFFER = 10u << 12,
++  MTL_SM50_SHADER_ARGUMENT_TEX_SCALAR_SHIFT = 16,
++  MTL_SM50_SHADER_ARGUMENT_TEX_SCALAR_MASK = 0x3u << 16,
++  MTL_SM50_SHADER_ARGUMENT_TEX_SCALAR_FLOAT = 0u << 16,
++  MTL_SM50_SHADER_ARGUMENT_TEX_SCALAR_UINT = 1u << 16,
++  MTL_SM50_SHADER_ARGUMENT_TEX_SCALAR_SINT = 2u << 16,
++  MTL_SM50_SHADER_ARGUMENT_TEX_SCALAR_DEPTH = 3u << 16,
+ };
+ 
+ struct MTL_SM50_SHADER_ARGUMENT {
+diff --git a/src/airconv/dxbc_converter.cpp b/src/airconv/dxbc_converter.cpp
+index 61bf97d3af6b09a65e465ba78c348f88881f2fe6..459fb979bf0c967e9f5338fb69255591848bf0c2 100644
+--- a/src/airconv/dxbc_converter.cpp
++++ b/src/airconv/dxbc_converter.cpp
+@@ -619,6 +619,8 @@ llvm::Error convert_dxbc_vertex_shader(
+   if (vertex_so) {
+     auto bv = func_signature.DefineInput(air::InputBaseVertex{});
+     auto vid = func_signature.DefineInput(air::InputVertexID{});
++    auto bi = func_signature.DefineInput(air::InputBaseInstance{});
++    auto iid = func_signature.DefineInput(air::InputInstanceID{});
+     auto so_table = func_signature.DefineInput(air::ArgumentBindingBuffer{
+       .buffer_size = {},
+       .location_index = SM50_BINDING_INDEX_STREAM_OUTPUT0,
+@@ -630,7 +632,7 @@ llvm::Error convert_dxbc_vertex_shader(
+       .raster_order_group = {}
+     });
+     epilogue.Add([=](llvm::Value *value, IOHelper &io) -> llvm::Expected<llvm::Value *> {
+-      return io.PopulateOutputStreamOutput(value, vertex_so, bv, vid, so_table);
++      return io.PopulateOutputStreamOutput(value, vertex_so, bv, vid, bi, iid, so_table);
+     });
+   }
+ 
+@@ -849,7 +851,31 @@ llvm::Error convertDXBC(
+ bool CheckGSBBIsPassThrough(dxmt::dxbc::BasicBlock *bb) {
+   using namespace dxmt::dxbc;
+   if (bb->instructions.any(patterns{
+-        [](InstNop &) { return false; }, [](InstMov &mov) { return false; },
++        [](InstNop &) { return false; },
++        [](InstMov &mov) {
++          if (mov._.saturate)
++            return true;
++          auto *dst = std::get_if<DstOperandOutput>(&mov.dst);
++          if (!dst)
++            return true;
++          auto check_swizzle = [&](Swizzle swizzle) {
++            for (uint8_t c = 0; c < 4; c++) {
++              if ((dst->_.mask & (1u << c)) && swizzle[c] != (int32_t)c)
++                return false;
++            }
++            return true;
++          };
++          if (auto *src = std::get_if<SrcOperandInput>(&mov.src)) {
++            return src->regid != dst->regid || src->_.abs || src->_.neg || !check_swizzle(src->_.swizzle);
++          }
++          if (auto *src_icp = std::get_if<SrcOperandInputICP>(&mov.src)) {
++            auto *cpid = std::get_if<uint32_t>(&src_icp->cpid);
++            auto *regid = std::get_if<uint32_t>(&src_icp->regid);
++            return !cpid || *cpid != 0 || !regid || *regid != dst->regid ||
++                   src_icp->_.abs || src_icp->_.neg || !check_swizzle(src_icp->_.swizzle);
++          }
++          return true;
++        },
+         [](InstEmit &) { return false; }, [](InstCut &) { return false; },
+         [](auto &) { return true; }
+       }))
+@@ -1067,21 +1093,60 @@ AIRCONV_API int SM50Initialize(
+     if (srv.resource_type == ResourceType::NonApplicable) {
+       flags |= MTL_SM50_SHADER_ARGUMENT_ELEMENT_WIDTH |
+                MTL_SM50_SHADER_ARGUMENT_BUFFER;
+-    } else if (srv.resource_type == ResourceType::TextureBuffer) {
+-      flags |= MTL_SM50_SHADER_ARGUMENT_TBUFFER_OFFSET |
+-               MTL_SM50_SHADER_ARGUMENT_TEXTURE;
+     } else {
+-      flags |= MTL_SM50_SHADER_ARGUMENT_TEXTURE_MINLOD_CLAMP |
+-               MTL_SM50_SHADER_ARGUMENT_TEXTURE;
+-      switch (srv.resource_type) {
+-      case ResourceType::Texture1DArray:
+-      case ResourceType::Texture2DArray:
+-      case ResourceType::Texture2DMultisampledArray:
+-      case ResourceType::TextureCubeArray:
+-        flags |= MTL_SM50_SHADER_ARGUMENT_TEXTURE_ARRAY;
+-        break;
+-      default:
+-        break;
++      if (srv.resource_type == ResourceType::TextureBuffer) {
++        flags |= MTL_SM50_SHADER_ARGUMENT_TBUFFER_OFFSET |
++                 MTL_SM50_SHADER_ARGUMENT_TEXTURE |
++                 MTL_SM50_SHADER_ARGUMENT_TEX_BUFFER;
++      } else {
++        flags |= MTL_SM50_SHADER_ARGUMENT_TEXTURE_MINLOD_CLAMP |
++                 MTL_SM50_SHADER_ARGUMENT_TEXTURE;
++        switch (srv.resource_type) {
++        case ResourceType::Texture1D:
++          flags |= MTL_SM50_SHADER_ARGUMENT_TEX_1D;
++          break;
++        case ResourceType::Texture1DArray:
++          flags |= MTL_SM50_SHADER_ARGUMENT_TEXTURE_ARRAY | MTL_SM50_SHADER_ARGUMENT_TEX_1D_ARRAY;
++          break;
++        case ResourceType::Texture2D:
++          flags |= MTL_SM50_SHADER_ARGUMENT_TEX_2D;
++          break;
++        case ResourceType::Texture2DArray:
++          flags |= MTL_SM50_SHADER_ARGUMENT_TEXTURE_ARRAY | MTL_SM50_SHADER_ARGUMENT_TEX_2D_ARRAY;
++          break;
++        case ResourceType::Texture2DMultisampled:
++          flags |= MTL_SM50_SHADER_ARGUMENT_TEX_2D_MS;
++          break;
++        case ResourceType::Texture2DMultisampledArray:
++          flags |= MTL_SM50_SHADER_ARGUMENT_TEXTURE_ARRAY | MTL_SM50_SHADER_ARGUMENT_TEX_2D_MS_ARRAY;
++          break;
++        case ResourceType::Texture3D:
++          flags |= MTL_SM50_SHADER_ARGUMENT_TEX_3D;
++          break;
++        case ResourceType::TextureCube:
++          flags |= MTL_SM50_SHADER_ARGUMENT_TEX_CUBE;
++          break;
++        case ResourceType::TextureCubeArray:
++          flags |= MTL_SM50_SHADER_ARGUMENT_TEXTURE_ARRAY | MTL_SM50_SHADER_ARGUMENT_TEX_CUBE_ARRAY;
++          break;
++        default:
++          break;
++        }
++      }
++      if (srv.compared) {
++        flags |= MTL_SM50_SHADER_ARGUMENT_TEX_SCALAR_DEPTH;
++      } else {
++        switch (srv.scaler_type) {
++        case ScalerDataType::Uint:
++          flags |= MTL_SM50_SHADER_ARGUMENT_TEX_SCALAR_UINT;
++          break;
++        case ScalerDataType::Int:
++          flags |= MTL_SM50_SHADER_ARGUMENT_TEX_SCALAR_SINT;
++          break;
++        default:
++          flags |= MTL_SM50_SHADER_ARGUMENT_TEX_SCALAR_FLOAT;
++          break;
++        }
+       }
+     }
+     if (srv.read || srv.sampled || srv.compared) {
+diff --git a/src/airconv/nt/air_vertex_puller.cpp b/src/airconv/nt/air_vertex_puller.cpp
+index 429c66487c400d4a9bc557e4304f3c547661e63a..fa994a4751536fdadcf53f7daf8a217442b7bc58 100644
+--- a/src/airconv/nt/air_vertex_puller.cpp
++++ b/src/airconv/nt/air_vertex_puller.cpp
+@@ -26,19 +26,92 @@
+ 
+ namespace dxmt::air {
+ 
++uint32_t
++VertexPuller::attributeFormatSize(MTLVertexFormat format) {
++  switch (format) {
++  case MTLVertexFormat::UChar:
++  case MTLVertexFormat::Char:
++  case MTLVertexFormat::UCharNormalized:
++  case MTLVertexFormat::CharNormalized:
++    return 1;
++  case MTLVertexFormat::UChar2:
++  case MTLVertexFormat::Char2:
++  case MTLVertexFormat::UChar2Normalized:
++  case MTLVertexFormat::Char2Normalized:
++  case MTLVertexFormat::UShort:
++  case MTLVertexFormat::Short:
++  case MTLVertexFormat::UShortNormalized:
++  case MTLVertexFormat::ShortNormalized:
++  case MTLVertexFormat::Half:
++    return 2;
++  case MTLVertexFormat::UChar4:
++  case MTLVertexFormat::Char4:
++  case MTLVertexFormat::UChar4Normalized:
++  case MTLVertexFormat::Char4Normalized:
++  case MTLVertexFormat::UChar4Normalized_BGRA:
++  case MTLVertexFormat::UShort2:
++  case MTLVertexFormat::Short2:
++  case MTLVertexFormat::UShort2Normalized:
++  case MTLVertexFormat::Short2Normalized:
++  case MTLVertexFormat::Half2:
++  case MTLVertexFormat::Float:
++  case MTLVertexFormat::Int:
++  case MTLVertexFormat::UInt:
++  case MTLVertexFormat::Int1010102Normalized:
++  case MTLVertexFormat::UInt1010102Normalized:
++  case MTLVertexFormat::FloatRG11B10:
++  case MTLVertexFormat::FloatRGB9E5:
++    return 4;
++  case MTLVertexFormat::UShort4:
++  case MTLVertexFormat::Short4:
++  case MTLVertexFormat::UShort4Normalized:
++  case MTLVertexFormat::Short4Normalized:
++  case MTLVertexFormat::Half4:
++  case MTLVertexFormat::Float2:
++  case MTLVertexFormat::Int2:
++  case MTLVertexFormat::UInt2:
++    return 8;
++  case MTLVertexFormat::Float3:
++  case MTLVertexFormat::Int3:
++  case MTLVertexFormat::UInt3:
++    return 12;
++  case MTLVertexFormat::Float4:
++  case MTLVertexFormat::Int4:
++  case MTLVertexFormat::UInt4:
++    return 16;
++  case MTLVertexFormat::Invalid:
++    return 0;
++  }
++  return 0;
++}
++
+ llvm::Value *
+-VertexPuller::PullVec4(MTLVertexFormat format, llvm::Value *BaseAddress, llvm::Value *ByteOffset) {
++VertexPuller::PullVec4(
++    MTLVertexFormat format, llvm::Value *BaseAddress, llvm::Value *ByteOffset, llvm::Value *BufferLength
++) {
+   using namespace llvm;
+ 
++  uint32_t fmt_size = attributeFormatSize(format);
+   auto current = ir.GetInsertBlock();
+ 
+   auto pull_vertex = BasicBlock::Create(ir.getContext(), "vertex_pull_start", current->getParent());
+   auto continuation = BasicBlock::Create(ir.getContext(), "vertex_pull_done", current->getParent());
+ 
+-  ir.CreateCondBr(ir.CreateIsNull(BaseAddress), continuation, pull_vertex);
++  llvm::Value *offset_64 =
++      ByteOffset->getType()->isIntegerTy(64) ? ByteOffset : ir.CreateZExt(ByteOffset, ir.getInt64Ty());
++  llvm::Value *skip_pull = ir.CreateIsNull(BaseAddress);
++  if (fmt_size == 0) {
++    skip_pull = ir.getTrue();
++  } else if (BufferLength) {
++    auto length_64 = ir.CreateZExt(BufferLength, ir.getInt64Ty());
++    auto end_64 = ir.CreateAdd(offset_64, ir.getInt64(fmt_size));
++    skip_pull = ir.CreateOr(skip_pull, ir.CreateICmpUGT(end_64, length_64));
++  }
++
++  ir.CreateCondBr(skip_pull, continuation, pull_vertex);
+   ir.SetInsertPoint(pull_vertex);
+ 
+-  auto value = PullVec4Checked(format, BaseAddress, ByteOffset);
++  auto value = PullVec4Checked(format, BaseAddress, offset_64);
+ 
+   ir.CreateBr(continuation);
+   ir.SetInsertPoint(continuation);
+diff --git a/src/airconv/nt/air_vertex_puller.hpp b/src/airconv/nt/air_vertex_puller.hpp
+index e65195f2c4a6e3ee0ac33ae1e874f4beb1318e7d..280eb913d413380f3e5e9bf94fb9b93572926bcb 100644
+--- a/src/airconv/nt/air_vertex_puller.hpp
++++ b/src/airconv/nt/air_vertex_puller.hpp
+@@ -88,7 +88,11 @@ class VertexPuller {
+ public:
+   VertexPuller(llvm::air::AIRBuilder &air, llvm::Module &module) : air(air), ir(air.builder), module(module) {}
+ 
+-  llvm::Value *PullVec4(MTLVertexFormat Format, llvm::Value *BaseAddress, llvm::Value *ByteOffset);
++  static uint32_t attributeFormatSize(MTLVertexFormat Format);
++
++  llvm::Value *PullVec4(
++      MTLVertexFormat Format, llvm::Value *BaseAddress, llvm::Value *ByteOffset, llvm::Value *BufferLength = nullptr
++  );
+ 
+ private:
+   llvm::Value *PullVec4Checked(MTLVertexFormat Format, llvm::Value *BaseAddress, llvm::Value *ByteOffset);
+diff --git a/src/airconv/nt/dxbc_io_helper.cpp b/src/airconv/nt/dxbc_io_helper.cpp
+index 624cba4eaff12d7951293181667b52cab8a4a289..d9db3daced72ad26fa4d3dd78fef09e53ea88292 100644
+--- a/src/airconv/nt/dxbc_io_helper.cpp
++++ b/src/airconv/nt/dxbc_io_helper.cpp
+@@ -246,10 +246,13 @@ IOHelper::PullVertexInput(
+   );
+   auto base_addr = builder.CreateExtractValue(vertex_buffer_entry, {0});
+   auto stride = builder.CreateExtractValue(vertex_buffer_entry, {1});
+-  auto byte_offset =
+-      builder.CreateAdd(builder.CreateMul(stride, index), builder.getInt32(element_info.aligned_byte_offset));
++  auto length = builder.CreateExtractValue(vertex_buffer_entry, {2});
++  auto byte_offset = builder.CreateAdd(
++      builder.CreateMul(builder.CreateZExt(stride, types._long), builder.CreateZExt(index, types._long)),
++      builder.getInt64(element_info.aligned_byte_offset)
++  );
+   air::VertexPuller puller(air, *function->getParent());
+-  auto vec4 = puller.PullVec4((air::MTLVertexFormat)element_info.format, base_addr, byte_offset);
++  auto vec4 = puller.PullVec4((air::MTLVertexFormat)element_info.format, base_addr, byte_offset, length);
+   if (vec4->getType() == types._float4) {
+     return StoreAtVec4ArrayMasked(io.input.ptr_float4, builder.getInt32(element_info.reg), vec4, mask);
+   } else if (vec4->getType() == types._int4) {
+@@ -374,10 +377,14 @@ IOHelper::PopulateDefaultCoverageMask(llvm::Value *StructRet, uint32_t to_elemen
+ llvm::Value *
+ IOHelper::PopulateOutputStreamOutput(
+     llvm::Value *StructRet, const SM50_SHADER_EMULATE_VERTEX_STREAM_OUTPUT_DATA *vertex_so,
+-    uint32_t base_vertex_arg_index, uint32_t vertex_id_arg_index, uint32_t stream_output_table_arg_index
++    uint32_t base_vertex_arg_index, uint32_t vertex_id_arg_index,
++    uint32_t base_instance_arg_index, uint32_t instance_id_arg_index,
++    uint32_t stream_output_table_arg_index
+ ) {
+   auto base_vertex = function->getArg(base_vertex_arg_index);
+   auto vertex_id = function->getArg(vertex_id_arg_index);
++  auto base_instance = function->getArg(base_instance_arg_index);
++  auto instance_id = function->getArg(instance_id_arg_index);
+   auto so_entries_type = types._dxmt_stream_output_buffer_entry;
+   auto so_entries = ir.CreateBitCast(
+       function->getArg(stream_output_table_arg_index),
+@@ -385,20 +392,35 @@ IOHelper::PopulateOutputStreamOutput(
+   );
+   auto slot0_entry = ir.CreateLoad(so_entries_type, ir.CreateConstInBoundsGEP1_32(so_entries_type, so_entries, 0));
+   auto slot0 = ir.CreateExtractValue(slot0_entry, {0});
++  auto vpi_ptr = ir.CreateExtractValue(slot0_entry, {1});
++  auto vertices_per_instance = ir.CreateTrunc(ir.CreatePtrToInt(vpi_ptr, types._long), types._int);
+   auto adjusted_vertex_id = ir.CreateSub(vertex_id, base_vertex);
++  auto adjusted_instance_id = ir.CreateSub(instance_id, base_instance);
++  auto linear_vertex_id = ir.CreateAdd(
++      ir.CreateMul(adjusted_instance_id, vertices_per_instance), adjusted_vertex_id
++  );
+   auto output_regs = ir.CreateBitOrPointerCast(io.output.ptr_int4, llvm::PointerType::get(types._int, 0));
++
++  auto current = ir.GetInsertBlock();
++  auto so_write = llvm::BasicBlock::Create(ir.getContext(), "so_write", current->getParent());
++  auto so_done = llvm::BasicBlock::Create(ir.getContext(), "so_done", current->getParent());
++  ir.CreateCondBr(ir.CreateIsNull(slot0), so_done, so_write);
++
++  ir.SetInsertPoint(so_write);
+   for (unsigned i = 0; i < vertex_so->num_elements; i++) {
+     auto &element = vertex_so->elements[i];
+     if (element.reg_id == 0xffffffff)
+       continue;
+     auto ptr = ir.CreateConstGEP1_32(types._int, output_regs, (unsigned)(element.reg_id * 4 + element.component));
+     auto target_offset = ir.CreateAdd(
+-        ir.CreateMul(adjusted_vertex_id, air.getInt(vertex_so->strides[element.output_slot /* expected to be 0 */])),
++        ir.CreateMul(linear_vertex_id, air.getInt(vertex_so->strides[element.output_slot /* expected to be 0 */])),
+         air.getInt(element.offset)
+     );
+     auto target_ptr = ir.CreateGEP(types._int, slot0, {ir.CreateLShr(target_offset, 2)});
+     ir.CreateStore(ir.CreateLoad(types._int, ptr), target_ptr, true);
+   }
++  ir.CreateBr(so_done);
++  ir.SetInsertPoint(so_done);
+   return StructRet;
+ }
+ 
+diff --git a/src/airconv/nt/dxbc_io_helper.hpp b/src/airconv/nt/dxbc_io_helper.hpp
+index deeb40037240e7ebe452725ff14760796e59034f..748d1c506e561144943789cb52ec6d66b349218b 100644
+--- a/src/airconv/nt/dxbc_io_helper.hpp
++++ b/src/airconv/nt/dxbc_io_helper.hpp
+@@ -68,7 +68,9 @@ public:
+ 
+   llvm::Value *PopulateOutputStreamOutput(
+       llvm::Value *StructRet, const SM50_SHADER_EMULATE_VERTEX_STREAM_OUTPUT_DATA *VertexSO,
+-      uint32_t BaseVertexArgumentIndex, uint32_t VertexIDArgumentIndex, uint32_t StreamOutputTableArgumentIndex
++      uint32_t BaseVertexArgumentIndex, uint32_t VertexIDArgumentIndex,
++      uint32_t BaseInstanceArgumentIndex, uint32_t InstanceIDArgumentIndex,
++      uint32_t StreamOutputTableArgumentIndex
+   );
+ 
+   void PopulateMeshOutputRenderTargetArrayIndex(uint32_t FromRegister, uint32_t Mask, llvm::Value *PrimitiveId);
+diff --git a/src/d3d11/d3d11_context_impl.cpp b/src/d3d11/d3d11_context_impl.cpp
+index c3fe9c6600191d50c2e2750dac24581f3aa401c0..9c887881fa38220157efe5f486bc969d374e79a2 100644
+--- a/src/d3d11/d3d11_context_impl.cpp
++++ b/src/d3d11/d3d11_context_impl.cpp
+@@ -1391,6 +1391,7 @@ public:
+     uint32_t ControlPointCount;
+     if(!to_metal_primitive_type(state_.InputAssembler.Topology, Primitive, ControlPointCount))
+       return;
++    PrepareStreamOutputDraw(VertexCount);
+     DrawCallStatus status = PreDraw<false>();
+     if (status == DrawCallStatus::Invalid)
+       return;
+@@ -1411,6 +1412,7 @@ public:
+       cmd.base_instance = 0;
+       cmd.instance_count = 1;
+     });
++    AppendStreamOutput(VertexCount, StartVertexLocation);
+   }
+ 
+   void
+@@ -1467,6 +1469,7 @@ public:
+     uint32_t ControlPointCount;
+     if (!to_metal_primitive_type(state_.InputAssembler.Topology, Primitive, ControlPointCount))
+       return;
++    PrepareStreamOutputDraw(VertexCountPerInstance);
+     DrawCallStatus status = PreDraw<false>();
+     if (status == DrawCallStatus::Invalid)
+       return;
+@@ -1490,6 +1493,7 @@ public:
+       cmd.instance_count = InstanceCount;
+       cmd.base_instance = StartInstanceLocation;
+     });
++    AppendStreamOutput(VertexCountPerInstance * InstanceCount, StartVertexLocation);
+   }
+ 
+   void
+@@ -2359,7 +2363,7 @@ public:
+         bool replaced = false;
+         auto &entry = state_.StreamOutput.Targets.bind(slot, {pBuffer}, replaced);
+         if (!replaced) {
+-          auto offset = pOffsets ? pOffsets[slot] : 0;
++          auto offset = pOffsets ? (pOffsets[slot] == ~0u ? entry.Offset : pOffsets[slot]) : 0u;
+           if (offset != entry.Offset) {
+             state_.StreamOutput.Targets.set_dirty(slot);
+             entry.Offset = offset;
+@@ -2370,7 +2374,7 @@ public:
+           continue;
+         }
+         entry.Buffer = pBuffer;
+-        entry.Offset = pOffsets ? pOffsets[slot] : 0;
++        entry.Offset = (pOffsets && pOffsets[slot] != ~0u) ? pOffsets[slot] : 0u;
+         SOResolveSRVHazard(pBuffer);
+         ResolveIAHazard(pBuffer);
+         /**
+@@ -4680,22 +4684,31 @@ public:
+         dsv_info.PixelFormat = state_.OutputMerger.DSV->pixelFormat();
+         dsv_info.ReadOnlyFlags =  state_.OutputMerger.DSV->readonlyFlags();
+       } else if (effective_render_target == 0) {
++        bool has_so = state_.StreamOutput.Targets.test_bound(0) &&
++            com_cast<IMTLD3D11StreamOutputLayout>(state_.ShaderStages[PipelineStage::Geometry].Shader.ptr()) != nullptr;
+         if (!state_.OutputMerger.UAVs.any_bound()) {
+-          DEBUG("No rendering attachment or uav is bounded");
+-          return false;
+-        }
+-        D3D11_ASSERT(state_.Rasterizer.NumViewports);
+-        IMTLD3D11RasterizerState *state =
+-            state_.Rasterizer.RasterizerState ? state_.Rasterizer.RasterizerState : default_rasterizer_state;
+-        auto &viewport = state_.Rasterizer.viewports[0];
+-        render_target_width = viewport.Width;
+-        render_target_height = viewport.Height;
+-        sample_count = state->UAVOnlySampleCount();
+-        if (!(render_target_width && render_target_height)) {
+-          ERR("uav only rendering is enabled but viewport is empty");
+-          return false;
++          if (!has_so) {
++            DEBUG("No rendering attachment or uav is bounded");
++            return false;
++          }
++          render_target_width = 1;
++          render_target_height = 1;
++          sample_count = 1;
++          uav_only = true;
++        } else {
++          D3D11_ASSERT(state_.Rasterizer.NumViewports);
++          IMTLD3D11RasterizerState *state =
++              state_.Rasterizer.RasterizerState ? state_.Rasterizer.RasterizerState : default_rasterizer_state;
++          auto &viewport = state_.Rasterizer.viewports[0];
++          render_target_width = viewport.Width;
++          render_target_height = viewport.Height;
++          sample_count = state->UAVOnlySampleCount();
++          if (!(render_target_width && render_target_height)) {
++            ERR("uav only rendering is enabled but viewport is empty");
++            return false;
++          }
++          uav_only = true;
+         }
+-        uav_only = true;
+       }
+ 
+       auto allocated_encoder_argbuf_size = AllocateCommandData<uint64_t>(1);
+@@ -5231,6 +5244,39 @@ public:
+     return true;
+   }
+ 
++  void
++  PrepareStreamOutputDraw(uint32_t vertices_per_instance) {
++    if (likely(!state_.StreamOutput.Targets.test_bound(0)))
++      return;
++    if (state_.StreamOutput.VerticesPerInstance != vertices_per_instance) {
++      state_.StreamOutput.VerticesPerInstance = vertices_per_instance;
++      state_.StreamOutput.Targets.set_dirty(0);
++      EmitST([vertices_per_instance](ArgumentEncodingContext &enc) {
++        enc.setStreamOutputVerticesPerInstance(vertices_per_instance);
++      });
++    }
++  }
++
++  void
++  AppendStreamOutput(uint32_t total_vertices, uint32_t start_vertex) {
++    if (likely(!state_.StreamOutput.Targets.test_bound(0)))
++      return;
++    if (state_.InputAssembler.Topology != D3D_PRIMITIVE_TOPOLOGY_POINTLIST || start_vertex != 0)
++      return;
++    auto so_layout = com_cast<IMTLD3D11StreamOutputLayout>(state_.ShaderStages[PipelineStage::Geometry].Shader.ptr());
++    if (!so_layout)
++      return;
++    MTL_SHADER_STREAM_OUTPUT_ELEMENT_DESC *elements = nullptr;
++    uint32_t strides[4] = {};
++    so_layout->GetStreamOutputElements(&elements, strides);
++    if (!strides[0])
++      return;
++    state_.StreamOutput.Targets[0].Offset += total_vertices * strides[0];
++    uint32_t new_offset = state_.StreamOutput.Targets[0].Offset;
++    state_.StreamOutput.Targets.set_dirty(0);
++    EmitST([new_offset](ArgumentEncodingContext &enc) { enc.bindStreamOutputBufferOffset(0, new_offset); });
++  }
++
+   void
+   UpdateSOTargets() {
+     if (!state_.ShaderStages[PipelineStage::Geometry].Shader)
+diff --git a/src/d3d11/d3d11_context_state.hpp b/src/d3d11/d3d11_context_state.hpp
+index ce748ffdb61c1419023fa6d70bc2066432478443..ab60ce711323a297652448a60cf32f5aac57e701 100644
+--- a/src/d3d11/d3d11_context_state.hpp
++++ b/src/d3d11/d3d11_context_state.hpp
+@@ -144,6 +144,7 @@ template <> struct redundant_binding_trait<STREAM_OUTPUT_BUFFER_B> {
+ 
+ struct D3D11StreamOutputStageState {
+   BindingSet<STREAM_OUTPUT_BUFFER_B, 4> Targets;
++  uint32_t VerticesPerInstance = 0;
+ };
+ 
+ struct D3D11RasterizerStageState {
+diff --git a/src/d3d11/d3d11_device.cpp b/src/d3d11/d3d11_device.cpp
+index a9fbe59c44313b1e4aea22345221857cd0379fb8..62009d5e600094500778e8c9ca6a0724397f3db8 100644
+--- a/src/d3d11/d3d11_device.cpp
++++ b/src/d3d11/d3d11_device.cpp
+@@ -273,11 +273,7 @@ public:
+       WARN("Class linkage not supported");
+ 
+     if (NumEntries > 0 && RasterizedStream == D3D11_SO_NO_RASTERIZED_STREAM &&
+-        ((char *)pShaderBytecode)[0] == 'D' &&
+-        ((char *)pShaderBytecode)[1] == 'X' &&
+-        ((char *)pShaderBytecode)[2] == 'B' &&
+-        ((char *)pShaderBytecode)[3] == 'C') {
+-      // FIXME: ensure the input shader is a vertex shader
++        CanEmulateStreamOutput(pShaderBytecode, BytecodeLength)) {
+       WARN("Emulate stream output");
+ 
+       Com<IMTLD3D11StreamOutputLayout> so_layout;
+diff --git a/src/d3d11/d3d11_input_layout.cpp b/src/d3d11/d3d11_input_layout.cpp
+index 8c03b2b1b08d9ef9feb955672a80e2e2e725ab3c..296da18e0da4dd3b13afbb4e59c0981b3cf20ce6 100644
+--- a/src/d3d11/d3d11_input_layout.cpp
++++ b/src/d3d11/d3d11_input_layout.cpp
+@@ -1,6 +1,9 @@
+ #include "d3d11_input_layout.hpp"
++#include "DXBCParser/ShaderBinary.h"
++#include "airconv_public.h"
+ #include "d3d11_device_child.hpp"
+ #include "DXBCParser/DXBCUtils.h"
++#include "DXBCParser/BlobContainer.h"
+ #include "d3d11_shader.hpp"
+ #include "d3d11_state_object.hpp"
+ #include "dxmt_format.hpp"
+@@ -185,8 +188,11 @@ HRESULT ExtractMTLStreamOutputElements(
+   uint32_t element_count = 0;
+   CSignatureParser parser;
+   HRESULT hr = DXBCGetOutputSignature(pShaderBytecode, &parser);
+-  if (FAILED(hr)) {
+-    return hr;
++  if (FAILED(hr) || parser.GetNumParameters() == 0) {
++    hr = DXBCGetInputSignature(pShaderBytecode, &parser);
++    if (FAILED(hr)) {
++      return hr;
++    }
+   }
+   const D3D11_SIGNATURE_PARAMETER *pParameters;
+   auto numParameters = parser.GetParameters(&pParameters);
+@@ -252,6 +258,37 @@ HRESULT ExtractMTLStreamOutputElements(
+   return S_OK;
+ }
+ 
++bool
++CanEmulateStreamOutput(const void *pShaderBytecode, SIZE_T BytecodeLength) {
++  using namespace microsoft;
++  if (!pShaderBytecode || BytecodeLength < 4)
++    return false;
++  CDXBCParser parser;
++  if (parser.ReadDXBC(pShaderBytecode, BytecodeLength) != S_OK)
++    return false;
++  UINT codeBlobIdx = parser.FindNextMatchingBlob(DXBC_GenericShaderEx);
++  if (codeBlobIdx == DXBC_BLOB_NOT_FOUND)
++    codeBlobIdx = parser.FindNextMatchingBlob(DXBC_GenericShader);
++  if (codeBlobIdx == DXBC_BLOB_NOT_FOUND)
++    return false;
++  D3D10ShaderBinary::CShaderCodeParser codeParser((CShaderToken *)(BYTE *)parser.GetBlob(codeBlobIdx));
++  auto type = codeParser.ShaderType();
++  if (type == D3D10_SB_VERTEX_SHADER)
++    return true;
++  if (type != D3D10_SB_GEOMETRY_SHADER)
++    return false;
++  sm50_shader_t sm50 = nullptr;
++  sm50_error_t err = nullptr;
++  MTL_SHADER_REFLECTION refl{};
++  if (SM50Initialize(pShaderBytecode, BytecodeLength, &sm50, &refl, &err)) {
++    if (err)
++      SM50FreeError(err);
++    return false;
++  }
++  SM50Destroy(sm50);
++  return refl.GeometryShader.GSPassThrough != ~0u;
++}
++
+ template <>
+ HRESULT StateObjectCache<MTL_STREAM_OUTPUT_DESC, IMTLD3D11StreamOutputLayout>::
+     CreateStateObject(const MTL_STREAM_OUTPUT_DESC *pSOLayoutDesc,
+diff --git a/src/d3d11/d3d11_input_layout.hpp b/src/d3d11/d3d11_input_layout.hpp
+index 421cb3eed1dd1d85a7e3224418fdc410a55bb731..bc4d7200a9f30f3bb6b7513afe362d54bb905019 100644
+--- a/src/d3d11/d3d11_input_layout.hpp
++++ b/src/d3d11/d3d11_input_layout.hpp
+@@ -64,6 +64,8 @@ HRESULT ExtractMTLStreamOutputElements(
+     MTL_SHADER_STREAM_OUTPUT_ELEMENT_DESC *pStreamOut,
+     uint32_t *pNumElementsOut);
+ 
++bool CanEmulateStreamOutput(const void *pShaderBytecode, SIZE_T BytecodeLength);
++
+ } // namespace dxmt
+ 
+ using MTL_INPUT_LAYOUT_DESC = std::vector<MTL_SHADER_INPUT_LAYOUT_ELEMENT_DESC>;
+diff --git a/src/d3d11/d3d11_shader.cpp b/src/d3d11/d3d11_shader.cpp
+index 38274d405b93eb263223fbcc34d103ea3d781893..c9f34f3792b8dcaa6744cc2f4f6d613917cd9e05 100644
+--- a/src/d3d11/d3d11_shader.cpp
++++ b/src/d3d11/d3d11_shader.cpp
+@@ -161,15 +161,19 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
+     data_gs_passthrough.type = SM50_SHADER_GS_PASS_THROUGH;
+     data_gs_passthrough.DataEncoded = variant.gs_passthrough;
+     data_gs_passthrough.RasterizationDisabled = variant.rasterization_disabled;
+-    data_gs_passthrough.next = common;
++    data_gs_passthrough.next = &data_ia_layout;
++    data_ia_layout.type = SM50_SHADER_IA_INPUT_LAYOUT;
++    data_ia_layout.next = common;
++    data_ia_layout.index_buffer_format = SM50_INDEX_BUFFER_FORMAT_NONE;
+     if (variant.input_layout_handle) {
+-      data_gs_passthrough.next = &data_ia_layout;
+-      data_ia_layout.type = SM50_SHADER_IA_INPUT_LAYOUT;
+-      data_ia_layout.next = common;
+       data_ia_layout.slot_mask = variant.input_layout_handle->input_slot_mask();
+       data_ia_layout
+           .num_elements = variant.input_layout_handle->input_layout_element(
+           (MTL_SHADER_INPUT_LAYOUT_ELEMENT_DESC **)&data_ia_layout.elements);
++    } else {
++      data_ia_layout.slot_mask = 0;
++      data_ia_layout.num_elements = 0;
++      data_ia_layout.elements = nullptr;
+     }
+ 
+     auto sm50_handle = shader->acquire_sm50();
+@@ -380,16 +384,21 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
+                 (MTL_SHADER_STREAM_OUTPUT_ELEMENT_DESC **)&data_so.elements,
+                 data_so.strides);
+ 
++    data_so.next = &data_vertex_pulling;
++    data_vertex_pulling.type = SM50_SHADER_IA_INPUT_LAYOUT;
++    data_vertex_pulling.next = common;
++    data_vertex_pulling.index_buffer_format = SM50_INDEX_BUFFER_FORMAT_NONE;
+     if (variant.input_layout_handle) {
+-      data_so.next = &data_vertex_pulling;
+-      data_vertex_pulling.type = SM50_SHADER_IA_INPUT_LAYOUT;
+-      data_vertex_pulling.next = common;
+       data_vertex_pulling.slot_mask =
+           variant.input_layout_handle->input_slot_mask();
+       data_vertex_pulling.num_elements =
+           variant.input_layout_handle->input_layout_element(
+               (MTL_SHADER_INPUT_LAYOUT_ELEMENT_DESC **)&data_vertex_pulling
+                   .elements);
++    } else {
++      data_vertex_pulling.slot_mask = 0;
++      data_vertex_pulling.num_elements = 0;
++      data_vertex_pulling.elements = nullptr;
+     }
+ 
+     auto sm50_handle = shader->acquire_sm50();
+diff --git a/src/dxmt/dxmt_command_queue.cpp b/src/dxmt/dxmt_command_queue.cpp
+index ea381cecaa463cac0a3eacc57a96e8c23f7152d9..d0d49d1d62112b5cb45ccdec777430d2a5173a80 100644
+--- a/src/dxmt/dxmt_command_queue.cpp
++++ b/src/dxmt/dxmt_command_queue.cpp
+@@ -203,7 +203,10 @@ CommandQueue::CommitChunkInternal(CommandChunk &chunk, uint64_t seq) {
+     std::time_t now;
+     std::time(&now);
+     std::strftime(filename, 1024, "_%H'%M'%S_%m-%d-%y.gputrace", std::localtime(&now));
+-    auto fileUrl = env::getUnixPath(env::getExeBaseName() + "_F." + std::to_string(chunk.frame_) + filename);
++    std::string capture_dir = env::getEnvVar("DXMT_CAPTURE_DIR");
++    std::string capture_base = env::getExeBaseName() + "_F." + std::to_string(chunk.frame_) + filename;
++    std::string fileUrl =
++        !capture_dir.empty() ? (capture_dir + "/" + capture_base) : env::getUnixPath(capture_base);
+     WARN("A new capture will be saved to ", fileUrl);
+     info.output_url.set(fileUrl.c_str());
+ 
+diff --git a/src/dxmt/dxmt_context.cpp b/src/dxmt/dxmt_context.cpp
+index ca04b65cbb8a5325c1e1206781297c504c8c7ff7..171ea0a12e1bf89a6e031d64a22029e66517f523 100644
+--- a/src/dxmt/dxmt_context.cpp
++++ b/src/dxmt/dxmt_context.cpp
+@@ -99,13 +99,223 @@ ArgumentEncodingContext::ArgumentEncodingContext(CommandQueue &queue, WMT::Devic
+ };
+ 
+ ArgumentEncodingContext::~ArgumentEncodingContext() {
+-  if (dummy_cbuffer_resident_ && residency_set_ && dummy_cbuffer_) {
+-    residency_set_->remove(dummy_cbuffer_, dummy_cbuffer_info_.length);
+-    dummy_cbuffer_resident_ = false;
++  if (residency_set_) {
++    if (dummy_cbuffer_resident_ && dummy_cbuffer_) {
++      residency_set_->remove(dummy_cbuffer_, dummy_cbuffer_info_.length);
++      dummy_cbuffer_resident_ = false;
++    }
++    if (dummy_tbuffer_resident_ && dummy_tbuffer_) {
++      residency_set_->remove(dummy_tbuffer_, 16);
++      dummy_tbuffer_resident_ = false;
++    }
++    for (auto &entry : dummy_srv_textures_) {
++      if (entry.resident && entry.texture) {
++        residency_set_->remove(entry.texture, 0);
++        entry.resident = false;
++      }
++    }
+   }
+   wsi::aligned_free(dummy_cbuffer_host_);
+ };
+ 
++void
++ArgumentEncodingContext::setResidencySet(ResidencySetTracker *residency_set) {
++  if (residency_set_) {
++    if (dummy_cbuffer_resident_ && dummy_cbuffer_) {
++      residency_set_->remove(dummy_cbuffer_, dummy_cbuffer_info_.length);
++      dummy_cbuffer_resident_ = false;
++    }
++    if (dummy_tbuffer_resident_ && dummy_tbuffer_) {
++      residency_set_->remove(dummy_tbuffer_, 16);
++      dummy_tbuffer_resident_ = false;
++    }
++    for (auto &entry : dummy_srv_textures_) {
++      if (entry.resident && entry.texture) {
++        residency_set_->remove(entry.texture, 0);
++        entry.resident = false;
++      }
++    }
++  }
++  residency_set_ = residency_set;
++  if (residency_set_) {
++    if (dummy_cbuffer_) {
++      residency_set_->add(dummy_cbuffer_, dummy_cbuffer_info_.length);
++      dummy_cbuffer_resident_ = true;
++    }
++    if (dummy_tbuffer_) {
++      residency_set_->add(dummy_tbuffer_, 16);
++      dummy_tbuffer_resident_ = true;
++    }
++    for (size_t i = 0; i < dummy_srv_textures_.size(); i++) {
++      auto &entry = dummy_srv_textures_[i];
++      size_t tex_type = i / kDummySRVScalarCount;
++      if (entry.texture && tex_type != (MTL_SM50_SHADER_ARGUMENT_TEX_BUFFER >> MTL_SM50_SHADER_ARGUMENT_TEX_TYPE_SHIFT)) {
++        residency_set_->add(entry.texture, 0);
++        entry.resident = true;
++      }
++    }
++  }
++}
++
++ArgumentEncodingContext::DummySRVTexture &
++ArgumentEncodingContext::getDummySRVTexture(uint32_t arg_flags) {
++  uint32_t tex_type = (arg_flags & MTL_SM50_SHADER_ARGUMENT_TEX_TYPE_MASK) >> MTL_SM50_SHADER_ARGUMENT_TEX_TYPE_SHIFT;
++  if (tex_type == 0 || tex_type >= kDummySRVTexTypeCount) {
++    if (arg_flags & MTL_SM50_SHADER_ARGUMENT_TBUFFER_OFFSET)
++      tex_type = MTL_SM50_SHADER_ARGUMENT_TEX_BUFFER >> MTL_SM50_SHADER_ARGUMENT_TEX_TYPE_SHIFT;
++    else if (arg_flags & MTL_SM50_SHADER_ARGUMENT_TEXTURE_ARRAY)
++      tex_type = MTL_SM50_SHADER_ARGUMENT_TEX_2D_ARRAY >> MTL_SM50_SHADER_ARGUMENT_TEX_TYPE_SHIFT;
++    else
++      tex_type = MTL_SM50_SHADER_ARGUMENT_TEX_2D >> MTL_SM50_SHADER_ARGUMENT_TEX_TYPE_SHIFT;
++  }
++  uint32_t scalar = (arg_flags & MTL_SM50_SHADER_ARGUMENT_TEX_SCALAR_MASK) >> MTL_SM50_SHADER_ARGUMENT_TEX_SCALAR_SHIFT;
++  if (scalar >= kDummySRVScalarCount)
++    scalar = 0;
++
++  DummySRVTexture &entry = dummy_srv_textures_[tex_type * kDummySRVScalarCount + scalar];
++  if (entry.texture)
++    return entry;
++
++  WMTPixelFormat fmt = WMTPixelFormatRGBA8Unorm;
++  switch (scalar) {
++  case 1:
++    fmt = WMTPixelFormatRGBA8Uint;
++    break;
++  case 2:
++    fmt = WMTPixelFormatRGBA8Sint;
++    break;
++  case 3:
++    fmt = WMTPixelFormatDepth32Float;
++    break;
++  default:
++    fmt = WMTPixelFormatRGBA8Unorm;
++    break;
++  }
++
++  WMTTextureInfo info{};
++  info.pixel_format = fmt;
++  info.width = 1;
++  info.height = 1;
++  info.depth = 1;
++  info.array_length = 1;
++  info.mipmap_level_count = 1;
++  info.sample_count = 1;
++  info.usage = WMTTextureUsageShaderRead;
++  info.options = WMTResourceStorageModeShared | WMTResourceHazardTrackingModeUntracked;
++
++  bool is_tbuffer = false;
++  bool is_msaa = false;
++  bool is_depth = (scalar == 3);
++  switch (tex_type) {
++  case 1:
++    info.type = WMTTextureType1D;
++    break;
++  case 2:
++    info.type = WMTTextureType1DArray;
++    break;
++  case 3:
++    info.type = WMTTextureType2D;
++    break;
++  case 4:
++    info.type = WMTTextureType2DArray;
++    break;
++  case 5:
++    info.type = WMTTextureType2DMultisample;
++    is_msaa = true;
++    break;
++  case 6:
++    info.type = WMTTextureType2DMultisampleArray;
++    is_msaa = true;
++    break;
++  case 7:
++    info.type = WMTTextureType3D;
++    break;
++  case 8:
++    info.type = WMTTextureTypeCube;
++    break;
++  case 9:
++    info.type = WMTTextureTypeCubeArray;
++    break;
++  case 10:
++    info.type = WMTTextureTypeTextureBuffer;
++    is_tbuffer = true;
++    break;
++  default:
++    info.type = WMTTextureType2D;
++    break;
++  }
++
++  if (is_tbuffer) {
++    if (!dummy_tbuffer_) {
++      WMTBufferInfo buf_info{};
++      buf_info.length = 16;
++      buf_info.options = WMTResourceStorageModeShared | WMTResourceHazardTrackingModeUntracked;
++      dummy_tbuffer_ = device_.newBuffer(buf_info);
++      if (buf_info.memory.get_accessible_or_null())
++        std::memset(buf_info.memory.get_accessible_or_null(), 0, 16);
++      if (residency_set_ && dummy_tbuffer_) {
++        residency_set_->add(dummy_tbuffer_, 16);
++        dummy_tbuffer_resident_ = true;
++      }
++    }
++    info.width = 4;
++    entry.texture = dummy_tbuffer_.newTexture(info, 0, 16);
++    entry.gpu_resource_id = info.gpu_resource_id;
++    return entry;
++  }
++
++  if (is_msaa || is_depth) {
++    info.options = WMTResourceStorageModePrivate | WMTResourceHazardTrackingModeUntracked;
++    info.usage = WMTTextureUsage(WMTTextureUsageShaderRead | WMTTextureUsageRenderTarget);
++    if (is_msaa)
++      info.sample_count = 4;
++  }
++
++  entry.texture = device_.newTexture(info);
++  entry.gpu_resource_id = info.gpu_resource_id;
++  if (residency_set_ && entry.texture) {
++    residency_set_->add(entry.texture, 0);
++    entry.resident = true;
++  }
++  if ((is_msaa || is_depth) && entry.texture) {
++    uint32_t slice_count = (info.type == WMTTextureTypeCube || info.type == WMTTextureTypeCubeArray) ? 6u : 1u;
++    pending_dummy_clears_.push_back({entry.texture, is_depth, slice_count});
++  }
++  return entry;
++}
++
++void
++ArgumentEncodingContext::flushPendingDummyClears(WMT::CommandBuffer cmdbuf) {
++  if (pending_dummy_clears_.empty())
++    return;
++  for (const auto &pending : pending_dummy_clears_) {
++    for (uint32_t slice = 0; slice < pending.slice_count; ++slice) {
++      WMTRenderPassInfo info;
++      WMT::InitializeRenderPassInfo(info);
++      if (pending.is_depth) {
++        info.depth.texture = pending.texture;
++        info.depth.slice = slice;
++        info.depth.clear_depth = 0.0f;
++        info.depth.load_action = WMTLoadActionClear;
++        info.depth.store_action = WMTStoreActionStore;
++      } else {
++        info.colors[0].texture = pending.texture;
++        info.colors[0].slice = slice;
++        info.colors[0].clear_color = {0.0, 0.0, 0.0, 0.0};
++        info.colors[0].load_action = WMTLoadActionClear;
++        info.colors[0].store_action = WMTStoreActionStore;
++      }
++      info.render_target_width = 1;
++      info.render_target_height = 1;
++      auto enc = cmdbuf.renderCommandEncoder(info);
++      wmtcmd_render_nop end{};
++      end.type = WMTRenderCommandEndEncoding;
++      enc.encodeCommands(&end);
++    }
++  }
++  pending_dummy_clears_.clear();
++}
++
+ template void ArgumentEncodingContext::encodeVertexBuffers<PipelineKind::Ordinary>(uint32_t slot_mask, uint64_t argument_buffer_offset);
+ template void ArgumentEncodingContext::encodeVertexBuffers<PipelineKind::Tessellation>(uint32_t slot_mask, uint64_t argument_buffer_offset);
+ template void ArgumentEncodingContext::encodeVertexBuffers<PipelineKind::Geometry>(uint32_t slot_mask, uint64_t argument_buffer_offset);
+@@ -173,7 +383,7 @@ ArgumentEncodingContext::encodeStreamOutputBuffers<PipelineKind::Ordinary>(uint6
+     }
+     auto [buffer_alloc, buffer_offset] = access<PipelineStage::Vertex>(buffer, state.offset, 0, ResourceAccess::Write);
+     entries[slot].buffer_handle = buffer_alloc->gpuAddress() + buffer_offset + state.offset;
+-    entries[slot].counter_handle = 0; // TODO(stream-output): counter & buffer_filled_size
++    entries[slot].counter_handle = slot == 0 ? static_cast<uint64_t>(so_vertices_per_instance_) : 0ull;
+     makeResident<PipelineStage::Vertex, PipelineKind::Ordinary>(buffer.ptr(), false, true);
+   };
+   {
+@@ -241,13 +451,16 @@ template void ArgumentEncodingContext::encodeConstantBuffers<PipelineStage::Pixe
+ template <PipelineStage stage, PipelineKind kind>
+ void
+ ArgumentEncodingContext::encodeConstantBuffers(const MTL_SHADER_REFLECTION *reflection, const MTL_SM50_SHADER_ARGUMENT * constant_buffers, uint64_t offset) {
++  if (!reflection)
++    return;
+   uint64_t *encoded_buffer = getMappedArgumentBuffer<uint64_t, stage == PipelineStage::Compute>(offset);
+ 
+-  for (unsigned i = 0; i < reflection->NumConstantBuffers; i++) {
+-    auto &arg = constant_buffers[i];
+-    auto slot = 14 * unsigned(stage) + arg.SM50BindingSlot;
+-    switch (arg.Type) {
+-    case SM50BindingType::ConstantBuffer: {
++  if (constant_buffers) {
++    for (unsigned i = 0; i < reflection->NumConstantBuffers; i++) {
++      auto &arg = constant_buffers[i];
++      if (arg.Type != SM50BindingType::ConstantBuffer || arg.SM50BindingSlot >= 14)
++        continue;
++      auto slot = 14 * unsigned(stage) + arg.SM50BindingSlot;
+       auto &cbuf = cbuf_[slot];
+       if (!cbuf.buffer.ptr()) {
+         encoded_buffer[arg.StructurePtrOffset] = dummy_cbuffer_info_.gpu_address;
+@@ -260,10 +473,6 @@ ArgumentEncodingContext::encodeConstantBuffers(const MTL_SHADER_REFLECTION *refl
+       auto [argbuf_alloc, argbuf_offset] = access<stage>(argbuf, cbuf.offset, valid_length, ResourceAccess::Read);
+       encoded_buffer[arg.StructurePtrOffset] = argbuf_alloc->gpuAddress() + argbuf_offset + cbuf.offset;
+       makeResident<stage, kind>(argbuf.ptr());
+-      break;
+-    }
+-    default:
+-      DXMT_UNREACHABLE
+     }
+   }
+ 
+@@ -469,8 +678,12 @@ ArgumentEncodingContext::encodeShaderResources(
+           encoded_buffer[arg.StructurePtrOffset + 1] = TextureMetadata(srv.texture->arrayLength(viewIdChecked), 0);
+           makeResident<stage, kind>(srv.texture.ptr(), viewIdChecked);
+         } else {
+-          encoded_buffer[arg.StructurePtrOffset] = 0;
+-          encoded_buffer[arg.StructurePtrOffset + 1] = 0;
++          auto &dummy = getDummySRVTexture(arg.Flags);
++          encoded_buffer[arg.StructurePtrOffset] = dummy.gpu_resource_id;
++          encoded_buffer[arg.StructurePtrOffset + 1] =
++              (arg.Flags & MTL_SM50_SHADER_ARGUMENT_TBUFFER_OFFSET) ? 0 : TextureMetadata(1, 0.0f);
++          if (!residency_set_ && dummy.texture)
++            makeResident<stage, kind>(dummy.texture, GetResidencyMask<kind>(stage, true, false));
+         }
+       }
+       if (arg.Flags & MTL_SM50_SHADER_ARGUMENT_UAV_COUNTER) {
+@@ -1067,6 +1280,7 @@ constexpr unsigned kEncoderOptimizerThreshold = 64;
+ QueryReadbacks
+ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId, uint64_t event_seq_id) {
+   assert(!encoder_current);
++  flushPendingDummyClears(cmdbuf);
+ 
+   unsigned encoder_count = encoder_count_;
+   unsigned encoder_index = 0;
+diff --git a/src/dxmt/dxmt_context.hpp b/src/dxmt/dxmt_context.hpp
+index ab8ad2b859bc9d28e72ee5778a78dc375fb464fe..f3dab0c5c3bfc8f1e1a7bd081957238cc36dadd9 100644
+--- a/src/dxmt/dxmt_context.hpp
++++ b/src/dxmt/dxmt_context.hpp
+@@ -495,6 +495,10 @@ public:
+     entry.offset = offset;
+   }
+ 
++  void setStreamOutputVerticesPerInstance(uint32_t vertices_per_instance) {
++    so_vertices_per_instance_ = vertices_per_instance;
++  }
++
+   void
+   bindVertexBuffer(unsigned slot, unsigned offset, unsigned stride, Rc<Buffer> &&buffer) {
+     auto &entry = vbuf_[slot];
+@@ -554,18 +558,7 @@ public:
+ 
+   void retainAllocation(Allocation* allocation);
+ 
+-  void
+-  setResidencySet(ResidencySetTracker *residency_set) {
+-    if (dummy_cbuffer_resident_ && residency_set_ && dummy_cbuffer_) {
+-      residency_set_->remove(dummy_cbuffer_, dummy_cbuffer_info_.length);
+-      dummy_cbuffer_resident_ = false;
+-    }
+-    residency_set_ = residency_set;
+-    if (residency_set_ && dummy_cbuffer_) {
+-      residency_set_->add(dummy_cbuffer_, dummy_cbuffer_info_.length);
+-      dummy_cbuffer_resident_ = true;
+-    }
+-  }
++  void setResidencySet(ResidencySetTracker *residency_set);
+ 
+   // returns false if the allocation still needs `useResource`
+   bool
+@@ -937,6 +930,27 @@ private:
+   std::array<UnorderedAccessViewBinding, kUAVBindings> cs_uav_;
+ 
+   std::array<StreamOutputBinding, kStreamOutputSlots> so_;
++  uint32_t so_vertices_per_instance_ = 0;
++
++  struct DummySRVTexture {
++    WMT::Reference<WMT::Texture> texture;
++    uint64_t gpu_resource_id = 0;
++    bool resident = false;
++  };
++  struct PendingDummyClear {
++    WMT::Texture texture;
++    bool is_depth = false;
++    uint32_t slice_count = 1;
++  };
++  static constexpr size_t kDummySRVTexTypeCount = 11;
++  static constexpr size_t kDummySRVScalarCount = 4;
++  std::array<DummySRVTexture, kDummySRVTexTypeCount * kDummySRVScalarCount> dummy_srv_textures_{};
++  WMT::Reference<WMT::Buffer> dummy_tbuffer_;
++  bool dummy_tbuffer_resident_ = false;
++  std::vector<PendingDummyClear> pending_dummy_clears_;
++
++  DummySRVTexture &getDummySRVTexture(uint32_t arg_flags);
++  void flushPendingDummyClears(WMT::CommandBuffer cmdbuf);
+ 
+   WMT::Reference<WMT::SamplerState> dummy_sampler_;
+   WMTSamplerInfo dummy_sampler_info_;
+diff --git a/src/winemetal/unix/winemetal_unix.c b/src/winemetal/unix/winemetal_unix.c
+index d2c03f9a497c62bef695ae5bb7d1efecc2b1a29a..70a9c9e966c3a19aa34ff21de8645f4fd511e3a2 100644
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -103,10 +103,28 @@ _NSAutoreleasePool_alloc_init(void *obj) {
+   return STATUS_SUCCESS;
+ }
+ 
++static int
++gpu_fault_info_enabled(void) {
++  static int enabled = 0;
++  static dispatch_once_t once;
++  dispatch_once(&once, ^{
++    const char *env = getenv("WMTR_GPU_FAULT_INFO");
++    enabled = (env && env[0] == '1' && env[1] == '\0') ? 1 : 0;
++  });
++  return enabled;
++}
++
+ static NTSTATUS
+ _MTLCommandQueue_commandBuffer(void *obj) {
+   struct unixcall_generic_obj_obj_ret *params = obj;
+-  params->ret = (obj_handle_t)[(id<MTLCommandQueue>)params->handle commandBuffer];
++  if (gpu_fault_info_enabled()) {
++    MTLCommandBufferDescriptor *desc = [[MTLCommandBufferDescriptor alloc] init];
++    desc.errorOptions = MTLCommandBufferErrorOptionEncoderExecutionStatus;
++    params->ret = (obj_handle_t)[(id<MTLCommandQueue>)params->handle commandBufferWithDescriptor:desc];
++    [desc release];
++  } else {
++    params->ret = (obj_handle_t)[(id<MTLCommandQueue>)params->handle commandBuffer];
++  }
+   return STATUS_SUCCESS;
+ }
+ 
+@@ -2261,7 +2279,21 @@ thunk32_SM50GetArgumentsInfo(void *args) {
+ static NTSTATUS
+ _MTLCommandBuffer_error(void *obj) {
+   struct unixcall_generic_obj_obj_ret *params = obj;
+-  params->ret = (obj_handle_t)[(id<MTLCommandBuffer>)params->handle error];
++  NSError *err = [(id<MTLCommandBuffer>)params->handle error];
++  if (err != nil && gpu_fault_info_enabled()) {
++    NSArray<id<MTLCommandBufferEncoderInfo>> *infos =
++        [[err userInfo] objectForKey:MTLCommandBufferEncoderInfoErrorKey];
++    for (id<MTLCommandBufferEncoderInfo> info in infos) {
++      if (info.errorState != MTLCommandEncoderErrorStateCompleted &&
++          info.errorState != MTLCommandEncoderErrorStateUnknown) {
++        fprintf(stderr, "wmtr GPU fault encoder='%s' state=%ld signposts=%s\n",
++                info.label ? [info.label UTF8String] : "(unlabeled)",
++                (long)info.errorState,
++                info.debugSignposts.count ? [[info.debugSignposts componentsJoinedByString:@","] UTF8String] : "");
++      }
++    }
++  }
++  params->ret = (obj_handle_t)err;
+   return STATUS_SUCCESS;
+ }
+ 

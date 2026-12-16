@@ -1,0 +1,384 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 21:11:28 +0100
+Subject: [PATCH 67/85] dxmt,d3d11: add task_scheduler priority promotion for
+ urgent waits on queued prewarm tasks
+
+---
+ src/d3d11/d3d11_pipeline.cpp       |  12 +++
+ src/d3d11/d3d11_pipeline.hpp       |   2 +
+ src/d3d11/d3d11_pipeline_cache.cpp | 131 ++++++++++++++++++++---------
+ src/dxmt/dxmt_tasks.hpp            |  69 ++++++++++++---
+ 4 files changed, 161 insertions(+), 53 deletions(-)
+
+diff --git a/src/d3d11/d3d11_pipeline.cpp b/src/d3d11/d3d11_pipeline.cpp
+index 9204c29c5f333886de11b2d655aa1407c8880936..5854f1461ffffb948c8a6408af304ce0436fc64a 100644
+--- a/src/d3d11/d3d11_pipeline.cpp
++++ b/src/d3d11/d3d11_pipeline.cpp
+@@ -130,6 +130,13 @@ public:
+     return this;
+   }
+ 
++  void CollectDependencies(std::vector<ThreadpoolWork *> &out) final {
++    if (VertexShader)
++      out.push_back(VertexShader);
++    if (PixelShader)
++      out.push_back(PixelShader);
++  }
++
+   bool GetIsDone() { return ready_; }
+ 
+   void SetIsDone(bool state) {
+@@ -219,6 +226,11 @@ public:
+     return this;
+   }
+ 
++  void CollectDependencies(std::vector<ThreadpoolWork *> &out) final {
++    if (ComputeShader)
++      out.push_back(ComputeShader);
++  }
++
+   bool GetIsDone() { return ready_; }
+ 
+   void SetIsDone(bool state) {
+diff --git a/src/d3d11/d3d11_pipeline.hpp b/src/d3d11/d3d11_pipeline.hpp
+index 386164d2d9ddbe76792a6e76b54d4f4bd1a1cc9b..f812a8094d94b7da90043cbc9505b38022f774e3 100644
+--- a/src/d3d11/d3d11_pipeline.hpp
++++ b/src/d3d11/d3d11_pipeline.hpp
+@@ -117,11 +117,13 @@ public:
+    */
+   virtual void GetPipeline(MTL_COMPILED_GRAPHICS_PIPELINE *pGraphicsPipeline) = 0;
+   virtual bool TryGetPipeline(MTL_COMPILED_GRAPHICS_PIPELINE *pGraphicsPipeline) = 0;
++  virtual void CollectDependencies(std::vector<ThreadpoolWork *> &out) {}
+ };
+ 
+ class MTLCompiledComputePipeline : public ThreadpoolWork {
+ public:
+   virtual void GetPipeline(MTL_COMPILED_COMPUTE_PIPELINE *pComputePipeline) = 0;
++  virtual void CollectDependencies(std::vector<ThreadpoolWork *> &out) {}
+ };
+ 
+ class MTLCompiledGeometryPipeline : public ThreadpoolWork {
+diff --git a/src/d3d11/d3d11_pipeline_cache.cpp b/src/d3d11/d3d11_pipeline_cache.cpp
+index 2fc89e4435f9d8ba22f88e400cb39cbd3f4f71d2..555c97320cc0f09db94568421673faf117f97f07 100644
+--- a/src/d3d11/d3d11_pipeline_cache.cpp
++++ b/src/d3d11/d3d11_pipeline_cache.cpp
+@@ -159,26 +159,40 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
+       return arguments_info_buffer + reflection_.NumConstantBuffers;
+     };
+     virtual CompiledShader *get_shader(ShaderVariant variant, bool low_priority = false) {
++      CompiledShader *hit = nullptr;
+       {
+         std::shared_lock<dxmt::shared_mutex> shared_lock(variants_mutex_);
+         if (auto it = variants.find(variant); it != variants.end()) {
+-          return it->second.get();
++          hit = it->second.get();
+         }
+       }
+-      std::unique_lock<dxmt::shared_mutex> lock(variants_mutex_);
+-      auto c = variants.insert({variant, nullptr});
+-      if (c.second) {
+-        c.first->second = std::visit(
+-            [=, this](auto var) {
+-              return CreateVariantShader(cache->device, this, var);
+-            },
+-            variant);
+-        if (low_priority)
+-          cache->scheduler_.submit_low_priority(c.first->second.get());
+-        else
+-          cache->scheduler_.submit(c.first->second.get());
+-      }
+-      return c.first->second.get();
++      if (hit) {
++        if (!low_priority && !hit->GetIsDone())
++          cache->scheduler_.promote(hit);
++        return hit;
++      }
++      bool promote_hit = false;
++      {
++        std::unique_lock<dxmt::shared_mutex> lock(variants_mutex_);
++        auto c = variants.insert({variant, nullptr});
++        if (c.second) {
++          c.first->second = std::visit(
++              [=, this](auto var) {
++                return CreateVariantShader(cache->device, this, var);
++              },
++              variant);
++          if (low_priority)
++            cache->scheduler_.submit_low_priority(c.first->second.get());
++          else
++            cache->scheduler_.submit(c.first->second.get());
++        } else if (!low_priority && !c.first->second->GetIsDone()) {
++          promote_hit = true;
++        }
++        hit = c.first->second.get();
++      }
++      if (promote_hit)
++        cache->scheduler_.promote(hit);
++      return hit;
+     }
+     virtual const Sha1Digest &sha1() { return sha1_; };
+ 
+@@ -732,33 +746,44 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
+     desc.IndexBufferFormat = SM50_INDEX_BUFFER_FORMAT_NONE;
+     desc.GSStripTopology = false;
+ 
++    MTLCompiledGraphicsPipeline *hit = nullptr;
+     {
+       std::shared_lock<dxmt::shared_mutex> shared_lock(mutex_);
+       if (auto iter = pipelines_.find(desc); iter != pipelines_.end()) {
+-        *ppPipeline = iter->second.get();
+-        return;
++        hit = iter->second.get();
+       }
+     }
++    if (hit) {
++      if (!low_priority)
++        promotePipeline(hit);
++      *ppPipeline = hit;
++      return;
++    }
+ 
+     bool inserted = false;
++    bool promote_hit = false;
+     {
+       std::unique_lock<dxmt::shared_mutex> lock(mutex_);
+       if (auto iter = pipelines_.find(desc); iter != pipelines_.end()) {
+-        *ppPipeline = iter->second.get();
+-        return;
+-      }
+-      auto res = pipelines_.insert({desc, CreateGraphicsPipeline(device, &desc, low_priority, &archive_manager_)});
+-      inserted = res.second;
+-      if (!inserted) {
+-        D3D11_ASSERT(0 && "duplicated graphics pipeline");
++        hit = iter->second.get();
++        promote_hit = !low_priority;
+       } else {
+-        if (low_priority)
+-          scheduler_.submit_low_priority(res.first->second.get());
+-        else
+-          scheduler_.submit(res.first->second.get());
++        auto res = pipelines_.insert({desc, CreateGraphicsPipeline(device, &desc, low_priority, &archive_manager_)});
++        inserted = res.second;
++        if (!inserted) {
++          D3D11_ASSERT(0 && "duplicated graphics pipeline");
++        } else {
++          if (low_priority)
++            scheduler_.submit_low_priority(res.first->second.get());
++          else
++            scheduler_.submit(res.first->second.get());
++        }
++        hit = res.first->second.get();
+       }
+-      *ppPipeline = res.first->second.get();
+     }
++    if (promote_hit)
++      promotePipeline(hit);
++    *ppPipeline = hit;
+     if (inserted && prewarm_enabled_) {
+       PipelineRecipe recipe;
+       if (buildRecipeFromDesc(&desc, recipe))
+@@ -814,27 +839,53 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
+     *ppPipeline = iter->second.get();
+   }
+ 
++  template <typename PipelineT>
++  void
++  promotePipeline(PipelineT *pipeline) {
++    if (!pipeline || pipeline->GetIsDone())
++      return;
++    std::vector<ThreadpoolWork *> deps;
++    pipeline->CollectDependencies(deps);
++    for (auto *dep : deps) {
++      if (dep && !dep->GetIsDone())
++        scheduler_.promote(dep);
++    }
++    scheduler_.promote(pipeline);
++  }
++
+   void GetComputePipeline(MTL_COMPUTE_PIPELINE_DESC *pDesc,
+                                   MTLCompiledComputePipeline **ppPipeline) override {
++    MTLCompiledComputePipeline *hit = nullptr;
+     {
+       std::shared_lock<dxmt::shared_mutex> shared_lock(mutex_cs_);
+       if (auto iter = pipelines_cs_.find(pDesc->ComputeShader); iter != pipelines_cs_.end()) {
+-        *ppPipeline = iter->second.get();
+-        return;
++        hit = iter->second.get();
+       }
+     }
+-    std::unique_lock<dxmt::shared_mutex> lock(mutex_cs_);
+-    if (auto iter = pipelines_cs_.find(pDesc->ComputeShader); iter != pipelines_cs_.end()) {
+-      *ppPipeline = iter->second.get();
++    if (hit) {
++      promotePipeline(hit);
++      *ppPipeline = hit;
+       return;
+     }
+-    auto [iter, inserted] = pipelines_cs_.insert({pDesc->ComputeShader, CreateComputePipeline(device, pDesc->ComputeShader, false, &archive_manager_)});
+-    if (!inserted) {
+-      D3D11_ASSERT(0 && "duplicated compute pipeline");
+-    } else {
+-      scheduler_.submit(iter->second.get());
++    bool promote_hit = false;
++    {
++      std::unique_lock<dxmt::shared_mutex> lock(mutex_cs_);
++      if (auto iter = pipelines_cs_.find(pDesc->ComputeShader); iter != pipelines_cs_.end()) {
++        hit = iter->second.get();
++        promote_hit = true;
++      } else {
++        auto res = pipelines_cs_.insert({pDesc->ComputeShader, CreateComputePipeline(device, pDesc->ComputeShader, false, &archive_manager_)});
++        if (!res.second) {
++          D3D11_ASSERT(0 && "duplicated compute pipeline");
++        } else {
++          scheduler_.submit(res.first->second.get());
++        }
++        hit = res.first->second.get();
++      }
+     }
+-    *ppPipeline = iter->second.get();
++    if (promote_hit)
++      promotePipeline(hit);
++    *ppPipeline = hit;
+   }
+ 
+ public:
+diff --git a/src/dxmt/dxmt_tasks.hpp b/src/dxmt/dxmt_tasks.hpp
+index 2d97f762db22dc6615d9e9a7ce8cc6c45352da12..7b060ff2ae892afc7eac34775678b52894a172fe 100644
+--- a/src/dxmt/dxmt_tasks.hpp
++++ b/src/dxmt/dxmt_tasks.hpp
+@@ -4,8 +4,10 @@
+ #include "thread.hpp"
+ #include "util_win32_compat.h"
+ #include <atomic>
++#include <deque>
+ #include <queue>
+ #include <unordered_map>
++#include <unordered_set>
+ 
+ namespace dxmt {
+ 
+@@ -43,6 +45,7 @@ public:
+ 
+   void submit(Task task);
+   void submit_low_priority(Task task);
++  void promote(Task task);
+ 
+   /* thread_limit: most compile workers; 0 = twice the CPUs the process sees (upstream's choice) */
+ 
+@@ -66,10 +69,11 @@ private:
+   dxmt::condition_variable worker_cond_;
+   std::queue<Task> task_queue_;
+   std::queue<Task> task_continuation_queue_;
+-  std::queue<Task> low_priority_queue_;
++  std::deque<Task> low_priority_queue_;
+ 
+   dxmt::mutex deps_mutex_;
+   std::unordered_multimap<Task, std::pair<Task, bool>> task_continuation_;
++  std::unordered_set<Task> promoted_tasks_;
+ 
+   std::vector<dxmt::thread> workers_;
+ 
+@@ -83,7 +87,8 @@ private:
+ 
+ template <typename Task>
+ task_scheduler<Task>::task_scheduler(uint64_t thread_limit, uint64_t max_low_priority_inflight) {
+-  max_threads = thread_limit ? thread_limit : dxmt::thread::hardware_concurrency() * 2;
++  const uint64_t hw = std::max<uint64_t>(dxmt::thread::hardware_concurrency(), 1u);
++  max_threads = thread_limit ? thread_limit : hw * 2;
+   max_low_priority_inflight_ =
+       std::min<uint64_t>(max_low_priority_inflight ? max_low_priority_inflight : max_threads, max_threads);
+   workers_.reserve(max_threads);
+@@ -149,7 +154,7 @@ task_scheduler<Task>::worker_func() {
+         task_queue_.pop();
+       } else if (!low_priority_queue_.empty() && low_priority_running_ < max_low_priority_inflight_) {
+         task = low_priority_queue_.front();
+-        low_priority_queue_.pop();
++        low_priority_queue_.pop_front();
+         is_low_priority = true;
+         ++low_priority_running_;
+       } else {
+@@ -171,22 +176,27 @@ task_scheduler<Task>::worker_func() {
+             std::unique_lock<dxmt::mutex> lock(deps_mutex_);
+             auto range = task_continuation_.equal_range(continuation);
+             for (auto itr = range.first; itr != range.second; ++itr) {
+-              continuation_buffer.push_back(itr->second);
++              auto entry = itr->second;
++              if (promoted_tasks_.erase(entry.first) > 0)
++                entry.second = false;
++              continuation_buffer.push_back(entry);
+             }
+             task_continuation_.erase(range.first, range.second);
+             task_trait.set_done(continuation);
+           }
+           if (!continuation_buffer.empty()) {
+-            std::unique_lock<dxmt::mutex> lock(worker_mutex_);
+-            for (auto &[cont_task, cont_low_prio] : continuation_buffer) {
+-              if (cont_low_prio)
+-                low_priority_queue_.push(cont_task);
+-              else
+-                task_continuation_queue_.push(cont_task);
++            {
++              std::unique_lock<dxmt::mutex> lock(worker_mutex_);
++              for (auto &[cont_task, cont_low_prio] : continuation_buffer) {
++                if (cont_low_prio)
++                  low_priority_queue_.push_back(cont_task);
++                else
++                  task_continuation_queue_.push(cont_task);
++              }
+             }
++            worker_cond_.notify_all();
++            continuation_buffer.clear();
+           }
+-          worker_cond_.notify_all();
+-          continuation_buffer.clear();
+         } else {
+           std::unique_lock<dxmt::mutex> lock(deps_mutex_);
+           // spurious dependency
+@@ -230,7 +240,7 @@ task_scheduler<Task>::submit_low_priority(Task task) {
+   std::unique_lock<dxmt::mutex> lock(worker_mutex_);
+   if (destroyed.load())
+     return;
+-  low_priority_queue_.push(task);
++  low_priority_queue_.push_back(task);
+ 
+   if (running.load(std::memory_order_relaxed) == threads && threads < std::min(max_threads, max_low_priority_inflight_)) {
+     workers_.emplace_back([this]() { worker_func(); });
+@@ -240,4 +250,37 @@ task_scheduler<Task>::submit_low_priority(Task task) {
+   worker_cond_.notify_one();
+ }
+ 
++template <typename Task>
++void
++task_scheduler<Task>::promote(Task task) {
++  {
++    std::unique_lock<dxmt::mutex> lock(worker_mutex_);
++    if (destroyed.load())
++      return;
++    for (auto it = low_priority_queue_.begin(); it != low_priority_queue_.end(); ++it) {
++      if (*it == task) {
++        low_priority_queue_.erase(it);
++        task_queue_.push(task);
++        if (running.load(std::memory_order_relaxed) == threads && threads < max_threads) {
++          workers_.emplace_back([this]() { worker_func(); });
++          threads++;
++        }
++        worker_cond_.notify_all();
++        return;
++      }
++    }
++  }
++  {
++    struct task_trait<Task> task_trait;
++    std::unique_lock<dxmt::mutex> lock(deps_mutex_);
++    if (task_trait.get_done(task))
++      return;
++    promoted_tasks_.insert(task);
++    for (auto &[dep, waiting] : task_continuation_) {
++      if (waiting.first == task)
++        waiting.second = false;
++    }
++  }
++}
++
+ }; // namespace dxmt

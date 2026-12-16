@@ -1,0 +1,490 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 21:06:29 +0100
+Subject: [PATCH 65/85] d3d11,dxmt: fast-path DEFAULT buffer
+ UpdateSubresource1, tune 16/64 KiB suballoc slabs and inline mutex
+
+---
+ src/d3d11/d3d11_context_def.cpp   | 52 ++++++++++++++++
+ src/d3d11/d3d11_context_imm.cpp   | 32 ++++++++++
+ src/d3d11/d3d11_context_impl.cpp  | 99 ++++++++++++++++++++-----------
+ src/d3d11/d3d11_context_state.hpp |  7 ++-
+ src/d3d11/d3d11_multithread.cpp   |  8 +--
+ src/d3d11/d3d11_multithread.hpp   | 18 +++++-
+ src/dxmt/dxmt_buffer.cpp          |  4 +-
+ src/dxmt/dxmt_buffer.hpp          |  1 +
+ src/dxmt/dxmt_dynamic.cpp         |  2 +
+ 9 files changed, 180 insertions(+), 43 deletions(-)
+
+diff --git a/src/d3d11/d3d11_context_def.cpp b/src/d3d11/d3d11_context_def.cpp
+index 84e8eff2792b122fad3ceedc3a61d57b2afc4a6c..c7a8932c1017d0e6d60919ee8267649a34694e6d 100644
+--- a/src/d3d11/d3d11_context_def.cpp
++++ b/src/d3d11/d3d11_context_def.cpp
+@@ -71,6 +71,58 @@ void DeferredContextBase::UseCopySource(Rc<StagingResource> &staging) {
+   ctx_state.current_cmdlist->read_staging_resources.push_back(staging);
+ }
+ 
++template <>
++void
++DeferredContextBase::DiscardDynamicBuffer(Rc<DynamicBuffer> &dynamic, ID3D11Resource *pResource, UINT bind_flag) {
++  MarkResourceDirtyOnDiscard(
++      state_, GetResourceCommon(pResource),
++      (bind_flag & D3D11_BIND_VERTEX_BUFFER) != 0,
++      (bind_flag & D3D11_BIND_CONSTANT_BUFFER) != 0,
++      (bind_flag & D3D11_BIND_SHADER_RESOURCE) != 0,
++      optimize_state_updates_
++  );
++  auto ret = ctx_state.current_dynamic_buffer_allocations.find(dynamic.ptr());
++  if (ret != ctx_state.current_dynamic_buffer_allocations.end()) {
++    auto &allocation_state = ret->second;
++    auto allocation = allocation_state.allocation;
++    auto allocation_id = allocation_state.allocation_id;
++    auto &suballocation = allocation_state.suballocation;
++    if (allocation->hasSuballocatoin(suballocation + 1)) {
++      suballocation += 1;
++      ctx_state.current_cmdlist->used_dynamic_buffers[allocation_id].suballocation = suballocation;
++      EmitST([allocation, sub = suballocation](ArgumentEncodingContext &enc) mutable {
++        allocation->useSuballocation(sub);
++      });
++      return;
++    }
++  }
++  Rc<BufferAllocation> new_allocation = dynamic->allocate(ctx_state.cmd_queue.CoherentSeqId());
++  uint32_t id = ctx_state.current_cmdlist->used_dynamic_buffers.size();
++  if (ret == ctx_state.current_dynamic_buffer_allocations.end()) {
++    ctx_state.current_dynamic_buffer_allocations.insert(ret, {dynamic.ptr(), {new_allocation.ptr(), id, 0}});
++  } else {
++    auto previous_allocation_id = ret->second.allocation_id;
++    ctx_state.current_cmdlist->used_dynamic_buffers[previous_allocation_id].latest = false;
++    ret->second = {new_allocation.ptr(), id, 0};
++  }
++  ctx_state.current_cmdlist->used_dynamic_buffers.push_back(
++      used_dynamic_buffer{dynamic.ptr(), new_allocation, 0, true}
++  );
++  EmitST([allocation = new_allocation, buffer = Rc(dynamic->buffer)](ArgumentEncodingContext &enc) mutable {
++    allocation->useSuballocation(0);
++    auto _ = buffer->rename(forward_rc(allocation));
++  });
++}
++
++template <>
++std::pair<BufferAllocation *, uint32_t>
++DeferredContextBase::TryGetDynamicBufferAllocation(Rc<DynamicBuffer> &dynamic) {
++  auto ret = ctx_state.current_dynamic_buffer_allocations.find(dynamic.ptr());
++  if (ret == ctx_state.current_dynamic_buffer_allocations.end())
++    return {nullptr, 0};
++  return {ret->second.allocation, ret->second.suballocation};
++}
++
+ template <>
+ std::pair<BufferAllocation *, uint32_t>
+ DeferredContextBase::GetDynamicBufferAllocation(Rc<DynamicBuffer> &dynamic) {
+diff --git a/src/d3d11/d3d11_context_imm.cpp b/src/d3d11/d3d11_context_imm.cpp
+index 58abd64d65803141476f83cd14a105b6bc14b3e0..d682538517a9de7cf28d7c78e47f6c6d2e5053e7 100644
+--- a/src/d3d11/d3d11_context_imm.cpp
++++ b/src/d3d11/d3d11_context_imm.cpp
+@@ -72,6 +72,38 @@ ImmediateContextBase::UseCopySource(Rc<StagingResource> &staging) {
+   staging->useCopySource(ctx_state.cmd_queue.CurrentSeqId());
+ }
+ 
++template <>
++void
++ImmediateContextBase::DiscardDynamicBuffer(Rc<DynamicBuffer> &dynamic, ID3D11Resource *pResource, UINT bind_flag) {
++  MarkResourceDirtyOnDiscard(
++      state_, GetResourceCommon(pResource),
++      (bind_flag & D3D11_BIND_VERTEX_BUFFER) != 0,
++      (bind_flag & D3D11_BIND_CONSTANT_BUFFER) != 0,
++      (bind_flag & D3D11_BIND_SHADER_RESOURCE) != 0,
++      optimize_state_updates_
++  );
++  if (auto next_sub = dynamic->nextSuballocation()) {
++    EmitST([allocation = dynamic->immediateName(), next_sub](ArgumentEncodingContext &enc) mutable {
++      allocation->useSuballocation(next_sub);
++    });
++  } else {
++    auto current_seq_id = ctx_state.cmd_queue.CurrentSeqId();
++    auto coherent_seq_id = ctx_state.cmd_queue.CoherentSeqId();
++    dynamic->updateImmediateName(current_seq_id, dynamic->allocate(coherent_seq_id), 0, false);
++    EmitST([allocation = dynamic->immediateName(),
++            buffer = Rc(dynamic->buffer)](ArgumentEncodingContext &enc) mutable {
++      allocation->useSuballocation(0);
++      auto _ = buffer->rename(forward_rc(allocation));
++    });
++  }
++}
++
++template <>
++std::pair<BufferAllocation *, uint32_t>
++ImmediateContextBase::TryGetDynamicBufferAllocation(Rc<DynamicBuffer> &dynamic) {
++  return {dynamic->immediateName().ptr(), dynamic->immediateSuballocation()};
++}
++
+ template <>
+ std::pair<BufferAllocation *, uint32_t>
+ ImmediateContextBase::GetDynamicBufferAllocation(Rc<DynamicBuffer> &dynamic) {
+diff --git a/src/d3d11/d3d11_context_impl.cpp b/src/d3d11/d3d11_context_impl.cpp
+index 617f73cd0bffbc03944f8cb347d17d7ff4ca75b3..a415087756cb9103d610e231dd3fdbc5587ce700 100644
+--- a/src/d3d11/d3d11_context_impl.cpp
++++ b/src/d3d11/d3d11_context_impl.cpp
+@@ -1210,9 +1210,10 @@ public:
+     if (!pDstResource)
+       return;
+ 
+-    BlitObject Dst(device, pDstResource);
++    D3D11_RESOURCE_DIMENSION dim;
++    pDstResource->GetType(&dim);
+ 
+-    if (Dst.Dimension == D3D11_RESOURCE_DIMENSION_BUFFER) {
++    if (dim == D3D11_RESOURCE_DIMENSION_BUFFER) {
+       D3D11_BUFFER_DESC desc;
+       ((ID3D11Buffer *)pDstResource)->GetDesc(&desc);
+       uint32_t copy_offset = 0;
+@@ -1224,22 +1225,22 @@ public:
+         copy_offset = pDstBox->left;
+         copy_len = pDstBox->right - copy_offset;
+       }
++      if (unlikely(!pSrcData))
++        return;
+       UINT buffer_len = 0;
+-      UINT unused_bind_flag = 0;
+-      if (auto dynamic = GetDynamicBuffer(pDstResource, &buffer_len, &unused_bind_flag)) {
+-        D3D11_MAPPED_SUBRESOURCE mapped;
++      UINT bind_flag = 0;
++      if (auto dynamic = GetDynamicBuffer(pDstResource, &buffer_len, &bind_flag)) {
+         if ((CopyFlags & D3D11_COPY_DISCARD) || (copy_len == buffer_len && copy_offset == 0)) {
+-          Map(pDstResource, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
+-          auto [allocation, sub] = GetDynamicBufferAllocation(dynamic);
+-          allocation->updateContents(copy_offset, pSrcData, copy_len, sub);
+-          Unmap(pDstResource, 0);
++          DiscardDynamicBuffer(dynamic, pDstResource, bind_flag);
++          auto [allocation, sub] = TryGetDynamicBufferAllocation(dynamic);
++          if (likely(allocation != nullptr))
++            allocation->updateContents(copy_offset, pSrcData, copy_len, sub);
+           return;
+         }
+         if (CopyFlags & D3D11_COPY_NO_OVERWRITE) {
+-          Map(pDstResource, 0, D3D11_MAP_WRITE_NO_OVERWRITE, 0, &mapped);
+-          auto [allocation, sub] = GetDynamicBufferAllocation(dynamic);
+-          allocation->updateContents(copy_offset, pSrcData, copy_len, sub);
+-          Unmap(pDstResource, 0);
++          auto [allocation, sub] = TryGetDynamicBufferAllocation(dynamic);
++          if (likely(allocation != nullptr))
++            allocation->updateContents(copy_offset, pSrcData, copy_len, sub);
+           return;
+         }
+       }
+@@ -1287,6 +1288,7 @@ public:
+       return;
+     }
+ 
++    BlitObject Dst(device, pDstResource);
+     UpdateTexture(TextureUpdateCommand(Dst, DstSubresource, pDstBox), pSrcData, SrcRowPitch, SrcDepthPitch, CopyFlags);
+   }
+ 
+@@ -2018,6 +2020,10 @@ public:
+   IASetInputLayout(ID3D11InputLayout *pInputLayout) override {
+     std::lock_guard<mutex_t> lock(mutex);
+ 
++    if (ShouldSkipInputLayoutUpdate(state_.InputAssembler.RawInputLayoutPointer, pInputLayout, optimize_state_updates_)) {
++      return;
++    }
++    state_.InputAssembler.RawInputLayoutPointer = pInputLayout;
+     Com<IMTLD3D11InputLayout> target;
+     if (auto expected = com_cast<IMTLD3D11InputLayout>(pInputLayout)) {
+       target = std::move(expected);
+@@ -3074,19 +3080,22 @@ public:
+     std::lock_guard<mutex_t> lock(mutex);
+ 
+     bool should_invalidate_pipeline = false;
+-    if (auto expected = com_cast<IMTLD3D11BlendState>(pBlendState)) {
+-      if (expected.ptr() != state_.OutputMerger.BlendState) {
+-        state_.OutputMerger.BlendState = expected.ptr();
+-        should_invalidate_pipeline = true;
+-      }
+-    } else {
+-      if (state_.OutputMerger.BlendState) {
+-        state_.OutputMerger.BlendState = nullptr;
+-        should_invalidate_pipeline = true;
++    if (!optimize_state_updates_ || state_.OutputMerger.RawBlendStatePointer != pBlendState) {
++      state_.OutputMerger.RawBlendStatePointer = pBlendState;
++      if (auto expected = com_cast<IMTLD3D11BlendState>(pBlendState)) {
++        if (expected.ptr() != state_.OutputMerger.BlendState) {
++          state_.OutputMerger.BlendState = expected.ptr();
++          should_invalidate_pipeline = true;
++        }
++      } else {
++        if (state_.OutputMerger.BlendState) {
++          state_.OutputMerger.BlendState = nullptr;
++          should_invalidate_pipeline = true;
++        }
+       }
+     }
+     if (UpdateBlendFactor(state_.OutputMerger.BlendFactor, BlendFactor, optimize_state_updates_)) {
+-      dirty_state.set(DirtyState::BlendFactorAndStencilRef);
++      dirty_state.set(DirtyState::BlendFactor);
+     }
+     if (state_.OutputMerger.SampleMask != SampleMask) {
+       state_.OutputMerger.SampleMask = SampleMask;
+@@ -3121,9 +3130,13 @@ public:
+   OMSetDepthStencilState(ID3D11DepthStencilState *pDepthStencilState, UINT StencilRef) override {
+     std::lock_guard<mutex_t> lock(mutex);
+ 
+-    IMTLD3D11DepthStencilState *target = nullptr;
+-    if (auto expected = com_cast<IMTLD3D11DepthStencilState>(pDepthStencilState)) {
+-      target = expected.ptr();
++    IMTLD3D11DepthStencilState *target = state_.OutputMerger.DepthStencilState;
++    if (!optimize_state_updates_ || state_.OutputMerger.RawDepthStencilStatePointer != pDepthStencilState) {
++      state_.OutputMerger.RawDepthStencilStatePointer = pDepthStencilState;
++      target = nullptr;
++      if (auto expected = com_cast<IMTLD3D11DepthStencilState>(pDepthStencilState)) {
++        target = expected.ptr();
++      }
+     }
+     switch (UpdateDepthStencilState(
+         state_.OutputMerger.DepthStencilState, state_.OutputMerger.StencilRef, target, StencilRef,
+@@ -3134,7 +3147,7 @@ public:
+       dirty_state.set(DirtyState::DepthStencilState);
+       break;
+     case DepthStencilDirtyAction::StencilRefOnly:
+-      dirty_state.set(DirtyState::BlendFactorAndStencilRef);
++      dirty_state.set(DirtyState::StencilRef);
+       break;
+     }
+   }
+@@ -3165,6 +3178,10 @@ public:
+   RSSetState(ID3D11RasterizerState *pRasterizerState) override {
+     std::lock_guard<mutex_t> lock(mutex);
+ 
++    if (optimize_state_updates_ && state_.Rasterizer.RawRasterizerStatePointer == pRasterizerState) {
++      return;
++    }
++    state_.Rasterizer.RawRasterizerStatePointer = pRasterizerState;
+     if (pRasterizerState) {
+       if (auto expected = com_cast<IMTLD3D11RasterizerState>(pRasterizerState)) {
+         if (state_.Rasterizer.RasterizerState == expected.ptr())
+@@ -3381,6 +3398,8 @@ public:
+   void UseCopyDestination(Rc<StagingResource> &);
+   void UseCopySource(Rc<StagingResource> &);
+ 
++  void DiscardDynamicBuffer(Rc<DynamicBuffer> &dynamic, ID3D11Resource *pResource, UINT bind_flag);
++  std::pair<BufferAllocation *, uint32_t> TryGetDynamicBufferAllocation(Rc<DynamicBuffer> &dynamic);
+   std::pair<BufferAllocation *, uint32_t>
+   GetDynamicBufferAllocation(Rc<DynamicBuffer> &dynamic);
+ 
+@@ -3517,8 +3536,15 @@ public:
+ 
+     auto &ShaderStage = state_.ShaderStages[stage];
+ 
++    if (optimize_state_updates_ && ShaderStage.RawShaderPointer == pShader) {
++      if (NumClassInstances)
++        ERR("Class instances not supported");
++      return;
++    }
++
+     if (pShader) {
+       if (auto expected = com_cast<IMTLD3D11Shader>(pShader)) {
++        ShaderStage.RawShaderPointer = pShader;
+         if (ShaderStage.Shader.ptr() == expected.ptr()) {
+           return;
+         }
+@@ -3541,6 +3567,7 @@ public:
+         D3D11_ASSERT(0 && "unexpected shader object");
+       }
+     } else {
++      ShaderStage.RawShaderPointer = nullptr;
+       ShaderStage.Shader = nullptr;
+     }
+ 
+@@ -4640,7 +4667,7 @@ public:
+     state_.OutputMerger.UAVs.set_dirty();
+     non_pixel_uav_dirty_mask_.fill(~0ull);
+     dirty_state.set(
+-        DirtyState::BlendFactorAndStencilRef, DirtyState::RasterizerState, DirtyState::DepthStencilState,
++        DirtyState::BlendFactor, DirtyState::RasterizerState, DirtyState::DepthStencilState,
+         DirtyState::Viewport, DirtyState::Scissors
+     );
+ 
+@@ -5126,16 +5153,21 @@ public:
+         state->SetupRasterizerState(cmd);
+       });
+     }
+-    if (dirty_state.any(DirtyState::BlendFactorAndStencilRef)) {
++    if (dirty_state.any(DirtyState::BlendFactor)) {
+       EmitST([r = state_.OutputMerger.BlendFactor[0], g = state_.OutputMerger.BlendFactor[1],
+-            b = state_.OutputMerger.BlendFactor[2], a = state_.OutputMerger.BlendFactor[3],
+-            stencil_ref = state_.OutputMerger.StencilRef](ArgumentEncodingContext &enc) {
++            b = state_.OutputMerger.BlendFactor[2], a = state_.OutputMerger.BlendFactor[3]](ArgumentEncodingContext &enc) {
+         auto &cmd = enc.encodeRenderCommand<wmtcmd_render_setblendcolor>();
+-        cmd.type = WMTRenderCommandSetBlendFactorAndStencilRef;
++        cmd.type = WMTRenderCommandSetBlendFactor;
+         cmd.red = r;
+         cmd.green = g;
+         cmd.blue = b;
+         cmd.alpha = a;
++      });
++    }
++    if (dirty_state.any(DirtyState::StencilRef) && !dirty_state.any(DirtyState::DepthStencilState)) {
++      EmitST([stencil_ref = state_.OutputMerger.StencilRef](ArgumentEncodingContext &enc) {
++        auto &cmd = enc.encodeRenderCommand<wmtcmd_render_setstencilref>();
++        cmd.type = WMTRenderCommandSetStencilRef;
+         cmd.stencil_ref = stencil_ref;
+       });
+     }
+@@ -5448,7 +5480,8 @@ public:
+   enum class DirtyState {
+     DepthStencilState,
+     RasterizerState,
+-    BlendFactorAndStencilRef,
++    BlendFactor,
++    StencilRef,
+     Viewport,
+     Scissors,
+   };
+diff --git a/src/d3d11/d3d11_context_state.hpp b/src/d3d11/d3d11_context_state.hpp
+index ab60ce711323a297652448a60cf32f5aac57e701..ffb124218a5f360b475e1b879700537467a743b4 100644
+--- a/src/d3d11/d3d11_context_state.hpp
++++ b/src/d3d11/d3d11_context_state.hpp
+@@ -77,6 +77,7 @@ struct D3D11ShaderStageState {
+   SamplerBindingSet Samplers;
+   ConstantBufferBindingSet ConstantBuffers;
+   Com<IMTLD3D11Shader> Shader;
++  ID3D11DeviceChild *RawShaderPointer = nullptr;
+ };
+ 
+ struct VERTEX_BUFFER_B {
+@@ -94,6 +95,7 @@ template <> struct redundant_binding_trait<VERTEX_BUFFER_B> {
+ };
+ 
+ struct D3D11InputAssemblerStageState {
++  ID3D11InputLayout *RawInputLayoutPointer = nullptr;
+   Com<IMTLD3D11InputLayout> InputLayout;
+   BindingSet<VERTEX_BUFFER_B, D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT> VertexBuffers;
+   Com<D3D11ResourceCommon, false> IndexBuffer;
+@@ -114,11 +116,13 @@ struct D3D11OutputMergerStageState {
+   UINT MinUAVBinding = D3D11_1_UAV_SLOT_COUNT;
+   UINT MaxUAVBinding = 0;
+ 
++  ID3D11DepthStencilState *RawDepthStencilStatePointer = nullptr;
+   IMTLD3D11DepthStencilState* DepthStencilState;
+   UINT StencilRef;
+ 
++  ID3D11BlendState *RawBlendStatePointer = nullptr;
+   IMTLD3D11BlendState* BlendState;
+-  FLOAT BlendFactor[4];
++  FLOAT BlendFactor[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+ 
+   UINT SampleMask = 0xffffffff;
+ 
+@@ -155,6 +159,7 @@ struct D3D11RasterizerStageState {
+   viewports[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] = {{}};
+   UINT NumScissorRects;
+   UINT NumViewports;
++  ID3D11RasterizerState *RawRasterizerStatePointer = nullptr;
+   IMTLD3D11RasterizerState* RasterizerState;
+ };
+ 
+diff --git a/src/d3d11/d3d11_multithread.cpp b/src/d3d11/d3d11_multithread.cpp
+index df83a94ee2a7c6af4f56482488ff7df6c678d4c4..e7d7f20d3a0fe6527ac096f161f0cbfb5ce57c81 100644
+--- a/src/d3d11/d3d11_multithread.cpp
++++ b/src/d3d11/d3d11_multithread.cpp
+@@ -6,9 +6,7 @@
+ 
+ namespace dxmt {
+ 
+-void d3d11_device_mutex::lock() {
+-  if (!protected_)
+-    return;
++void d3d11_device_mutex::lock_slow() {
+   uint32_t tid = dxmt::this_thread::get_id();
+   uint32_t expected = 0;
+   while(!owner_.compare_exchange_weak(expected, tid, std::memory_order_acquire)) {
+@@ -28,9 +26,7 @@ void d3d11_device_mutex::lock() {
+   }
+   counter_++;
+ }
+-void d3d11_device_mutex::unlock() noexcept {
+-  if (!protected_)
+-    return;
++void d3d11_device_mutex::unlock_slow() noexcept {
+   counter_--;
+   if (likely(counter_ == 0))
+     owner_.store(0, std::memory_order_release);
+diff --git a/src/d3d11/d3d11_multithread.hpp b/src/d3d11/d3d11_multithread.hpp
+index d863fa4a00bd3a99281b0ae963409339f9ca2db9..847525a469131819d17df81b39cde1b6b2dd6f0b 100644
+--- a/src/d3d11/d3d11_multithread.hpp
++++ b/src/d3d11/d3d11_multithread.hpp
+@@ -1,18 +1,32 @@
+ #pragma once
+ #include "d3d11_4.h"
++#include "util_likely.hpp"
+ #include <atomic>
+ 
+ namespace dxmt {
+ 
+ class d3d11_device_mutex {
+ public:
+-  void lock();
+-  void unlock() noexcept;
++  void
++  lock() {
++    if (likely(!protected_))
++      return;
++    lock_slow();
++  }
++  void
++  unlock() noexcept {
++    if (likely(!protected_))
++      return;
++    unlock_slow();
++  }
+ 
+   bool set_protected(bool Protected);
+   bool get_protected();
+ 
+ private:
++  void lock_slow();
++  void unlock_slow() noexcept;
++
+   bool protected_ = false;
+   std::atomic_uint32_t owner_ = 0;
+   uint32_t counter_ = 0;
+diff --git a/src/dxmt/dxmt_buffer.cpp b/src/dxmt/dxmt_buffer.cpp
+index 97dc94843814244f04ff05eaeca91d4cc505b865..aa5f06dea6316b287f675b73ea1df6908955e32b 100644
+--- a/src/dxmt/dxmt_buffer.cpp
++++ b/src/dxmt/dxmt_buffer.cpp
+@@ -61,7 +61,9 @@ BufferAllocation::BufferAllocation(WMT::Device device, const WMTBufferInfo &info
+   constexpr uint64_t kMaxSuballocSlabBytes = 1024 * 1024;
+   if (flags_.test(BufferAllocationFlag::SuballocateFromOnePage) && suballocation_size_ <= kMaxSuballocBufferBytes) {
+     suballocation_size_ = align(info_.length, 16);
+-    uint64_t slab_bytes = std::max<uint64_t>(DXMT_PAGE_SIZE, align(suballocation_size_ * 4, DXMT_PAGE_SIZE));
++    const uint64_t min_slab =
++        flags_.test(BufferAllocationFlag::SuballocLargeSlab) ? (64ull * 1024) : (16ull * 1024);
++    uint64_t slab_bytes = std::max<uint64_t>(min_slab, align(suballocation_size_ * 4, DXMT_PAGE_SIZE));
+     slab_bytes = std::min<uint64_t>(slab_bytes, kMaxSuballocSlabBytes);
+     suballocation_count_ = slab_bytes / suballocation_size_;
+     info_.length = slab_bytes;
+diff --git a/src/dxmt/dxmt_buffer.hpp b/src/dxmt/dxmt_buffer.hpp
+index 220906776cd922277af754f05e3cfbc79e848cd9..15ba56021f9cb32e415242ba82e5b73e225b227e 100644
+--- a/src/dxmt/dxmt_buffer.hpp
++++ b/src/dxmt/dxmt_buffer.hpp
+@@ -43,6 +43,7 @@ enum class BufferAllocationFlag : uint32_t {
+   AllocatedOnHeap = 7,
+   TransientUpload = 8,
+   NoZeroInit = 9,
++  SuballocLargeSlab = 10,
+ };
+ 
+ struct BufferViewKey {
+diff --git a/src/dxmt/dxmt_dynamic.cpp b/src/dxmt/dxmt_dynamic.cpp
+index b21dd9d2c344b91c30cd10bfef8b29155a24d83c..63f0c6dd2d8dee4af214461b938da4d247cd75b1 100644
+--- a/src/dxmt/dxmt_dynamic.cpp
++++ b/src/dxmt/dxmt_dynamic.cpp
+@@ -37,6 +37,8 @@ DynamicBuffer::allocate(uint64_t coherent_seq_id) {
+   if (!ret.ptr()) {
+     auto alloc_flags = flags_;
+     alloc_flags.set(BufferAllocationFlag::NoZeroInit);
++    if (alloc_flags.test(BufferAllocationFlag::SuballocateFromOnePage) && buffer->length() <= 16384)
++      alloc_flags.set(BufferAllocationFlag::SuballocLargeSlab);
+     ret = buffer->allocate(alloc_flags);
+   }
+   return ret;

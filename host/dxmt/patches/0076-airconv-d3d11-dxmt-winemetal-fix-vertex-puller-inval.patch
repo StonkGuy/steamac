@@ -1,0 +1,672 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 21:38:48 +0100
+Subject: [PATCH 76/85] airconv,d3d11,dxmt,winemetal: fix vertex puller invalid
+ format, GS passthrough, stream output and SM50 null error guards
+
+---
+ src/airconv/air_type.cpp             |  3 +-
+ src/airconv/airconv_public.h         |  4 +-
+ src/airconv/dxbc_converter.cpp       | 31 ++++++++++--
+ src/airconv/nt/air_vertex_puller.cpp |  7 +--
+ src/airconv/nt/dxbc_io_helper.cpp    | 72 ++++++++++++++++++----------
+ src/d3d11/d3d11_context_impl.cpp     | 50 +++++++++++++------
+ src/d3d11/d3d11_input_layout.cpp     | 13 ++---
+ src/d3d11/d3d11_pipeline_cache.cpp   | 14 +++---
+ src/d3d11/d3d11_shader.cpp           | 40 +++++++++-------
+ src/dxmt/dxmt_buffer.hpp             | 11 +++++
+ src/dxmt/dxmt_context.cpp            | 13 +++--
+ src/winemetal/airconv_thunks.c       |  2 +
+ src/winemetal/unix/winemetal_unix.c  |  8 ++++
+ 13 files changed, 183 insertions(+), 85 deletions(-)
+
+diff --git a/src/airconv/air_type.cpp b/src/airconv/air_type.cpp
+index acbfcff5e9852afbc8dc89441c4320c6cfcaccb5..df8fd791c576d11223c0093eda7d39ef682d42d0 100644
+--- a/src/airconv/air_type.cpp
++++ b/src/airconv/air_type.cpp
+@@ -64,7 +64,8 @@ AirType::AirType(LLVMContext &context) : context(context) {
+     context,
+     {
+       _int->getPointerTo((uint32_t)AddressSpace::device),
+-      _int->getPointerTo((uint32_t)AddressSpace::device),
++      _int, // remaining_bytes
++      _int, // vertices_per_instance
+     },
+     "dxmt_stream_output_buffer_entry"
+   );
+diff --git a/src/airconv/airconv_public.h b/src/airconv/airconv_public.h
+index 226705a4fe8d6798e56b580cd1528761d3d88036..6eee90fbf65084260de327ff8b28285ba5e62e6c 100644
+--- a/src/airconv/airconv_public.h
++++ b/src/airconv/airconv_public.h
+@@ -9,7 +9,7 @@
+ /* Codegen revisions of this fork on top of upstream's AIRCONV_VERSION (bump with each fork change to airconv's
+    output). Only the shader cache version mixes it in, above upstream's range, so a cache written by this fork never
+    shares a version with an upstream build: upstream keeps numbering AIRCONV_VERSION on its own. */
+-#define AIRCONV_FORK_REVISION 3
++#define AIRCONV_FORK_REVISION 4
+ #define AIRCONV_CACHE_VERSION (AIRCONV_VERSION | (AIRCONV_FORK_REVISION << 16))
+ 
+ #ifdef __cplusplus
+@@ -383,6 +383,8 @@ AIRCONV_API void SM50GetArgumentsInfo(
+ };
+ 
+ inline std::string SM50GetErrorMessageString(sm50_error_t pError) {
++  if (!pError)
++    return "<null>";
+   std::string str;
+   str.resize(256);
+   auto size = SM50GetErrorMessage(pError, str.data(), str.size());
+diff --git a/src/airconv/dxbc_converter.cpp b/src/airconv/dxbc_converter.cpp
+index c9cbe6321802a7af73e20b5fa7629a90c6ba6d24..1eb61dfd30121caf843523914e24cfbc54858b8f 100644
+--- a/src/airconv/dxbc_converter.cpp
++++ b/src/airconv/dxbc_converter.cpp
+@@ -16,6 +16,7 @@
+ #include <bit>
+ #include <memory>
+ #include <string>
++#include <unordered_set>
+ #include <vector>
+ 
+ #include "dxil_converter.hpp"
+@@ -848,8 +849,13 @@ llvm::Error convertDXBC(
+ };
+ } // namespace dxmt::dxbc
+ 
+-bool CheckGSBBIsPassThrough(dxmt::dxbc::BasicBlock *bb) {
++static bool CheckGSBBIsPassThroughImpl(
++  dxmt::dxbc::BasicBlock *bb, uint32_t &emit_count,
++  std::unordered_set<dxmt::dxbc::BasicBlock *> &visited
++) {
+   using namespace dxmt::dxbc;
++  if (!bb || !visited.insert(bb).second)
++    return false;
+   if (bb->instructions.any(patterns{
+         [](InstNop &) { return false; },
+         [](InstMov &mov) {
+@@ -876,16 +882,20 @@ bool CheckGSBBIsPassThrough(dxmt::dxbc::BasicBlock *bb) {
+           }
+           return true;
+         },
+-        [](InstEmit &) { return false; }, [](InstCut &) { return false; },
++        [&](InstEmit &) {
++          ++emit_count;
++          return emit_count > 1;
++        },
++        [](InstCut &) { return false; },
+         [](auto &) { return true; }
+       }))
+     return false;
+ 
+   return std::visit(
+     patterns{
+-      [](dxmt::dxbc::BasicBlockReturn) { return true; },
+-      [](dxmt::dxbc::BasicBlockUnconditionalBranch uncond) {
+-        return CheckGSBBIsPassThrough(uncond.target);
++      [&](dxmt::dxbc::BasicBlockReturn) { return emit_count == 1; },
++      [&](dxmt::dxbc::BasicBlockUnconditionalBranch uncond) {
++        return CheckGSBBIsPassThroughImpl(uncond.target, emit_count, visited);
+       },
+       [](auto) { return false; }
+     },
+@@ -893,6 +903,12 @@ bool CheckGSBBIsPassThrough(dxmt::dxbc::BasicBlock *bb) {
+   );
+ }
+ 
++bool CheckGSBBIsPassThrough(dxmt::dxbc::BasicBlock *bb) {
++  uint32_t emit_count = 0;
++  std::unordered_set<dxmt::dxbc::BasicBlock *> visited;
++  return CheckGSBBIsPassThroughImpl(bb, emit_count, visited);
++}
++
+ bool CheckGSSignatureIsPassThrough(
+   microsoft::CSignatureParser &input, microsoft::CSignatureParser5 &output,
+   MTL_GEOMETRY_SHADER_PASS_THROUGH &data
+@@ -1309,6 +1325,9 @@ AIRCONV_API int SM50Initialize(
+     if (sm50_shader->shader_type == microsoft::D3D10_SB_GEOMETRY_SHADER) {
+       if (binding_cbuffer_mask || binding_sampler_mask || binding_uav_mask || binding_srv_hi_mask ||
+           binding_srv_lo_mask ||
++          sm50_shader->gs_instance_count != 1 ||
++          sm50_shader->gs_input_primitive != microsoft::D3D10_SB_PRIMITIVE_POINT ||
++          sm50_shader->gs_output_topology != microsoft::D3D10_SB_PRIMITIVE_TOPOLOGY_POINTLIST ||
+           !(CheckGSBBIsPassThrough(sm50_shader->entry()) &&
+             CheckGSSignatureIsPassThrough(inputParser, outputParser, pRefl->GeometryShader.Data))) {
+         pRefl->GeometryShader.GSPassThrough = ~0u;
+@@ -1668,6 +1687,8 @@ AIRCONV_API void SM50DestroyBitcode(sm50_bitcode_t pBitcode) {
+ }
+ 
+ AIRCONV_API size_t SM50GetErrorMessage(sm50_error_t pError, char *pBuffer, size_t BufferSize) {
++  if (!pError || !pBuffer || BufferSize == 0)
++    return 0;
+   auto pInternal = (dxmt::dxbc::SM50ErrorInternal *)pError;
+   auto str_len = std::min(pInternal->buf.size(), BufferSize - 1);
+   memcpy(pBuffer, pInternal->buf.data(), str_len);
+diff --git a/src/airconv/nt/air_vertex_puller.cpp b/src/airconv/nt/air_vertex_puller.cpp
+index fa994a4751536fdadcf53f7daf8a217442b7bc58..c4e0578a033b7ec97b1f81cc391c0e697f33f761 100644
+--- a/src/airconv/nt/air_vertex_puller.cpp
++++ b/src/airconv/nt/air_vertex_puller.cpp
+@@ -92,6 +92,9 @@ VertexPuller::PullVec4(
+   using namespace llvm;
+ 
+   uint32_t fmt_size = attributeFormatSize(format);
++  if (fmt_size == 0) {
++    return ConstantAggregateZero::get(FixedVectorType::get(ir.getFloatTy(), 4));
++  }
+   auto current = ir.GetInsertBlock();
+ 
+   auto pull_vertex = BasicBlock::Create(ir.getContext(), "vertex_pull_start", current->getParent());
+@@ -100,9 +103,7 @@ VertexPuller::PullVec4(
+   llvm::Value *offset_64 =
+       ByteOffset->getType()->isIntegerTy(64) ? ByteOffset : ir.CreateZExt(ByteOffset, ir.getInt64Ty());
+   llvm::Value *skip_pull = ir.CreateIsNull(BaseAddress);
+-  if (fmt_size == 0) {
+-    skip_pull = ir.getTrue();
+-  } else if (BufferLength) {
++  if (BufferLength) {
+     auto length_64 = ir.CreateZExt(BufferLength, ir.getInt64Ty());
+     auto end_64 = ir.CreateAdd(offset_64, ir.getInt64(fmt_size));
+     skip_pull = ir.CreateOr(skip_pull, ir.CreateICmpUGT(end_64, length_64));
+diff --git a/src/airconv/nt/dxbc_io_helper.cpp b/src/airconv/nt/dxbc_io_helper.cpp
+index d9db3daced72ad26fa4d3dd78fef09e53ea88292..90f0a35029b7af2a72e74c9e0783f30353568d7b 100644
+--- a/src/airconv/nt/dxbc_io_helper.cpp
++++ b/src/airconv/nt/dxbc_io_helper.cpp
+@@ -5,6 +5,8 @@
+ 
+ #include "llvm/ADT/SmallVector.h"
+ #include "llvm/IR/Constants.h"
++#include <algorithm>
++#include <array>
+ 
+ namespace dxmt::dxbc {
+ 
+@@ -381,6 +383,17 @@ IOHelper::PopulateOutputStreamOutput(
+     uint32_t base_instance_arg_index, uint32_t instance_id_arg_index,
+     uint32_t stream_output_table_arg_index
+ ) {
++  std::array<uint64_t, 4> slot_max_write_end = {};
++  std::array<bool, 4> slot_active = {};
++  for (unsigned i = 0; i < vertex_so->num_elements; i++) {
++    auto &element = vertex_so->elements[i];
++    if (element.reg_id == 0xffffffff || element.output_slot >= 4)
++      continue;
++    slot_active[element.output_slot] = true;
++    slot_max_write_end[element.output_slot] = std::max<uint64_t>(
++        slot_max_write_end[element.output_slot], static_cast<uint64_t>(element.offset) + 4u
++    );
++  }
+   auto base_vertex = function->getArg(base_vertex_arg_index);
+   auto vertex_id = function->getArg(vertex_id_arg_index);
+   auto base_instance = function->getArg(base_instance_arg_index);
+@@ -390,37 +403,48 @@ IOHelper::PopulateOutputStreamOutput(
+       function->getArg(stream_output_table_arg_index),
+       so_entries_type->getPointerTo((uint32_t)air::AddressSpace::constant)
+   );
+-  auto slot0_entry = ir.CreateLoad(so_entries_type, ir.CreateConstInBoundsGEP1_32(so_entries_type, so_entries, 0));
+-  auto slot0 = ir.CreateExtractValue(slot0_entry, {0});
+-  auto vpi_ptr = ir.CreateExtractValue(slot0_entry, {1});
+-  auto vertices_per_instance = ir.CreateTrunc(ir.CreatePtrToInt(vpi_ptr, types._long), types._int);
+   auto adjusted_vertex_id = ir.CreateSub(vertex_id, base_vertex);
+   auto adjusted_instance_id = ir.CreateSub(instance_id, base_instance);
+-  auto linear_vertex_id = ir.CreateAdd(
+-      ir.CreateMul(adjusted_instance_id, vertices_per_instance), adjusted_vertex_id
+-  );
+   auto output_regs = ir.CreateBitOrPointerCast(io.output.ptr_int4, llvm::PointerType::get(types._int, 0));
+ 
+-  auto current = ir.GetInsertBlock();
+-  auto so_write = llvm::BasicBlock::Create(ir.getContext(), "so_write", current->getParent());
+-  auto so_done = llvm::BasicBlock::Create(ir.getContext(), "so_done", current->getParent());
+-  ir.CreateCondBr(ir.CreateIsNull(slot0), so_done, so_write);
+-
+-  ir.SetInsertPoint(so_write);
+-  for (unsigned i = 0; i < vertex_so->num_elements; i++) {
+-    auto &element = vertex_so->elements[i];
+-    if (element.reg_id == 0xffffffff)
++  for (unsigned slot = 0; slot < 4; slot++) {
++    if (!slot_active[slot] || vertex_so->strides[slot] == 0)
+       continue;
+-    auto ptr = ir.CreateConstGEP1_32(types._int, output_regs, (unsigned)(element.reg_id * 4 + element.component));
+-    auto target_offset = ir.CreateAdd(
+-        ir.CreateMul(linear_vertex_id, air.getInt(vertex_so->strides[element.output_slot /* expected to be 0 */])),
+-        air.getInt(element.offset)
++    uint64_t stride = vertex_so->strides[slot];
++    uint64_t max_write_end = std::max<uint64_t>(stride, slot_max_write_end[slot]);
++    auto slot_entry = ir.CreateLoad(so_entries_type, ir.CreateConstInBoundsGEP1_32(so_entries_type, so_entries, slot));
++    auto slot_ptr = ir.CreateExtractValue(slot_entry, {0});
++    auto remaining_bytes = ir.CreateZExt(ir.CreateExtractValue(slot_entry, {1}), types._long);
++    auto vertices_per_instance = ir.CreateExtractValue(slot_entry, {2});
++    auto linear_vertex_id = ir.CreateAdd(
++        ir.CreateMul(ir.CreateZExt(adjusted_instance_id, types._long), ir.CreateZExt(vertices_per_instance, types._long)),
++        ir.CreateZExt(adjusted_vertex_id, types._long)
+     );
+-    auto target_ptr = ir.CreateGEP(types._int, slot0, {ir.CreateLShr(target_offset, 2)});
+-    ir.CreateStore(ir.CreateLoad(types._int, ptr), target_ptr, true);
++    auto vertex_base = ir.CreateMul(linear_vertex_id, ir.getInt64(stride));
++    auto write_end = ir.CreateAdd(vertex_base, ir.getInt64(max_write_end));
++    auto skip = ir.CreateOr(
++        ir.CreateOr(ir.CreateIsNull(slot_ptr), ir.CreateICmpULT(write_end, vertex_base)),
++        ir.CreateICmpUGT(write_end, remaining_bytes)
++    );
++
++    auto current = ir.GetInsertBlock();
++    auto so_write = llvm::BasicBlock::Create(ir.getContext(), "so_write", current->getParent());
++    auto so_done = llvm::BasicBlock::Create(ir.getContext(), "so_done", current->getParent());
++    ir.CreateCondBr(skip, so_done, so_write);
++
++    ir.SetInsertPoint(so_write);
++    for (unsigned i = 0; i < vertex_so->num_elements; i++) {
++      auto &element = vertex_so->elements[i];
++      if (element.reg_id == 0xffffffff || element.output_slot != slot)
++        continue;
++      auto ptr = ir.CreateConstGEP1_32(types._int, output_regs, (unsigned)(element.reg_id * 4 + element.component));
++      auto target_offset = ir.CreateAdd(vertex_base, ir.getInt64(element.offset));
++      auto target_ptr = ir.CreateGEP(types._int, slot_ptr, {ir.CreateLShr(target_offset, 2)});
++      ir.CreateStore(ir.CreateLoad(types._int, ptr), target_ptr, false);
++    }
++    ir.CreateBr(so_done);
++    ir.SetInsertPoint(so_done);
+   }
+-  ir.CreateBr(so_done);
+-  ir.SetInsertPoint(so_done);
+   return StructRet;
+ }
+ 
+diff --git a/src/d3d11/d3d11_context_impl.cpp b/src/d3d11/d3d11_context_impl.cpp
+index 71fffc452bc01c8df6d924008eeefd3ed3eafd33..0747e80c762f30d3d35c3f791fcdcee1e77ef31e 100644
+--- a/src/d3d11/d3d11_context_impl.cpp
++++ b/src/d3d11/d3d11_context_impl.cpp
+@@ -1437,6 +1437,7 @@ public:
+     uint32_t ControlPointCount;
+     if(!to_metal_primitive_type(state_.InputAssembler.Topology, Primitive, ControlPointCount))
+       return;
++    PrepareStreamOutputDraw(IndexCount);
+     DrawCallStatus status = PreDraw<true>();
+     if (status == DrawCallStatus::Invalid)
+       return;
+@@ -1466,6 +1467,7 @@ public:
+       cmd.base_instance = 0;
+       cmd.instance_count = 1;
+     });
++    AppendStreamOutput(IndexCount, 0);
+   }
+ 
+   void
+@@ -1504,7 +1506,7 @@ public:
+       cmd.instance_count = InstanceCount;
+       cmd.base_instance = StartInstanceLocation;
+     });
+-    AppendStreamOutput(VertexCountPerInstance * InstanceCount, StartVertexLocation);
++    AppendStreamOutput(static_cast<uint64_t>(VertexCountPerInstance) * InstanceCount, StartVertexLocation);
+   }
+ 
+   void
+@@ -1521,6 +1523,7 @@ public:
+     uint32_t ControlPointCount;
+     if(!to_metal_primitive_type(state_.InputAssembler.Topology, Primitive, ControlPointCount))
+       return;
++    PrepareStreamOutputDraw(IndexCountPerInstance);
+     DrawCallStatus status = PreDraw<true>();
+     if (status == DrawCallStatus::Invalid)
+       return;
+@@ -1556,6 +1559,7 @@ public:
+       cmd.base_instance = StartInstanceLocation;
+       cmd.instance_count = InstanceCount;
+     });
++    AppendStreamOutput(static_cast<uint64_t>(IndexCountPerInstance) * InstanceCount, 0);
+   }
+ 
+   void
+@@ -2379,6 +2383,7 @@ public:
+         auto &entry = state_.StreamOutput.Targets.bind(slot, {pBuffer}, replaced);
+         if (!replaced) {
+           auto offset = pOffsets ? (pOffsets[slot] == ~0u ? entry.Offset : pOffsets[slot]) : 0u;
++          pBuffer->buffer()->setStreamOutputOffset(offset);
+           if (offset != entry.Offset) {
+             state_.StreamOutput.Targets.set_dirty(slot);
+             entry.Offset = offset;
+@@ -2389,7 +2394,8 @@ public:
+           continue;
+         }
+         entry.Buffer = pBuffer;
+-        entry.Offset = (pOffsets && pOffsets[slot] != ~0u) ? pOffsets[slot] : 0u;
++        entry.Offset = pOffsets ? (pOffsets[slot] == ~0u ? pBuffer->buffer()->streamOutputOffset() : pOffsets[slot]) : 0u;
++        pBuffer->buffer()->setStreamOutputOffset(entry.Offset);
+         SOResolveSRVHazard(pBuffer);
+         ResolveIAHazard(pBuffer);
+         /**
+@@ -4723,7 +4729,7 @@ public:
+         dsv_info.PixelFormat = state_.OutputMerger.DSV->pixelFormat();
+         dsv_info.ReadOnlyFlags =  state_.OutputMerger.DSV->readonlyFlags();
+       } else if (effective_render_target == 0) {
+-        bool has_so = state_.StreamOutput.Targets.test_bound(0) &&
++        bool has_so = state_.StreamOutput.Targets.any_bound() &&
+             com_cast<IMTLD3D11StreamOutputLayout>(state_.ShaderStages[PipelineStage::Geometry].Shader.ptr()) != nullptr;
+         if (!state_.OutputMerger.UAVs.any_bound()) {
+           if (!has_so) {
+@@ -5296,11 +5302,14 @@ public:
+ 
+   void
+   PrepareStreamOutputDraw(uint32_t vertices_per_instance) {
+-    if (likely(!state_.StreamOutput.Targets.test_bound(0)))
++    if (likely(!state_.StreamOutput.Targets.any_bound()))
+       return;
+     if (state_.StreamOutput.VerticesPerInstance != vertices_per_instance) {
+       state_.StreamOutput.VerticesPerInstance = vertices_per_instance;
+-      state_.StreamOutput.Targets.set_dirty(0);
++      for (unsigned slot = 0; slot < D3D11_SO_BUFFER_SLOT_COUNT; slot++) {
++        if (state_.StreamOutput.Targets.test_bound(slot))
++          state_.StreamOutput.Targets.set_dirty(slot);
++      }
+       EmitST([vertices_per_instance](ArgumentEncodingContext &enc) {
+         enc.setStreamOutputVerticesPerInstance(vertices_per_instance);
+       });
+@@ -5308,10 +5317,9 @@ public:
+   }
+ 
+   void
+-  AppendStreamOutput(uint32_t total_vertices, uint32_t start_vertex) {
+-    if (likely(!state_.StreamOutput.Targets.test_bound(0)))
+-      return;
+-    if (state_.InputAssembler.Topology != D3D_PRIMITIVE_TOPOLOGY_POINTLIST || start_vertex != 0)
++  AppendStreamOutput(uint64_t total_vertices, uint32_t start_vertex) {
++    (void)start_vertex;
++    if (likely(!state_.StreamOutput.Targets.any_bound()))
+       return;
+     auto so_layout = com_cast<IMTLD3D11StreamOutputLayout>(state_.ShaderStages[PipelineStage::Geometry].Shader.ptr());
+     if (!so_layout)
+@@ -5319,12 +5327,24 @@ public:
+     MTL_SHADER_STREAM_OUTPUT_ELEMENT_DESC *elements = nullptr;
+     uint32_t strides[4] = {};
+     so_layout->GetStreamOutputElements(&elements, strides);
+-    if (!strides[0])
+-      return;
+-    state_.StreamOutput.Targets[0].Offset += total_vertices * strides[0];
+-    uint32_t new_offset = state_.StreamOutput.Targets[0].Offset;
+-    state_.StreamOutput.Targets.set_dirty(0);
+-    EmitST([new_offset](ArgumentEncodingContext &enc) { enc.bindStreamOutputBufferOffset(0, new_offset); });
++    for (unsigned slot = 0; slot < D3D11_SO_BUFFER_SLOT_COUNT; slot++) {
++      if (!state_.StreamOutput.Targets.test_bound(slot) || !strides[slot])
++        continue;
++      auto &entry = state_.StreamOutput.Targets[slot];
++      if (!entry.Buffer)
++        continue;
++      uint64_t buf_len = entry.Buffer->buffer()->length();
++      uint64_t advance = total_vertices * static_cast<uint64_t>(strides[slot]);
++      uint64_t cur = entry.Offset;
++      uint64_t next = cur + advance;
++      if (next < cur || next > buf_len)
++        next = buf_len;
++      uint32_t new_offset = static_cast<uint32_t>(std::min<uint64_t>(next, UINT32_MAX));
++      entry.Offset = new_offset;
++      entry.Buffer->buffer()->setStreamOutputOffset(new_offset);
++      state_.StreamOutput.Targets.set_dirty(slot);
++      EmitST([slot, new_offset](ArgumentEncodingContext &enc) { enc.bindStreamOutputBufferOffset(slot, new_offset); });
++    }
+   }
+ 
+   void
+diff --git a/src/d3d11/d3d11_input_layout.cpp b/src/d3d11/d3d11_input_layout.cpp
+index d2d0f1007673cb2d9e58020fd3b9bfaf94a7a76a..86e1f23f80f527800cb048fadca699efe245d596 100644
+--- a/src/d3d11/d3d11_input_layout.cpp
++++ b/src/d3d11/d3d11_input_layout.cpp
+@@ -188,11 +188,8 @@ HRESULT ExtractMTLStreamOutputElements(
+   uint32_t element_count = 0;
+   CSignatureParser parser;
+   HRESULT hr = DXBCGetOutputSignature(pShaderBytecode, &parser);
+-  if (FAILED(hr) || parser.GetNumParameters() == 0) {
+-    hr = DXBCGetInputSignature(pShaderBytecode, &parser);
+-    if (FAILED(hr)) {
+-      return hr;
+-    }
++  if (FAILED(hr)) {
++    return hr;
+   }
+   const D3D11_SIGNATURE_PARAMETER *pParameters;
+   auto numParameters = parser.GetParameters(&pParameters);
+@@ -207,11 +204,7 @@ HRESULT ExtractMTLStreamOutputElements(
+           entry.OutputSlot);
+       return E_INVALIDARG;
+     }
+-    // FIXME: support more than 1 output slot
+-    if (entry.OutputSlot != 0) {
+-      ERR("CreateEmulatedVertexStreamOutputShader: only slot 0 supported");
+-      return E_INVALIDARG;
+-    }
++
+     if ((entry.ComponentCount - entry.StartComponent) < 0 ||
+         (entry.ComponentCount + entry.StartComponent) > 4) {
+       ERR("CreateEmulatedVertexStreamOutputShader: invalid components");
+diff --git a/src/d3d11/d3d11_pipeline_cache.cpp b/src/d3d11/d3d11_pipeline_cache.cpp
+index 232768435277fc0bf64b48aaef884a2062c4d2e7..29f9268dd94ef9da4c253ba42207c3bb864d4767 100644
+--- a/src/d3d11/d3d11_pipeline_cache.cpp
++++ b/src/d3d11/d3d11_pipeline_cache.cpp
+@@ -129,8 +129,9 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
+         sm50_error_t err = nullptr;
+         MTL_SHADER_REFLECTION dummy_refl{};
+         if (SM50Initialize(bytecode_.data(), bytecode_.size(), &shader, &dummy_refl, &err)) {
+-          ERR("Failed to re-initialize shader: ", SM50GetErrorMessageString(err));
+-          SM50FreeError(err);
++          ERR("Failed to re-initialize shader: ", err ? SM50GetErrorMessageString(err) : "<null>");
++          if (err)
++            SM50FreeError(err);
+           return {};
+         }
+       }
+@@ -398,12 +399,13 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
+         return result->second.get();
+       }
+     }
+-    sm50_error_t err;
+-    sm50_shader_t sm50;
++    sm50_error_t err = nullptr;
++    sm50_shader_t sm50 = nullptr;
+     MTL_SHADER_REFLECTION reflection;
+     if (SM50Initialize(pBytecode, BytecodeLength, &sm50, &reflection, &err)) {
+-      ERR("Failed to initialize shader: ", SM50GetErrorMessageString(err));
+-      SM50FreeError(err);
++      ERR("Failed to initialize shader: ", err ? SM50GetErrorMessageString(err) : "<null>");
++      if (err)
++        SM50FreeError(err);
+       return nullptr;
+     }
+     auto shader = std::make_unique<CachedSM50Shader>(this, sm50, pBytecode, BytecodeLength, sha1, reflection);
+diff --git a/src/d3d11/d3d11_shader.cpp b/src/d3d11/d3d11_shader.cpp
+index c9f34f3792b8dcaa6744cc2f4f6d613917cd9e05..0b63ea960584227e1dc2175f8c5c17852fb1e1dd 100644
+--- a/src/d3d11/d3d11_shader.cpp
++++ b/src/d3d11/d3d11_shader.cpp
+@@ -185,8 +185,9 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
+             sm50_handle.get(),
+             (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&data_gs_passthrough,
+             func_name, &compile_result, &sm50_err)) {
+-      ERR("Failed to compile shader: ", SM50GetErrorMessageString(sm50_err));
+-      SM50FreeError(sm50_err);
++      ERR("Failed to compile shader: ", sm50_err ? SM50GetErrorMessageString(sm50_err) : "<null>");
++      if (sm50_err)
++        SM50FreeError(sm50_err);
+       return nullptr;
+     }
+     return compile_result;
+@@ -230,8 +231,9 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
+     if (SM50Compile(sm50_handle.get(),
+                                (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&data,
+                                func_name, &compile_result, &sm50_err)) {
+-      ERR("Failed to compile shader: ", SM50GetErrorMessageString(sm50_err));
+-      SM50FreeError(sm50_err);
++      ERR("Failed to compile shader: ", sm50_err ? SM50GetErrorMessageString(sm50_err) : "<null>");
++      if (sm50_err)
++        SM50FreeError(sm50_err);
+       return nullptr;
+     }
+     return compile_result;
+@@ -256,8 +258,9 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
+     sm50_error_t sm50_err = nullptr;
+     if (SM50Compile(sm50_handle.get(), (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)common, func_name,
+                                &compile_result, &sm50_err)) {
+-      ERR("Failed to compile shader: ", SM50GetErrorMessageString(sm50_err));
+-      SM50FreeError(sm50_err);
++      ERR("Failed to compile shader: ", sm50_err ? SM50GetErrorMessageString(sm50_err) : "<null>");
++      if (sm50_err)
++        SM50FreeError(sm50_err);
+       return nullptr;
+     }
+     return compile_result;
+@@ -308,8 +311,9 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
+             vs_sm50.get(), hs_raw,
+             (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&ia_layout, func_name,
+             &compile_result, &sm50_err)) {
+-      ERR("Failed to compile shader: ", SM50GetErrorMessageString(sm50_err));
+-      SM50FreeError(sm50_err);
++      ERR("Failed to compile shader: ", sm50_err ? SM50GetErrorMessageString(sm50_err) : "<null>");
++      if (sm50_err)
++        SM50FreeError(sm50_err);
+       return nullptr;
+     }
+     return compile_result;
+@@ -351,8 +355,9 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
+             hs_sm50.get(), ds_raw,
+             (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&gs_passthrough, func_name,
+             &compile_result, &sm50_err)) {
+-      ERR("Failed to compile shader: ", SM50GetErrorMessageString(sm50_err));
+-      SM50FreeError(sm50_err);
++      ERR("Failed to compile shader: ", sm50_err ? SM50GetErrorMessageString(sm50_err) : "<null>");
++      if (sm50_err)
++        SM50FreeError(sm50_err);
+       return nullptr;
+     }
+     return compile_result;
+@@ -409,8 +414,9 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
+     if (SM50Compile(
+             sm50_handle.get(), (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&data_so,
+             func_name, &compile_result, &sm50_err)) {
+-      ERR("Failed to compile shader: ", SM50GetErrorMessageString(sm50_err));
+-      SM50FreeError(sm50_err);
++      ERR("Failed to compile shader: ", sm50_err ? SM50GetErrorMessageString(sm50_err) : "<null>");
++      if (sm50_err)
++        SM50FreeError(sm50_err);
+       return nullptr;
+     }
+     return compile_result;
+@@ -463,8 +469,9 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
+             vs_sm50.get(), gs_raw,
+             (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&geometry, func_name,
+             &compile_result, &sm50_err)) {
+-      ERR("Failed to compile shader: ", SM50GetErrorMessageString(sm50_err));
+-      SM50FreeError(sm50_err);
++      ERR("Failed to compile shader: ", sm50_err ? SM50GetErrorMessageString(sm50_err) : "<null>");
++      if (sm50_err)
++        SM50FreeError(sm50_err);
+       return nullptr;
+     }
+     return compile_result;
+@@ -499,8 +506,9 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
+             vs_sm50.get(), gs_raw,
+             (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&geometry, func_name,
+             &compile_result, &sm50_err)) {
+-      ERR("Failed to compile shader: ", SM50GetErrorMessageString(sm50_err));
+-      SM50FreeError(sm50_err);
++      ERR("Failed to compile shader: ", sm50_err ? SM50GetErrorMessageString(sm50_err) : "<null>");
++      if (sm50_err)
++        SM50FreeError(sm50_err);
+       return nullptr;
+     }
+     return compile_result;
+diff --git a/src/dxmt/dxmt_buffer.hpp b/src/dxmt/dxmt_buffer.hpp
+index 15ba56021f9cb32e415242ba82e5b73e225b227e..5e245438fd52099110f0bb2c778d8d2ffa863e7d 100644
+--- a/src/dxmt/dxmt_buffer.hpp
++++ b/src/dxmt/dxmt_buffer.hpp
+@@ -223,10 +223,21 @@ public:
+     return viewDescriptors_[view.index].format;
+   }
+ 
++  uint32_t
++  streamOutputOffset() const noexcept {
++    return so_write_offset_;
++  }
++
++  void
++  setStreamOutputOffset(uint32_t offset) noexcept {
++    so_write_offset_ = offset;
++  }
++
+ private:
+   void prepareAllocationViews(BufferAllocation *allocation);
+ 
+   uint64_t length_;
++  uint32_t so_write_offset_ = 0;
+ 
+   Rc<BufferAllocation> current_;
+   uint32_t version_ = 0;
+diff --git a/src/dxmt/dxmt_context.cpp b/src/dxmt/dxmt_context.cpp
+index e3db3b7e77c603a32f712fb9d7d864ff88716a43..2c473b4a62874a011e586b9d622828536f6a1139 100644
+--- a/src/dxmt/dxmt_context.cpp
++++ b/src/dxmt/dxmt_context.cpp
+@@ -390,8 +390,10 @@ ArgumentEncodingContext::encodeVertexBuffers(uint32_t slot_mask, uint64_t offset
+ }
+ struct SO_BUFFER_ENTRY {
+   uint64_t buffer_handle;
+-  uint64_t counter_handle;
++  uint32_t remaining_bytes;
++  uint32_t vertices_per_instance;
+ };
++static_assert(sizeof(SO_BUFFER_ENTRY) == 16);
+ 
+ template <>
+ void
+@@ -402,14 +404,17 @@ ArgumentEncodingContext::encodeStreamOutputBuffers<PipelineKind::Ordinary>(uint6
+   for (unsigned slot = 0; slot < kStreamOutputSlots; slot++) {
+     auto &state = so_[slot];
+     auto &buffer = state.buffer;
+-    if (!buffer.ptr()) {
++    if (!buffer.ptr() || state.offset >= buffer->length()) {
+       entries[slot].buffer_handle = 0;
+-      entries[slot].counter_handle = 0;
++      entries[slot].remaining_bytes = 0;
++      entries[slot].vertices_per_instance = so_vertices_per_instance_;
+       continue;
+     }
+     auto [buffer_alloc, buffer_offset] = access<PipelineStage::Vertex>(buffer, state.offset, 0, ResourceAccess::Write);
++    uint64_t valid_len = buffer->length() - state.offset;
+     entries[slot].buffer_handle = buffer_alloc->gpuAddress() + buffer_offset + state.offset;
+-    entries[slot].counter_handle = slot == 0 ? static_cast<uint64_t>(so_vertices_per_instance_) : 0ull;
++    entries[slot].remaining_bytes = static_cast<uint32_t>(std::min<uint64_t>(valid_len, UINT32_MAX));
++    entries[slot].vertices_per_instance = so_vertices_per_instance_;
+     makeResident<PipelineStage::Vertex, PipelineKind::Ordinary>(buffer.ptr(), false, true);
+   };
+   {
+diff --git a/src/winemetal/airconv_thunks.c b/src/winemetal/airconv_thunks.c
+index 6d25af1c23c3d1c98e8d3fc104b64cc660faa3c5..78988ba630cd8ad4d20db21a93db03ee09a2ec8d 100644
+--- a/src/winemetal/airconv_thunks.c
++++ b/src/winemetal/airconv_thunks.c
+@@ -62,6 +62,8 @@ SM50DestroyBitcode(sm50_bitcode_t pBitcode) {
+ 
+ AIRCONV_API size_t
+ SM50GetErrorMessage(sm50_error_t pError, char *pBuffer, size_t BufferSize) {
++  if (!pError || !pBuffer || BufferSize == 0)
++    return 0;
+   struct sm50_get_error_message_params params;
+   params.error = pError;
+   params.buffer = pBuffer;
+diff --git a/src/winemetal/unix/winemetal_unix.c b/src/winemetal/unix/winemetal_unix.c
+index 0d4d6f5b97eaf7afcaf62dec2dbcc2039eec4564..782d8f6d81a7c5858c4486962890b3f10dab1ab3 100644
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -2040,6 +2040,10 @@ thunk_SM50DestroyBitcode(void *args) {
+ static NTSTATUS
+ thunk_SM50GetErrorMessage(void *args) {
+   struct sm50_get_error_message_params *params = args;
++  if (!params->error || !params->buffer || params->buffer_size == 0) {
++    params->ret_size = 0;
++    return STATUS_SUCCESS;
++  }
+ 
+   params->ret_size = SM50GetErrorMessage(params->error, params->buffer, params->buffer_size);
+ 
+@@ -2365,6 +2369,10 @@ thunk32_SM50GetCompiledBitcode(void *args) {
+ static NTSTATUS
+ thunk32_SM50GetErrorMessage(void *args) {
+   struct sm50_get_error_message_params32 *params = args;
++  if (!params->error || !params->buffer || params->buffer_size == 0) {
++    params->ret_size = 0;
++    return STATUS_SUCCESS;
++  }
+ 
+   params->ret_size = SM50GetErrorMessage(params->error, UInt32ToPtr(params->buffer), params->buffer_size);
+ 

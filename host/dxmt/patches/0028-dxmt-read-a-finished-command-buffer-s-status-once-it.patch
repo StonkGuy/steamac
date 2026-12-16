@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
 Date: Mon, 14 Dec 2026 17:27:55 +0100
-Subject: [PATCH 28/54] dxmt: read a finished command buffer's status once, its
+Subject: [PATCH 28/85] dxmt: read a finished command buffer's status once, its
  logs only when useful
 
 The finish thread queried status twice and fetched the logs of every

@@ -1,0 +1,86 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 21:34:34 +0100
+Subject: [PATCH 72/85] dxmt: guard render pass merge against argbuf/state
+ clobber and restore VS slot 30
+
+---
+ src/dxmt/dxmt_command.cpp |  1 +
+ src/dxmt/dxmt_context.cpp | 10 ++++++++--
+ src/dxmt/dxmt_context.hpp |  1 +
+ 3 files changed, 10 insertions(+), 2 deletions(-)
+
+diff --git a/src/dxmt/dxmt_command.cpp b/src/dxmt/dxmt_command.cpp
+index 19bb2ed4138dccf7cf3f52a9eba98d1ed4171b09..6052542406e73edbfc74429ffc3ad0fe659f0322 100644
+--- a/src/dxmt/dxmt_command.cpp
++++ b/src/dxmt/dxmt_command.cpp
+@@ -194,6 +194,7 @@ DepthStencilBlitContext::copyFromBuffer(
+   auto width = depth_stencil->width(view);
+   auto height = depth_stencil->height(view);
+   auto &pass_info = *ctx_.startRenderPass(0b11, 0, 0, 0);
++  pass_info.clobbers_argbuf_bindings = true;
+   auto &depth = pass_info.depth;
+   depth.attachment = ctx_.access<PipelineStage::Pixel>(depth_stencil, view, ResourceAccess::Write);
+   depth.depth_plane = 0;
+diff --git a/src/dxmt/dxmt_context.cpp b/src/dxmt/dxmt_context.cpp
+index 4ccc0b5a940bb8f0a12005a786b06a8a8f4b818a..e3db3b7e77c603a32f712fb9d7d864ff88716a43 100644
+--- a/src/dxmt/dxmt_context.cpp
++++ b/src/dxmt/dxmt_context.cpp
+@@ -1639,6 +1639,7 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
+             WMTRenderStageVertex | WMTRenderStageMesh | WMTRenderStageObject
+         );
+         CommandListBatch<wmtcmd_render_nop, decltype(alloc)> tail_batch(alloc);
++        append_render_buf(tail_batch, WMTRenderCommandSetVertexBuffer, kCustomBufferArgumentIndex0);
+         tail_batch.splice(data->cmd_head, data->cmd_tail);
+         data->fence_update_vertex.forEach(
+             data->fence_update, // if a fence is updated at fragment, no need to update again pre-raster
+@@ -2035,7 +2036,7 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
+       bool r0_has_cmds = r0->cmd_head.next.get() != nullptr;
+       bool r1_has_cmds = r1->cmd_head.next.get() != nullptr;
+       if (r0_has_cmds) {
+-        if (r1_has_cmds && r0->tail_argbuf != r1->allocated_argbuf) {
++        if (r1_has_cmds && (r0->tail_argbuf != r1->allocated_argbuf || r0->clobbers_argbuf_bindings)) {
+           auto splice_render_buf = [&](WMTRenderCommandType type, uint8_t index) {
+             auto &cmd = appendCommand<wmtcmd_render_setbuffer>(r0);
+             cmd.type = type;
+@@ -2065,8 +2066,10 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
+         }
+         PrependCommandList(r0->cmd_head, r0->cmd_tail, r1->cmd_head, r1->cmd_tail);
+         r1->allocated_argbuf = r0->allocated_argbuf;
+-        if (!r1_has_cmds)
++        if (!r1_has_cmds) {
+           r1->tail_argbuf = r0->tail_argbuf;
++          r1->clobbers_argbuf_bindings = r0->clobbers_argbuf_bindings || r1->clobbers_argbuf_bindings;
++        }
+       }
+       r1->use_tessellation = r0->use_tessellation || r1->use_tessellation;
+       r1->use_geometry = r0->use_geometry || r1->use_geometry;
+@@ -2138,6 +2141,8 @@ ArgumentEncodingContext::hasDataDependency(EncoderData *latter, EncoderData *for
+ 
+ bool
+ ArgumentEncodingContext::isEncoderSignatureMatched(RenderEncoderData *r0, RenderEncoderData *r1) {
++  if (r0->clobbers_argbuf_bindings || r1->clobbers_argbuf_bindings)
++    return false;
+   // FIXME: it can be different?
+   if (r0->render_target_count != r1->render_target_count)
+     return false;
+@@ -2356,6 +2361,7 @@ template <>
+ void
+ SimpleCommandContext<ArgumentEncodingContext>::startRenderPass() {
+   auto render = ctx.startRenderPass(0, 0, 0, 0);
++  render->clobbers_argbuf_bindings = true;
+   render->render_target_width = 16384;
+   render->render_target_height = 16384;
+   render->render_target_array_length = 0;
+diff --git a/src/dxmt/dxmt_context.hpp b/src/dxmt/dxmt_context.hpp
+index 5291e7f5e8b8b2ef9fe9ee3e2544fd2a42a66650..c7b6ea2e054bc7ca2226f8a2eabf753f69b98dd5 100644
+--- a/src/dxmt/dxmt_context.hpp
++++ b/src/dxmt/dxmt_context.hpp
+@@ -210,6 +210,7 @@ struct RenderEncoderData : EncoderData {
+   bool use_tessellation = 0;
+   bool use_geometry = 0;
+   bool use_emulated_so = 0;
++  bool clobbers_argbuf_bindings = false;
+   TileBarrierPSOKey tile_barrier_pso_key = {};
+   WMT::RenderPipelineState last_pso = {};
+ };

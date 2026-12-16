@@ -1,0 +1,298 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 21:17:07 +0100
+Subject: [PATCH 70/85] tests/regression: add coverage for W6B bug fixes and
+ optimizations
+
+---
+ tests/regression/discard_view_opt.cpp       |  22 +++
+ tests/regression/meson.build                |   4 +
+ tests/regression/pipeline_catalog_async.cpp |  30 ++++
+ tests/regression/w6b_bone_fixes.cpp         | 184 ++++++++++++++++++++
+ 4 files changed, 240 insertions(+)
+ create mode 100644 tests/regression/w6b_bone_fixes.cpp
+
+diff --git a/tests/regression/discard_view_opt.cpp b/tests/regression/discard_view_opt.cpp
+index a3abefadcc020a651968af78a9585dbec7cbe2d8..b9f352b9ab1698301849c116549a3671658c283e 100644
+--- a/tests/regression/discard_view_opt.cpp
++++ b/tests/regression/discard_view_opt.cpp
+@@ -146,4 +146,26 @@ int main() {
+     assert(r0.depth.store_action == WMTStoreActionStore);
+     assert(r0.stencil.store_action == WMTStoreActionDontCare);
+   }
++
++  // 7. GenericAccessTracker::discardedPlanes() and OptimizeClearToDiscard.
++  {
++    dxmt::GenericAccessTracker tracker{};
++    tracker.markDiscarded(1);
++    assert(tracker.discardedPlanes() == 1);
++    tracker.markDiscarded(2);
++    assert(tracker.discardedPlanes() == 3);
++
++    FakeClear clr_color{&c0_slice0, 0, 1};
++    FakeDiscard d_color{&c0_full, 1, true};
++    assert(dxmt::OptimizeClearToDiscard(&clr_color, &d_color));
++    assert(clr_color.attachment == nullptr);
++
++    FakeClear clr_ds{&d0, 3, 1};
++    FakeDiscard d_depth{&d0, 1, false};
++    assert(!dxmt::OptimizeClearToDiscard(&clr_ds, &d_depth));
++    assert(clr_ds.clear_dsv == 2 && clr_ds.attachment != nullptr);
++    FakeDiscard d_stencil{&d0, 2, false};
++    assert(dxmt::OptimizeClearToDiscard(&clr_ds, &d_stencil));
++    assert(clr_ds.clear_dsv == 0 && clr_ds.attachment == nullptr);
++  }
+ }
+diff --git a/tests/regression/meson.build b/tests/regression/meson.build
+index 6f5b9ee1cfeca45e3e2892be36aec1dd81a53e0e..00c4479a2e9b0a0f154c0daf555cfbb4ce28f41b 100644
+--- a/tests/regression/meson.build
++++ b/tests/regression/meson.build
+@@ -96,6 +96,10 @@ test('sm50-ir-reclaim', executable('sm50-ir-reclaim',
+ test('pipeline-catalog-async', executable('pipeline-catalog-async',
+      'pipeline_catalog_async.cpp',
+      include_directories: inc, dependencies: threads), timeout: 30)
++test('w6b-bone-fixes', executable('w6b-bone-fixes',
++     'w6b_bone_fixes.cpp',
++     include_directories: [inc, include_directories('../../include')],
++     dependencies: threads), timeout: 30)
+ if host_machine.system() == 'darwin' and add_languages('objcpp', required: false, native: false)
+   metal_dep = dependency('appleframeworks', modules: ['Metal', 'Foundation'])
+   test('pixel-format-view-metal', executable('pixel-format-view-metal', 'pixel_format_view_metal.mm',
+diff --git a/tests/regression/pipeline_catalog_async.cpp b/tests/regression/pipeline_catalog_async.cpp
+index 9c0900a8065f4374aa3546412c0d6c28d83fba69..5a9e6589b3ac1c2eb23dad082fc19cdaa52ee2c4 100644
+--- a/tests/regression/pipeline_catalog_async.cpp
++++ b/tests/regression/pipeline_catalog_async.cpp
+@@ -20,6 +20,16 @@ main() {
+   std::remove(path.c_str());
+   std::remove(tmp_path.c_str());
+ 
++  // Reject recipes with invalid num_color_attachments > 8.
++  {
++    dxmt::PipelineCatalog bad_cat(/*cache_version=*/3, /*metal_version=*/320);
++    dxmt::PipelineRecipe bad{};
++    bad.num_color_attachments = 9;
++    bad.sample_count = 1;
++    assert(!bad_cat.record(bad));
++    assert(bad_cat.size() == 0);
++  }
++
+   const uint32_t total = dxmt::PipelineCatalog::kFlushBatch * 2 + 5;
+   {
+     dxmt::PipelineCatalog catalog(/*cache_version=*/3, /*metal_version=*/320);
+@@ -61,6 +71,26 @@ main() {
+     assert(ready[0].vs_sha1 == vs0 && ready[0].ps_sha1 == ps0 && ready[0].il_sha1 == il0);
+   }
+ 
++  // Concurrent flush and record monotonicity.
++  {
++    std::remove(path.c_str());
++    dxmt::PipelineCatalog conc(/*cache_version=*/3, /*metal_version=*/320);
++    conc.setPath(path);
++    for (uint32_t i = 0; i < 40; ++i) {
++      dxmt::PipelineRecipe r{};
++      r.vs_sha1 = make_digest(5000 + i);
++      r.num_color_attachments = 1;
++      r.sample_count = 1;
++      conc.record(r);
++      if ((i % 7) == 0)
++        conc.flush();
++    }
++    conc.flush();
++    dxmt::PipelineCatalog check(/*cache_version=*/3, /*metal_version=*/320);
++    assert(check.loadFromFile(path));
++    assert(check.size() == 40);
++  }
++
+   std::remove(path.c_str());
+   std::remove(tmp_path.c_str());
+   return 0;
+diff --git a/tests/regression/w6b_bone_fixes.cpp b/tests/regression/w6b_bone_fixes.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..5280ef4f1777d7f701c046972033f2b64e0731b4
+--- /dev/null
++++ b/tests/regression/w6b_bone_fixes.cpp
+@@ -0,0 +1,184 @@
++#include "../../src/dxmt/dxmt_buffer_pool.hpp"
++#include "../../src/dxmt/dxmt_display_setting_cache.hpp"
++#include "../../src/dxmt/dxmt_linear_alignment.hpp"
++#include "../../src/dxmt/dxmt_pipeline_catalog.hpp"
++#include "../../src/dxmt/dxmt_ring_bump_allocator.hpp"
++#include "../../src/dxmt/dxmt_tasks.hpp"
++#include <atomic>
++#include <cassert>
++#include <chrono>
++#include <cstdio>
++#include <future>
++#include <thread>
++#include <unistd.h>
++#include <vector>
++
++void dxmt::Logger::warn(const std::string &) {}
++
++struct PromoTask {
++  std::promise<void> started;
++  std::shared_future<void> gate;
++  std::atomic<bool> done{false};
++  int order = -1;
++  std::atomic<int> *seq = nullptr;
++};
++
++template <> struct dxmt::task_trait<PromoTask *> {
++  PromoTask *run_task(PromoTask *t) {
++    if (t->seq)
++      t->order = t->seq->fetch_add(1, std::memory_order_relaxed);
++    if (t->gate.valid())
++      t->gate.wait();
++    return t;
++  }
++  bool get_done(PromoTask *t) { return t->done.load(std::memory_order_acquire); }
++  void set_done(PromoTask *t) {
++    t->done.store(true, std::memory_order_release);
++    t->done.notify_all();
++  }
++};
++
++struct NullResidencyTracker {
++  void incRef() {}
++  void decRef() {}
++  int removed = 0;
++  void remove(WMT::Allocation, uint64_t) { ++removed; }
++};
++
++struct PoolFakeBuf {
++  uint64_t id = 0;
++  PoolFakeBuf() = default;
++  explicit PoolFakeBuf(uint64_t i) : id(i) {}
++  explicit operator bool() const { return id != 0; }
++};
++
++struct FakeRingAllocator {
++  struct Block {
++    int token = 0;
++    bool is_valid() const noexcept { return token != 0; }
++  };
++  bool fail_next = false;
++  int next_token = 1;
++  Block allocate(size_t) {
++    if (fail_next)
++      return Block{0};
++    return Block{next_token++};
++  }
++};
++
++struct FakeAlignDevice {
++  uint64_t handle;
++  uint64_t align;
++  std::atomic<uint64_t> queries{0};
++  uint64_t minimumLinearTextureAlignmentForPixelFormat(WMTPixelFormat f) {
++    queries.fetch_add(1, std::memory_order_relaxed);
++    return align + static_cast<uint64_t>(f);
++  }
++};
++
++int main() {
++  // 1. BufferPool slack-bucket reuse (<= 1.25x), out_actual_length, and detachResidencySet.
++  {
++    dxmt::BufferPool<PoolFakeBuf, std::mutex, NullResidencyTracker> pool(true, 8, 1 << 20, 1 << 20);
++    std::vector<uint8_t> mem(2560, 0xaa);
++    NullResidencyTracker tracker_a, tracker_b;
++    pool.release(1, 2560, 0, PoolFakeBuf(1), 0x1000, mem.data(), dxmt::Rc<NullResidencyTracker>(&tracker_a), {}, 2560);
++    pool.release(1, 4096, 0, PoolFakeBuf(2), 0x2000, mem.data(), dxmt::Rc<NullResidencyTracker>(&tracker_b), {}, 4096);
++
++    // 2048 + 2048/4 = 2560 matches buf 1 via slack bucket and reports actual_length = 2560.
++    PoolFakeBuf out_buf;
++    uint64_t gpu = 0, actual = 0, res_bytes = 0;
++    void *mapped = nullptr;
++    dxmt::Rc<NullResidencyTracker> out_set;
++    WMT::Allocation out_alloc{};
++    assert(pool.acquire(1, 2048, 0, out_buf, gpu, mapped, out_set, out_alloc, &res_bytes, true, &actual));
++    assert(out_buf.id == 1 && actual == 2560 && res_bytes == 2560);
++    assert(mem[0] == 0 && mem[2047] == 0);
++    out_set = nullptr;
++
++    // detaching tracker_b removes residency from buf 2 while keeping buf 2 in the pool for reuse.
++    pool.detachResidencySet(&tracker_b);
++    assert(tracker_b.removed == 1);
++    assert(pool.size() == 1);
++    assert(pool.acquire(1, 4096, 0, out_buf, gpu, mapped, out_set, out_alloc, &res_bytes, false, &actual));
++    assert(out_buf.id == 2 && out_set.ptr() == nullptr);
++  }
++
++  // 2. DisplaySettingPollThrottle concurrent invalidate during in-flight query.
++  {
++    dxmt::DisplaySettingPollThrottle throttle(1000);
++    uint64_t gen = 0;
++    assert(throttle.shouldQuery(100, &gen));
++    throttle.invalidate(); // bumped while query is in flight
++    throttle.markQueried(100, gen);
++    // Must STILL require a query because invalidation occurred after gen snapshot.
++    uint64_t gen2 = 0;
++    assert(throttle.shouldQuery(116, &gen2));
++    throttle.markQueried(116, gen2);
++    assert(!throttle.shouldQuery(200));
++  }
++
++  // 3. RingBumpState invalid/null block does not poison FIFO.
++  {
++    dxmt::RingBumpState<FakeRingAllocator, 64> ring{FakeRingAllocator{}};
++    // Normally works.
++    auto [b0, o0] = ring.allocate(1, 0, 32, 16);
++    assert(b0.is_valid() && o0 == 0);
++    // Force an oversized allocation failure (wait: const accessor doesn't mutate allocator_; construct a failing ring).
++    FakeRingAllocator fail_alloc;
++    fail_alloc.fail_next = true;
++    dxmt::RingBumpState<FakeRingAllocator, 64> fail_ring{std::move(fail_alloc)};
++    auto [bf, of] = fail_ring.allocate(1, 0, 32, 16);
++    assert(!bf.is_valid() && of == 0);
++  }
++
++  // 4. task_scheduler::promote moves queued low-priority work into urgent queue ahead of peers.
++  {
++    std::promise<void> block_worker;
++    auto gate = block_worker.get_future().share();
++    std::atomic<int> seq{0};
++    dxmt::task_scheduler<PromoTask *> sched(/*thread_limit=*/2, /*max_low_priority_inflight=*/1);
++    PromoTask blocker{{}, gate, false, -1, &seq};
++    PromoTask queued_low_1{{}, {}, false, -1, &seq};
++    PromoTask promoted_low_2{{}, {}, false, -1, &seq};
++
++    sched.submit_low_priority(&blocker);
++    // Give blocker a moment to occupy the single low-priority slot.
++    std::this_thread::sleep_for(std::chrono::milliseconds(15));
++    sched.submit_low_priority(&queued_low_1);
++    sched.submit_low_priority(&promoted_low_2);
++    sched.promote(&promoted_low_2);
++
++    // Wait for promoted_low_2 to finish even while low-priority blocker is still blocked!
++    while (!promoted_low_2.done.load(std::memory_order_acquire))
++      std::this_thread::sleep_for(std::chrono::milliseconds(1));
++    assert(!queued_low_1.done.load(std::memory_order_acquire));
++
++    block_worker.set_value();
++    while (!queued_low_1.done.load(std::memory_order_acquire))
++      std::this_thread::sleep_for(std::chrono::milliseconds(1));
++    sched.shutdown();
++  }
++
++  // 5. LinearTextureAlignmentCache lock-free primary table + multi-device + concurrent reads.
++  {
++    dxmt::LinearTextureAlignmentCache cache;
++    FakeAlignDevice dev1{10, 64}, dev2{20, 128};
++    assert(cache.get(dev1, WMTPixelFormatRGBA8Unorm) == 64 + WMTPixelFormatRGBA8Unorm);
++    assert(cache.get(dev2, WMTPixelFormatRGBA8Unorm) == 128 + WMTPixelFormatRGBA8Unorm);
++    std::vector<std::thread> readers;
++    for (int t = 0; t < 4; ++t) {
++      readers.emplace_back([&]() {
++        for (int i = 0; i < 500; ++i) {
++          assert(cache.get(dev1, WMTPixelFormatRGBA8Unorm) == 64 + WMTPixelFormatRGBA8Unorm);
++          assert(cache.get(dev2, WMTPixelFormatRGBA8Unorm) == 128 + WMTPixelFormatRGBA8Unorm);
++        }
++      });
++    }
++    for (auto &th : readers)
++      th.join();
++    assert(dev1.queries == 1 && dev2.queries == 1);
++  }
++
++  return 0;
++}
