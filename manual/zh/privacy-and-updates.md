@@ -36,10 +36,12 @@ SDK 根本不启动、不联网（已落盘报告保留在原处、不发送）�
   监管器的报告附上 macOS 自己的崩溃报告（`~/Library/Logs/DiagnosticReports/steamac-vm-*.ips`，按 pid 匹配）：
   标题与 `crash_site` 标签中的崩溃位置（报告按其分组），extra `macos_crash_report` 中的异常、Application Specific
   Information 行（堆损坏陷阱时 libmalloc 的消息）及崩溃线程前 16 帧（库名与符号名）；同一摘要也写入会话日志，因此即使关闭崩溃报告，崩溃后的“报告问题”也包含崩溃位置（STEAMAC-BC）；
-  内核的内存终止标志与 SIGKILL 来源未知分开报告（没有该标志并不表示强制退出），并给出峰值占用相对虚拟机与 Mac 内存的比例和采样到的最高内存压力，而不只是 macOS 通告过的等级（STEAMAC-S）。
+  报告分别列出内核的内存终止标志和退出原因（如有，以数字表示的类别和代码）。如果 macOS 记录了 SIGKILL 的发送者，报告只包含类别（如虚拟机自身、系统界面或其他进程），不包含 PID 或原始进程名。这不能说明发送动机。报告也给出峰值占用相对虚拟机与 Mac 内存的比例和采样到的最高内存压力，而不只是 macOS 通告过的等级（STEAMAC-S）。
+  GPU 致命错误和 SIGKILL 报告还会注明最后一次 GPU 轮询距报告的秒数。GPU 和心跳历史中的相对时间以该次轮询为准。
   `memory_history` 增加最多两分钟的退出前虚拟机 footprint 与宿主内存采样（每 10 秒一次）；
   报告时的独立快照标为退出后状态，因为虚拟机内存已释放。GPU 上下文 fatal 与 SIGKILL 报告附加虚拟机进程最近的 GPU/心跳历史，
-  以及进程、Metal、Vulkan 分配与共享内存快照；这些计数相互重叠，不能相加。因磁盘被占用而被拒绝的第二个虚拟机以状态 4 退出：只有说明，不上报。
+  以及进程、Metal、Vulkan 分配与共享内存快照。使用 KosmicKrisp 时还包括着色器编译计数和采样到的 Metal 命令分配器对的最大内存占用。
+  这些计数相互重叠，不能相加。因磁盘被占用而被拒绝的第二个虚拟机以状态 4 退出：只有说明，不上报。
 - 每个事件附带启动器 stderr 最近约 200 行做面包屑（`[steamac-vm]`、
   `[mvk-*]`、libkrun/virglrenderer 警告、启动阶段）与标签：版本
   （`es.fxgam.steamac@<CFBundleShortVersionString>+<git sha>`）、环境与 `build_kind` 标签：
@@ -47,7 +49,8 @@ SDK 根本不启动、不联网（已落盘报告保留在原处、不发送）�
   `source-build` ——其他 `.app`（`bundle.sh`、ad-hoc/重签拷贝、`dist.sh --no-notarize`），
   `development` ——包外 `work/out/steamac-vm`；macOS、Mac 机型、GPU、vCPU/内存、显示模式、libkrun / virglrenderer / MoltenVK 构建 UUID、`MVK_PATCH_REVISION`、内核版本、
   SteamOS BUILD_ID 与层 release（initramfs 行）、焦点游戏 `appid`
-  （有焦点期间）与随机安装 ID。
+  （有焦点期间）及已知的实际图形路径（`game_gfx`：`vulkan`、`dxmt` 或 `gptk`）、本次启动是否允许 GPTK
+  （`gptk`：`allowed` 或 `off`）与随机安装 ID。允许 GPTK 不代表游戏正在使用它。标签中不含框架路径。
 
 不发送：客户机控制台（hvc0）、用户与电脑名（`/Users/<name>` → `~`，名与主机名脱敏）、IP 地址（`sendDefaultPii=false`，服务器不暴露 IP）、locale/时区、Steam 账号、游戏标题（仅 App ID）或文件。监管器经通道转发两进程 stderr（终端/日志中照常出现），故崩溃虚拟机进程的末尾行它也能看到。
 
@@ -116,8 +119,8 @@ download|skip|later|ok|releases|cancel|hide|install|quit`（`install` / `quit`�
 客户机代理在每秒一次的心跳中监视 Steam 的游戏 scope（`app-steam-app<appid>-*.scope`，
 即**暂停游戏**冻结的那些 cgroup），报告 `game-start <appid>`、每 5 秒一次的
 `game-mem <appid> <anon_kib> <guest_used_kib>`（游戏的匿名内存与客户机已用内存）、
-`game-proton <appid> <version>`（前缀中的 `compatdata/<appid>/version`），紧随其后的
-`game-gfx <appid> dxmt|vulkan`（实际图形路径），以及 `game-exit <appid>`；每次启动后，某 app id 首次 `game-start` 或获得焦点后会跟随
+`game-proton <appid> <version>`（取自当前 Proton 前缀的 `version` 文件），紧随其后的
+`game-gfx <appid> dxmt|vulkan|gptk`（实际图形路径），以及 `game-exit <appid>`；每次启动后，某 app id 首次 `game-start` 或获得焦点后会跟随
 `game <appid> <name>`。启动器（`GameStats.swift`）为每次游戏运行生成一份报告：
 运行时长与持有焦点的时长（未暂停且虚拟机未挂起），是否曾出现窗口以及等待时间（无窗口的运行视为启动失败），
 游戏持有焦点时的帧率（平均值、中位数、1% low、每分钟超过 50 毫秒的卡顿次数；
@@ -130,7 +133,7 @@ download|skip|later|ok|releases|cancel|hide|install|quit`（`install` / `quit`�
 帧率就只根据这些间隔计算；否则使用客户机的 scanout-0 刷新间隔（来自 libkrun 的
 `present_frame`，与 `--perf-stats` 报告的刷新相同）。
 
-新的会话与评价报告使用 `v:2`，可选字段为 `gfx`（`vulkan` 或 `dxmt`）和 `env`（“单独配置游戏”中
+新的会话与评价报告使用 `v:2`，可选字段为 `gfx`（`vulkan`、`dxmt` 或 `gptk`）和 `env`（“单独配置游戏”中
 允许的启动选项，不超过 256 个字符）。实际图形路径取自 `game-gfx`；评价使用上次会话的图形路径和启动选项。
 服务仍接受 v1（包括之前保存的会话），将其 `gfx`/`env` 存为 NULL。
 无效的 v2 赋值返回 HTTP 400；有效赋值按变量名排序，同名时最后一个生效。
@@ -158,7 +161,8 @@ API 参数为 `max_gpu_cores`、`max_ram_gb`、`max_pcores`）：能在那里运
 启动器中的**打开统计页面**会传入本 Mac 的参数（`?chip=…&gpu=…&ram=…&pcores=…`）
 并开启筛选器；页面会记住这些参数。
 
-`GET /v1/games/<appid>` 还返回 `recommended`（没有合格配置时为 `null`）。在同一“我的 Mac”筛选范围内，
+`GET /v1/games/<appid>` 还返回 `recommended`（没有合格配置时为 `null`）。
+GPTK 计入统计，但需要在 Steam 中手动选择 SteamMac D3DMetal，因此不参与配置推荐。在同一“我的 Mac”筛选范围内，
 跨芯片按 `(driver, gfx, env)` 分组，要求会话与评价合计至少来自两个不同安装，且至少有一条“well”或“issues”评价：出现窗口并不代表游戏可玩（错误对话框也会打开窗口，STEAMAC-C5）；未知图形路径不能获选。
 得分 = `(well + 0.5 × issues) / 全部评价`；同分先选更高的 `launch_rate`，
 再选更低的 `early_exit_rate`，缺失比率排最后，之后按驱动/图形/env 的确定顺序排序。
@@ -177,7 +181,8 @@ npx wrangler d1 migrations apply steamac-game-stats --remote
 npx wrangler deploy                            # prints https://steamac-game-stats.<account>.workers.dev
 ```
 更新已有部署时，迁移 `0002_profiles.sql` 为会话和评价添加 `gfx`/`env` 并更新分组索引，保留 v1 数据；
-`0003_responses.sql` 添加响应缓存表。务必**先**运行 `npx wrangler d1 migrations apply steamac-game-stats --remote`，
+`0003_responses.sql` 添加响应缓存表。`0004_gptk.sql` 允许会话和评价使用 `gptk`，不改动历史报告的标签。
+务必**先**运行 `npx wrangler d1 migrations apply steamac-game-stats --remote`，
 **再**运行 `npx wrangler deploy`。
 
 Worker URL 填入 `host/launcher/Info.plist`（`SteamacGameStatsURL`）与 `docs/assets/games.js`

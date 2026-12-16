@@ -63,13 +63,16 @@ SDK はまったく起動せず、ネットワーク接続も一切行いませ�
   2 回目のシャットダウン要求) は要求された終了であり、レポートにはなりません: VM プロセスはステータス 3 で終了し、
   スーパーバイザーは `user-exit` マーカーファイルなしでそれを認識します (Mac のディスクがいっぱいだとマーカーを
   書き込めなかったため、STEAMAC-15)。
-  カーネルのメモリによる kill のフラグは、SIGKILL の不明な発生元とは別に報告されます (フラグがないことは
-  Force Quit を意味しません)。VM と Mac のメモリに対するピーク時のフットプリントと、サンプリングされた最も高い
+  メモリ不足による終了フラグとは別に、取得できる場合はカーネルの終了理由 (数値の分類とコード) も報告されます。
+  macOS が SIGKILL の送信元を記録した場合、PID やプロセス名ではなく、VM 自身、システム UI、その他などの分類だけを送信します。
+  送信の意図は分かりません。GPU の致命的エラーと SIGKILL のレポートには、GPU 履歴の基準となる最終ポーリングから報告までの秒数も含まれます。
+  VM と Mac のメモリに対するピーク時のフットプリントと、サンプリングされた最も高い
   メモリプレッシャーも、macOS が通知したレベルだけでなく報告されます (STEAMAC-S)。
   `memory_history` は、終了前の最大 2 分間の VM フットプリントとホストのメモリのサンプル (10 秒ごと) を
   追加します。レポート時の別のスナップショットは、VM メモリがすでに解放されているため終了後のものとしてラベル付けされます。
   GPU の致命的エラーと SIGKILL のレポートには、VM プロセスの最近の GPU/ハートビートの履歴と、プロセス、Metal、
-  Vulkan の割り当て、共有メモリのスナップショットが加わります。これらのカウンターは重複しており、合計ではありません。ディスクが使用中のため
+  Vulkan の割り当て、共有メモリのスナップショットが加わります。KosmicKrisp ではシェーダーのコンパイル数と
+  Metal コマンドアロケーターのペアの最大計測サイズも含みます。各数値には重複があり、合算できません。ディスクが使用中のため
   拒否された 2 つ目の VM はステータス 4 で終了します: 説明が表示されるだけで、レポートはありません。
 - すべてのイベントには、ランチャーの stderr の最後の ~200 行がブレッドクラムとして (`[steamac-vm]`、
   `[mvk-*]`、libkrun/virglrenderer の警告、起動の各段階)、そしてタグが含まれます: バージョン
@@ -80,7 +83,9 @@ SDK はまったく起動せず、ネットワーク接続も一切行いませ�
   `development` はバンドル外の `work/out/steamac-vm` です。さらに macOS、Mac のモデル、GPU、vCPU/RAM、ディスプレイ
   モード、libkrun / virglrenderer / MoltenVK のビルド UUID、`MVK_PATCH_REVISION`、カーネルのバージョン、
   SteamOS の BUILD_ID とレイヤーのリリース (initramfs の行から)、ゲストでフォーカスされているゲームの `appid`
-  (フォーカスされている間)、ランダムなインストール ID。
+  (フォーカスされている間) と判明している場合の実際の描画経路 (`game_gfx`: `vulkan`、`dxmt`、`gptk`)、
+  今回の起動で GPTK を許可しているか (`gptk`: `allowed` または `off`)、ランダムなインストール ID。
+  GPTK の許可はゲームでの使用を意味しません。フレームワークのパスはタグに含まれません。
 
 送信されないもの: ゲストのコンソール (hvc0)、ユーザー名とコンピューター名 (`/Users/<name>` → `~`、名前とホスト名は
 伏せられます)、IP アドレス (`sendDefaultPii=false`、サーバーは IP アドレスを公開しません)、ロケール/タイム
@@ -180,8 +185,8 @@ FXSteamLauncher/<version>` だけです (加えて標準の HTTP ヘッダーと
 ゲストエージェントは 1 秒ごとのハートビートで Steam のゲームスコープ (`app-steam-app<appid>-*.scope`、
 **Pause the game** が凍結するのと同じ cgroup) を監視し、`game-start <appid>`、5 秒ごとの `game-mem <appid>
 <anon_kib> <guest_used_kib>` (ゲームの匿名メモリとゲストの使用メモリ)、
-`game-proton <appid> <version>` (プレフィックスの `compatdata/<appid>/version`)、その直後に
-`game-gfx <appid> dxmt|vulkan` (実際のグラフィックス経路)、そして `game-exit <appid>` を報告します。
+`game-proton <appid> <version>` (使用中の Proton プレフィックスの `version`)、その直後に
+`game-gfx <appid> dxmt|vulkan|gptk` (実際のグラフィックス経路)、そして `game-exit <appid>` を報告します。
 `game <appid> <name>` は、起動ごとに各 app id の最初の `game-start` またはフォーカスの後に続きます。ランチャー
 (`GameStats.swift`) はゲームの実行 1 回につき 1 つのレポートを作成します: 実行時間とフォーカスしていた時間 (一時停止しておらず、VM が
 サスペンドされていない時間)、ウィンドウが一度でも表示されたか、表示までにかかった時間 (ウィンドウのない実行は起動失敗です)、
@@ -196,7 +201,7 @@ RAM、macOS)、VM (vCPU、RAM、Vulkan ドライバー、wmtr、リフレッシ�
 その間隔だけからフレームレートを求めます。それ未満の場合は、ゲストの scanout-0 のフラッシュ間隔 (libkrun の
 `present_frame`、`--perf-stats` が報告するのと同じフラッシュ) を使います。
 
-新しいセッションと評価のレポートはスキーマ `v:2` を使い、任意で `gfx` (`vulkan` または `dxmt`) と `env`
+新しいセッションと評価のレポートはスキーマ `v:2` を使い、任意で `gfx` (`vulkan`、`dxmt` または `gptk`) と `env`
 (「ゲームごとのプロファイル」で説明している許可リスト内の起動ワード、最大 256 文字) を含みます。実際の
 グラフィックス経路は `game-gfx` から取得します。評価には最後のセッションのグラフィックス経路と起動ワードを使います。
 サービスは v1 (以前に保存されたセッションを含む) も引き続き受け付け、その `gfx`/`env` は NULL として保存します。
@@ -231,6 +236,7 @@ RAM、パフォーマンスコア数がそれぞれ指定値以下。API の `ma
 Mac の値 (`?chip=…&gpu=…&ram=…&pcores=…`) を渡してフィルターをオンにし、ページはその値を記憶します。
 
 `GET /v1/games/<appid>` は `recommended` も返します (条件を満たすプロファイルがなければ `null`)。
+GPTK は統計に含まれますが、Steam で SteamMac D3DMetal を手動で選択する必要があるため推奨プロファイルの対象外です。
 これは同じ My Mac フィルターの範囲内ですべてのチップにわたって `(driver, gfx, env)` をグループ化し、セッションまたは評価全体で
 少なくとも 2 つの異なるインストールと、少なくとも 1 件の「well」または「issues」評価を必要とします。ウィンドウが
 開いたことはゲームが遊べる証拠になりません (エラーダイアログでもウィンドウは開きます、STEAMAC-C5)。不明なグラフィックス経路が選ばれることはありません。
@@ -254,7 +260,8 @@ npx wrangler deploy                            # prints https://steamac-game-sta
 ```
 既存のデプロイでは、マイグレーション `0002_profiles.sql` がセッションと評価に `gfx`/`env` を追加し、
 v1 のデータを保持したままグループ化のインデックスを更新します。`0003_responses.sql` はレスポンス
-キャッシュのテーブルを追加します。`npx wrangler d1 migrations apply steamac-game-stats --remote` は
+キャッシュのテーブルを追加します。`0004_gptk.sql` は過去のレポートを変更せず、セッションと評価で `gptk` を許可します。
+`npx wrangler d1 migrations apply steamac-game-stats --remote` は
 `npx wrangler deploy` の**前に**実行してください。
 
 Worker の URL は `host/launcher/Info.plist` (`SteamacGameStatsURL`) と `docs/assets/games.js`

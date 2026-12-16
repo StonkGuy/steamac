@@ -29,6 +29,18 @@ enum SettingsSelfTest {
         func check(_ ok: Bool, _ name: String) {
             if !ok { failures.append("shared library: \(name)") }
         }
+        settings.metalHUD = true
+        if MetalHUD.disableAfterCrash(frames: ["Metal MTLDispatchListApply + 52"], settings: settings)
+            || !LauncherSettings().metalHUD {
+            failures.append("HUD: unrelated Metal crash changed the next boot")
+        }
+        for frame in ["libMTLHud.dylib + 0x134", "libMTLHud.dylib __HUDUIDrawFrames_block_invoke_2 + 92"] {
+            settings.metalHUD = true
+            if !MetalHUD.disableAfterCrash(frames: ["libsystem_c.dylib abort + 148", frame], settings: settings)
+                || LauncherSettings().metalHUD {
+                failures.append("HUD: crashing completion handler would be reinstalled")
+            }
+        }
         check(settings.sharedLibrary && Options().shareLibrary, "default is on")
         check(LauncherSettings.Key.sharedLibrary.nextStart, "key applies on next start")
         check(settings.set("sharedLibrary", "off") && !settings.sharedLibrary, "debug set off")
@@ -101,6 +113,47 @@ enum SettingsSelfTest {
         return failures
     }
 
+    private static func gptkSelfCheck() -> [String] {
+        let domain = "es.fxgam.steamac.selftest-gptk-\(UUID().uuidString)"
+        let previous = getenv("STEAMAC_DEFAULTS_DOMAIN").map { String(cString: $0) }
+        setenv("STEAMAC_DEFAULTS_DOMAIN", domain, 1)
+        let settings = LauncherSettings()
+        defer {
+            settings.defaults.removePersistentDomain(forName: domain)
+            if let previous { setenv("STEAMAC_DEFAULTS_DOMAIN", previous, 1) }
+            else { unsetenv("STEAMAC_DEFAULTS_DOMAIN") }
+        }
+        let missing = NSTemporaryDirectory() + "Missing GPTK \(UUID().uuidString)/D3DMetal.framework"
+        let base = ["steamac-vm", "--kernel", "/dev/null", "--disk", "/dev/null", "--no-ssh",
+                    "--headless", "--frame-dump", "/dev/null", "--vulkan-driver", "moltenvk"]
+        var failures: [String] = []
+        func check(_ ok: Bool, _ name: String) {
+            if !ok { failures.append("GPTK: \(name)") }
+        }
+        do {
+            settings.noteBoot(overrides: [:], autoCapture: nil)
+            settings.gptkFramework = missing
+            check(!settings.restartPending, "choosing a path while disabled should not require a reboot")
+            settings.gptk = true
+            let saved = LauncherSettings()
+            check(settings.restartPending && saved.gptk && saved.gptkFramework == missing, "opt-in survives restart")
+            let (fallback, _) = try Options.resolve(base, settings: saved)
+            check(fallback.gptk == nil && !fallback.cmdline.contains("steamac.gptk="), "missing framework activated guest")
+            let (off, overrides) = try Options.resolve(base + ["--no-gptk"], settings: saved)
+            check(off.gptk == nil && overrides[.gptk] == "--no-gptk" && saved.gptk, "temporary opt-out")
+            do {
+                _ = try Options.resolve(base + ["--gptk", missing], settings: saved)
+                failures.append("GPTK: accepted an invalid explicit framework")
+            } catch let error as OptionError {
+                check(error.localizedDescription.contains("--gptk"), "wrong framework error")
+            }
+            settings.resetAll()
+            let reset = LauncherSettings()
+            check(!reset.gptk && reset.gptkFramework.isEmpty, "reset retained GPTK")
+        } catch { failures.append("GPTK: \(error)") }
+        return failures
+    }
+
     static func run(_ o: Options, overrides: [LauncherSettings.Key: String]) -> Never {
         let settings = LauncherSettings.shared
         let profileID = 2147483646
@@ -128,9 +181,10 @@ enum SettingsSelfTest {
             + UpdateChecker.selfCheck() + MacTime.selfCheck() + Options.shareMountSelfCheck() + KeyboardLayoutSync.selfCheck() + ClipboardSync.selfCheck() + GameProfile.selfCheck()
             + SteamControllerRouting.selfCheck() + GenericHIDRouting.selfCheck() + PadPort.coalesceSelfCheck()
             + Ext4Probe.selfCheck() + DiskShrinker.selfCheck() + CreateDiskWindowController.firstRunSelfCheck() + CreateDiskModel.phaseSelfCheck()
-            + sharedLibrarySelfCheck() + experimentalGameSupportCheck()
+            + sharedLibrarySelfCheck() + experimentalGameSupportCheck() + gptkSelfCheck()
             + GameSessionTracker.selfCheck()
             + MemoryReclaim.selfCheck()
+        failures += CrashReporting.graphicsSelfCheck()
         var lowDPI = Options()
         lowDPI.dpi = 50
         lowDPI.displayWidth = 8192
@@ -424,7 +478,22 @@ enum SettingsSelfTest {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
                 capture("advanced-custom", sw.snapshot())
                 (settings.cpus, settings.memMiB) = saved
-                done()
+                // The framework picker and status are at the bottom of the scrollable form.
+                func scroll(_ view: NSView) {
+                    if let scroll = view as? NSScrollView, let document = scroll.documentView {
+                        let clip = scroll.contentView
+                        let bottom = document.isFlipped ? max(0, document.bounds.height - clip.bounds.height) : 0
+                        clip.scroll(to: NSPoint(x: 0, y: bottom))
+                        scroll.reflectScrolledClipView(clip)
+                    } else {
+                        view.subviews.forEach(scroll)
+                    }
+                }
+                if let content = sw.window.contentView { scroll(content) }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+                    capture("advanced-graphics", sw.snapshot())
+                    done()
+                }
             }
         }
 

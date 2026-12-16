@@ -46,6 +46,10 @@
 # reworks, and 0029 carries the 0019 behaviours.
 # test/capture-guest.sh checks repeated capture failure/recovery and surviving playback
 # inside a fresh throwaway VM.
+# Patch 0034 is upstream steamac's 0027: it routes Neptune contexts (D3DMetal) to
+# virglrenderer and advertises capset 7 only when the experimental renderer supports it.
+# Upstream's 0026 (a capture START the host cannot honor records silence instead of IO_ERR)
+# is not applied either: it patches upstream's capture rework, not this fork's 0029.
 #
 # Output (work/out/host):
 #   lib/libkrun.1.dylib      install_name @rpath/libkrun.1.dylib, ad-hoc signed

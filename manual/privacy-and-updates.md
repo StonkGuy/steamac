@@ -63,13 +63,18 @@ What is sent:
   second shutdown request) is a requested exit, not a report: the VM process exits with status 3, which
   the supervisor recognizes without the `user-exit` marker file (with the Mac's disk full the marker
   could not be written, STEAMAC-15);
-  The kernel's memory-kill flag is reported separately from the SIGKILL's unknown source (its absence does
-  not mean Force Quit), with the peak footprint relative to VM and Mac memory and the highest sampled
+  Reports include the kernel's exit reason (numeric namespace and code, when available) separately from
+  the memory-kill flag. When macOS supplies SIGKILL sender details, only a category (such as the VM
+  itself, a system UI process, or another process) is reported, not the PID or raw process name.
+  This does not establish why the signal was sent. Reports also include the peak
+  footprint relative to VM and Mac memory and the highest sampled
   memory pressure, not only the levels macOS announced (STEAMAC-S).
   `memory_history` adds up to two minutes of pre-exit VM footprint and host memory samples (every
   10 s); the separate report-time snapshot is labelled post-exit because VM memory is already freed.
-  GPU-fatal and SIGKILL reports add the VM process's recent GPU/heartbeat history and process, Metal,
-  Vulkan-allocation and shared-memory snapshots; these counters overlap and are not a sum. A second
+  GPU-fatal and SIGKILL reports include the age of the last GPU poll at report time. Times in the
+  GPU/heartbeat history are relative to that poll. The reports also include process, Metal,
+  Vulkan-allocation and shared-memory snapshots. With KosmicKrisp these include shader compilation
+  counts and the largest sampled Metal command allocator pair. These numbers overlap; do not add them. A second
   VM refused because its disk is in use exits with status 4: the explanation, no report.
 - Every event includes the last ~200 lines of launcher stderr as breadcrumbs (`[steamac-vm]`,
   `[mvk-*]`, libkrun/virglrenderer warnings, startup stages) and tags: version
@@ -80,7 +85,9 @@ What is sent:
   `development` — `work/out/steamac-vm` outside the bundle; macOS, Mac model, GPU, vCPU/RAM, display
   mode, build UUIDs of libkrun / virglrenderer / MoltenVK, `MVK_PATCH_REVISION`, kernel version,
   SteamOS BUILD_ID and layer release (from initramfs lines), the `appid` of the game in guest focus
-  (while it is in focus), and a random installation ID.
+  (while it is in focus), its reported graphics path (`game_gfx`: `vulkan`, `dxmt` or `gptk`) when
+  known, whether this boot allows GPTK (`gptk`: `allowed` or `off`), and a random installation ID.
+  Allowing GPTK does not mean the game uses it. The framework path is not a tag.
 
 Not sent: guest console (hvc0), user and computer names (`/Users/<name>` → `~`, name and hostname are
 redacted), IP address (`sendDefaultPii=false`, the server does not expose IP addresses), locale/time
@@ -180,8 +187,8 @@ to everyone at <https://fxgl.github.io/steamac/games.html> (`docs/games.html`).
 The guest agent watches Steam's game scopes (`app-steam-app<appid>-*.scope`, the same cgroups
 **Pause the game** freezes) on its 1 s heartbeat and reports `game-start <appid>`, `game-mem <appid>
 <anon_kib> <guest_used_kib>` every 5 s (the game's anonymous memory and the guest's used memory),
-`game-proton <appid> <version>` (the prefix's `compatdata/<appid>/version`), immediately followed by
-`game-gfx <appid> dxmt|vulkan` (the actual graphics path), and `game-exit <appid>`;
+`game-proton <appid> <version>` (from `version` in the active Proton prefix), immediately followed by
+`game-gfx <appid> dxmt|vulkan|gptk` (the actual graphics path), and `game-exit <appid>`;
 `game <appid> <name>` follows the first `game-start` or focus of an app id per boot. The launcher
 (`GameStats.swift`) makes one report per game run: how long it ran and had focus (not paused, VM
 not suspended), whether a window ever appeared and after how long (a run without one is a failed
@@ -196,7 +203,7 @@ Frame rate uses only DXMT present intervals from wmtr if the game run has at lea
 across its focused periods. Otherwise it uses the guest's scanout-0 flush intervals (libkrun's `present_frame`,
 the same flushes `--perf-stats` reports).
 
-New session and rating reports use schema `v:2`, with optional `gfx` (`vulkan` or `dxmt`) and `env`
+New session and rating reports use schema `v:2`, with optional `gfx` (`vulkan`, `dxmt` or `gptk`) and `env`
 (the allowlisted launch words described in “Per-game profiles”, at most 256 characters). The actual
 graphics path comes from `game-gfx`; ratings use the last session's graphics path and launch words.
 The service still accepts v1 (including previously saved sessions), storing its `gfx`/`env` as NULL.
@@ -232,6 +239,7 @@ RAM and performance cores each at most the given value; the API's `max_gpu_cores
 Mac's values (`?chip=…&gpu=…&ram=…&pcores=…`) and turns the filter on; the page remembers them.
 
 `GET /v1/games/<appid>` also returns `recommended` (or `null` if no profile qualifies).
+GPTK counts in statistics but not in profile recommendations: it requires selecting SteamMac D3DMetal in Steam.
 It groups `(driver, gfx, env)` across all chips within the same My Mac filters, requiring at least
 two distinct installations across sessions or ratings and at least one “well” or “issues” rating: a
 window appearing is not evidence that the game plays (an error dialog opens one too, STEAMAC-C5);
@@ -255,7 +263,8 @@ npx wrangler deploy                            # prints https://steamac-game-sta
 ```
 For an existing deployment, migration `0002_profiles.sql` adds `gfx`/`env` to sessions and ratings
 and updates the grouping indexes while preserving v1 data; `0003_responses.sql` adds the response
-cache table. Run `npx wrangler d1 migrations apply steamac-game-stats --remote` **before**
+cache table. `0004_gptk.sql` allows `gptk` in sessions and ratings without relabeling historical reports.
+Run `npx wrangler d1 migrations apply steamac-game-stats --remote` **before**
 `npx wrangler deploy`.
 
 The Worker URL goes into `host/launcher/Info.plist` (`SteamacGameStatsURL`) and `docs/assets/games.js`

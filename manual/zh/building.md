@@ -33,11 +33,13 @@ sha256。
 工作区输入与其输出字节绑定。相关脏修改使其失效；无关提交则不影响。
 `host/launcher/bundle.sh` 在修改应用前拒绝缺失/过期收据；
 `dist.sh` 在打包已有应用前也会校验其中的收据与资源。
-报错会指明重跑哪一步。不碰现有 SteamOS
-磁盘即可刷新客户机产物：`guest/kernel/build.sh`（其输入变化或收据缺失时才需要）、
-`scripts/build-image.sh builder rootfs`、`guest/mesa/build.sh`、`guest/fossilize/build.sh`（着色器预编译回放器），然后
-`scripts/build-image.sh initramfs layer`；最后 `host/launcher/build.sh`。无戳记产物
-正常构建一次即可；内核构建复用构建卷，无需 `clean`。
+报错会指明重跑哪一步。要刷新打包所需的客户机产物，请先运行
+`./build.sh guest-artifacts`，再运行 `host/launcher/build.sh`。
+请将 `initramfs.cpio.gz.busybox-version`、`initramfs.cpio.gz.busybox-copyright` 和 `steamac-layer.img.rustc-version`
+与镜像一起保存。构建收据也会验证这些许可证信息。
+第一个命令会构建内核、initramfs 和客户机层，在有经过验证的 Mesa 库时复用它们，
+并跳过 SteamOS 磁盘组装。内核构建复用构建卷，无需 `clean`。
+如需预编译着色器，请在构建客户机产物前运行 `guest/fossilize/build.sh` 来构建回放器。
 `ALLOW_NO_VENUS=1` 层仅用于测试，不可发布。
 
 虚拟机选项：`./run.sh --display 1920x1080 --cpus 10 --mem 24576`（完整列表：
@@ -179,9 +181,12 @@ gamescope 会话中（游戏模式与桌面模式）：会话结束时（切换�
 |---|---|
 | Ctrl+Cmd+F | 全屏（macOS 开启游戏模式：Info.plist 声明为游戏——`LSApplicationCategoryType` `public.app-category.games`、`GCSupportsGameMode`、`LSSupportsGameMode`；`gamepolicyd` 记录 “Game mode status is now on”） |
 | Ctrl+Cmd+G | 手动捕获 / 释放鼠标 |
-| Ctrl+Cmd+P | Apple Metal 性能 HUD 开关（FPS、帧间隔、GPU 时间、内存）；另见 显示 → 显示 Metal 性能 HUD（Ctrl+Cmd+P） 与 设置 > 显示。只有虚拟机启动时 HUD 已开启才会加载其库：开启需重启后生效，关闭会立即隐藏，并在下次重启时卸载。Apple 的 HUD 曾在 macOS 26 上使用 KosmicKrisp（Metal 4）时导致虚拟机崩溃，即使覆盖层已隐藏（STEAMAC-59/7K/7Q/9X/9Y），因此在使用 KosmicKrisp 时开启 HUD 会要求确认；不使用 Apple HUD 的替代方式是 设置 > 通用 > 记录帧节奏统计，记录客户机显示时序（不是游戏 FPS）。崩溃报告包含请求与实际生效的 HUD 状态、是否注入了 HUD 库以及驱动信息 |
+| Ctrl+Cmd+P | Apple Metal 性能 HUD 开关（FPS、帧间隔、GPU 时间、内存）；另见 显示 → 显示 Metal 性能 HUD（Ctrl+Cmd+P） 与 设置 > 显示。开启需确认并重启虚拟机，关闭会立即隐藏，并在下次重启时卸载 HUD 库。使用 MoltenVK 或 KosmicKrisp 时，Apple 的 HUD 都曾导致虚拟机崩溃，即使覆盖层已隐藏（STEAMAC-KG/59/7K/7Q/9X/9Y）。可用 设置 > 通用 > 记录帧节奏统计，在不使用 HUD 的情况下记录客户机显示时序（不是游戏 FPS）。崩溃报告包含请求与实际生效的 HUD 状态、是否注入了 HUD 库以及驱动信息 |
 | Ctrl+Option | 释放已捕获的鼠标 |
 | 关闭窗口 | 关闭客户机（电源键） |
+
+如果 macOS 崩溃报告显示崩溃线程的调用栈中有 Apple 的 HUD，启动器将关闭 HUD，之后可在“设置 > 显示”中重新开启。
+如果 Metal 编译器无权访问模块缓存，请重启虚拟机；在下次 macOS 更新前，虚拟机将使用单独的缓存。
 
 鼠标（`--mouse auto`，默认）：SteamOS 光标精确跟随 Mac 光标，画面上方的 Mac 光标被隐藏，只显示 gamescope 的光标（在黑边、可点按的进度条和 "Report…" 链接、菜单和其他窗口上方，启动、暂停或睡眠期间，以及窗口之外，Mac 光标会重新出现）。gamescope
 （游戏模式）不接受绝对坐标，启动器用无加速相对位移驱动它，单位是 gamescope 所显示表面的像素：代理在每条焦点消息中附带其尺寸（Steam 设置 > 显示 > 分辨率不是原生分辨率时为 `focus steam 1920x1200`，界面小于显示器并被放大），启动器按 gamescope 将其缩放进显示器的方式把窗口映射到该表面（`--selftest-pointer`）。当客户机中游戏获得焦点（代理发送 `focus game <appid> <w>x<h>`），
@@ -211,6 +216,20 @@ SSH 一键开关：**设置 → 高级 → 启用 SSH**（或 `--ssh-port N` /
 `ssh -p … steamos@127.0.0.1`、状态“密码已在 SteamOS 中生效 / 密码将在下次启动时生效”与**重新生成密码**；
 开发版启动器仅经按钮生成密码（Docker 构建的磁盘保留 `steamos`）。应用内创建的磁盘只经此途径获得密码——没有默认密码。终端中：
 `steamac-vm --ssh-password <disk>` 打印用户、密码与状态。
+
+## D3DMetal (GPTK)
+
+普通构建会将 Neptune 客户端放入客户机层，将 Intel 工作进程和适配器打包进应用。
+构建时不需要 Apple 的框架，也不会分发该框架。[在设置中启用 GPTK](settings.md#gptk)。
+如不创建 SteamOS 磁盘，请依次运行 `./build.sh guest-artifacts` 和 `./build.sh host`。
+`./build.sh d3dmetal` 只重新构建组件，打包前还需重建客户机层和应用。
+
+Windows Vulkan 和 D3D9 仍需单独构建 [Dozen](../../guest/neptune/dozen/README.md) 并提供 DXIL 库。
+诊断前请关闭虚拟机；仅使用 D3D11/12 时不要设置 `DOZEN_DIR`：
+```sh
+D3DMETAL_FRAMEWORK_PATH="/path/to/D3DMetal.framework" \
+  sh scripts/test/run-d3dmetal-vm.sh "/path/to/steamos.img" work/out
+```
 
 ## 无需 Docker 创建 SteamOS 磁盘
 
@@ -295,7 +314,7 @@ host/launcher/dist.sh       # 签名、公证、DMG
 `--no-notarize` ——只签名，用于本地检查（下载副本会被 Gatekeeper 拒绝）。
 
 许可证：`bundle.sh` 把捆绑组件第三方许可文本与
-`THIRD-PARTY-NOTICES.txt` 索引（组件、版本、SPDX、包内位置、源码；由 `host/launcher/licenses.sh` 在 `work/out/licenses` 生成，含 libkrun crates 与 gvproxy/desync 的 Go 模块）放入 `Contents/Resources/licenses`，项目 `LICENSE` 与 `NOTICE` 在
+`THIRD-PARTY-NOTICES.txt` 索引（组件、版本、SPDX、包内位置、源码；由 `host/launcher/licenses.sh` 根据已复制到应用的资源生成，含 libkrun crates 与 gvproxy/desync 的 Go 模块）放入 `Contents/Resources/licenses`，项目 `LICENSE` 与 `NOTICE` 在
 `licenses/steamac/`。`dist.sh` 调用 `scripts/gpl-sources.sh` 并把
 `work/out/dist/FX-Steam-Launcher-<version>-gpl-sources.tar` 放在 DMG 旁——GPL 组件完整源码
 （带补丁与配置的内核、Debian 快照 busybox、

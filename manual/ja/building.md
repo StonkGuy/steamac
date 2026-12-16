@@ -35,11 +35,13 @@ sha256 が検証されます。
 作業ツリーの入力と出力バイトを結び付けています。関係する未コミットの編集があると無効になりますが、無関係なコミットでは
 無効になりません。`host/launcher/bundle.sh` は、アプリを変更する前に、欠落した/古いレシートを拒否します。
 `dist.sh` も、パッケージングの前に、既存のアプリ内のレシートとリソースを検証します。
-エラーには再実行すべき手順が示されます。既存の SteamOS ディスクに触れずにゲストの成果物を更新するには:
-`guest/kernel/build.sh` (入力が変わった場合か、レシートがない場合のみ)、
-`scripts/build-image.sh builder rootfs`、`guest/mesa/build.sh`、`guest/fossilize/build.sh` (シェーダー事前コンパイル用リプレイヤー)、次に
-`scripts/build-image.sh initramfs layer`、最後に `host/launcher/build.sh` を実行します。スタンプのない成果物は
-通常のビルドを一度行う必要があります。カーネルのビルドは `clean` なしでビルドボリュームを再利用します。
+エラーには再実行すべき手順が示されます。パッケージング用のゲスト成果物を更新するには、
+`./build.sh guest-artifacts` を実行してから `host/launcher/build.sh` を実行します。
+`initramfs.cpio.gz.busybox-version`、`initramfs.cpio.gz.busybox-copyright`、`steamac-layer.img.rustc-version`
+もイメージと一緒に保管してください。ビルドレシートはこれらのライセンス情報も検証します。
+最初のコマンドはカーネル、initramfs、ゲストレイヤーを構築し、検証済みの Mesa ライブラリがあれば再利用します。
+SteamOS ディスクの組み立ては省略します。カーネルのビルドは `clean` なしでビルドボリュームを再利用します。
+シェーダーの事前コンパイルを使うには、ゲスト成果物の構築前に `guest/fossilize/build.sh` でリプレイヤーを構築します。
 `ALLOW_NO_VENUS=1` のレイヤーはテスト専用で、リリースできません。
 
 VM のオプション: `./run.sh --display 1920x1080 --cpus 10 --mem 24576` (全一覧:
@@ -202,9 +204,13 @@ Mode)、新しいセッションのエージェントが送信するまでハー
 |---|---|
 | Ctrl+Cmd+F | フルスクリーン (macOS がゲームモードをオンにします: Info.plist がゲームであることを宣言しています — `LSApplicationCategoryType` `public.app-category.games`、`GCSupportsGameMode`、`LSSupportsGameMode`。`gamepolicyd` は “Game mode status is now on” と記録します) |
 | Ctrl+Cmd+G | 手動でマウスをキャプチャ / 解放 |
-| Ctrl+Cmd+P | Apple の Metal Performance HUD (FPS、フレーム間隔、GPU 時間、メモリ) の切り替え。View → Show Metal Performance HUD と Settings > Display からも操作できます。HUD のライブラリは、VM の起動時に HUD がオンの場合にのみ読み込まれます: オンにすると再起動後に有効になり、オフにするとすぐに非表示になって次回の再起動時にアンロードされます。Apple の HUD は、macOS 26 上の KosmicKrisp (Metal 4) で、オーバーレイを非表示にしていても VM をクラッシュさせたことがあるため (STEAMAC-59/7K/7Q/9X/9Y)、KosmicKrisp でオンにする際は確認を求めます。Apple の HUD を使わない代替として、Settings > General > Log frame-pacing statistics でゲストのディスプレイのタイミング (ゲームの FPS ではありません) を記録できます。クラッシュレポートには、要求された HUD の状態と実際の状態、ライブラリが注入されたかどうか、ドライバーが含まれます |
+| Ctrl+Cmd+P | Apple の Metal Performance HUD (FPS、フレーム間隔、GPU 時間、メモリ) の切り替え。View → Show Metal Performance HUD と Settings > Display からも操作できます。有効化には確認と VM の再起動が必要です。オフにするとすぐに非表示になり、次回の再起動時にライブラリがアンロードされます。Apple の HUD は MoltenVK と KosmicKrisp の両方で、非表示でも VM をクラッシュさせたことがあります (STEAMAC-KG/59/7K/7Q/9X/9Y)。Settings > General > Log frame-pacing statistics で HUD を使わずにゲストのディスプレイのタイミング (ゲームの FPS ではありません) を記録できます。クラッシュレポートには、要求された HUD の状態と実際の状態、ライブラリが注入されたかどうか、ドライバーが含まれます |
 | Ctrl+Option | キャプチャしたマウスを解放 |
 | ウィンドウを閉じる | ゲストをシャットダウン (電源ボタン) |
+
+macOS のクラッシュレポートで障害が起きたスレッドのスタックに Apple の HUD がある場合、次回起動時から HUD が無効になります。
+Settings > Display で再度有効にできます。Metal コンパイラがモジュールキャッシュへのアクセスを拒否された場合は、
+VM を再起動してください。次の macOS アップデートまで別のキャッシュを使います。
 
 マウス (`--mouse auto`、デフォルト): SteamOS のカーソルは Mac のカーソルに正確に追従し、Mac の
 カーソルは画像の上では非表示になるため、gamescope のカーソルだけが表示されます (黒い帯、
@@ -248,6 +254,20 @@ SSH は 1 つのスイッチで切り替えます: **Settings → Advanced → E
 `steamos` のままです)。アプリで作成したディスクは、この方法でのみパスワードを受け取ります — デフォルトの
 パスワードはありません。ターミナルからは、`steamac-vm --ssh-password <disk>` でユーザー、パスワード、
 状態を表示できます。
+
+## D3DMetal (GPTK)
+
+通常ビルドではゲストレイヤーに Neptune クライアント、アプリに Intel ワーカーとアダプターが含まれます。
+Apple のフレームワークはビルドには不要で、同梱しません。[設定で GPTK を有効にする](settings.md#gptk)。
+SteamOS ディスクなしでビルドするには `./build.sh guest-artifacts`、次に `./build.sh host` を実行します。
+`./build.sh d3dmetal` はコンポーネントのみを再ビルドします。配布用にはレイヤーとアプリを再ビルドしてください。
+
+Windows Vulkan と D3D9 には別途 [Dozen](../../guest/neptune/dozen/README.md) と DXIL が必要です。
+診断時には VM を停止してください。D3D11/12 のみなら `DOZEN_DIR` は設定しません。
+```sh
+D3DMETAL_FRAMEWORK_PATH="/path/to/D3DMetal.framework" \
+  sh scripts/test/run-d3dmetal-vm.sh "/path/to/steamos.img" work/out
+```
 
 ## Docker を使わない SteamOS ディスクの作成
 
@@ -395,7 +415,7 @@ notarytool のプロファイルを一度だけキーチェーンに保存する
 
 ライセンス: `bundle.sh` は、同梱コンポーネントのサードパーティライセンス文すべてと
 `THIRD-PARTY-NOTICES.txt` インデックス (コンポーネント、バージョン、SPDX、バンドル内の場所、ソース。
-`host/launcher/licenses.sh` が `work/out/licenses` に生成し、libkrun の crate と gvproxy/desync の Go モジュールも含みます) を
+`host/launcher/licenses.sh` がアプリにコピーしたリソースから生成し、libkrun の crate と gvproxy/desync の Go モジュールも含みます) を
 `Contents/Resources/licenses` に置き、さらにプロジェクトの `LICENSE` と `NOTICE` を
 `licenses/steamac/` に置きます。`dist.sh` は `scripts/gpl-sources.sh` を呼び出し、DMG の隣に
 `work/out/dist/FX-Steam-Launcher-<version>-gpl-sources.tar` を置きます。これは GPL コンポーネントの完全なソース

@@ -35,7 +35,7 @@ final class LauncherSettings: ObservableObject {
         case streamingHost
         // Advanced
         case cpus, memMiB, sshEnabled, sshPort, network, lanRemotePlay, diskImage, sharedFolder, sharedMount, sharedLibrary,
-             steamosBranch, steamClient, vulkanDriver, graphicsPath, frameLatency, wmtr, wmtrLibrary, experimentalGameSupport
+             steamosBranch, steamClient, vulkanDriver, graphicsPath, frameLatency, wmtr, wmtrLibrary, experimentalGameSupport, gptk, gptkFramework
         // Shaders
         case shaderCacheGiB, asyncShaderCompile, shaderCompilesBackground
         // VR
@@ -48,7 +48,7 @@ final class LauncherSettings: ObservableObject {
                  .windowWidth, .windowHeight, .windowSizePreset, .retinaResolution, .metalHUD, .renderScale, .soundEnabled, .cpus,
                  .memMiB, .sshEnabled, .sshPort, .network, .lanRemotePlay,
                  .diskImage, .sharedFolder, .sharedMount, .sharedLibrary, .steamClient, .followMacTime, .vulkanDriver, .graphicsPath,
-                 .wmtr, .wmtrLibrary, .frameLatency, .experimentalGameSupport, .asyncShaderCompile, .vrEnabled,
+                 .wmtr, .wmtrLibrary, .gptk, .gptkFramework, .frameLatency, .experimentalGameSupport, .asyncShaderCompile, .vrEnabled,
                  .vrEyeSize, .vrCodec, .vrPairOnRequest, .vrHeadsetAudio, .vrRenderScale, .vrUpscaler, .vrSharpness,
                  .vrForceSRGB, .vrKeyframeInterval, .vrTCPOnly, .vrVirtualDesktop, .vrTrackerAppID:
                 return true
@@ -561,6 +561,8 @@ final class LauncherSettings: ObservableObject {
     /// Off by default: the guest's DXVK config is left unchanged.
     @Published var frameLatency = false { didSet { save(.frameLatency, frameLatency) } }
     @Published var experimentalGameSupport = false { didSet { save(.experimentalGameSupport, experimentalGameSupport) } }
+    @Published var gptk = false { didSet { save(.gptk, gptk) } }
+    @Published var gptkFramework = "" { didSet { save(.gptkFramework, gptkFramework) } }
     /// The shader store's budget (ShaderStore, Settings > Shaders); applies now.
     @Published var shaderCacheGiB = ShaderStore.defaultBudgetGiB { didSet { save(.shaderCacheGiB, shaderCacheGiB) } }
     /// KosmicKrisp leaves a draw or dispatch out of its frame while its program compiles instead
@@ -690,6 +692,8 @@ final class LauncherSettings: ObservableObject {
         bool(.vrVirtualDesktop, &vrVirtualDesktop)
         bool(.vrShowStats, &vrShowStats)
         bool(.experimentalGameSupport, &experimentalGameSupport)
+        bool(.gptk, &gptk)
+        string(.gptkFramework, &gptkFramework)
         reloadGames()
     }
 
@@ -798,6 +802,8 @@ final class LauncherSettings: ObservableObject {
         case .vrVirtualDesktop: guard let b else { return false }; vrVirtualDesktop = b
         case .vrShowStats: guard let b else { return false }; vrShowStats = b
         case .experimentalGameSupport: guard let b else { return false }; experimentalGameSupport = b
+        case .gptk: guard let b else { return false }; gptk = b
+        case .gptkFramework: gptkFramework = text
         }
         return true
     }
@@ -845,6 +851,8 @@ final class LauncherSettings: ObservableObject {
         vrForceSRGB = fresh.vrForceSRGB; vrKeyframeInterval = fresh.vrKeyframeInterval
         vrTCPOnly = fresh.vrTCPOnly; vrVirtualDesktop = fresh.vrVirtualDesktop; vrShowStats = fresh.vrShowStats
         experimentalGameSupport = fresh.experimentalGameSupport
+        vulkanDriver = fresh.vulkanDriver; wmtr = fresh.wmtr; wmtrLibrary = fresh.wmtrLibrary
+        gptk = fresh.gptk; gptkFramework = fresh.gptkFramework
         loading = false
         reloadGames()
         log("settings: reset to defaults")
@@ -880,6 +888,7 @@ final class LauncherSettings: ObservableObject {
             .diskImage: diskImage, .sharedFolder: sharedFolder, .sharedMount: sharedMount, .sharedLibrary: sharedLibrary,
             .steamClient: steamClient.rawValue, .followMacTime: followMacTime,
             .vulkanDriver: vulkanDriver.rawValue, .wmtr: wmtr, .wmtrLibrary: wmtrLibrary, .frameLatency: frameLatency,
+            .gptk: gptk, .gptkFramework: gptk ? gptkFramework : "",
             .experimentalGameSupport: experimentalGameSupport, .asyncShaderCompile: asyncShaderCompile,
             .vrEnabled: vrEnabled, .vrEyeSize: vrEyeSize, .vrCodec: vrCodec.rawValue,
             .vrPairOnRequest: vrPairOnRequest, .vrHeadsetAudio: vrHeadsetAudio, .vrRenderScale: vrRenderScale,

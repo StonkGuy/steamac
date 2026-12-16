@@ -162,6 +162,7 @@ struct Options {
     var vrGameName: String?
     var selftestVR = false
     var experimentalGameSupport = false
+    var gptk: GPTK?
     var shmMiB = 8192
     var gpuFlags: UInt32? = nil
     var gvproxyPath: String?
@@ -229,6 +230,7 @@ struct Options {
                       [--no-crash-reports] [--steam-client frame|deck|deckbeta]
                       [--vulkan-driver moltenvk|kosmickrisp] [--wmtr-lib PATH | --no-wmtr]
                       [--graphics-path dxmt|vulkan] [--frame-latency | --no-frame-latency]
+                      [--gptk PATH | --no-gptk]
                       [--lan-remote-play | --no-lan-remote-play] [--no-free-page-replace]
                       [--no-memory-reclaim]
                       [--vr | --no-vr] [--vr-bitrate MBIT] [--vr-size WxH]
@@ -375,6 +377,9 @@ struct Options {
                            support", off): downloads and builds a Linux game runtime on first use;
                            restart Steam when setup finishes. Game support varies.
                            --no-experimental-game-support turns it off for this run.
+      --gptk PATH          enable SteamMac D3DMetal for this boot using Apple's D3DMetal.framework at PATH
+                           (experimental, needs Rosetta and Proton 11 ARM64; default: Settings > Advanced, off)
+      --no-gptk            disable GPTK for this boot even if enabled in Settings
       --no-free-page-replace  keep the RAM that SteamOS frees charged to this Mac (libkrun's default
                            madvise()); by default it is replaced with fresh memory and given back
       --no-memory-reclaim  SteamOS keeps its page cache; by default, while macOS is under memory pressure
@@ -578,6 +583,11 @@ struct Options {
                 o.vulkanDriver = d
             case "--wmtr-lib": o.wmtrLibrary = try value(a)
             case "--no-wmtr": o.wmtrLibrary = nil
+            case "--gptk":
+                let path = try value(a)
+                guard !path.isEmpty else { throw OptionError("--gptk needs a D3DMetal.framework path") }
+                o.gptk = GPTK(framework: URL(fileURLWithPath: path).path, overrides: ProcessInfo.processInfo.environment)
+            case "--no-gptk": o.gptk = nil
             case "--no-free-page-replace": o.freePageReplace = false
             case "--no-memory-reclaim": o.memoryReclaim = false
             case "--shm-mib": o.shmMiB = try int(a)
@@ -725,6 +735,11 @@ struct Options {
             log("gpu: wmtr: \(reason); the guest gets no wmtr context type")
             o.wmtrLibrary = nil
         }
+        if !o.isSelftest, let reason = o.gptk?.unavailableReason {
+            guard !o.explicit.contains("--gptk") else { throw OptionError("--gptk: \(reason)") }
+            log("gpu: GPTK off: \(reason)")
+            o.gptk = nil
+        }
         if !o.isSelftest {
             AppBundle.fill(&o, settings: settings, overrides: &overrides)
             if Supervisor.isShrinkBoot {
@@ -738,6 +753,11 @@ struct Options {
             add("steamac.ssh", o.sshPort == 0 ? "0" : "1")
             add("steamac.steam_client", o.steamClient.rawValue)
             add("steamac.gfx", o.wmtrLibrary == nil ? "vulkan" : "dxmt")
+            // The diagnostic runner stages its own tools with steamac.gptk=0.
+            if words.contains("steamac.gptk=1"), o.gptk == nil {
+                throw OptionError("steamac.gptk=1 requires an available GPTK runtime; use --gptk PATH")
+            }
+            if o.gptk != nil { add("steamac.gptk", "1") }
             add("steamac.gpu_mib", String(VMSizing.gpuBudgetMiB(memMiB: o.memMiB)))
             // only written when on; absent is the default (off), so an explicit =0 needs no key
             if let a = Options.frameLatencyArg(o.frameLatency) { add(a.key, a.value) }
@@ -828,6 +848,13 @@ struct Options {
         if given("--experimental-game-support") || given("--no-experimental-game-support") {
             ov[.experimentalGameSupport] = experimentalGameSupport ? "--experimental-game-support" : "--no-experimental-game-support"
         } else { experimentalGameSupport = s.experimentalGameSupport }
+        if given("--gptk") || given("--no-gptk") {
+            let flag = gptk == nil ? "--no-gptk" : "--gptk"
+            ov[.gptk] = flag
+            ov[.gptkFramework] = flag
+        } else if s.gptk {
+            gptk = GPTK(framework: s.gptkFramework)
+        }
         if given("--no-sound") { ov[.soundEnabled] = "--no-sound" } else { sound = s.soundEnabled }
         if given("--share") || given("--no-share") {
             ov[.sharedFolder] = share.map { "--share \($0)" } ?? "--no-share"

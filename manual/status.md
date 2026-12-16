@@ -58,16 +58,20 @@ Stutters on the first pass are Metal compilation (~50–100 ms per new pipeline)
   unclassified/discrete layout, or a device with more than 32 channels, gets mono/stereo; 8 channels alone
   do not imply 5.1.2, and there is no Dolby Atmos encoding. For a multichannel layout, `audio-layout`
   reads the VirtIO ALSA playback map before WirePlumber starts and replaces SteamOS's stereo policy with
-  the matching Pro Audio output (timer scheduling, separate playback/capture groups: the host devices
-  have independent clocks); a stereo host keeps the stock SteamOS profile. Playback follows a new
+  direct PCM output with that map. This avoids a Pro Audio startup hang on SteamOS 0.5.11. Stereo
+  keeps the stock profile. The VM disables Steam Frame's microphone filter tracker so that denying
+  microphone access does not crash WirePlumber and interrupt playback. Playback follows a new
   default or unplugged output at once and rechecks the layout once a second, routing to the physical
   speakers and downmixing missing ones with headroom. Guest channel maps stay fixed for a boot
   (virtio-snd/ALSA cache them): restart the VM to expose more channels or a new layout to games.
   `STEAMAC_SND_DUMP` records guest PCM before speaker mapping. 5.1.2 was tested on hardware, 7.1.4
   only by automated mapping tests; the microphone stays mono/stereo and has not been tested. Microphone
-  capture uses the macOS default input. If microphone permission is denied, no input device is
-  available or CoreAudio does not start within 200 ms, recording fails with an ordinary audio error
-  instead of blocking the VM's sound control queue; playback is independent of capture (STEAMAC-8N/8P:
+  capture uses the macOS default input. If microphone permission is denied or not granted yet, no
+  input device is available or CoreAudio does not start within 200 ms, games record silence, as macOS
+  gives apps without microphone access, and the VM's sound control queue is never blocked. A failed
+  recording used to crash WirePlumber in SteamOS and cut the game's sound
+  (`STEAMAC_SND_CAPTURE_SILENCE=0` restores the error). A recording that started silent stays silent
+  until the game opens the microphone again. Playback is independent of capture (STEAMAC-8N/8P:
   a stuck capture start left the guest's capture buffers outstanding). Capture logs include the input
   device and microphone permission state. The playback output unit is created while the guest boots:
   on a cold CoreAudio creating it took 2 s, past the guest's 1 s control timeout, so the first

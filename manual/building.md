@@ -35,12 +35,15 @@ Guest release artifacts have adjacent `.inputs.json` build receipts binding thei
 working-tree inputs to their output bytes. Relevant dirty edits invalidate them; unrelated commits
 do not. `host/launcher/bundle.sh` refuses missing/stale receipts before modifying the app;
 `dist.sh` also validates the receipts and resources inside an existing app before packaging it.
-The error names the step to rerun. To refresh guest artifacts without touching an existing SteamOS
-disk: `guest/kernel/build.sh` (only when its inputs changed or its receipt is missing),
-`scripts/build-image.sh builder rootfs`, `guest/mesa/build.sh`, `guest/fossilize/build.sh` (shader pre-compilation replayer), then
-`scripts/build-image.sh initramfs layer`; finally `host/launcher/build.sh`. An unstamped artifact
-needs its normal build once; kernel builds reuse the build volume without `clean`.
+The error names the step to rerun. To refresh the guest artifacts for packaging, run
+`./build.sh guest-artifacts` and then `host/launcher/build.sh`. The first command builds the kernel,
+initramfs and guest layer, reuses verified Mesa libraries when available, and skips SteamOS disk
+assembly. Kernel builds reuse the build volume without `clean`.
+For shader precompilation, build the optional replayer with `guest/fossilize/build.sh`
+before building the guest artifacts.
 `ALLOW_NO_VENUS=1` layers are test-only and cannot be released.
+Keep `initramfs.cpio.gz.busybox-version`, `initramfs.cpio.gz.busybox-copyright` and
+`steamac-layer.img.rustc-version` with the images. The build receipts cover these license inputs too.
 
 VM options: `./run.sh --display 1920x1080 --cpus 10 --mem 24576` (full list:
 `work/out/steamac-vm --help`).
@@ -213,9 +216,13 @@ modal loops that stop the main queue (which delivers heartbeats) while SteamOS r
 |---|---|
 | Ctrl+Cmd+F | full screen (macOS turns on Game Mode: Info.plist declares a game — `LSApplicationCategoryType` `public.app-category.games`, `GCSupportsGameMode`, `LSSupportsGameMode`; `gamepolicyd` logs “Game mode status is now on”) |
 | Ctrl+Cmd+G | manually capture / release the mouse |
-| Ctrl+Cmd+P | toggle Apple's Metal Performance HUD (FPS, frame interval, GPU time, memory); also View → Show Metal Performance HUD and Settings > Display. The HUD library is loaded only if the HUD is on when the VM boots: turning it on takes effect after a restart, turning it off hides it at once and unloads it at the next restart. Apple's HUD has crashed the VM with KosmicKrisp (Metal 4) on macOS 26, even with the overlay hidden (STEAMAC-59/7K/7Q/9X/9Y), so turning it on with KosmicKrisp asks for confirmation; as an alternative without Apple's HUD, Settings > General > Log frame-pacing statistics records guest display timing (not game FPS). Crash reports carry the requested and effective HUD state, whether its library was injected, and the driver |
+| Ctrl+Cmd+P | toggle Apple's Metal Performance HUD (FPS, frame interval, GPU time, memory); also View → Show Metal Performance HUD and Settings > Display. Enabling the HUD asks for confirmation and takes effect at the next VM boot. Turning it off hides it immediately; restart to unload the library. Apple's HUD has crashed the VM with both MoltenVK and KosmicKrisp, even with the overlay hidden (STEAMAC-KG/59/7K/7Q/9X/9Y). Settings > General > Log frame-pacing statistics records guest display timing (not game FPS) without the HUD. Crash reports carry the requested and effective HUD state, whether its library was injected, and the driver |
 | Ctrl+Option | release the captured mouse |
 | close window | shut down the guest (power button) |
+
+If the macOS crash report shows Apple's HUD on the crashing thread, the launcher turns it off
+for subsequent boots. You can enable it again in Settings > Display. If Metal's compiler is denied
+access to its module cache, restart the VM to use a separate cache until the next macOS update.
 
 Mouse (`--mouse auto`, by default): the SteamOS cursor follows the Mac cursor precisely, and the Mac
 cursor is hidden over the picture so only gamescope's cursor shows (it reappears over the black bars,
@@ -259,6 +266,20 @@ in the dev launcher, the password is generated only via the button (Docker-built
 `steamos`). Disks created in the app receive a password only this way — they have no default
 password. From the terminal, `steamac-vm --ssh-password <disk>` prints the user, password, and
 status.
+
+## D3DMetal (GPTK)
+
+The normal build includes the Neptune client in the guest layer and the Intel worker and adapter
+in the app. It does not need or redistribute Apple's framework. [Enable GPTK in Settings](settings.md#gptk).
+For a build without a SteamOS disk, run `./build.sh guest-artifacts` then `./build.sh host`.
+`./build.sh d3dmetal` only rebuilds components; rebuild the layer and app to package them.
+
+The [optional Dozen path](../guest/neptune/dozen/README.md) for Windows Vulkan and D3D9 still requires
+separate DXIL libraries. For diagnostics with a stopped VM, leave `DOZEN_DIR` unset for D3D11/12:
+```sh
+D3DMETAL_FRAMEWORK_PATH="/path/to/D3DMetal.framework" \
+  sh scripts/test/run-d3dmetal-vm.sh "/path/to/steamos.img" work/out
+```
 
 ## Creating the SteamOS disk without Docker
 
@@ -408,7 +429,7 @@ A notarytool profile must be stored in Keychain once:
 
 Licenses: `bundle.sh` puts all third-party license texts for bundled components and the
 `THIRD-PARTY-NOTICES.txt` index (component, version, SPDX, location in the bundle, sources; generated
-by `host/launcher/licenses.sh` in `work/out/licenses`, including libkrun crates and Go modules from
+by `host/launcher/licenses.sh` from the staged resources, including libkrun crates and Go modules from
 gvproxy/desync) in `Contents/Resources/licenses`, plus the project's `LICENSE` and `NOTICE` in
 `licenses/steamac/`. `dist.sh` calls `scripts/gpl-sources.sh` and places
 `work/out/dist/FX-Steam-Launcher-<version>-gpl-sources.tar` alongside the DMG — the complete source

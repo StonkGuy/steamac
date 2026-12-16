@@ -1,8 +1,10 @@
 import Combine
 import Darwin
 import Foundation
+import kcdata
 import MachO
 import Metal
+import QuartzCore
 import Sentry
 import Security
 import SystemConfiguration
@@ -91,6 +93,8 @@ enum CrashReporting {
     // MARK: state
 
     private static let lock = NSLock()
+    /// Serialize VM scope changes and their file publication (focus, kernel scan, memory timer).
+    private static let vmContextLock = NSLock()
     nonisolated(unsafe) private static var role = Role.launcher
     nonisolated(unsafe) private static var configured = false
     nonisolated(unsafe) private(set) static var running = false
@@ -183,6 +187,10 @@ enum CrashReporting {
         LauncherSettings.shared.defaults.object(forKey: LauncherSettings.Key.sendCrashReports.rawValue) as? Bool ?? true
     }
 
+    static var collectSignalSender: Bool {
+        locked { running } && settingAllows
+    }
+
     // MARK: setup
 
     /// Once per process, after the options are resolved. Self-tests never report (except the
@@ -201,11 +209,16 @@ enum CrashReporting {
         if role == .launcher && !options.isSelftest {
             tap = StderrTap.install { line in
                 RollingLog.launcher.append(line)
+                if line.hasPrefix("error: unable to open output file '") {
+                    MetalCompilerCache.noteDenial(line, defaults: settings.defaults)
+                }
                 observe(line: line)
             }
             memoryWatch.start()
         }
         if let reason = runOverride {
+            // The local problem-report bundle still uses the VM's snapshots when sending is off.
+            if role == .vm { vmContext(bootTags(cmdline: options.cmdline, boot: Supervisor.bootNumber)) }
             log("crash reporting: off for this run (\(reason))")
             return
         }
@@ -274,7 +287,10 @@ enum CrashReporting {
     private static func stop(reason: String) {
         guard locked({ running }) else { return }
         SentrySDK.close()
-        locked { running = false }
+        locked {
+            running = false
+            lineScanner.discardMetalLoss()
+        }
         log("crash reporting: off (\(reason))")
     }
 
@@ -288,11 +304,8 @@ enum CrashReporting {
     /// (only reports call this).
     static func tagSnapshot(runDir dir: String?) -> [String: String] {
         var t = locked { tags }
-        if let dir, let data = FileManager.default.contents(atPath: dir + "/sentry-tags.json"),
-           let vm = (try? JSONSerialization.jsonObject(with: data)) as? [String: String] {
-            t.merge(vm) { old, _ in old }
-        }
-        return t.mapValues(scrub)
+        if role == .launcher, let boot = t["boot"] { mergeVMContext(into: &t, from: dir, boot: boot) }
+        return scrubTags(t)
     }
 
     /// The last event either process of this session sent (run dir file), else this process's.
@@ -317,10 +330,33 @@ enum CrashReporting {
     /// Tags are kept as given (none carries user data by construction) and scrubbed where they
     /// leave the process: beforeSend (scope tags included), report() and tagSnapshot. Scrubbing
     /// here would build the identity patterns on every boot, reporting off included.
-    private static func setTags(_ new: [String: String]) {
+    private static func setTags(_ new: [String: String], removing: [String] = []) {
         let clean = new.filter { !$0.value.isEmpty }.mapValues { String($0.prefix(200)) }
-        locked { tags.merge(clean) { $1 } }
-        if locked({ running }) { SentrySDK.configureScope { $0.setTags(clean) } }
+        let (removed, running) = locked {
+            let removed = removing.filter { tags.removeValue(forKey: $0) != nil }
+            tags.merge(clean) { $1 }
+            return (removed, self.running)
+        }
+        if running, !removed.isEmpty || !clean.isEmpty {
+            SentrySDK.configureScope { scope in
+                for key in removed { scope.removeTag(key: key) }
+                if !clean.isEmpty { scope.setTags(clean) }
+            }
+        }
+    }
+
+    private enum GPTKPermission: String {
+        case allowed, off
+
+        init(cmdline: String) {
+            // The guest stages its GPTK tool only when opted in on this boot. The resolved
+            // command line excludes unavailable runtimes and respects an explicit =0.
+            self = cmdline.split(whereSeparator: \.isWhitespace).contains("steamac.gptk=1") ? .allowed : .off
+        }
+    }
+
+    private static func bootTags(cmdline: String, boot: Int) -> [String: String] {
+        ["boot": String(boot), "gptk": GPTKPermission(cmdline: cmdline).rawValue]
     }
 
     private static func hostTags(options: Options) {
@@ -355,7 +391,6 @@ enum CrashReporting {
     /// VM process: boot settings, kernel version (scanned from the Image in the background).
     private static func vmTags(options: Options) {
         var context = [
-            "boot": String(Supervisor.bootNumber),
             "display_mode": options.headless ? "headless"
                 : "\(options.guestSize.0)x\(options.guestSize.1)@\(options.refreshRate) \(options.fullscreen ? "fullscreen" : "windowed")"
                     + (options.pixelScale > 1 ? " retina \(options.pixelScale)x" : ""),
@@ -364,6 +399,7 @@ enum CrashReporting {
             "sound": options.sound ? "on" : "off",
             "metal_cache": MetalCompilerCache.outcome,
         ]
+        context.merge(bootTags(cmdline: options.cmdline, boot: Supervisor.bootNumber)) { _, new in new }
         context.merge(MetalHUD.diagnostics(requested: LauncherSettings.shared.metalHUD)) { _, new in new }
         context["metal_instrumentation"] = MetalInstrumentation.current().tag
         vmContext(context)
@@ -374,20 +410,44 @@ enum CrashReporting {
         }
     }
 
+    private static let vmTagsFile = "/sentry-tags.json"
+    private static let vmTagKeys: Set<String> = [
+        "boot", "display_mode", "kernel", "steamos_build", "layer", "network", "sound", "mouse", "appid",
+        "game_gfx", "gptk", "metal_cache", "metal_hud", "metal_hud_injected", "metal_hud_requested",
+        "metal_hud_driver", "metal_instrumentation",
+    ]
+
     /// VM-process tags the supervisor's reports carry too (run dir file, read at report time).
-    private static func vmContext(_ new: [String: String], removing: String? = nil) {
-        setTags(new)
-        if let key = removing {
-            let had = locked { tags.removeValue(forKey: key) != nil }
-            if had && locked({ running }) { SentrySDK.configureScope { $0.removeTag(key: key) } }
-        }
+    private static func vmContext(_ new: [String: String], removing: [String] = []) {
+        vmContextLock.lock()
+        defer { vmContextLock.unlock() }
+        setTags(new, removing: removing)
         guard role == .vm, let dir = Supervisor.runDir else { return }
-        let keys = ["boot", "display_mode", "kernel", "steamos_build", "layer", "network", "sound", "mouse", "appid", "metal_cache",
-                    "metal_hud", "metal_hud_injected", "metal_hud_requested", "metal_hud_driver", "metal_instrumentation"]
-        let snapshot = locked { tags.filter { keys.contains($0.key) } }
-        if let data = try? JSONSerialization.data(withJSONObject: snapshot) {
-            try? data.write(to: URL(fileURLWithPath: dir + "/sentry-tags.json"), options: .atomic)
+        let snapshot = locked { tags }
+        writeVMContext(snapshot, to: dir)
+    }
+
+    private static func writeVMContext(_ snapshot: [String: String], to dir: String) {
+        do {
+            let data = try JSONSerialization.data(withJSONObject: snapshot.filter { vmTagKeys.contains($0.key) })
+            try data.write(to: URL(fileURLWithPath: dir + vmTagsFile), options: .atomic)
+        } catch {
+            // Prefer no child context to stale focus tags if the run dir can no longer be written.
+            discardVMContext(in: dir)
         }
+    }
+
+    private static func discardVMContext(in dir: String) {
+        try? FileManager.default.removeItem(atPath: dir + vmTagsFile)
+    }
+
+    private static func mergeVMContext(into tags: inout [String: String], from dir: String?, boot: String) {
+        guard let dir, let data = FileManager.default.contents(atPath: dir + vmTagsFile),
+              var vm = (try? JSONSerialization.jsonObject(with: data)) as? [String: String], vm["boot"] == boot
+        else { return }
+        // The child's resolved boot options supersede the supervisor's pre-spawn options.
+        if let permission = vm.removeValue(forKey: "gptk") { tags["gptk"] = permission }
+        tags.merge(vm) { old, _ in old }
     }
 
     /// Persist independently of the breadcrumb ring: shader/encoder logs can evict the HUD
@@ -403,14 +463,64 @@ enum CrashReporting {
         vmContext(["metal_instrumentation": summary])
     }
 
-    /// VM process: the game that has the guest's focus (`appid` tag of both processes' events
-    /// while it has; Steam, the desktop or an unknown app id clear it).
-    static func focusedGame(_ focus: GuestFocus) {
+    /// VM process: focus selects a running game's actual path, never its configured preference.
+    static func trackGameContext(_ progress: BootProgress) {
         guard configured, role == .vm else { return }
-        if case .game(let id) = focus, id > 0 {
-            vmContext(["appid": String(id)])
-        } else {
-            vmContext([:], removing: "appid")
+        observeGameContext(progress) { vmContext($0, removing: $1) }
+    }
+
+    private struct FocusedGame {
+        struct Run { var path: GuestGraphicsPath? }
+        var appid: Int?
+        var runs: [Int: Run] = [:]
+        var path: GuestGraphicsPath? { appid.flatMap { runs[$0]?.path } }
+
+        mutating func focus(_ focus: GuestFocus) {
+            if case .game(let id) = focus, id > 0 {
+                appid = id
+            } else {
+                appid = nil
+                if focus == .sessionEnded { runs.removeAll() }
+            }
+        }
+
+        mutating func receive(_ event: GuestGameEvent) {
+            switch event {
+            case .start(let id): runs[id] = Run(path: nil)
+            case .gfx(let id, let path): runs[id]?.path = path
+            case .exit(let id): runs.removeValue(forKey: id)
+            case .memory, .proton: break
+            }
+        }
+    }
+
+    private static func observeGameContext(_ progress: BootProgress, publish: @escaping ([String: String], [String]) -> Void) {
+        var game = FocusedGame()
+        func update(_ change: (inout FocusedGame) -> Void) {
+            let (oldID, oldPath) = (game.appid, game.path)
+            change(&game)
+            let (id, path) = (game.appid, game.path)
+            guard oldID != id || oldPath != path else { return }
+            var new: [String: String] = [:]
+            var removing: [String] = []
+            if oldPath != path {
+                if let path { new["game_gfx"] = path.rawValue } else { removing.append("game_gfx") }
+            }
+            if oldID != id {
+                if let id { new["appid"] = String(id) } else { removing.append("appid") }
+            }
+            publish(new, removing)
+        }
+
+        let previousFocus = progress.onFocus
+        progress.onFocus = { focus in update { $0.focus(focus) }; previousFocus?(focus) }
+        let previousGameEvent = progress.onGameEvent
+        progress.onGameEvent = { event in
+            switch event {
+            case .start, .gfx, .exit: update { $0.receive(event) }
+            case .memory, .proton: break
+            }
+            previousGameEvent?(event)
         }
     }
 
@@ -429,20 +539,31 @@ enum CrashReporting {
 
     // MARK: supervisor hooks
 
+    /// Drop the previous boot's diagnostics before resolving options or launching helpers for
+    /// the next one. First-run handoff can also start a new child without incrementing `boot`.
+    static func supervisorClearBoot(runDir dir: String) {
+        guard configured, role == .launcher else { return }
+        discardVMContext(in: dir)
+        setTags([:], removing: ["gptk", "boot"])
+    }
+
     /// Before each boot: follow the setting, remember the run dir, give the VM process the run id.
     static func supervisorBoot(_ o: Options, boot: Int, runDir dir: String, env: inout [String: String]) {
         guard configured, role == .launcher else { return }
-        runDir = dir
         try? FileManager.default.removeItem(atPath: dir + "/user-exit")
-        try? FileManager.default.removeItem(atPath: dir + "/sentry-tags.json")
         try? FileManager.default.removeItem(atPath: dir + "/gpu-history.txt")
-        locked { lineScanner.resetExitDiagnostics() }
+        locked {
+            runDir = dir
+            lineScanner.resetExitDiagnostics()
+        }
         let run = locked { tags["run"] } ?? String(format: "%08x", arc4random())
         env[runIdEnv] = run
-        setTags(["run": run, "boot": String(boot), "vm_cpus": String(o.cpus), "vm_mem_mib": String(o.memMiB),
-                 "vm_cpus_auto": String(o.cpusSource == .auto), "vm_mem_auto": String(o.memSource == .auto),
-                 "vulkan_driver": o.vulkanDriver.rawValue, "graphics_path": o.graphicsPath.rawValue,
-                 "wmtr": o.wmtrLibrary == nil ? "off" : "on"])
+        var current = bootTags(cmdline: o.cmdline, boot: boot)
+        current.merge(["run": run, "vm_cpus": String(o.cpus), "vm_mem_mib": String(o.memMiB),
+                       "vm_cpus_auto": String(o.cpusSource == .auto), "vm_mem_auto": String(o.memSource == .auto),
+                       "vulkan_driver": o.vulkanDriver.rawValue, "graphics_path": o.graphicsPath.rawValue,
+                       "wmtr": o.wmtrLibrary == nil ? "off" : "on"]) { _, new in new }
+        setTags(current)
         memoryWatch.reset()
         followSetting()
     }
@@ -527,7 +648,7 @@ enum CrashReporting {
             // the Force Quit window, Activity Monitor, kill -9.
             let host = HostMemory.current()
             let pressure = memoryWatch.summary(including: host.pressure)
-            let reason = exit.detail == nil ? "unknown" : exit.killedForMemory ? "jetsam" : "not-jetsam"
+            let reason = exit.detail == nil ? "unknown" : exit.memoryFlag ? "jetsam" : "not-jetsam"
             let detail = exit.detail.map { " (exit detail 0x\(String($0, radix: 16)))" } ?? ""
             var lines = [
                 killedSummary,
@@ -536,15 +657,23 @@ enum CrashReporting {
                 "host memory after exit (may already be reclaimed): " + host.summary,
                 "memory pressure since the VM started: " + pressure.text,
             ]
-            if !exit.killedForMemory {
-                lines.append("SIGKILL source is unknown; an unset memory-kill flag does not rule out memory-related termination.")
+            if let kernel = exit.reason {
+                lines.insert("kernel exit reason: namespace=\(kernel.namespace) code=\(kernel.code) (\(exit.killReason))", at: 2)
+                exitTags["exit_namespace"] = String(kernel.namespace)
+                exitTags["exit_code"] = String(kernel.code)
             }
-            exitTags["kill_reason"] = exit.killedForMemory ? "jetsam" : "unknown"
+            if exit.killReason == "signal" || exit.killReason == "unknown" {
+                let sender = exit.reason?.sender ?? "unknown"
+                exitTags["signal_sender"] = sender
+                lines.append("SIGKILL sender: \(sender). A signal alone proves neither Force Quit nor memory pressure.")
+            }
+            log("VM killed: " + lines[1...2].joined(separator: "; "))
+            exitTags["kill_reason"] = exit.killReason
             exitTags["memory_kill_flag"] = reason == "jetsam" ? "set" : reason == "unknown" ? "unavailable" : "not-set"
             exitTags["memory_pressure"] = host.pressure
             exitTags["memory_pressure_max"] = pressure.maxLevel
             if let pct = host.availablePercent { exitTags["host_mem_available_pct"] = String(pct) }
-            report(.vmKilled, key: reason, message: lines.joined(separator: "\n"), level: .warning, tags: exitTags,
+            report(.vmKilled, key: exit.killReason, message: lines.joined(separator: "\n"), level: .warning, tags: exitTags,
                    extra: ["memory_history": memoryWatch.recentSamples()])
         } else {
             let lastError = last.map { ": \($0)" } ?? ""
@@ -572,6 +701,9 @@ enum CrashReporting {
                 }
                 lines += crash.messages
                 extra["macos_crash_report"] = crash.summary
+                if !test && MetalHUD.disableAfterCrash(frames: crash.frames, settings: LauncherSettings.shared) {
+                    log("Metal HUD disabled for subsequent boots: libMTLHud was on the crashing thread")
+                }
             }
             if signal != 0 {
                 extra["macos_crash_report_capture"] = capture
@@ -664,7 +796,21 @@ enum CrashReporting {
     private static func observe(line: String) {
         guard locked({ running }) else { return }
         if !line.hasPrefix(LineScanner.mslPrefix) { SentrySDK.addBreadcrumb(breadcrumb(for: line)) }
-        let (found, serial) = locked { (lineScanner.feed(line), lineScanner.pendingSerial) }
+        let (found, serial, newLoss) = locked {
+            let previous = lineScanner.metalSerial
+            let findings = lineScanner.feed(line)
+            return (findings, lineScanner.pendingSerial, previous == nil ? lineScanner.metalSerial : nil)
+        }
+        // KK's first failing queue collects concurrent feedback for up to 300 ms.
+        // Another queue can report a victim first. Keep reading stderr, without
+        // blocking the tap or restarting the deadline for each subsequent loss.
+        if let newLoss {
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + .milliseconds(500)) {
+                if let f = locked({ lineScanner.flushMetalLoss(serial: newLoss) }) {
+                    report(f.kind, key: f.key, message: f.message, extra: f.extra)
+                }
+            }
+        }
         for f in found { report(f.kind, key: f.key, message: f.message, extra: f.extra) }
         // A multi-line message nothing followed yet: report it after a pause.
         guard let serial, locked({ scheduledSerial != serial }) else { return }
@@ -680,9 +826,24 @@ enum CrashReporting {
 
     /// VM process: publish a bounded snapshot for the supervisor's fatal-line reports.
     /// StallMonitor calls this once per second; no history is persisted when reporting is off.
-    static func updateGPUHistory(_ history: String) {
+    static func updateGPUHistory(at poll: TimeInterval, _ history: @autoclosure () -> String) {
         guard locked({ running }), let dir = Supervisor.runDir else { return }
-        try? String(scrub(history).prefix(8000)).write(toFile: dir + "/gpu-history.txt", atomically: true, encoding: .utf8)
+        // The main queue can stall while the VM and supervisor keep sampling memory.
+        // Store the poll time atomically with the snapshot, not the file's wall-clock mtime.
+        let snapshot = "\(poll)\n" + boundedHistory(scrub(history()))
+        try? snapshot.write(toFile: dir + "/gpu-history.txt", atomically: true, encoding: .utf8)
+    }
+
+    private static func gpuHistory(_ snapshot: String, now: TimeInterval) -> (text: Substring, age: Double)? {
+        guard let end = snapshot.firstIndex(of: "\n"), let poll = Double(snapshot[..<end]),
+              poll >= 0, poll <= now else { return nil }
+        return (snapshot[snapshot.index(after: end)...], now - poll)
+    }
+
+    private static func boundedHistory(_ history: String) -> String {
+        guard let end = history.index(history.startIndex, offsetBy: 8000, limitedBy: history.endIndex),
+              end < history.endIndex else { return history }
+        return String(history[..<(history[...end].lastIndex(of: "\n") ?? end)])
     }
 
     /// Rate-limited, deduplicated report (no-op when reporting is off). `extra`: long scrubbed
@@ -711,20 +872,24 @@ enum CrashReporting {
             let limit = kind == .pipelineCompile ? FailedShaderAttachments.extraLimit : 8000
             event.extra = extra.mapValues { String(scrub($0).prefix(limit)) }
         }
-        if kind == .gpuContextFatal || kind == .vmKilled, let dir = role == .launcher ? runDir : Supervisor.runDir,
-           let history = try? String(contentsOfFile: dir + "/gpu-history.txt", encoding: .utf8) {
+        let (dir, boot) = role == .launcher ? locked { (runDir, tags["boot"]) } : (Supervisor.runDir, nil)
+        if kind == .gpuContextFatal || kind == .vmKilled, let dir,
+           let snapshot = try? String(contentsOfFile: dir + "/gpu-history.txt", encoding: .utf8),
+           let history = gpuHistory(snapshot, now: CACurrentMediaTime()) {
             var diagnostics = event.extra ?? [:]
-            diagnostics["gpu_history"] = String(scrub(history).prefix(8000))
+            diagnostics["gpu_history"] = String(scrub(String(history.text)).prefix(8000))
+            diagnostics["gpu_history_age_seconds"] = String(format: "%.2f", history.age)
             event.extra = diagnostics
         }
         var t = extraTags
         t["kind"] = kind.rawValue
-        if role == .launcher, let dir = runDir,
-           let data = FileManager.default.contents(atPath: dir + "/sentry-tags.json"),
-           let vm = (try? JSONSerialization.jsonObject(with: data)) as? [String: String] {
-            t.merge(vm) { old, _ in old }
+        if kind == .gpuContextFatal, let outcome = LineScanner.metalOutcome(message) {
+            t["metal_outcome"] = outcome
         }
-        let scoped = t.mapValues { String(scrub($0).prefix(200)) }
+        if let boot {
+            mergeVMContext(into: &t, from: dir, boot: boot)
+        }
+        let scoped = scrubTags(t, limit: 200)
         let attachments = kind == .pipelineCompile ? locked { failedShaderAttachments.claim(extra: extra, scrub: scrub) } : []
         let id = SentrySDK.capture(event: event) { scope in
             scope.setTags(scoped)
@@ -732,7 +897,7 @@ enum CrashReporting {
             if kind == .installationIncomplete { scope.clearBreadcrumbs() }
         }.sentryIdString
         locked { lastEvent = id }
-        if let dir = role == .launcher ? runDir : Supervisor.runDir {
+        if let dir {
             try? id.write(toFile: dir + "/last-event-id", atomically: true, encoding: .utf8)
         }
         log("crash reporting: sent \(kind.rawValue) report (\(id.prefix(8)))")
@@ -852,10 +1017,35 @@ enum CrashReporting {
         failures += MemoryWatch.selfCheck()
         let memoryExit = VMExit(status: 128 + SIGKILL, detail: 0, peakFootprint: 6910 << 20)
         let memoryText = memoryExit.footprintSummary(vmMemoryMiB: "4096", physicalMemory: 8 << 30)
-        if memoryExit.killedForMemory || !memoryText.contains("peak/guest-RAM=1.69x")
+        if memoryExit.killReason != "unknown" || !memoryText.contains("peak/guest-RAM=1.69x")
             || !memoryText.contains("peak/host-RAM=0.84x") || !memoryText.contains("not a process limit") {
             failures.append("kill: peak footprint must include memory beyond configured guest RAM without asserting jetsam")
         }
+        let recent = String(repeating: "gpu row\n", count: 700) + "VM memory snapshots\nlatest host-pressure=warning"
+        let bounded = boundedHistory(recent + "\n" + String(repeating: "old memory row\n", count: 250))
+        if !bounded.hasPrefix(recent) || !bounded.hasSuffix("old memory row") || bounded.count > 8000 {
+            failures.append("kill: partial memory record or lost latest sample in a full GPU history")
+        }
+        let stale = gpuHistory("100.25\nago=0.00 hb=0.24", now: 155.75)
+        if stale?.age != 55.5 || stale?.text != "ago=0.00 hb=0.24"
+            || gpuHistory("156\nago=0.00", now: 155.75) != nil {
+            failures.append("kill: stale GPU heartbeat must be dated relative to its last poll")
+        }
+        if VMExit.KernelReason.senderCategory(pid: 42, child: 42, name: "Dock") != "vm"
+            || VMExit.KernelReason.senderCategory(pid: 77, child: 42, name: "Activity Monitor") != "activity-monitor"
+            || VMExit.KernelReason.senderCategory(pid: 77, child: 42, name: "Dock-personal") != "other" {
+            failures.append("kill: distinguish self-signals and never expose an unrecognized sender name")
+        }
+        var kill = memoryExit
+        kill.reason = VMExit.KernelReason(namespace: 2, code: UInt64(SIGKILL))
+        if kill.killReason != "signal" { failures.append("kill: a signal must not be attributed to Force Quit") }
+        kill.reason = VMExit.KernelReason(namespace: 1, code: 2)
+        if kill.killReason != "jetsam" || kill.memoryFlag { failures.append("kill: kernel reason and exit bit conflated") }
+        kill.reason = nil
+        kill.detail = UInt32(NOTE_EXIT_CSERROR)
+        if kill.killReason != "codesigning" { failures.append("kill: missed code signing termination") }
+        kill.detail = UInt32(NOTE_EXIT_MEMORY)
+        if kill.killReason != "jetsam" { failures.append("kill: lost NOTE_EXIT_MEMORY without kernel reason") }
         if !VMExit(status: 128 + SIGKILL).footprintSummary(vmMemoryMiB: nil).contains("peak footprint ?") {
             failures.append("kill: missing memory evidence must remain unknown")
         }
@@ -949,6 +1139,69 @@ enum CrashReporting {
         return failures
     }
 
+    /// Settings self-test: drive the real progress parser and the supervisor's boot-file handoff,
+    /// without starting the SDK or a VM.
+    static func graphicsSelfCheck() -> [String] {
+        let dir = NSTemporaryDirectory() + "steamac-graphics-check-\(UUID().uuidString)"
+        do {
+            try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        } catch { return ["graphics tags: cannot make fixture directory: \(error)"] }
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+
+        var failures: [String] = []
+        let progress = BootProgress()
+        var vm = bootTags(cmdline: "rootwait steamac.gptk=1", boot: 1)
+        writeVMContext(vm, to: dir)
+        observeGameContext(progress) { new, removing in
+            for key in removing { vm.removeValue(forKey: key) }
+            vm.merge(new) { $1 }
+            writeVMContext(vm, to: dir)
+        }
+        func step(_ label: String, _ lines: [String], appid: String?, gfx: String?) {
+            for line in lines { progress.guestLine(line) }
+            var launcher = ["boot": "1", "gptk": "off"]
+            mergeVMContext(into: &launcher, from: dir, boot: "1")
+            if vm["gptk"] != "allowed" || vm["appid"] != appid || vm["game_gfx"] != gfx || vm != launcher {
+                failures.append("graphics tags: \(label)")
+            }
+        }
+        step("focus alone does not select a path", ["focus game 101"], appid: "101", gfx: nil)
+        step("late GPTK report", ["game-start 101", "game-gfx 101 gptk"], appid: "101", gfx: "gptk")
+        step("background game does not replace focused path", ["game-start 202", "game-gfx 202 vulkan"], appid: "101", gfx: "gptk")
+        step("allowed GPTK can fall back to Vulkan", ["focus game 202"], appid: "202", gfx: "vulkan")
+        step("last game's path does not follow focus", ["focus game 303", "game-start 303"], appid: "303", gfx: nil)
+        step("DXMT report", ["game-gfx 303 dxmt"], appid: "303", gfx: "dxmt")
+        step("Steam clears both tags", ["focus steam"], appid: nil, gfx: nil)
+        step("returning focus restores a running game's path", ["focus game 303"], appid: "303", gfx: "dxmt")
+        step("unknown path clears the known value", ["game-gfx 303 /Users/private/path"], appid: "303", gfx: nil)
+        step("exit drops path even before focus catches up", ["game-gfx 303 dxmt", "game-exit 303", "game-gfx 303 gptk"],
+             appid: "303", gfx: nil)
+        step("new run of the same app has no inherited path", ["game-start 303"], appid: "303", gfx: nil)
+        step("desktop clears focus", ["focus desktop 1280x720"], appid: nil, gfx: nil)
+        step("unknown app id clears focus", ["focus game 101", "focus game 0"], appid: nil, gfx: nil)
+        step("session end invalidates cached runs", ["focus desktop", "focus game 101"], appid: "101", gfx: nil)
+
+        // Leave the previous boot's file in place: even if unlinking failed, its tags must
+        // not be used by a later boot, including before the new child publishes anything.
+        step("new session reports its own path", ["game-start 101", "game-gfx 101 gptk"], appid: "101", gfx: "gptk")
+        var restart = bootTags(cmdline: "rootwait steamac.gptk=0", boot: 2)
+        mergeVMContext(into: &restart, from: dir, boot: "2")
+        if restart != ["boot": "2", "gptk": "off"] || GPTKPermission(cmdline: "rootwait") != .off {
+            failures.append("graphics tags: restart inherited old permission or game")
+        }
+        discardVMContext(in: dir)
+        var sameNumber = bootTags(cmdline: "rootwait", boot: 1)
+        mergeVMContext(into: &sameNumber, from: dir, boot: "1")
+        if sameNumber != ["boot": "1", "gptk": "off"] {
+            failures.append("graphics tags: missing child snapshot resurrected the previous boot")
+        }
+        let unsafe = ["gptk": "/Users/private/framework", "game_gfx": "A Private Game"]
+        if !scrubTags(unsafe).isEmpty {
+            failures.append("graphics tags: private strings accepted as graphics diagnostics")
+        }
+        return failures
+    }
+
     /// Settings self-test: a guest process's GPU teardown (STEAMAC-G) and the bystander lines after
     /// it produce no finding, also after a pause or the VM process's end; each real fatal line one.
     static func scannerSelfCheck() -> [String] {
@@ -963,6 +1216,40 @@ enum CrashReporting {
             if f.count != 1 || f.first?.kind != .gpuContextFatal || f.first?.message.hasSuffix(line) != true {
                 failures.append("scanner: \(f.count) findings for \(line)")
             }
+        }
+        let timeout = "MESA: error: VK_ERROR_DEVICE_LOST: Command queue error 1 (MTL_COMMAND_QUEUE_ERROR_TIMEOUT), "
+        func loss(_ outcome: String) -> String { timeout + "outcome=\(outcome), with message \"timeout\"" }
+        for outcome in ["Hang", "InnocentVictim", "PageFault", "OutOfMemory"] {
+            let findings = scanner.feed(loss(outcome)) + scanner.flushPending()
+            if findings.count != 1 || LineScanner.metalOutcome(findings[0].message) != outcome {
+                failures.append("scanner: lost Metal outcome \(outcome) on VM exit")
+            }
+        }
+        for pair in [["InnocentVictim", "Hang"], ["Hang", "InnocentVictim"], ["InnocentVictim", "PageFault"]] {
+            let early = scanner.feed(loss(pair[0]))
+            let deadline = scanner.metalSerial
+            let follow = scanner.feed(LineScanner.virglLine("vkr: fatal decoder state")) + scanner.feed(loss(pair[1]))
+            let result = deadline.flatMap { scanner.flushMetalLoss(serial: $0) }
+            if !early.isEmpty || !follow.isEmpty || result?.message.hasSuffix(loss(pair.contains("Hang") ? "Hang" : "PageFault")) != true
+                || !scanner.flushPending().isEmpty {
+                failures.append("scanner: Metal recovery lost the failing queue or reported twice: \(pair)")
+            }
+        }
+        _ = scanner.feed("[mvk-error] Render pipeline compile failed (Error code 3):")
+        let mixed = scanner.feed(loss("Hang"))
+        let oldTimer = scanner.metalSerial
+        if mixed.map(\.kind) != [.pipelineCompile] || scanner.flushPending().map(\.kind) != [.gpuContextFatal] {
+            failures.append("scanner: compiler continuation swallowed Metal device loss")
+        }
+        _ = scanner.feed(loss("OutOfMemory"))
+        if let oldTimer, scanner.flushMetalLoss(serial: oldTimer) != nil {
+            failures.append("scanner: previous boot's timer consumed a new loss")
+        }
+        scanner.resetExitDiagnostics()
+        if !scanner.flushPending().isEmpty { failures.append("scanner: Metal loss leaked across boots") }
+        if LineScanner.metalOutcome(timeout + "with message \"Hang\"") != nil
+            || LineScanner.metalOutcome(timeout + "outcome=HangExtra, with message \"\"") != nil {
+            failures.append("scanner: inferred Metal cause without matching queue feedback")
         }
         let exception = "*** Terminating app due to uncaught exception 'NSInvalidArgumentException', reason: 'object cannot be nil'"
         _ = scanner.feed(exception)
@@ -997,13 +1284,15 @@ enum CrashReporting {
         }
         var capped = LineScanner()
         let large = Array(pipelineLines.prefix(3))
+            + Array(repeating: "[mvk-msl] // Metal pipeline descriptor: Vertex Buffer: mutability = MTLMutabilityDefault", count: 300)
             + ["[mvk-msl] // Pipeline failure MSL stage=0 entry=main"]
             + (1...6000).map { "[mvk-msl] \($0): " + String(repeating: "v", count: 80) }
             + Array(pipelineLines.suffix(7))
         let bounded = large.flatMap { capped.feed($0) } + capped.flushPending()
         if bounded.first?.extra.values.contains(where: { $0.count > LineScanner.mslLimit }) != false
             || bounded.first?.extra["msl_stage_0"]?.contains("1400: ") != true
-            || bounded.first?.extra["msl_stage_4"]?.contains("fragment float4 main") != true {
+            || bounded.first?.extra["msl_stage_4"]?.contains("fragment float4 main") != true
+            || bounded.first?.extra["msl_interfaces"]?.prefix(FailedShaderAttachments.extraLimit).contains("in location=0") != true {
             failures.append("scanner: replayable shader source cap lost or crowded out fragment source")
         }
         var library = LineScanner()
@@ -1187,6 +1476,22 @@ enum CrashReporting {
         return out
     }
 
+    private static func scrubTags(_ source: [String: String], limit: Int? = nil) -> [String: String] {
+        var clean: [String: String] = [:]
+        clean.reserveCapacity(source.count)
+        for (key, value) in source {
+            // Fixed vocabularies need no text scrubbing; never pass through an unknown value.
+            switch key {
+            case "gptk": clean[key] = GPTKPermission(rawValue: value)?.rawValue
+            case "game_gfx": clean[key] = GuestGraphicsPath(rawValue: value)?.rawValue
+            default:
+                let value = scrub(value)
+                clean[key] = limit.map { String(value.prefix($0)) } ?? value
+            }
+        }
+        return clean
+    }
+
     private static func scrubAny(_ v: Any) -> Any {
         switch v {
         case let s as String: return scrub(s)
@@ -1238,7 +1543,7 @@ enum CrashReporting {
         if var device = e.context?["device"] { device.removeValue(forKey: "name"); e.context?["device"] = device }
         e.context?.removeValue(forKey: "culture")   // locale and time zone
         e.extra = e.extra.map { $0.mapValues(scrubAny) }
-        e.tags = e.tags.map { $0.mapValues(scrub) }
+        e.tags = e.tags.map { scrubTags($0) }
         return e
     }
 
@@ -1349,13 +1654,20 @@ private struct LineScanner {
         var stage: String?
         var stages: [String: String] = [:]
         var interfaces = ""
+        var descriptor = ""
         var stageCounts: [String: Int] = [:]
         var interfaceCount = 0
 
         init(kind: CrashReporting.Kind, header: String) { self.kind = kind; self.header = header }
 
         func appendMSL(_ text: String) {
-            if text.hasPrefix("// Metal pipeline descriptor:") || text.hasPrefix("// Vulkan static blend ")
+            // A Metal descriptor alone can fill the entire Sentry extra (STEAMAC-2M).
+            // Reserve the beginning for the actual locations, types and blend state.
+            if text.hasPrefix("// Metal pipeline descriptor:") {
+                if descriptor.utf8.count < FailedShaderAttachments.extraLimit { descriptor += text + "\n" }
+                return
+            }
+            if text.hasPrefix("// Vulkan static blend ")
                 || text.hasPrefix("// color-attachment ") {
                 appendInterface(text)
                 return
@@ -1392,10 +1704,12 @@ private struct LineScanner {
             interfaceCount += addition.count
         }
 
-        var hasMSL: Bool { !msl.isEmpty || !stages.isEmpty || !interfaces.isEmpty }
+        var hasMSL: Bool { !msl.isEmpty || !stages.isEmpty || !interfaces.isEmpty || !descriptor.isEmpty }
     }
     private var pending: Pending?
     private var multiSerial: Int?
+    private var metalLoss: Finding?
+    private(set) var metalSerial: Int?
     /// Newest multi-line message still open; CrashReporting reports it after a pause.
     var pendingSerial: Int? { multiSerial }
     private var serial = 0
@@ -1406,6 +1720,7 @@ private struct LineScanner {
     private var collectingNativeException = false
 
     mutating func resetExitDiagnostics() {
+        discardMetalLoss()
         lastError = nil
         nativeException = []
         collectingNativeException = false
@@ -1429,7 +1744,7 @@ private struct LineScanner {
                 p.appendMSL(String(line.dropFirst(Self.mslPrefix.count)))
                 return out
             }
-            let continuation = !line.hasPrefix("[") && !line.hasPrefix("thread '")
+            let continuation = !line.hasPrefix("[") && !line.hasPrefix("thread '") && !Self.isGPUFatal(line)
             if continuation && p.lines.count >= 6 && p.kind == .pipelineCompile && !p.hasMSL {
                 return out   // more compiler output than the report keeps; the source may follow
             }
@@ -1455,7 +1770,11 @@ private struct LineScanner {
         if Self.isTeardown(line) || Self.isBystander(line) {
             // breadcrumb only
         } else if Self.isGPUFatal(line) {
-            out.append(gpuFatal(line))
+            if line.hasPrefix("MESA: error: VK_ERROR_DEVICE_LOST: Command queue error ") {
+                collectMetalLoss(line)
+            } else if metalLoss == nil {
+                out.append(gpuFatal(line))
+            }
         } else if line.hasPrefix("[mvk-error]") && line.contains("compile failed") {
             begin(.pipelineCompile, line)
         } else if line.hasPrefix("thread '") && line.contains("panicked at") {
@@ -1467,8 +1786,39 @@ private struct LineScanner {
     /// The open multi-line message (the VM process ended), or only if `serial` names it (a pause
     /// after it).
     mutating func flushPending(serial only: Int? = nil) -> [Finding] {
-        guard pending != nil, only == nil || only == multiSerial else { return [] }
-        return [finish()]
+        var findings: [Finding] = []
+        if only == nil, let metalSerial, let loss = flushMetalLoss(serial: metalSerial) {
+            findings.append(loss)
+        }
+        if pending != nil, only == nil || only == multiSerial { findings.append(finish()) }
+        return findings
+    }
+
+    private mutating func collectMetalLoss(_ line: String) {
+        guard let first = metalLoss else {
+            serial += 1
+            metalSerial = serial
+            metalLoss = gpuFatal(line)
+            return
+        }
+        // One GPU-fatal report per boot. Prefer a concrete failure over a
+        // discarded buffer, but never label the victim itself as the cause.
+        let prior = Self.metalOutcome(first.message)
+        guard prior == nil || prior == "InnocentVictim",
+              let outcome = Self.metalOutcome(line), outcome != "InnocentVictim" else { return }
+        metalLoss = gpuFatal(line)
+        metalLoss?.extra["metal_first_outcome"] = prior
+    }
+
+    mutating func flushMetalLoss(serial: Int) -> Finding? {
+        guard metalSerial == serial else { return nil }
+        defer { discardMetalLoss() }
+        return metalLoss
+    }
+
+    mutating func discardMetalLoss() {
+        metalLoss = nil
+        metalSerial = nil
     }
 
     static func hasShaderSource(_ extra: [String: String]) -> Bool {
@@ -1536,6 +1886,19 @@ private struct LineScanner {
         "[2026-10-05T16:09:54.208470Z WARN  krun_rutabaga_gfx::virgl_renderer] virglrenderer: " + text
     }
 
+    // Metal 4 can map a hang, a page fault and an innocent victim to the same timeout.
+    // Read only the failing commit's own feedback, not interleaved stderr from other queues.
+    static func metalOutcome(_ message: String) -> String? {
+        guard let queue = message.range(of: "VK_ERROR_DEVICE_LOST: Command queue error "),
+              let start = message[queue.upperBound...].range(of: "), outcome=")?.upperBound,
+              let end = message[start...].firstIndex(of: ",") else { return nil }
+        switch message[start..<end] {
+        case "Hang", "PageFault", "OutOfMemory", "InnocentVictim", "Timeout", "ImpactingInteractivity":
+            return String(message[start..<end])
+        default: return nil
+        }
+    }
+
     private func gpuFatal(_ line: String) -> Finding {
         Finding(kind: .gpuContextFatal, key: "boot \(ProcessInfo.processInfo.environment[Supervisor.bootEnv] ?? "")",
                 message: "Guest GPU context fatal: \(line)")
@@ -1566,7 +1929,9 @@ private struct LineScanner {
             if !head.isEmpty { f.extra["msl_source"] = head.joined(separator: "\n") }
             if !context.isEmpty { f.extra["msl_error_context"] = context.joined(separator: "\n") }
             for (stage, source) in p.stages { f.extra["msl_stage_" + stage] = source }
-            if !p.interfaces.isEmpty { f.extra["msl_interfaces"] = p.interfaces }
+            if !p.interfaces.isEmpty || !p.descriptor.isEmpty {
+                f.extra["msl_interfaces"] = p.interfaces + p.descriptor.prefix(max(0, FailedShaderAttachments.extraLimit - p.interfaceCount))
+            }
             if let cache = MetalCompilerCache.failureDiagnostics(p.header + "\n" + detail) {
                 f.extra["metal_cache_probe"] = cache
             }
@@ -1731,8 +2096,84 @@ struct VMExit {
     var peakFootprint: UInt64?
 
     var signal: Int32 { status > 128 ? status - 128 : 0 }
-    /// The kernel's memorystatus (jetsam) killed it.
-    var killedForMemory: Bool { (detail ?? 0) & UInt32(NOTE_EXIT_MEMORY) != 0 }
+    /// Keep only the basic reason and a fixed sender category, never a PID, name or raw payload.
+    struct KernelReason {
+        let namespace: UInt32
+        let code: UInt64
+        var sender: String?
+
+        static func read(pid: pid_t, includeSender: Bool) -> Self? {
+            var info = proc_exitreasonbasicinfo()
+            let size = Int32(MemoryLayout.size(ofValue: info))
+            // XNU bsd/sys/proc_info_private.h: PROC_PIDEXITREASONBASICINFO.
+            guard proc_pidinfo(pid, 25, 0, &info, size) == size, info.beri_namespace != 0 else { return nil }
+            var reason = Self(namespace: info.beri_namespace, code: info.beri_code)
+            if includeSender, reason.namespace == 2, reason.code == SIGKILL {
+                reason.sender = signalSender(child: pid, size: info.beri_reason_buf_size)
+            }
+            return reason
+        }
+
+        // XNU build_signal_reason records the sender in two small kcdata items. The parent
+        // can read them with PROC_PIDEXITREASONINFO only until waitpid reaps the child.
+        private static func signalSender(child: pid_t, size: UInt32) -> String? {
+            guard size > 0, size <= 1024 else { return nil }
+            return withUnsafeTemporaryAllocation(byteCount: Int(size), alignment: 16) { buffer in
+                var info = proc_exitreasoninfo()
+                info.eri_reason_buf_size = size
+                info.eri_kcd_buf = UInt64(UInt(bitPattern: buffer.baseAddress))
+                let stride = Int32(MemoryLayout.size(ofValue: info))
+                guard proc_pidinfo(child, 24, 0, &info, stride) == stride,
+                      info.eri_reason_buf_size <= size else { return nil }
+                let items = kcdata_iter(buffer.baseAddress, UInt(info.eri_reason_buf_size))
+                let pidItem = kcdata_iter_find_type(items, KCDATA_TYPE_PID)
+                guard pidItem.item != nil, kcdata_iter_size(pidItem) == MemoryLayout<pid_t>.size else { return nil }
+                let pid = kcdata_iter_payload(pidItem).loadUnaligned(as: pid_t.self)
+                let nameItem = kcdata_iter_find_type(items, KCDATA_TYPE_PROCNAME)
+                var name = ""
+                if nameItem.item != nil {
+                    let bytes = UnsafeRawBufferPointer(start: kcdata_iter_payload(nameItem), count: Int(kcdata_iter_size(nameItem)))
+                    name = String(decoding: bytes.prefix { $0 != 0 }, as: UTF8.self)
+                }
+                return senderCategory(pid: pid, child: child, name: name)
+            }
+        }
+
+        // Process names are hints, not proof of intent. Never turn a sender into an OOM verdict.
+        static func senderCategory(pid: pid_t, child: pid_t, name: String) -> String {
+            switch pid {
+            case child: return "vm"
+            case getpid(): return "supervisor"
+            case 0: return "kernel"
+            case 1: return "launchd"
+            default: break
+            }
+            switch name {
+            case "Activity Monitor": return "activity-monitor"
+            case "Dock", "loginwindow", "WindowServer": return "system-ui"
+            case "runningboardd": return "runningboard"
+            case "kill", "killall", "pkill": return "kill-tool"
+            default: return "other"
+            }
+        }
+    }
+    var reason: KernelReason?
+    var memoryFlag: Bool { (detail ?? 0) & UInt32(NOTE_EXIT_MEMORY) != 0 }
+
+    var killReason: String {
+        if memoryFlag { return "jetsam" }
+        if (detail ?? 0) & UInt32(NOTE_EXIT_CSERROR) != 0 { return "codesigning" }
+        // XNU bsd/sys/reason.h. Sender evidence is separate from the termination reason.
+        switch reason?.namespace {
+        case 1: return "jetsam"
+        case 2: return "signal"
+        case 3: return "codesigning"
+        case 15: return "runningboard"
+        case 20: return "watchdog"
+        case 21: return "metal"
+        default: return "unknown"
+        }
+    }
 
     func footprintSummary(vmMemoryMiB: String?, physicalMemory: UInt64 = ProcessInfo.processInfo.physicalMemory) -> String {
         var text = "VM memory \(vmMemoryMiB ?? "?") MiB; VM process peak footprint "

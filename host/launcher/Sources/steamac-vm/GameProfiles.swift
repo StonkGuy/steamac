@@ -67,10 +67,13 @@ struct GameProfile: Codable, Equatable {
         let progress = BootProgress()
         var event: GuestGameEvent?
         progress.onGameEvent = { event = $0 }
-        progress.guestLine("game-gfx 42 dxmt")
-        if event != .gfx(appid: 42, gfx: "dxmt") { failures.append("profiles: game-gfx parsing") }
-        progress.guestLine("game-gfx 42 unknown")
-        if event != .gfx(appid: 42, gfx: "dxmt") { failures.append("profiles: invalid gfx accepted") }
+        let paths: [(String, GuestGraphicsPath)] = [("dxmt", .dxmt), ("vulkan", .vulkan), ("gptk", .gptk)]
+        for (wire, path) in paths {
+            progress.guestLine("game-gfx 42 \(wire)")
+            if event != .gfx(appid: 42, path: path) { failures.append("profiles: game-gfx parsing for \(wire)") }
+        }
+        progress.guestLine("game-gfx 42 future-path")
+        if event != .gfx(appid: 42, path: nil) { failures.append("profiles: unknown graphics path was not invalidated") }
         return failures
     }
 }
