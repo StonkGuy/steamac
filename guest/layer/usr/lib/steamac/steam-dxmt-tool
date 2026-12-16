@@ -45,7 +45,7 @@ import tempfile
 DXVK = ("d3d11", "dxgi", "d3d10core")
 DLLS = DXVK + ("winemetal",)
 RECEIPT = ".steamac-dxmt-tool.json"
-RECEIPT_VERSION = 6
+RECEIPT_VERSION = 7
 # what steam-dxmt-arm64ec, this builder's predecessor, left in the ARM64EC tool it built
 OLD_RECEIPT = ".steamac-arm64ec.json"
 MARK = "files/lib/wine/.steamac-dxmt"
@@ -61,6 +61,7 @@ RUN = """#!/bin/sh
 # steamac DXMT entry point, written by steam-dxmt-tool. No realpath: proton takes its
 # directory from the path it is started as.
 here=${0%/*}
+case "${1:-}" in ""|getcompatpath|getnativepath) exec "$here/proton" "$@" ;; esac
 @DLLPATH@if [ -n "${STEAM_COMPAT_DATA_PATH:-}" ]; then
     s=$STEAM_COMPAT_DATA_PATH/pfx/drive_c/windows/system32
     # proton creates a new prefix and rebuilds or upgrades one of another Proton version, removing
@@ -71,11 +72,20 @@ here=${0%/*}
         "$here/proton" getcompatpath / >/dev/null 2>&1
     fi
     if [ -d "$s" ] && ! cmp -s "$here/@WINEMETAL@" "$s/winemetal.dll"; then
-        # never write through an old entry: it can link into another tool
-        rm -f "$s/winemetal.dll" && cp "$here/@WINEMETAL@" "$s/winemetal.dll"
+        # replace atomically via sibling temp so rename never follows an old tool symlink
+        tmp="$s/winemetal.dll.tmp.$$"
+        if cp "$here/@WINEMETAL@" "$tmp" 2>/dev/null; then
+            mv -f "$tmp" "$s/winemetal.dll"
+        else
+            rm -f "$tmp" "$s/winemetal.dll" && cp "$here/@WINEMETAL@" "$s/winemetal.dll"
+        fi
     fi
 fi
-exec "$here/steam-dxmt-env" "$here/proton" "$@"
+gp=${STEAMAC_GAME_PROFILES:-$HOME/.config/steamac/game-profiles.json}
+if [ -s "$gp" ] && grep -qE '"dxmt_(upscale|fps)"' "$gp" 2>/dev/null; then
+    exec "$here/steam-dxmt-env" "$here/proton" "$@"
+fi
+exec "$here/proton" "$@"
 """
 
 
@@ -279,10 +289,14 @@ def install(variant, source, payload, destination):
                "payload": {str(f.relative_to(payload)): digest(f) for f in files},
                "env": digest(helper)}
     existing = destination / RECEIPT
-    if destination.exists():
-        if not managed(destination):
+    if destination.is_symlink() or os.path.lexists(destination):
+        if destination.is_symlink() or not managed(destination):
             raise ValueError("refusing to replace an unmanaged compatibility tool: " + str(destination))
-        if existing.is_file() and json.loads(existing.read_text()) == receipt and available(variant, source, destination):
+        try:
+            existing_json = json.loads(existing.read_text(encoding="utf-8")) if existing.is_file() else None
+        except (OSError, ValueError):
+            existing_json = None
+        if existing_json == receipt and available(variant, source, destination):
             return False
         if in_use(destination):
             raise ValueError("close games using " + variant.display + " before updating it")
@@ -302,6 +316,11 @@ def install(variant, source, payload, destination):
             target = dxvk / (dll + ".dll")
             target.unlink(missing_ok=True)
             data = (payload / (variant.arch + "-windows") / (dll + ".dll")).read_bytes()
+            if len(data) < 80 or data[:2] != b"MZ":
+                raise ValueError("invalid DXMT PE payload: " + dll)
+            e_lfanew = struct.unpack_from("<I", data, 0x3C)[0]
+            if e_lfanew < 80 or data[64:80] != b"Wine builtin DLL":
+                raise ValueError(f"unexpected Wine builtin header in {dll}.dll (e_lfanew={e_lfanew})")
             # proton loads its DXVK set native (d3d11=n): drop the "Wine builtin DLL" marker
             target.write_bytes(data[:64] + bytes(16) + data[80:])
         for kind, name in (("-windows", "winemetal.dll"), ("-unix", "winemetal.so")):
@@ -323,21 +342,27 @@ def install(variant, source, payload, destination):
             '"install_path" "tool"\n"display_name" "' + variant.display + '"\n'
             '"from_oslist" "windows"\n"to_oslist" "linux"\n} } }\n')
         (stage / RECEIPT).write_text(json.dumps(receipt, sort_keys=True) + "\n")
-        if destination.exists():
-            old = stage / "previous"
+        if os.path.lexists(destination):
+            old = Path(tempfile.mkdtemp(prefix=f".{destination.name}.old.", dir=destination.parent))
+            os.rmdir(old)
             destination.rename(old)
         try:
             stage.rename(destination)
         except BaseException:
-            if old is not None:
+            if old is not None and os.path.lexists(old):
                 old.rename(destination)
             raise
-        if old is not None:
-            shutil.rmtree(destination / "previous")
+        if old is not None and os.path.lexists(old):
+            shutil.rmtree(old)
         return True
     finally:
         if stage.exists():
             shutil.rmtree(stage)
+        if old is not None and not os.path.lexists(destination) and os.path.lexists(old):
+            try:
+                old.rename(destination)
+            except OSError:
+                pass
 
 
 def paths(variant):

@@ -127,12 +127,12 @@ on an external APFS, Mac OS Extended or exFAT volume (FAT32 is rejected). exFAT 
 - Games with Linux Easy Anti-Cheat run its stock client from Valve's Proton EasyAntiCheat Runtime. Nothing fakes, replays,
   short-circuits or modifies EAC or its result.
 - Valve's FEX build in Steam's FEX tool fails EAC's `ptrace` injection and signal semantics. This project replaces it with a
-  patched FEX-2610 that emulates those parts of Linux more faithfully.
+  patched FEX-2611 (`eac-2611.3`) that emulates those parts of Linux more faithfully.
 - **Installing the patched FEX manually.** Enable SSH in the guest (Settings > Advanced > Enable SSH), copy the
   `fex-eac/` folder of this repository into the guest, and run there:
 
   ```sh
-  sh build-fex.sh            # clones FEX-2610, applies the patches, builds, stages
+  sh build-fex.sh            # clones StonkGuy/FEX at eac-2611.3, builds, stages
   sh install-fex-tool.sh     # swaps the build into Steam's FEX tool; Valve's files are backed up first
   sh install-fex-tool.sh status    # which build is installed
   sh install-fex-tool.sh restore   # put Valve's build back

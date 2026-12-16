@@ -837,6 +837,82 @@ fn concurrent_stores_stage_large_blobs_without_collision() {
     assert_eq!(b.stats().corrupt, 0);
 }
 
+
+#[test]
+fn missing_tmp_dir_recreated_and_staging_failure_does_not_block_clear() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = open(dir.path(), GB);
+    s.put("ns", b"seed", b"ok").unwrap();
+    assert!(s.flush());
+
+    // Recreates tmp/ automatically if removed before a large put
+    fs::remove_dir_all(dir.path().join("tmp")).unwrap();
+    let big = value(INLINE_MAX + 32, 3);
+    s.put("ns", b"big", &big).unwrap();
+    assert!(s.flush());
+    assert_eq!(s.get("ns", b"big").unwrap(), Some(big));
+
+    // If tmp/ is replaced with a file (staging error), Clear must still succeed
+    let _ = fs::remove_dir_all(dir.path().join("tmp"));
+    fs::write(dir.path().join("tmp"), b"not a dir").unwrap();
+    s.put("ns", b"unstageable", &value(INLINE_MAX + 64, 7)).unwrap();
+    assert!(s.clear(), "clear must succeed even when a large put in the same batch fails to stage");
+    let _ = fs::remove_file(dir.path().join("tmp"));
+    assert_eq!(s.stats().entries, 0);
+}
+
+#[test]
+fn rollback_preserves_usage_stats_consistency() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = open(dir.path(), GB);
+    s.put("ns", b"keep", b"12345").unwrap();
+    assert!(s.flush());
+    assert_eq!((s.stats().entries, s.stats().bytes), (1, 5));
+
+    let ext = index(dir.path());
+    ext.execute_batch("CREATE TRIGGER fail_upd BEFORE DELETE ON entries BEGIN SELECT RAISE(ABORT, 'abort'); END;")
+        .unwrap();
+    s.put("ns", b"other", b"abcdef").unwrap();
+    assert!(!s.clear());
+    ext.execute_batch("DROP TRIGGER fail_upd;").unwrap();
+    assert!(s.flush());
+
+    let (entries, bytes): (i64, i64) =
+        ext.query_row("SELECT COUNT(*), COALESCE(SUM(size), 0) FROM entries", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+    assert_eq!(s.stats().entries, entries as u64);
+    assert_eq!(s.stats().bytes, bytes as u64);
+}
+
+#[test]
+fn backpressure_caps_queued_bytes_without_blocking_clear() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = open(dir.path(), GB);
+    let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let db_path = dir.path().join("index.sqlite");
+    let holder = std::thread::spawn(move || {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
+        locked_tx.send(()).unwrap();
+        release_rx.recv().unwrap();
+        conn.execute_batch("COMMIT;").unwrap();
+    });
+    locked_rx.recv().unwrap();
+
+    let chunk = value(1 << 20, 9);
+    for i in 0..100u32 {
+        s.put("ns", &i.to_le_bytes(), &chunk).unwrap();
+    }
+    assert!(s.queued_bytes() <= steamac_shader_store::store::MAX_QUEUED_BYTES + chunk.len());
+    assert!(s.dropped() > 0, "puts past MAX_QUEUED_BYTES must be shed");
+
+    release_tx.send(()).unwrap();
+    holder.join().unwrap();
+    assert!(s.clear());
+    assert_eq!(s.queued_bytes(), 0);
+}
+
 mod ffi {
     use std::ffi::{c_char, CString};
     use std::ptr;
@@ -912,6 +988,8 @@ mod ffi {
             let bad = CString::new(vec![b'n'; 65]).unwrap();
             assert_eq!(steamac_store_put(bad.as_ptr(), b"k".as_ptr(), 1, b"v".as_ptr(), 1), -1);
             steamac_store_free(ptr::null_mut(), 0);
+            assert_eq!(steamac_store_get(ns.as_ptr(), b"k".as_ptr(), isize::MAX as usize + 1, &mut ptr::null_mut(), &mut 0), -1);
+            assert_eq!(steamac_store_put(ns.as_ptr(), b"k".as_ptr(), 1, b"v".as_ptr(), isize::MAX as usize + 1), -1);
             let mut st = Stats::default();
             assert_eq!(steamac_store_stats(&mut st), 0);
             assert_eq!((st.entries, st.hits, st.misses, st.budget), (2, 2, 1, 1 << 30));
@@ -936,7 +1014,8 @@ mod ffi {
             {
                 let ext = super::index(dir.path());
                 ext.execute_batch(
-                    "CREATE TRIGGER ffi_fail_upd BEFORE UPDATE ON entries BEGIN SELECT RAISE(ABORT, 'fail'); END;
+                    "UPDATE entries SET last_used = 0;
+                     CREATE TRIGGER ffi_fail_upd BEFORE UPDATE ON entries BEGIN SELECT RAISE(ABORT, 'fail'); END;
                      CREATE TRIGGER ffi_fail_del BEFORE DELETE ON entries BEGIN SELECT RAISE(ABORT, 'fail'); END;",
                 )
                 .unwrap();

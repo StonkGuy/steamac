@@ -5,7 +5,9 @@ import Foundation
 final class StreamInput {
     private enum Device: Equatable { case keyboard, mouse, tablet }
     private typealias Event = (UInt16, UInt16, Int32)
-    private let send: (Device, [Event]) -> Void
+    private let sendBatch: (Device, [Event]) -> Void
+    private let sendOne: (Device, Event) -> Void
+    private let sendTwo: (Device, Event, Event) -> Void
     private weak var gamepads: GamepadBridge?
     private let lock = NSLock()
     private var active = false
@@ -25,20 +27,38 @@ final class StreamInput {
 
     init(inputs: VMInputs, gamepads: GamepadBridge?) {
         self.gamepads = gamepads
-        send = { device, events in
+        sendBatch = { device, events in
             switch device {
             case .keyboard: inputs.keyboard.send(events)
             case .mouse: inputs.mouse.send(events)
             case .tablet: inputs.tablet.send(events)
             }
         }
+        sendOne = { device, e0 in
+            switch device {
+            case .keyboard: inputs.keyboard.send(e0)
+            case .mouse: inputs.mouse.send(e0)
+            case .tablet: inputs.tablet.send(e0)
+            }
+        }
+        sendTwo = { device, e0, e1 in
+            switch device {
+            case .keyboard: inputs.keyboard.send(e0, e1)
+            case .mouse: inputs.mouse.send(e0, e1)
+            case .tablet: inputs.tablet.send(e0, e1)
+            }
+        }
     }
 
     private init(send: @escaping (Device, [Event]) -> Void,
                  inspectPads: @escaping ([UInt16: GamepadBridge.RemotePad]) -> Void) {
-        self.send = send
+        self.sendBatch = send
+        self.sendOne = { device, e0 in send(device, [e0]) }
+        self.sendTwo = { device, e0, e1 in send(device, [e0, e1]) }
         self.inspectPads = inspectPads
     }
+
+    private func send(_ device: Device, _ events: [Event]) { sendBatch(device, events) }
 
     func begin(rumble: @escaping (_ controller: UInt16, _ lowFrequency: UInt16, _ highFrequency: UInt16) -> Void) {
         end()
@@ -91,15 +111,15 @@ final class StreamInput {
             case 6, 7:
                 guard b.count == 12 else { return }
                 absolute = false
-                send(.mouse, [(EV.REL, REL.X, s16(8, false)), (EV.REL, REL.Y, s16(10, false))])
+                sendTwo(.mouse, (EV.REL, REL.X, s16(8, false)), (EV.REL, REL.Y, s16(10, false)))
             case 5:
                 guard b.count == 18, u16(14, false) > 0, u16(16, false) > 0 else { return }
                 absolute = true
                 func scale(_ position: Int32, _ extent: UInt16) -> Int32 {
                     min(InputDevices.absMax, max(0, position) * InputDevices.absMax / Int32(extent))
                 }
-                send(.tablet, [(EV.ABS, ABS.X, scale(s16(8, false), u16(14, false))),
-                               (EV.ABS, ABS.Y, scale(s16(10, false), u16(16, false)))])
+                sendTwo(.tablet, (EV.ABS, ABS.X, scale(s16(8, false), u16(14, false))),
+                                 (EV.ABS, ABS.Y, scale(s16(10, false), u16(16, false))))
             case 8:
                 guard b.count == 9 else { return }
                 mouseButton(b[8], down: true)
@@ -124,9 +144,14 @@ final class StreamInput {
             case 0x0c where b.count == 34, 0x0d where b.count == 34:
                 let n = u16(10), mask = u16(12)
                 guard n < 16 else { return }
-                pads = pads.filter { mask & (UInt16(1) << $0.key) != 0 }
+                var topologyChanged = false
+                for key in Array(pads.keys) where mask & (UInt16(1) << key) == 0 {
+                    pads.removeValue(forKey: key)
+                    topologyChanged = true
+                }
                 for i in UInt16(0)..<16 where mask & (UInt16(1) << i) != 0 && pads[i] == nil {
                     pads[i] = GamepadBridge.RemotePad(number: i)
+                    topologyChanged = true
                 }
                 if mask & (UInt16(1) << n) != 0 {
                     var pad = pads[n]!
@@ -135,19 +160,38 @@ final class StreamInput {
                     pad.leftX = Int16(bitPattern: u16(20)); pad.leftY = Int16(bitPattern: u16(22))
                     pad.rightX = Int16(bitPattern: u16(24)); pad.rightY = Int16(bitPattern: u16(26))
                     pads[n] = pad
+                    if !topologyChanged {
+                        deliverSinglePad(pad)
+                        return
+                    }
                 }
                 deliverPads()
             case 0x0a where b.count == 28:
+                let existed = pads[0] != nil
                 var pad = pads[0] ?? GamepadBridge.RemotePad(number: 0)
                 pad.buttons = UInt32(u16(10)); pad.leftTrigger = b[12]; pad.rightTrigger = b[13]
                 pad.leftX = Int16(bitPattern: u16(14)); pad.leftY = Int16(bitPattern: u16(16))
                 pad.rightX = Int16(bitPattern: u16(18)); pad.rightY = Int16(bitPattern: u16(20))
                 pads[0] = pad
-                deliverPads()
+                if existed { deliverSinglePad(pad) } else { deliverPads() }
             default:
                 // Pen/touch, motion, battery and haptics enable have no advertised guest feature.
                 break
             }
+        }
+    }
+
+    private func deliverSinglePad(_ pad: GamepadBridge.RemotePad) {
+        if let inspectPads { inspectPads(pads); return }
+        guard gamepads != nil else { return }
+        let session = generation
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            let current = self.active && self.generation == session
+            self.lock.unlock()
+            guard current else { return }
+            self.gamepads?.setRemotePad(pad) { [weak self] n, low, high in self?.rumble?(n, low, high) }
         }
     }
 
@@ -193,20 +237,27 @@ final class StreamInput {
             guard buttons[code] == nil else { return }
             let device: Device = absolute && number <= 3 ? .tablet : .mouse
             buttons[code] = device
-            send(device, [(EV.KEY, code, 1)])
+            sendOne(device, (EV.KEY, code, 1))
         } else if let device = buttons.removeValue(forKey: code) {
             // Motion mode can change during a drag: release on the device that pressed it.
-            send(device, [(EV.KEY, code, 0)])
+            sendOne(device, (EV.KEY, code, 0))
         }
     }
 
     private func scroll(_ amount: Int32, horizontal: Bool) {
         var remainder = (horizontal ? horizontalRemainder : wheelRemainder) + amount
-        var events: [Event] = [(EV.REL, horizontal ? REL.HWHEEL_HI_RES : REL.WHEEL_HI_RES, amount)]
+        let hiCode = horizontal ? REL.HWHEEL_HI_RES : REL.WHEEL_HI_RES
+        let loCode = horizontal ? REL.HWHEEL : REL.WHEEL
         let steps = remainder / 120
-        if steps != 0 { events.append((EV.REL, horizontal ? REL.HWHEEL : REL.WHEEL, steps)); remainder %= 120 }
-        if horizontal { horizontalRemainder = remainder } else { wheelRemainder = remainder }
-        send(absolute ? .tablet : .mouse, events)
+        let device: Device = absolute ? .tablet : .mouse
+        if steps != 0 {
+            remainder %= 120
+            if horizontal { horizontalRemainder = remainder } else { wheelRemainder = remainder }
+            sendTwo(device, (EV.REL, hiCode, amount), (EV.REL, loCode, steps))
+        } else {
+            if horizontal { horizontalRemainder = remainder } else { wheelRemainder = remainder }
+            sendOne(device, (EV.REL, hiCode, amount))
+        }
     }
 
     private func typeText(_ text: String) {

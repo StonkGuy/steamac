@@ -66,3 +66,8 @@ contains "$E" "dxgi.maxFrameLatency = 1" || fail on-2 "re-enabling did not resto
 
 echo "steam-frame-latency: $([ $fails = 0 ] && echo passed || echo FAILED)"
 exit $((fails > 0))
+
+# last-arg-wins on cmdline
+printf "steamac.frame_latency=1 steamac.frame_latency=0\n" > "$T/cmdline"
+"$SCRIPT"
+! grep -q "dxgi.maxFrameLatency" "$CONF"

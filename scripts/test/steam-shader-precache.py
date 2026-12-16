@@ -326,5 +326,16 @@ class PrecacheTests(unittest.TestCase):
         self.assertTrue(any("2005010: stderr: " in line for line in captured))
 
 
+
+    def test_deep_cgroup_and_vanished_archive_signature(self):
+        deep = self.apps / "nested.slice/sub.service/app-steam-app9999-1.scope"
+        deep.mkdir(parents=True)
+        (deep / "cgroup.procs").write_text("42\n")
+        self.assertTrue(precache.game_running())
+        foz = self.foz("8888", "a.foz")
+        foz.unlink()
+        self.assertEqual(precache.signature(self.steam / "steamapps/shadercache/8888", [foz]), [])
+
+
 if __name__ == "__main__":
     unittest.main()

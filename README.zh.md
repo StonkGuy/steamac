@@ -148,7 +148,7 @@ EAC 在 SteamOS 内由 Valve 的 FEX 模拟器运行。本分支打过补丁的 
 | 组件 | 许可 |
 |---|---|
 | steamac（本分支） | Apache-2.0，© FX GAMES FZ LLC 及贡献者（`LICENSE`、`NOTICE`） |
-| 打过补丁的 FEX（[StonkGuy/FEX](https://github.com/StonkGuy/FEX/tree/eac-2610)，由 `fex-eac/build-fex.sh` 构建） | MIT，与 FEX-Emu 相同 |
+| 打过补丁的 FEX（[StonkGuy/FEX](https://github.com/StonkGuy/FEX/tree/eac-2611)，由 `fex-eac/build-fex.sh` 构建） | MIT，与 FEX-Emu 相同 |
 | DXMT 及本分支的补丁（`host/dxmt/patches/`） | LGPL-2.1 |
 | wmtr（DXMT 远程调用层，`wmtr/`） | BSD-3-Clause |
 | libkrun 及其补丁 | Apache-2.0 |

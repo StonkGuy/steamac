@@ -190,7 +190,14 @@ class GameSetupTests(unittest.TestCase):
         profiles.write_text(json.dumps({"v": 1, "games": {a: {"gfx": "dxmt"} for a in appids}}))
         self.env["XDG_RUNTIME_DIR"] = str(self.home / "run")
 
+    def seed_x86_dxmt(self):
+        payload = self.home / "dxmt"
+        (payload / "x86_64-unix").mkdir(parents=True, exist_ok=True)
+        (payload / "x86_64-unix/winemetal.so").write_bytes(b"x86-64 winemetal")
+        self.env["STEAMAC_DXMT_DIR"] = str(payload)
+
     def test_dxmt_profile_hands_our_vrchat_mapping_to_the_dxmt_setup(self):
+        self.seed_x86_dxmt()
         config = self.vrchat_installed()
         self.hook()
         self.assertIn("proton_experimental", config.read_text())
@@ -277,6 +284,7 @@ class GameSetupTests(unittest.TestCase):
         self.assertIn('"LaunchOptions" "custom %command%"', a2.read_text())
 
     def test_manual_proton_experimental_kept_after_prior_handoff(self):
+        self.seed_x86_dxmt()
         config = self.vrchat_installed()
         self.hook()  # writes proton_experimental + .steamac-fex-backup + vrchat-compat-tool
         self.cmdline.write_text("steamac.fex_eac=1 steamac.gfx=dxmt")
@@ -311,7 +319,7 @@ class GameSetupTests(unittest.TestCase):
         topology, config = result.stdout.splitlines()
         cpus = int(subprocess.run(["getconf", "_NPROCESSORS_ONLN"], text=True, capture_output=True).stdout)
         self.assertTrue(topology.startswith("16:"))
-        self.assertEqual(config, "d3d11.metalSpatialUpscaleFactor = 1.5;d3d11.compilerThreads = %d" % (cpus * 2))
+        self.assertEqual(config, "d3d11.compilerThreads = %d;d3d11.metalSpatialUpscaleFactor = 1.5" % (cpus * 2))
         # a topology the user set is theirs: neither it nor DXMT's pool is touched
         env["WINE_CPU_TOPOLOGY"] = "4:0,1,2,3"
         result = subprocess.run(["bash", str(RUN), "438100", *show], env=env, text=True, capture_output=True)
@@ -323,6 +331,29 @@ class GameSetupTests(unittest.TestCase):
                                 env=self.env, text=True, capture_output=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.strip(), "unset")
+
+
+
+    def test_var_assignment_launch_options_wrapped_without_losing_vars(self):
+        self.vrchat_installed()
+        acc = self.steam / "userdata/123/config/localconfig.vdf"
+        acc.parent.mkdir(parents=True, exist_ok=True)
+        acc.write_text('"UserLocalConfigStore" { "Software" { "Valve" { "Steam" { "apps" { "438100" { "LaunchOptions" "PROTON_LOG=1 %command% -no-vr" } } } } } }\n')
+        self.hook()
+        self.assertIn("PROTON_LOG=1 /usr/lib/steamac/eac-launch 438100 %command% -no-vr", acc.read_text())
+
+    def test_missing_x86_dxmt_blocks_handoff_and_disabled_reclaims_ours(self):
+        config = self.vrchat_installed()
+        self.env["STEAMAC_DXMT_DIR"] = str(self.home / "empty-dxmt")
+        self.hook()
+        self.assertIn("proton_experimental", config.read_text())
+        self.cmdline.write_text("steamac.fex_eac=1 steamac.gfx=dxmt")
+        self.dxmt_profile("438100")
+        self.hook()
+        self.assertIn("proton_experimental", config.read_text())
+        self.cmdline.write_text("steamac.fex_eac=0")
+        self.hook()
+        self.assertNotIn("proton_experimental", config.read_text())
 
 
 if __name__ == "__main__":

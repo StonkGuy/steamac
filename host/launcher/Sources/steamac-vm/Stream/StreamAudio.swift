@@ -1,3 +1,4 @@
+import Accelerate
 import AudioToolbox
 import CNanors
 import CommonCrypto
@@ -27,6 +28,9 @@ private final class StreamAudioRing {
     var rate = 48_000
     private var positions: [UInt8] = []
     private var weights: [Float] = []
+    private var transposedWeights: [Float] = []
+    private var permutation: [Int]?
+    private var isIdentityMapping = false
     private var readIndex = 0
     private var count = 0
     private var burstFrames = 0
@@ -70,6 +74,28 @@ private final class StreamAudioRing {
                 let sum = weights[start..<(start + positions.count)].reduce(0, +)
                 if sum > 1 { for s in 0..<positions.count { weights[start + s] /= sum } }
             }
+            let srcCh = positions.count
+            transposedWeights = [Float](repeating: 0, count: srcCh * channels)
+            var perm = [Int](repeating: -1, count: channels)
+            var purePerm = true
+            var identity = (srcCh == channels)
+            for d in 0..<channels {
+                var hit = -1
+                for s in 0..<srcCh {
+                    let w = weights[d * srcCh + s]
+                    transposedWeights[s * channels + d] = w
+                    if w == 1 {
+                        if hit >= 0 { purePerm = false } else { hit = s }
+                    } else if w != 0 {
+                        purePerm = false
+                    }
+                }
+                if hit < 0 { purePerm = false }
+                perm[d] = hit
+                if hit != d { identity = false }
+            }
+            isIdentityMapping = purePerm && identity
+            permutation = purePerm && !identity ? perm : nil
         }
         burstFrames = max(burstFrames, min(frames, capacity / channels))
         let keep = min(frames, capacity / channels)
@@ -87,20 +113,30 @@ private final class StreamAudioRing {
         let firstFrames = min(keep, (capacity - writeIndex) / channels)
         let secondFrames = keep - firstFrames
         func writeSegment(srcFrameOffset: Int, frameCount: Int, dst: UnsafeMutablePointer<Float>) {
-            weights.withUnsafeBufferPointer { w in
-                guard let wp = w.baseAddress else { return }
+            let srcBase = source.advanced(by: srcFrameOffset * sourceChannels)
+            let outSamples = frameCount * channels
+            var low: Float = -1
+            var high: Float = 1
+            if isIdentityMapping {
+                vDSP_vclip(srcBase, 1, &low, &high, dst, 1, vDSP_Length(outSamples))
+                return
+            }
+            if let perm = permutation {
                 var out = dst
-                var src = source.advanced(by: srcFrameOffset * sourceChannels)
+                var src = srcBase
                 for _ in 0..<frameCount {
-                    for d in 0..<channels {
-                        var value: Float = 0
-                        let row = wp.advanced(by: d * sourceChannels)
-                        for s in 0..<sourceChannels { value += src[s] * row[s] }
-                        out[d] = max(-1, min(1, value))
-                    }
+                    for d in 0..<channels { out[d] = src[perm[d]] }
                     src = src.advanced(by: sourceChannels)
                     out = out.advanced(by: channels)
                 }
+                vDSP_vclip(dst, 1, &low, &high, dst, 1, vDSP_Length(outSamples))
+                return
+            }
+            transposedWeights.withUnsafeBufferPointer { wt in
+                guard let wtp = wt.baseAddress else { return }
+                vDSP_mmul(srcBase, 1, wtp, 1, dst, 1,
+                          vDSP_Length(frameCount), vDSP_Length(channels), vDSP_Length(sourceChannels))
+                vDSP_vclip(dst, 1, &low, &high, dst, 1, vDSP_Length(outSamples))
             }
         }
         if firstFrames > 0 { writeSegment(srcFrameOffset: srcStart, frameCount: firstFrames, dst: samples.advanced(by: writeIndex)) }
@@ -238,23 +274,28 @@ private final class StreamAudioCodec {
         var list = AudioBufferList(mNumberBuffers: 1, mBuffers: AudioBuffer(mNumberChannels: UInt32(channels),
             mDataByteSize: UInt32(capacity), mData: destination))
         var packet = AudioStreamPacketDescription()
+        let fillInput: AudioConverterComplexInputDataProc = { _, requested, list, descriptions, context in
+            let owner = Unmanaged<StreamAudioCodec>.fromOpaque(context!).takeUnretainedValue()
+            let supplied = min(Int(requested.pointee), owner.remaining)
+            requested.pointee = UInt32(supplied)
+            if supplied == 0 { return 1 }
+            let bytes = owner.compressed ? Int(owner.borrowedDescription!.pointee.mDataByteSize) : supplied * owner.channels * 4
+            list.pointee.mNumberBuffers = 1
+            list.pointee.mBuffers = AudioBuffer(mNumberChannels: UInt32(owner.channels), mDataByteSize: UInt32(bytes),
+                mData: UnsafeMutableRawPointer(mutating: owner.input))
+            if owner.compressed { descriptions?.pointee = owner.borrowedDescription }
+            else { descriptions?.pointee = nil }
+            owner.input = owner.input?.advanced(by: bytes)
+            owner.remaining -= supplied
+            return noErr
+        }
         let status = withUnsafeMutablePointer(to: &description) { description in
             borrowedDescription = description
-            return AudioConverterFillComplexBuffer(converter, { _, requested, list, descriptions, context in
-                let owner = Unmanaged<StreamAudioCodec>.fromOpaque(context!).takeUnretainedValue()
-                let supplied = min(Int(requested.pointee), owner.remaining)
-                requested.pointee = UInt32(supplied)
-                if supplied == 0 { return 1 }
-                let bytes = owner.compressed ? Int(owner.borrowedDescription!.pointee.mDataByteSize) : supplied * owner.channels * 4
-                list.pointee.mNumberBuffers = 1
-                list.pointee.mBuffers = AudioBuffer(mNumberChannels: UInt32(owner.channels), mDataByteSize: UInt32(bytes),
-                    mData: UnsafeMutableRawPointer(mutating: owner.input))
-                if owner.compressed { descriptions?.pointee = owner.borrowedDescription }
-                else { descriptions?.pointee = nil }
-                owner.input = owner.input?.advanced(by: bytes)
-                owner.remaining -= supplied
-                return noErr
-            }, Unmanaged.passUnretained(self).toOpaque(), &packets, &list, &packet)
+            let context = Unmanaged.passUnretained(self).toOpaque()
+            if compressed {
+                return AudioConverterFillComplexBuffer(converter, fillInput, context, &packets, &list, nil)
+            }
+            return AudioConverterFillComplexBuffer(converter, fillInput, context, &packets, &list, &packet)
         }
         borrowedDescription = nil
         guard status == noErr || (status == 1 && packets > 0) else { throw StreamError("audio Opus conversion: \(status)") }
@@ -605,10 +646,18 @@ final class StreamAudioStream {
         }
         do {
             let rate = ring.trim().rate
-            if resampler?.rate != rate { resampler = try StreamAudioResampler(ring: ring, rate: rate) }
-            let owed = max(1, Int(timer?.data ?? 1))
+            if rate == 48_000 {
+                resampler = nil
+            } else if resampler?.rate != rate {
+                resampler = try StreamAudioResampler(ring: ring, rate: rate)
+            }
+            let owed = min(4, max(1, Int(timer?.data ?? 1)))
             for _ in 0..<owed {
-                try resampler!.render(pcm, frames: frames)
+                if let resampler {
+                    try resampler.render(pcm, frames: frames)
+                } else {
+                    ring.pull(pcm, frames: frames)
+                }
                 let shard = Int(sequence % 4)
                 let targetShard = fec.shards[shard]!
                 let plainDestination = cryptor != nil ? plaintextScratch! : targetShard

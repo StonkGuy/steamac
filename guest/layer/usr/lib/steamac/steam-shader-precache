@@ -72,9 +72,28 @@ def replayer():
     return os.environ.get("STEAMAC_REPLAYER") or "/usr/lib/steamac/fossilize-replay"
 
 
+def _default_cgroup_root():
+    override = os.environ.get("STEAMAC_CGROUP_ROOT")
+    if override:
+        return Path(override)
+    try:
+        for line in Path("/proc/self/cgroup").read_text(encoding="utf-8", errors="replace").splitlines():
+            parts = line.split(":", 2)
+            if len(parts) == 3 and "user@" in parts[2]:
+                idx = parts[2].find(".service")
+                if idx != -1:
+                    rel = parts[2][:idx + len(".service")].lstrip("/")
+                    cand = Path("/sys/fs/cgroup") / rel
+                    if cand.is_dir():
+                        return cand
+    except OSError:
+        pass
+    return Path("/sys/fs/cgroup")
+
+
 def game_running(root=None):
     """A Steam game scope (as the progress agent's games.rs finds them) holds a process."""
-    root = Path(root or os.environ.get("STEAMAC_CGROUP_ROOT") or "/sys/fs/cgroup")
+    root = Path(root) if root is not None else _default_cgroup_root()
 
     def walk(directory, depth):
         try:
@@ -91,7 +110,7 @@ def game_running(root=None):
                             return True
                     except OSError:
                         pass
-            elif depth < 4 and (name.endswith(".slice") or name.endswith(".service")) and entry.is_dir():
+            elif depth < 8 and (name.endswith(".slice") or name.endswith(".service")) and entry.is_dir():
                 if walk(entry, depth + 1):
                     return True
         return False
@@ -129,28 +148,57 @@ def load_state():
 
 
 def save_state(state):
+    import tempfile
     path = state_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps(state, indent=1, sort_keys=True))
-    os.replace(tmp, path)
+    fd, tmp = tempfile.mkstemp(prefix=path.name + ".", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as out:
+            out.write(json.dumps(state, indent=1, sort_keys=True))
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def _shadercache_roots():
+    root = steam_root()
+    libs = [root]
+    folders = root / "steamapps/libraryfolders.vdf"
+    if folders.is_file():
+        try:
+            sys.path.insert(0, str(Path(__file__).parent))
+            from steam_vdf import vdf_entries
+            values, _, _ = vdf_entries(folders.read_text(encoding="utf-8", errors="replace"))
+            for p, (val, _, _, _) in values.items():
+                if len(p) == 3 and p[0] == "libraryfolders" and p[2] == "path" and val:
+                    cand = Path(val)
+                    if cand not in libs:
+                        libs.append(cand)
+        except Exception:
+            pass
+    return [lib / "steamapps/shadercache" for lib in libs if (lib / "steamapps/shadercache").is_dir()]
 
 
 def pending(state):
     """(appid, archives, signature) of the titles whose archives changed, by appid."""
     out = []
-    base = steam_root() / "steamapps/shadercache"
-    if not base.is_dir():
-        return out
-    for appdir in sorted(base.iterdir(), key=lambda p: p.name):
-        if not appdir.name.isdigit():
-            continue
-        files = archives(appdir)
-        if not files:
-            continue
-        sig = signature(appdir, files)
-        if state.get(appdir.name) != sig:
-            out.append((appdir.name, files, sig))
+    seen = set()
+    for base in _shadercache_roots():
+        for appdir in sorted(base.iterdir(), key=lambda p: p.name):
+            if not appdir.name.isdigit() or appdir.name in seen:
+                continue
+            files = archives(appdir)
+            if not files:
+                continue
+            sig = signature(appdir, files)
+            if not sig:
+                continue
+            seen.add(appdir.name)
+            if state.get(appdir.name) != sig:
+                out.append((appdir.name, files, sig))
     return out
 
 
@@ -172,7 +220,7 @@ def stop_process_group(proc):
     except ProcessLookupError:
         return
     try:
-        proc.wait(10)
+        proc.wait(2)
     except subprocess.TimeoutExpired:
         try:
             os.killpg(proc.pid, signal.SIGKILL)
@@ -191,7 +239,7 @@ def _drain_stderr(stream, appid, tail_lines):
             if ("timeout" in line.lower() or "Slow " in line
                     or "Crashed or hung" in line):
                 log(f"{appid}: {line}")
-    except OSError:
+    except (OSError, ValueError):
         pass
 
 
@@ -203,7 +251,7 @@ def replay(appid, files):
     log(f"{appid}: replaying {len(files)} archive(s) on {threads} thread(s)")
     proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                             stderr=subprocess.PIPE, text=True, errors="replace",
-                            start_new_session=True, preexec_fn=lambda: os.nice(10))
+                            start_new_session=True)
     tail_lines = deque(maxlen=20)
     reader = threading.Thread(target=_drain_stderr, args=(proc.stderr, appid, tail_lines),
                               daemon=True)
@@ -243,6 +291,8 @@ def replay(appid, files):
         log(f"{appid}: replayed in {time.monotonic() - started:.0f} s")
         return "completed"
     finally:
+        if proc.poll() is None:
+            stop_process_group(proc)
         if proc.stderr is not None:
             try:
                 proc.stderr.close()
@@ -319,6 +369,9 @@ def main():
     old_int = signal.signal(signal.SIGINT, request_stop)
     try:
         state = load_state()
+        start_delay = float(os.environ.get("STEAMAC_PRECACHE_START_DELAY", str(CHECK_SECONDS)))
+        if start_delay > 0 and not wait_or_stop(start_delay):
+            return 0
         while not stop_requested():
             if not game_running():
                 run_once(state)

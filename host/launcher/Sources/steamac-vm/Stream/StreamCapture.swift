@@ -605,9 +605,9 @@ final class StreamCapture {
         float4 scaleBias;
         float4 uvScaleBias;
     };
-    kernel void bgraToNV12(texture2d<float, access::read> src [[texture(0)]],
-                           texture2d<float, access::write> yDst [[texture(1)]],
-                           texture2d<float, access::write> uvDst [[texture(2)]],
+    kernel void bgraToNV12(texture2d<half, access::read> src [[texture(0)]],
+                           texture2d<half, access::write> yDst [[texture(1)]],
+                           texture2d<half, access::write> uvDst [[texture(2)]],
                            constant NV12Params &p [[buffer(0)]],
                            uint2 gid [[thread_position_in_grid]]) {
         uint w = yDst.get_width();
@@ -617,30 +617,30 @@ final class StreamCapture {
         uint2 p10 = uint2(min(p00.x + 1, w - 1), p00.y);
         uint2 p01 = uint2(p00.x, min(p00.y + 1, h - 1));
         uint2 p11 = uint2(p10.x, p01.y);
-        float3 c00 = src.read(p00).rgb;
-        float3 c10 = src.read(p10).rgb;
-        float3 c01 = src.read(p01).rgb;
-        float3 c11 = src.read(p11).rgb;
-        float3 l = p.luma.xyz;
-        float ys = p.scaleBias.z;
-        float yb = p.scaleBias.w;
-        yDst.write(float4(clamp(dot(c00, l) * ys + yb, 0.0f, 1.0f), 0, 0, 1), p00);
+        half3 c00 = src.read(p00).rgb;
+        half3 c10 = src.read(p10).rgb;
+        half3 c01 = src.read(p01).rgb;
+        half3 c11 = src.read(p11).rgb;
+        half3 l = half3(p.luma.xyz);
+        half ys = half(p.scaleBias.z);
+        half yb = half(p.scaleBias.w);
+        yDst.write(half4(clamp(dot(c00, l) * ys + yb, half(0), half(1)), 0, 0, 1), p00);
         if (p00.x + 1 < w) {
-            yDst.write(float4(clamp(dot(c10, l) * ys + yb, 0.0f, 1.0f), 0, 0, 1), p10);
+            yDst.write(half4(clamp(dot(c10, l) * ys + yb, half(0), half(1)), 0, 0, 1), p10);
         }
         if (p00.y + 1 < h) {
-            yDst.write(float4(clamp(dot(c01, l) * ys + yb, 0.0f, 1.0f), 0, 0, 1), p01);
+            yDst.write(half4(clamp(dot(c01, l) * ys + yb, half(0), half(1)), 0, 0, 1), p01);
             if (p00.x + 1 < w) {
-                yDst.write(float4(clamp(dot(c11, l) * ys + yb, 0.0f, 1.0f), 0, 0, 1), p11);
+                yDst.write(half4(clamp(dot(c11, l) * ys + yb, half(0), half(1)), 0, 0, 1), p11);
             }
         }
         if (gid.x < uvDst.get_width() && gid.y < uvDst.get_height()) {
-            float3 avg = (c00 + c10 + c01 + c11) * 0.25f;
-            float yAvg = dot(avg, l);
-            float cb = (avg.b - yAvg) * p.scaleBias.x;
-            float cr = (avg.r - yAvg) * p.scaleBias.y;
-            float2 uv = clamp(float2(cb, cr) * p.uvScaleBias.x + p.uvScaleBias.y, 0.0f, 1.0f);
-            uvDst.write(float4(uv, 0, 1), gid);
+            half3 avg = (c00 + c10 + c01 + c11) * half(0.25);
+            half yAvg = dot(avg, l);
+            half cb = (avg.b - yAvg) * half(p.scaleBias.x);
+            half cr = (avg.r - yAvg) * half(p.scaleBias.y);
+            half2 uv = clamp(half2(cb, cr) * half(p.uvScaleBias.x) + half(p.uvScaleBias.y), half(0), half(1));
+            uvDst.write(half4(uv, 0, 1), gid);
         }
     }
     """

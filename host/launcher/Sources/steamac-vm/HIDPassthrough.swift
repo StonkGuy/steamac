@@ -795,8 +795,9 @@ final class HIDPassthrough {
             let slot = d.puckSlot.map { "; Puck slot \($0)" } ?? ""
             var reason = guestStopping ? "guest stopping" : vmPaused ? "VM paused" : want ? "passing through" : "not passed through"
 
-            // No GET/SET can land between close and open. Keep the device and its callbacks on
-            // the main run loop; report completions dispatch there asynchronously, never sync.
+            // No GET/SET can land between close and open. Unschedule before closing so IOKit
+            // callbacks are cleanly torn down before watch(d) re-schedules the reopened device.
+            IOHIDDeviceUnscheduleFromRunLoop(ref, CFRunLoopGetMain(), CFRunLoopMode.defaultMode.rawValue)
             let reopened: IOOptionBits? = io.sync {
                 IOHIDDeviceClose(ref, oldOptions)
                 if want {

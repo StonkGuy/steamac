@@ -16,10 +16,17 @@ struct GameProfile: Codable, Equatable {
 
     static func validDXMTUpscale(_ v: Double) -> Bool { v.isFinite && v > 1.0 && v <= 2.0 }
     static func validDXMTMaxFps(_ v: Int) -> Bool { (1...240).contains(v) }
+    static func sanitizedGfx(_ v: String?) -> String? { v == "dxmt" || v == "vulkan" ? v : nil }
     static func sanitizedDXMTUpscale(_ v: Double?) -> Double? { v.flatMap { validDXMTUpscale($0) ? $0 : nil } }
     static func sanitizedDXMTMaxFps(_ v: Int?) -> Int? { v.flatMap { validDXMTMaxFps($0) ? $0 : nil } }
     static func formatUpscale(_ v: Double) -> String {
-        String(format: abs(v * 10 - (v * 10).rounded()) < 0.001 ? "%.1f×" : "%.2f×", v)
+        if abs(v * 10 - (v * 10).rounded()) < 0.0001 {
+            return String(format: "%.1f×", v)
+        }
+        if (v * 100).rounded() > 100 {
+            return String(format: "%.2f×", v)
+        }
+        return String(format: "%.3f×", v)
     }
     static func showsRetinaUpscaleWarning(profile: GameProfile, retinaResolution: Bool, renderScale: Double) -> Bool {
         profile.gfx == "dxmt" && profile.dxmtUpscale != nil && retinaResolution && renderScale >= 1
@@ -31,7 +38,7 @@ struct GameProfile: Codable, Equatable {
 
     init(gfx: String? = nil, driver: String? = nil, env: String = "",
          dxmtUpscale: Double? = nil, dxmtMaxFps: Int? = nil) {
-        self.gfx = gfx
+        self.gfx = Self.sanitizedGfx(gfx)
         self.driver = driver
         self.env = env
         self.dxmtUpscale = Self.sanitizedDXMTUpscale(dxmtUpscale)
@@ -41,20 +48,24 @@ struct GameProfile: Codable, Equatable {
     /// hand, `defaults write … profile.<appid>`) must not be dropped.
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        gfx = try c.decodeIfPresent(String.self, forKey: .gfx)
+        gfx = Self.sanitizedGfx(try c.decodeIfPresent(String.self, forKey: .gfx))
         driver = try c.decodeIfPresent(String.self, forKey: .driver)
         env = try c.decodeIfPresent(String.self, forKey: .env) ?? ""
         dxmtUpscale = Self.sanitizedDXMTUpscale(try c.decodeIfPresent(Double.self, forKey: .dxmtUpscale))
         dxmtMaxFps = Self.sanitizedDXMTMaxFps(try c.decodeIfPresent(Int.self, forKey: .dxmtMaxFps))
     }
 
-    private static let word = try! NSRegularExpression(pattern: "^(VKD3D|DXVK|PROTON|WINE|MESA|RADV|VK|DXMT|MTL|STEAMAC)_[A-Z0-9_]*=[A-Za-z0-9_.,:;+-]*$")
+    private static let word = try! NSRegularExpression(pattern: "^(VKD3D|DXVK|PROTON|WINE|MESA|RADV|VK|DXMT|MTL|STEAMAC)_[A-Z0-9_]*=[A-Za-z0-9_.,:;+/=-]*$")
     static func validWord(_ text: String) -> Bool {
+        guard !text.contains("%command%") else { return false }
         let range = NSRange(text.startIndex..<text.endIndex, in: text)
         return word.firstMatch(in: text, range: range)?.range == range
     }
+    static func collapsedEnv(_ text: String) -> String {
+        text.split(separator: " ", omittingEmptySubsequences: true).joined(separator: " ")
+    }
     static func validEnv(_ text: String) -> Bool {
-        text.count <= 256 && text.split(separator: " ", omittingEmptySubsequences: true).joined(separator: " ") == text
+        text.count <= 256 && collapsedEnv(text) == text
             && text.split(separator: " ").allSatisfy { validWord(String($0)) }
     }
     /// Matches the service's allowlist, last assignment wins; reports never include rejected words.
@@ -85,10 +96,18 @@ struct GameProfile: Codable, Equatable {
     static func selfCheck() -> [String] {
         var failures: [String] = []
         if sanitizedEnv("DXVK_A=1 PROTON_B=2 DXVK_A=3 BAD=secret WINE_X=$(id)") != "DXVK_A=3 PROTON_B=2" { failures.append("profiles: env canonicalization") }
-        for value in ["PATH=/tmp", "DXVK_A=$(id)", "DXVK_A=1\nWINE_B=2", String(repeating: "A", count: 257)] {
+        for value in ["PATH=/tmp", "LD_PRELOAD=/tmp/evil.so", "DXVK_A=%command%", "DXVK_A=$(id)", "DXVK_A=1\nWINE_B=2", String(repeating: "A", count: 257)] {
             if validEnv(value) { failures.append("profiles: accepted invalid env") }
         }
-        if !validEnv("VKD3D_CONFIG=dxr;dxr11 MTL_HUD_ENABLED=1") || !validEnv("") { failures.append("profiles: valid env rejected") }
+        if !validEnv("VKD3D_CONFIG=dxr;dxr11 MTL_HUD_ENABLED=1 DXMT_CONFIG=d3d11.preferredMaxFrameRate=120 PROTON_EAC_RUNTIME=/path/to/eac")
+            || !validEnv("") { failures.append("profiles: valid env rejected") }
+        if sanitizedGfx("bogus") != nil || sanitizedGfx("dxmt") != "dxmt" || sanitizedGfx("vulkan") != "vulkan" {
+            failures.append("profiles: sanitizedGfx mismatch")
+        }
+        if formatUpscale(1.5) != "1.5×" || formatUpscale(1.25) != "1.25×"
+            || formatUpscale(1.001) == "1.0×" || formatUpscale(1.001) == "1.00×" {
+            failures.append("profiles: formatUpscale mismatch")
+        }
         let data = Data(#"{"recommended":{"driver":"moltenvk","gfx":"vulkan","env":null,"installs":2,"sessions":3,"ratings":{"well":2,"issues":0,"unplayable":0,"no_start":0},"fps_avg_median":29,"launch_rate":1}}"#.utf8)
         if (try? JSONDecoder().decode(GameRecommendation.Response.self, from: data).recommended?.profile) != GameProfile(gfx: "vulkan", driver: "moltenvk") { failures.append("profiles: recommendation decoding") }
         let progress = BootProgress()
@@ -224,6 +243,7 @@ final class GameProfileController {
     private let restart: () -> Void
     private var subscription: AnyCancellable?
     private var agentUp = false
+    private var lastSentData: Data?
     private var promptedPayload: String?
     private var offeredGames: Set<Int> = []
     private var alert: NSAlert?
@@ -232,6 +252,8 @@ final class GameProfileController {
     init(settings: LauncherSettings, progress: BootProgress, port: ProgressPort, options: Options,
          window: @escaping () -> NSWindow?, restart: @escaping () -> Void) {
         self.settings = settings; self.port = port; self.options = options; self.window = window; self.restart = restart
+        let cursorReady = progress.onCursorReady
+        progress.onCursorReady = { [weak self] in cursorReady?(); self?.connected() }
         let alive = progress.onAlive
         progress.onAlive = { [weak self] ms, load in alive?(ms, load); self?.connected() }
         let ready = progress.onReady
@@ -248,7 +270,14 @@ final class GameProfileController {
         let focus = progress.onFocus
         progress.onFocus = { [weak self] f in
             focus?(f)
-            if case .game(let id) = f { self?.offerDriver(id) }
+            switch f {
+            case .game(let id): self?.offerDriver(id)
+            case .sessionEnded:
+                self?.agentUp = false
+                self?.lastSentData = nil
+                self?.promptedPayload = nil
+            default: break
+            }
         }
         subscription = settings.$profiles.dropFirst().debounce(for: .milliseconds(350), scheduler: DispatchQueue.main).sink { [weak self] _ in self?.send() }
     }
@@ -270,12 +299,13 @@ final class GameProfileController {
     }
     static func payloadData(for profiles: [Int: GameProfile]) -> Data? {
         let games = profiles.reduce(into: [String: Payload.Profile]()) { result, entry in
+            let gfx = GameProfile.sanitizedGfx(entry.value.gfx)
             let env = GameProfile.sanitizedEnv(entry.value.env)
-            let isDXMT = entry.value.gfx == "dxmt"
+            let isDXMT = gfx == "dxmt"
             let upscale = isDXMT ? GameProfile.sanitizedDXMTUpscale(entry.value.dxmtUpscale) : nil
             let fps = isDXMT ? GameProfile.sanitizedDXMTMaxFps(entry.value.dxmtMaxFps) : nil
-            if entry.value.gfx != nil || !env.isEmpty {
-                result[String(entry.key)] = .init(gfx: entry.value.gfx, env: env.isEmpty ? nil : env,
+            if gfx != nil || !env.isEmpty {
+                result[String(entry.key)] = .init(gfx: gfx, env: env.isEmpty ? nil : env,
                                                   dxmt_upscale: upscale, dxmt_fps: fps)
             }
         }
@@ -284,10 +314,18 @@ final class GameProfileController {
     }
     private func send() {
         guard agentUp, let data = Self.payloadData(for: settings.profiles) else { return }
+        if lastSentData != data {
+            lastSentData = data
+            promptedPayload = nil
+        }
         port.send("profiles " + data.base64EncodedString())
     }
     private func acknowledged(_ hash: String, pending: Bool) {
-        guard pending, hash != promptedPayload, alert == nil, prompt == nil, window() != nil else { return }
+        guard pending else {
+            promptedPayload = nil
+            return
+        }
+        guard hash != promptedPayload, alert == nil, prompt == nil, window() != nil else { return }
         promptedPayload = hash
         let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 380, height: 130),
                             styleMask: [.titled], backing: .buffered, defer: false)

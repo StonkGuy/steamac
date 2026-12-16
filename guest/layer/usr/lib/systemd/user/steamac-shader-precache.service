@@ -10,6 +10,8 @@ After=steam.service
 [Service]
 Type=simple
 Slice=session.slice
+Nice=10
+IOSchedulingClass=idle
 ExecStart=/usr/lib/steamac/steam-shader-precache
 Restart=on-failure
 RestartSec=30

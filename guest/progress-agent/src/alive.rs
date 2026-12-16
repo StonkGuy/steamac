@@ -56,6 +56,13 @@ impl Drop for Heartbeat {
     }
 }
 
+/// Emit one beat immediately at startup so hosts trigger initial profile sync without waiting 1 s.
+pub fn beat(port: &mut Port) {
+    if !port.has_pending() {
+        port.send_quiet(&line());
+    }
+}
+
 /// `alive <ms since boot> <1-minute load average>`.
 fn line() -> String {
     let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };

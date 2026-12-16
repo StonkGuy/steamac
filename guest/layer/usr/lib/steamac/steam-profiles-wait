@@ -5,9 +5,12 @@ A runtime snapshot makes all ExecStartPre consumers use the same bytes, even if
 another host edit arrives while Steam is starting. The applied digest describes
 that snapshot, not a newer persisted file that these consumers never read.
 """
+import ctypes
 import hashlib
 import os
 from pathlib import Path
+import select
+import sys
 import tempfile
 import time
 
@@ -17,21 +20,73 @@ def atomic_write(path, data):
     try:
         with os.fdopen(fd, "wb") as out:
             out.write(data)
+            out.flush()
+            os.fsync(out.fileno())
         os.replace(tmp, path)
+        try:
+            dir_fd = os.open(path.parent, os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except OSError:
+            pass
     finally:
         if os.path.exists(tmp):
             os.unlink(tmp)
 
 
-def main():
-    runtime = Path(os.environ.get("XDG_RUNTIME_DIR") or "/run/user/" + str(os.getuid())) / "steamac"
-    runtime.mkdir(parents=True, exist_ok=True)
-    deadline = time.monotonic() + 5
-    while not (runtime / "profiles-synced").exists():
+def _open_inotify(directory):
+    if not sys.platform.startswith("linux"):
+        return None
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        in_nonblock = 0o4000
+        in_cloexec = 0o2000000
+        in_mask = 0x00000100 | 0x00000008 | 0x00000080  # CREATE | CLOSE_WRITE | MOVED_TO
+        fd = libc.inotify_init1(in_nonblock | in_cloexec)
+        if fd < 0:
+            return None
+        wd = libc.inotify_add_watch(fd, os.fsencode(directory), in_mask)
+        if wd < 0:
+            os.close(fd)
+            return None
+        return fd
+    except Exception:
+        return None
+
+
+def wait_for_sync(marker, timeout_s=5.0):
+    if marker.exists():
+        return
+    deadline = time.monotonic() + timeout_s
+    ifd = _open_inotify(marker.parent)
+    if ifd is not None:
+        try:
+            while not marker.exists():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                r, _, _ = select.select([ifd], [], [], remaining)
+                if r:
+                    try:
+                        os.read(ifd, 4096)
+                    except BlockingIOError:
+                        pass
+            return
+        finally:
+            os.close(ifd)
+    while not marker.exists():
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             break
         time.sleep(min(0.05, remaining))
+
+
+def main():
+    runtime = Path(os.environ.get("XDG_RUNTIME_DIR") or "/run/user/" + str(os.getuid())) / "steamac"
+    runtime.mkdir(parents=True, exist_ok=True)
+    wait_for_sync(runtime / "profiles-synced", 5.0)
     profiles = Path.home() / ".config/steamac/game-profiles.json"
     # An absent file is an empty set, but must not claim a digest for bytes the
     # host never sent (its eventual empty-set JSON may have different whitespace).

@@ -177,7 +177,7 @@ EAC работает внутри SteamOS под эмулятором FEX от V
 | компонент | лицензия |
 |---|---|
 | steamac (этот форк) | Apache-2.0, © FX GAMES FZ LLC и участники (`LICENSE`, `NOTICE`) |
-| пропатченный FEX ([StonkGuy/FEX](https://github.com/StonkGuy/FEX/tree/eac-2610), собирается `fex-eac/build-fex.sh`) | MIT, как у FEX-Emu |
+| пропатченный FEX ([StonkGuy/FEX](https://github.com/StonkGuy/FEX/tree/eac-2611), собирается `fex-eac/build-fex.sh`) | MIT, как у FEX-Emu |
 | DXMT с патчами этого форка (`host/dxmt/patches/`) | LGPL-2.1 |
 | wmtr (слой удалённого вызова DXMT, `wmtr/`) | BSD-3-Clause |
 | libkrun и его патчи | Apache-2.0 |

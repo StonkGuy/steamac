@@ -40,6 +40,10 @@
 #             when it arrives, at most once per refresh period (hrtimer), instead of on the
 #             fixed-rate vblank timer. gamescope then composites when the game presents
 #             (Steam: Quick Access > Performance > Enable VRR); without VRR nothing changes.
+#   0009      sched/idle, arm64: TIF_POLLING_NRFLAG for arm64 and KVM-style adaptive halt-poll
+#             before the idle CPU sleeps (idle_poll_us=, default 0 = off; opt-in cap).
+#             Avoids WFI exit + host vCPU wakeup IPIs when active workers hand off work,
+#             while decaying back to 0 on idle. Upstream cpuidle-haltpoll is X86 && KVM_GUEST.
 #   Not taken from libkrunfw: 0018 fence passing (claims feature bit 5 = BLOB_ALIGNMENT),
 #   0003-0012 vsock dgram/TSI (we use virtio-net), 0019 compat input (muvm-specific),
 #   0023 hard-coded 64K placement (superseded by 0001).

@@ -82,7 +82,15 @@ private struct GameProfileRow: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Picker("Graphics", selection: Binding(get: { profile.gfx ?? "" }, set: { value in change { $0.gfx = value.isEmpty ? nil : value } })) {
+                Picker("Graphics", selection: Binding(get: { profile.gfx ?? "" }, set: { value in
+                    change {
+                        $0.gfx = value.isEmpty ? nil : value
+                        if value != "dxmt" {
+                            $0.dxmtUpscale = nil
+                            $0.dxmtMaxFps = nil
+                        }
+                    }
+                })) {
                     Text("Default").tag("")
                     Text(verbatim: "Vulkan").tag("vulkan")
                     Text(verbatim: "DXMT").tag("dxmt")
@@ -129,14 +137,18 @@ private struct GameProfileRow: View {
                     Text("Retina resolution with 1.0× render scale leaves little room for MetalFX upscaling; lower the game's resolution or turn Retina resolution off.")
                         .font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
                 }
+                Text(verbatim: "MetalFX upscale and frame rate cap take effect on the next game launch (D3D11/D3D10 only).")
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
+            let collapsedEnv = GameProfile.collapsedEnv(env)
             TextField("Launch options", text: $env)
                 .textFieldStyle(.roundedBorder)
                 .onChange(of: env) { _, value in
-                    if GameProfile.validEnv(value) { change { $0.env = value } }
+                    let collapsed = GameProfile.collapsedEnv(value)
+                    if GameProfile.validEnv(collapsed) { change { $0.env = collapsed } }
                 }
-            if !GameProfile.validEnv(env) {
-                Text("Use NAME=value words (up to 256 characters). Names must start with VKD3D_, DXVK_, PROTON_, WINE_, MESA_, RADV_, VK_, DXMT_, MTL_ or STEAMAC_; values may contain letters, digits and _.,:;+- only.")
+            if !GameProfile.validEnv(collapsedEnv) {
+                Text(verbatim: "Use NAME=value words (up to 256 characters). Names must start with VKD3D_, DXVK_, PROTON_, WINE_, MESA_, RADV_, VK_, DXMT_, MTL_ or STEAMAC_; values may contain letters, digits and _.,:;+/=- only.")
                     .font(.caption).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
             }
             if profile.gfx == "dxmt" && !settings.wmtr {
@@ -155,6 +167,11 @@ private struct GameProfileRow: View {
             recommendation
         }
         .onAppear { env = profile.env }
+        .onChange(of: profile.env) { _, updated in
+            if GameProfile.collapsedEnv(env) != updated {
+                env = updated
+            }
+        }
         .alert("Allow DXMT?", isPresented: $showSecurity) {
             Button("Allow DXMT") { settings.wmtr = true }
             Button("Cancel", role: .cancel) {}

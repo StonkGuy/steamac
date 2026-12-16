@@ -20,11 +20,13 @@ def vdf_quote(value):
 def vdf_entries(text, *, strict=False):
     """Return scalar (value, key start, value start, value end) spans and block close/key offsets.
 
-    Keys are case-insensitive paths. Strict mode rejects repeated keys even when
-    one or both values are blocks; otherwise only repeated scalars are rejected.
+    Keys are case-insensitive paths. Strict mode rejects repeated keys and duplicate scalar
+    keys; non-strict mode keeps the first scalar occurrence (matching Steam's parser) while
+    preserving distinct child keys across repeated blocks.
     """
-    tokens, end = [], 0
-    for m in VDF_TOKEN.finditer(text):
+    end = 1 if text.startswith("\ufeff") else 0
+    tokens = []
+    for m in VDF_TOKEN.finditer(text, end):
         # finditer skips unmatched quotes. Never rewrite a partially tokenized file.
         if text[end:m.start()].strip():
             raise ValueError("invalid VDF token")
@@ -54,13 +56,13 @@ def vdf_entries(text, *, strict=False):
         value = tokens[i + 1]
         if value[0] == "{":
             stack.append(key)
-            starts[path] = token.start()
+            starts.setdefault(path, token.start())
         elif value[0] == "}":
             raise ValueError("missing VDF value")
         else:
-            if path in values:
+            if strict and path in values:
                 raise ValueError("duplicate VDF value")
-            values[path] = (vdf_unquote(value[0]), token.start(), value.start(), value.end())
+            values.setdefault(path, (vdf_unquote(value[0]), token.start(), value.start(), value.end()))
         i += 2
     if stack:
         raise ValueError("unbalanced VDF opening brace")
@@ -72,10 +74,20 @@ def atomic_write(path, text, *, mode=0o600):
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=path.name + ".", dir=path.parent)
     try:
-        with os.fdopen(fd, "w") as out:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as out:
             out.write(text)
+            out.flush()
+            os.fsync(out.fileno())
         os.chmod(tmp, path.stat().st_mode & 0o777 if path.exists() else mode)
         os.replace(tmp, path)
+        try:
+            dir_fd = os.open(path.parent, os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except OSError:
+            pass
     finally:
         if os.path.exists(tmp):
             os.unlink(tmp)

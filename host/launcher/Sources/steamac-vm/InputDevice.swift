@@ -27,6 +27,7 @@ final class InputDevice {
     private var head = 0
     private var count = 0
     private var active = false
+    private var wakeSignaled = false
     private let readFd: Int32
     private let writeFd: Int32
     static let capacity = 4096
@@ -66,13 +67,19 @@ final class InputDevice {
     /// motion, key/button presses) are evicted oldest-first; a queued release is never evicted, so
     /// if the oldest group already holds one the batch is dropped rather than split. An incoming
     /// batch whose own release cannot fit evicts without that guarantee instead of dropping it.
-    func send(_ events: [(UInt16, UInt16, Int32)]) {
-        guard !events.isEmpty else { return }
-        os_unfair_lock_lock(&lock)
-        defer { os_unfair_lock_unlock(&lock) }
-        guard active else { return }
-        let needed = events.count + 1
-        guard needed <= InputDevice.capacity else { return }
+    @inline(__always)
+    private func signalWake() {
+        var b: UInt8 = 1
+        while true {
+            let n = Darwin.write(writeFd, &b, 1)
+            if n < 0 && errno == EINTR { continue }
+            break
+        }
+    }
+
+    @inline(__always)
+    private func prepareLocked(needed: Int) -> Bool {
+        guard active, needed <= InputDevice.capacity else { return false }
         if count + needed > InputDevice.capacity {
             evictForRoom(needed)
             // The protected eviction stopped at a queued release and the batch still does not fit:
@@ -81,16 +88,54 @@ final class InputDevice {
                 evictGroups(forRoom: needed, protectReleases: false)
             }
         }
-        guard count + needed <= InputDevice.capacity else { return }
-        let wasEmpty = count == 0
+        return count + needed <= InputDevice.capacity
+    }
+
+    func send(_ e0: (UInt16, UInt16, Int32)) {
+        os_unfair_lock_lock(&lock)
+        guard prepareLocked(needed: 2) else {
+            os_unfair_lock_unlock(&lock)
+            return
+        }
+        let shouldWake = !wakeSignaled
+        if shouldWake { wakeSignaled = true }
+        push(krun_input_event(type: e0.0, code: e0.1, value: UInt32(bitPattern: e0.2)))
+        push(krun_input_event(type: EV.SYN, code: SYN.REPORT, value: 0))
+        os_unfair_lock_unlock(&lock)
+        if shouldWake { signalWake() }
+    }
+
+    func send(_ e0: (UInt16, UInt16, Int32), _ e1: (UInt16, UInt16, Int32)) {
+        os_unfair_lock_lock(&lock)
+        guard prepareLocked(needed: 3) else {
+            os_unfair_lock_unlock(&lock)
+            return
+        }
+        let shouldWake = !wakeSignaled
+        if shouldWake { wakeSignaled = true }
+        push(krun_input_event(type: e0.0, code: e0.1, value: UInt32(bitPattern: e0.2)))
+        push(krun_input_event(type: e1.0, code: e1.1, value: UInt32(bitPattern: e1.2)))
+        push(krun_input_event(type: EV.SYN, code: SYN.REPORT, value: 0))
+        os_unfair_lock_unlock(&lock)
+        if shouldWake { signalWake() }
+    }
+
+    func send(_ events: [(UInt16, UInt16, Int32)]) {
+        guard !events.isEmpty else { return }
+        let needed = events.count + 1
+        os_unfair_lock_lock(&lock)
+        guard prepareLocked(needed: needed) else {
+            os_unfair_lock_unlock(&lock)
+            return
+        }
+        let shouldWake = !wakeSignaled
+        if shouldWake { wakeSignaled = true }
         for (type, code, value) in events {
             push(krun_input_event(type: type, code: code, value: UInt32(bitPattern: value)))
         }
         push(krun_input_event(type: EV.SYN, code: SYN.REPORT, value: 0))
-        if wasEmpty {
-            var b: UInt8 = 1
-            _ = Darwin.write(writeFd, &b, 1)
-        }
+        os_unfair_lock_unlock(&lock)
+        if shouldWake { signalWake() }
     }
 
     /// Free `need` slots in a single pass by dropping the oldest whole SYN groups that hold no
@@ -139,21 +184,27 @@ final class InputDevice {
         active = true
         head = 0
         count = 0
-        drainPipe()
+        wakeSignaled = false
         os_unfair_lock_unlock(&lock)
+        drainPipe()
     }
 
     fileprivate func nextEvent(_ out: UnsafeMutablePointer<krun_input_event>) -> Int32 {
         os_unfair_lock_lock(&lock)
-        defer { os_unfair_lock_unlock(&lock) }
         guard count > 0 else {
-            drainPipe()
+            let shouldDrain = wakeSignaled
+            wakeSignaled = false
+            os_unfair_lock_unlock(&lock)
+            if shouldDrain { drainPipe() }
             return 0
         }
         out.pointee = queue[head]
         head = (head &+ 1) & InputDevice.mask
         count -= 1
-        if count == 0 { drainPipe() }
+        let shouldDrain = count == 0 && wakeSignaled
+        if shouldDrain { wakeSignaled = false }
+        os_unfair_lock_unlock(&lock)
+        if shouldDrain { drainPipe() }
         return 1
     }
 

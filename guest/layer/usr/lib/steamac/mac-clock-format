@@ -53,7 +53,12 @@ def main():
     want = host == "1"
     home = Path.home()
     marker_path = home / ".config/steamac/mac-clock24.json"
-    state = json.loads(marker_path.read_text()) if marker_path.exists() else {}
+    try:
+        loaded = json.loads(marker_path.read_text(encoding="utf-8")) if marker_path.exists() else {}
+        state = loaded if isinstance(loaded, dict) else {}
+    except (OSError, ValueError) as error:
+        print("mac-clock-format: ignoring corrupt marker: " + str(error), file=sys.stderr)
+        state = {}
     # KDE's Formats setting controls Desktop Mode's locale-derived clocks.
     plasma_path = home / ".config/plasma-localerc"
     plasma = configparser.ConfigParser(interpolation=None)
@@ -77,7 +82,7 @@ def main():
         if not config.parent.parent.name.isdecimal():
             continue
         try:
-            text = config.read_text()
+            text = config.read_text(encoding="utf-8")
             values, _, _ = vdf_entries(text)
             stored = values.get(tuple(part.lower() for part in path))
             prefs = json.loads(stored[0]) if stored else {}

@@ -30,8 +30,8 @@ An observed user edit wins: the value we last wrote is remembered per account in
 it alone from then on (the marker file itself is the only state it keeps). Launch options that
 already carry the words are recorded as ours too, so removing them later is an edit that wins.
 
-Profile env words override TITLES; profile removal restores the prior launch options
-(or the built-in default). Each Steam start uses steam-profiles-wait's snapshot.
+Profile env words merge safely over TITLES (profile wins per variable); profile removal restores
+the prior launch options (or the built-in default). Each Steam start uses steam-profiles-wait's snapshot.
 """
 import json
 import os
@@ -57,6 +57,9 @@ TITLES = {
 }
 
 VDF_PATH = ("UserLocalConfigStore", "Software", "Valve", "Steam", "apps")
+ENV_PREFIXES = ("VKD3D_", "DXVK_", "PROTON_", "WINE_", "MESA_", "RADV_", "VK_", "DXMT_", "MTL_", "STEAMAC_")
+ENV_VALUE_RE = re.compile(r"^[A-Za-z0-9_.,:;+/=-]*$")
+COMPOUND_OPS_RE = re.compile(r"&&|\|\||[;|]")
 
 
 def vdf_set(text, path, value):
@@ -65,13 +68,10 @@ def vdf_set(text, path, value):
     if key in values:
         _, key_start, start, end = values[key]
         if value is None:
-            # The key is the token immediately before its scalar value. Include its
-            # span so reverting an originally absent setting does not leave a key behind.
             return text[:key_start] + text[end:]
         return text[:start] + vdf_quote(value) + text[end:]
     if value is None:
         return text
-    # Add only missing containers, inside the deepest existing ancestor.
     depth = len(key) - 1
     while depth and key[:depth] not in blocks:
         depth -= 1
@@ -87,10 +87,39 @@ def vdf_set(text, path, value):
 _features = None
 
 
+def _boot_id():
+    try:
+        return Path("/proc/sys/kernel/random/boot_id").read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
+def _cache_path():
+    override = os.environ.get("STEAMAC_VENUS_CACHE")
+    if override == "0":
+        return None
+    if override:
+        return Path(override)
+    if not _boot_id():
+        return None
+    runtime = Path(os.environ.get("XDG_RUNTIME_DIR") or "/run/user/" + str(os.getuid())) / "steamac"
+    return runtime / "venus-caps.json"
+
+
 def device_features():
-    """The Venus device's Vulkan features from vulkaninfo, name -> bool; None when unavailable."""
+    """The Venus device's Vulkan features from vulkaninfo (cached per boot), name -> bool; None when unavailable."""
     global _features
     if _features is None:
+        cache = _cache_path()
+        bid = _boot_id()
+        if cache is not None and cache.is_file():
+            try:
+                cached = json.loads(cache.read_text(encoding="utf-8"))
+                if isinstance(cached, dict) and cached.get("boot_id") == bid and isinstance(cached.get("features"), dict):
+                    _features = {str(k): bool(v) for k, v in cached["features"].items()}
+                    return _features or None
+            except (OSError, ValueError):
+                pass
         try:
             # Bounded: a wedged virtio-gpu fence must never block steam.service start.
             result = subprocess.run(["timeout", "-k", "2", "10", "vulkaninfo"], capture_output=True, text=True,
@@ -106,6 +135,11 @@ def device_features():
                 for m in re.finditer(r"^\s*(\w+)\s*=\s*(true|false)\s*$", device, re.M):
                     _features[m[1]] = m[2] == "true"
                 break
+        if _features and cache is not None:
+            try:
+                atomic_write(cache, json.dumps({"boot_id": bid, "features": _features}, sort_keys=True) + "\n")
+            except OSError:
+                pass
         if not _features:
             print("steam-title-defaults: no Vulkan features from vulkaninfo, leaving titles that need them", file=sys.stderr)
             _features = False
@@ -126,6 +160,10 @@ def want_launch_options(current, needed):
             # Raw arguments: prefixing environment words would change what Steam runs.
             print("steam-title-defaults: launch options without %command%, leaving them", file=sys.stderr)
             return None
+        prefix = current[:current.index("%command%")]
+        if COMPOUND_OPS_RE.search(prefix):
+            print("steam-title-defaults: compound launch options before %command%, leaving them", file=sys.stderr)
+            return None
         if all(word in current.split() for word in needed):
             return None
         return " ".join(needed) + " " + current.lstrip()
@@ -142,7 +180,7 @@ def without_defaults(current, needed):
 
 def load_state(path):
     try:
-        state = json.loads(path.read_text()) if path.exists() else {}
+        state = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
         accounts = state.get("accounts", {})
         if not isinstance(accounts, dict):
             raise ValueError("accounts is not an object")
@@ -156,9 +194,43 @@ def load_state(path):
                     if marker.get(key) is not None and not isinstance(marker[key], str):
                         raise ValueError(key + " is not a launch options value")
         return state
-    except (ValueError, AttributeError) as error:
+    except (OSError, ValueError, AttributeError) as error:
         print("steam-title-defaults: ignoring corrupt marker: " + str(error), file=sys.stderr)
         return {}
+
+
+def _valid_env_word(word):
+    if "=" not in word:
+        return None
+    name, value = word.split("=", 1)
+    if not any(name.startswith(p) for p in ENV_PREFIXES):
+        return None
+    if not re.fullmatch(r"[A-Z0-9_]+", name):
+        return None
+    if "%command%" in value or not ENV_VALUE_RE.fullmatch(value):
+        return None
+    return name, (name + "=" + (shlex.quote(value) if value else ""))
+
+
+def _merge_words(base_words, override_words):
+    """Merge NAME=VAL tuples preserving base order with override winning per variable name."""
+    overrides = {}
+    for w in override_words:
+        overrides[w.split("=", 1)[0]] = w
+    out = []
+    seen = set()
+    for w in base_words:
+        name = w.split("=", 1)[0]
+        if name in seen:
+            continue
+        seen.add(name)
+        out.append(overrides.get(name, w))
+    for w in override_words:
+        name = w.split("=", 1)[0]
+        if name not in seen:
+            seen.add(name)
+            out.append(w)
+    return tuple(out)
 
 
 def profile_titles():
@@ -167,81 +239,138 @@ def profile_titles():
     path = runtime if runtime.exists() else persisted
     if not path.exists() or not path.stat().st_size:
         return {}
-    profiles = json.loads(path.read_text())
+    try:
+        profiles = json.loads(path.read_text(encoding="utf-8"))
+        games = profiles["games"]
+        if not isinstance(games, dict):
+            raise ValueError("games is not an object")
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+        print("steam-title-defaults: ignoring corrupt profile JSON: " + str(error), file=sys.stderr)
+        return {}
     result = {}
-    for appid, profile in profiles["games"].items():
-        if "env" not in profile:
+    for appid, profile in games.items():
+        if not isinstance(profile, dict):
+            continue
+        raw = profile.get("env")
+        if not isinstance(raw, str) or not raw.strip() or len(raw) > 256:
             continue
         words = []
-        for word in profile["env"].split():
-            name, value = word.split("=", 1)
-            if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
-                raise ValueError("invalid profile environment name")
-            # Values are data, not shell code (including telemetry's allowed ';').
-            words.append(name + "=" + (shlex.quote(value) if value else ""))
-        result[appid] = (tuple(words), ())
+        valid = True
+        for word in raw.split():
+            parsed = _valid_env_word(word)
+            if parsed is None:
+                valid = False
+                break
+            words.append(parsed[1])
+        if valid and words:
+            result[appid] = tuple(words)
     return result
+
+
+def _installed_appids(home):
+    """Return set of installed appids when libraryfolders.vdf exists, or None if no Steam install metadata exists."""
+    folders = home / ".local/share/Steam/steamapps/libraryfolders.vdf"
+    if not folders.is_file():
+        return None
+    try:
+        values, _, _ = vdf_entries(folders.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, ValueError):
+        return None
+    installed = set()
+    for path in values:
+        if len(path) == 4 and path[0] == "libraryfolders" and path[2] == "apps":
+            installed.add(path[3])
+    return installed
+
+
+def _resolve_needed(appid, prof_words, installed, owned, current):
+    """Return (needed_tuple, failed_probe_bool) without calling vulkaninfo when unchanged/unbacked/raw."""
+    builtin = TITLES.get(appid)
+    if builtin and (installed is None or appid in installed or owned):
+        base_words, needs = builtin
+        merged = _merge_words(base_words, prof_words) if prof_words else base_words
+        cand_wanted = want_launch_options(current, merged)
+        if not owned and cand_wanted is None:
+            # Either raw LaunchOptions without %command%, compound ops, or already carries merged words.
+            hand_added = (current and "%command%" in current
+                          and not COMPOUND_OPS_RE.search(current[:current.index("%command%")])
+                          and all(word in current.split() for word in merged))
+            if not hand_added:
+                return None, False
+        backed = device_backs(needs)
+        if backed is None:
+            if prof_words:
+                return prof_words, False
+            return None, True
+        if backed:
+            return merged, False
+    return (prof_words or ()), False
 
 
 def main():
     home = Path.home()
     marker_path = home / ".config/steamac/title-defaults.json"
     state = load_state(marker_path)
-    sources = dict(TITLES, **profile_titles())
+    profiles = profile_titles()
+    installed = _installed_appids(home)
     for config in sorted((home / ".local/share/Steam/userdata").glob("[0-9]*/config/localconfig.vdf")):
         account = config.parent.parent.name
         if not account.isdecimal():
             continue
         try:
-            text = config.read_text()
+            text = config.read_text(encoding="utf-8")
             values, _, _ = vdf_entries(text)
             accounts = state.setdefault("accounts", {})
+            acct_state = accounts.setdefault(account, {})
             written, pending = {}, {}
-            for appid in sorted(set(sources) | set(accounts.get(account, {}))):
-                needed, needs = sources.get(appid, ((), ()))
+            all_apps = set(TITLES) | set(profiles) | set(acct_state)
+            for appid in sorted(all_apps):
                 path = (*VDF_PATH, appid, "LaunchOptions")
                 stored = values.get(tuple(part.lower() for part in path))
                 current = stored[0] if stored else None
-                marker = accounts.setdefault(account, {}).setdefault(appid, {})
+                marker = acct_state.setdefault(appid, {}) if (installed is None or appid in installed or appid in profiles or appid in acct_state) else {}
                 if marker.get("user") is True or ("last" in marker and current != marker["last"]):
                     # An observed user edit stays theirs, even if it later matches ours again.
                     if marker.get("user") is not True:
                         marker["user"] = True
+                        acct_state[appid] = marker
                         print("steam-title-defaults: keeping " + appid + " launch options (user edit)", file=sys.stderr)
                     continue
                 owned = "last" in marker and marker.get("active", True)
+                needed, probe_failed = _resolve_needed(appid, profiles.get(appid), installed, "last" in marker, current)
+                if probe_failed:
+                    # A failed probe is not evidence that the driver lost a feature.
+                    continue
+                if needed is None:
+                    continue
+                if not needed and not owned:
+                    continue
                 wanted = want_launch_options(current, needed) if needed else None
                 if not owned and wanted is None:
                     if not needed or not current or "%command%" not in current:
                         continue
+                    prefix = current[:current.index("%command%")]
+                    if COMPOUND_OPS_RE.search(prefix):
+                        continue
                     # Hand-added defaults become ours, too: removing them later is a user edit.
                     owned = True
-                backed = device_backs(needs) if needed else False
-                if backed is None:
-                    # A failed probe is not evidence that the driver lost a feature.
-                    continue
                 if owned:
                     previous = marker.get("previous", without_defaults(current, marker.get("words", needed)))
-                    if not backed:
+                    if not needed:
                         wanted = previous
                         next_marker = dict(marker, previous=previous, last=wanted, active=False)
                     else:
-                        # Rebuild from the baseline, not our old words: a changed
-                        # profile replaces its assignments instead of accumulating them.
                         wanted = want_launch_options(previous, needed)
                         wanted = previous if wanted is None else wanted
                         next_marker = dict(marker, previous=previous, last=wanted, active=True, words=needed)
-                elif backed:
-                    next_marker = dict(marker, previous=current, last=wanted, active=True, words=needed)
                 else:
-                    continue
+                    next_marker = dict(marker, previous=current, last=wanted, active=True, words=needed)
                 if wanted != current:
                     text = vdf_set(text, path, wanted)
                     written[appid] = wanted
                     print("steam-title-defaults: " + appid + " launch options = " + repr(wanted), file=sys.stderr)
                 pending[appid] = next_marker
             if written:
-                # Record ownership only after every config change is on disk.
                 atomic_write(config, text)
             accounts[account].update(pending)
         except (OSError, ValueError) as error:

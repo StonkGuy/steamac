@@ -479,5 +479,36 @@ class CompatDefaultTests(unittest.TestCase):
         self.assertEqual(self.mapped()["381210"]["name"], X86)
 
 
+
+    def test_utf16_appinfo_wstr_and_deep_ue_anticheat_and_closing_brace_vdf(self):
+        self.config.parent.mkdir(parents=True, exist_ok=True)
+        self.config.write_text(CONFIG % "")
+        # Binary KeyValues 0x05 WSTRING in appinfo
+        table = ["appinfo", "common", "name", "type", "oslist", "wstr"]
+        body = b"\x00" + struct.pack("<I", 0) + (
+            b"\x00" + struct.pack("<I", 1) +
+            b"\x05" + struct.pack("<I", 5) + "hi".encode("utf-16-le") + b"\x00\x00" +
+            b"\x01" + struct.pack("<I", 3) + b"Game\0" +
+            b"\x01" + struct.pack("<I", 4) + b"windows\0" +
+            b"\x08"
+        ) + b"\x08\x08"
+        entry = struct.pack("<IIQ", 2, 0, 0) + b"\0" * 20 + struct.pack("<I", 1) + b"\0" * 20 + body
+        raw = struct.pack("<II", 555111, len(entry)) + entry + struct.pack("<I", 0)
+        strings = struct.pack("<I", len(table)) + b"".join(x.encode() + b"\0" for x in table)
+        (self.steam / "appcache/appinfo.vdf").write_bytes(
+            struct.pack("<IIq", 0x07564429, 1, 16 + len(raw)) + raw + strings
+        )
+        kv = compat.read_appinfo(self.steam / "appcache/appinfo.vdf", {"555111"})["555111"]
+        self.assertEqual(kv["appinfo"]["common"]["wstr"], "hi")
+        # Depth-3 Unreal Engine Anti-Cheat dir + localconfig val=="}" handling
+        (self.steam / "steamapps/appmanifest_555111.acf").write_text('"AppState" { "installdir" "UEGame" }')
+        (self.steam / "steamapps/common/UEGame/Binaries/Win64/EasyAntiCheat").mkdir(parents=True)
+        acc = self.steam / "userdata/1/config/localconfig.vdf"
+        acc.parent.mkdir(parents=True)
+        acc.write_text('"UserLocalConfigStore" { "Software" { "Valve" { "Steam" { "apps" { "555111" { "EmptyKey" } "777" { "LaunchOptions" "FOO=1 %command%" } } } } } }')
+        self.assertEqual(compat._launch_options(self.steam, {"777"})["777"], ["FOO=1 %command%"])
+        self.assertTrue(compat._has_anticheat_install(self.steam, [self.steam], "555111"))
+
+
 if __name__ == "__main__":
     unittest.main()

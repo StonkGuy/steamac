@@ -1,7 +1,8 @@
 //! The store itself: an SQLite index (WAL) of (namespace, key) -> value, small values inline and
-//! large ones in `blobs/<id>`, each with its CRC-32. Reads come from a small pool of connections on
-//! the calling thread; writes, last-use updates and eviction go to one writer thread in batched
-//! transactions, so an engine's compile thread never waits for the disk.
+//! large ones in `blobs/<id>`, each with its CRC-32. Reads come from thread-local or pooled
+//! read-only connections on the calling thread after a coherent in-memory key index check; writes,
+//! last-use updates and eviction go to one writer thread in batched transactions, so an engine's
+//! compile thread never waits for the disk.
 //!
 //! Crash safety: a large value is written to `tmp/` and renamed into `blobs/` before the
 //! transaction that adds its row commits; at open, files without a row and rows without a file
@@ -9,13 +10,15 @@
 //! its rename and its commit). A value whose CRC does not match is a miss and its entry is
 //! deleted. A corrupt database or incompatible schema version is recreated: this is a cache.
 
-use std::collections::HashMap;
-use std::fs;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File};
+use std::hash::{Hash, Hasher};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -26,13 +29,16 @@ pub const INLINE_MAX: usize = 256 * 1024;
 pub const KEY_MAX: usize = 4096;
 pub const NAMESPACE_MAX: usize = 64;
 pub const VALUE_MAX: usize = 512 * 1024 * 1024;
+/// Cap on queued, uncommitted `put` payload bytes before cache writes are shed.
+pub const MAX_QUEUED_BYTES: usize = 64 * 1024 * 1024;
 const SCHEMA_VERSION: i32 = 2;
-const READERS: usize = 4;
 /// Eviction takes the store down to this share of the budget, so it does not run on every put
 const EVICT_TARGET_PERCENT: u64 = 90;
 /// Last-use updates and queued writes are committed at least this often
 const FLUSH_INTERVAL: Duration = Duration::from_millis(1000);
 const BATCH_MAX: usize = 512;
+const TOUCH_SHARDS: usize = 16;
+const TOUCH_COOLDOWN_MS: i64 = 60_000;
 /// Files no entry refers to are removed at open once this old (a younger one may be another
 /// process's write that is about to commit)
 pub const ORPHAN_AGE: Duration = Duration::from_secs(600);
@@ -109,11 +115,112 @@ struct Counters {
     puts: AtomicU64,
     evicted: AtomicU64,
     corrupt: AtomicU64,
+    dropped: AtomicU64,
 }
 
 /// Milliseconds since the epoch; a clock before 1970 counts as 0
 pub fn now_ms() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
+}
+
+fn hash_key(ns: &str, key: &[u8]) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    ns.len().hash(&mut hasher);
+    ns.as_bytes().hash(&mut hasher);
+    key.len().hash(&mut hasher);
+    key.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn reader_pool_cap() -> usize {
+    std::thread::available_parallelism().map(|n| n.get().clamp(4, 32)).unwrap_or(8)
+}
+
+#[cfg(unix)]
+struct ShmMap {
+    ptr: *const u8,
+    len: usize,
+}
+
+#[cfg(unix)]
+unsafe impl Send for ShmMap {}
+#[cfg(unix)]
+unsafe impl Sync for ShmMap {}
+
+#[cfg(unix)]
+impl ShmMap {
+    fn open(dir: &Path) -> Option<Self> {
+        use std::os::fd::AsRawFd;
+        const PROT_READ: i32 = 1;
+        const MAP_SHARED: i32 = 1;
+        const HDR_LEN: usize = 96;
+        extern "C" {
+            fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut u8;
+        }
+        let file = File::open(dir.join("index.sqlite-shm")).ok()?;
+        let len = file.metadata().ok()?.len() as usize;
+        if len < HDR_LEN {
+            return None;
+        }
+        let map_len = 4096usize.min(len);
+        let ptr = unsafe { mmap(std::ptr::null_mut(), map_len, PROT_READ, MAP_SHARED, file.as_raw_fd(), 0) };
+        if ptr == usize::MAX as *mut u8 || ptr.is_null() {
+            return None;
+        }
+        Some(ShmMap { ptr, len: map_len })
+    }
+
+    /// Tear-free snapshot of SQLite's WalIndexHdr `(iChange, mxFrame, aSalt[0], aSalt[1])`.
+    /// Returns `None` if header copy 0 and copy 1 differ or look uninitialized.
+    fn stamp(&self) -> Option<[u32; 4]> {
+        const WALINDEX_VERSION: u32 = 3_007_000;
+        let base = self.ptr as *const AtomicU32;
+        let mut c0 = [0u32; 12];
+        let mut c1 = [0u32; 12];
+        for (i, dst) in c0.iter_mut().enumerate() {
+            *dst = unsafe { (&*base.add(i)).load(Ordering::Acquire) };
+        }
+        for (i, dst) in c1.iter_mut().enumerate() {
+            *dst = unsafe { (&*base.add(12 + i)).load(Ordering::Acquire) };
+        }
+        if c0 != c1 || c0[0] != WALINDEX_VERSION || (c0[3] & 0xff) != 1 {
+            return None;
+        }
+        Some([c0[2], c0[4], c0[8], c0[9]])
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ShmMap {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            extern "C" {
+                fn munmap(addr: *mut u8, len: usize) -> i32;
+            }
+            unsafe {
+                munmap(self.ptr as *mut u8, self.len);
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+struct ShmMap;
+
+#[cfg(not(unix))]
+impl ShmMap {
+    fn open(_dir: &Path) -> Option<Self> {
+        None
+    }
+    fn stamp(&self) -> Option<[u32; 4]> {
+        None
+    }
+}
+
+#[derive(Default)]
+struct KeyIndex {
+    hashes: HashSet<u64>,
+    stamp: Option<[u32; 4]>,
 }
 
 enum Op {
@@ -132,14 +239,47 @@ struct Touch {
     app: u32,
 }
 
+static NEXT_STORE_ID: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    static TLS_READERS: RefCell<Vec<(u64, Weak<Shared>, Connection)>> = RefCell::new(Vec::new());
+}
+
+fn touch_shard(id: i64) -> usize {
+    ((id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 60) as usize
+}
+
+fn sub_queued_bytes(queued: &AtomicUsize, amount: usize) {
+    if amount == 0 {
+        return;
+    }
+    let _ = queued.fetch_update(Ordering::AcqRel, Ordering::Relaxed, |cur| Some(cur.saturating_sub(amount)));
+}
+
+fn apply_signed_delta(atom: &AtomicU64, delta: i64) {
+    if delta >= 0 {
+        atom.fetch_add(delta as u64, Ordering::Relaxed);
+    } else {
+        let sub = delta.unsigned_abs();
+        let _ = atom.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| Some(cur.saturating_sub(sub)));
+    }
+}
+
 struct Shared {
+    store_id: u64,
     dir: PathBuf,
     readers: Mutex<Vec<Connection>>,
-    touches: Mutex<HashMap<i64, Touch>>,
+    reader_cap: usize,
+    touches: [Mutex<HashMap<i64, Touch>>; TOUCH_SHARDS],
+    key_index: RwLock<KeyIndex>,
+    shm: Mutex<Option<ShmMap>>,
     budget: AtomicU64,
     app: AtomicU32,
     bytes: AtomicU64,
     entries: AtomicU64,
+    queued_bytes: AtomicUsize,
+    coarse_now: AtomicI64,
+    closed: AtomicBool,
     counters: Counters,
     /// For tests: the clock the store uses (0: the real one)
     clock: AtomicU64,
@@ -151,6 +291,24 @@ impl Shared {
             0 => now_ms(),
             t => t as i64,
         }
+    }
+
+    fn coarse_or_test_now(&self) -> (i64, bool) {
+        match self.clock.load(Ordering::Relaxed) {
+            0 => {
+                let c = self.coarse_now.load(Ordering::Relaxed);
+                (if c != 0 { c } else { now_ms() }, false)
+            }
+            t => (t as i64, true),
+        }
+    }
+
+    fn shm_stamp(&self) -> Option<[u32; 4]> {
+        let mut guard = self.shm.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            *guard = ShmMap::open(&self.dir);
+        }
+        guard.as_ref().and_then(ShmMap::stamp)
     }
 
     fn blob_path(&self, id: i64) -> PathBuf {
@@ -175,6 +333,19 @@ fn open_connection(path: &Path) -> rusqlite::Result<Connection> {
         conn.pragma_update(None, "journal_mode", "WAL")?;
     }
     conn.pragma_update(None, "synchronous", "NORMAL")?;
+    Ok(conn)
+}
+
+fn open_reader_connection(path: &Path) -> rusqlite::Result<Connection> {
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.busy_timeout(Duration::from_secs(5))?;
+    conn.pragma_update(None, "query_only", true)?;
+    conn.pragma_update(None, "mmap_size", 268_435_456i64)?;
+    conn.pragma_update(None, "cache_size", -32_000i32)?;
+    conn.pragma_update(None, "temp_store", "MEMORY")?;
     Ok(conn)
 }
 
@@ -256,6 +427,7 @@ fn open_index(dir: &Path) -> Result<Connection> {
             let _ = fs::remove_dir_all(dir.join("blobs"));
             let _ = fs::remove_dir_all(dir.join("tmp"));
             fs::create_dir_all(dir.join("blobs"))?;
+            fs::create_dir_all(dir.join("tmp"))?;
             let mut conn = open_connection(&db)?;
             ensure_schema(&mut conn)?;
             Ok(conn)
@@ -264,10 +436,27 @@ fn open_index(dir: &Path) -> Result<Connection> {
     }
 }
 
+fn delete_ids_chunk(tx: &rusqlite::Transaction, ids: &[i64]) -> rusqlite::Result<()> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let mut sql = String::from("DELETE FROM entries WHERE id IN (");
+    for i in 0..ids.len() {
+        if i > 0 {
+            sql.push(',');
+        }
+        sql.push('?');
+    }
+    sql.push(')');
+    let mut stmt = tx.prepare(&sql)?;
+    stmt.execute(rusqlite::params_from_iter(ids.iter()))?;
+    Ok(())
+}
+
 /// Files of `blobs/` and `tmp/` that are not an entry's go once ORPHAN_AGE old (a crash between
 /// the rename and the commit, or another process's write that never committed); rows of files
 /// that are gone go at once (a file removed by hand)
-fn reconcile(conn: &Connection, dir: &Path, orphan_age: Duration) -> Result<()> {
+fn reconcile(conn: &mut Connection, dir: &Path, orphan_age: Duration) -> Result<()> {
     fs::create_dir_all(dir.join("tmp"))?;
     let old = |entry: &fs::DirEntry| {
         entry
@@ -283,14 +472,14 @@ fn reconcile(conn: &Connection, dir: &Path, orphan_age: Duration) -> Result<()> 
             let _ = fs::remove_file(entry.path());
         }
     }
-    let mut in_db = std::collections::HashSet::new();
+    let mut in_db = HashSet::new();
     {
         let mut stmt = conn.prepare("SELECT id FROM entries WHERE in_file = 1")?;
         for id in stmt.query_map([], |r| r.get::<_, i64>(0))? {
             in_db.insert(id?);
         }
     }
-    let mut on_disk = std::collections::HashSet::new();
+    let mut on_disk = HashSet::new();
     for entry in fs::read_dir(dir.join("blobs"))? {
         let entry = entry?;
         match entry.file_name().to_str().and_then(|n| n.parse::<i64>().ok()) {
@@ -303,10 +492,44 @@ fn reconcile(conn: &Connection, dir: &Path, orphan_age: Duration) -> Result<()> 
             _ => {}
         }
     }
-    for id in in_db.difference(&on_disk) {
-        conn.execute("DELETE FROM entries WHERE id = ?1", params![id])?;
+    let missing: Vec<i64> = in_db.difference(&on_disk).copied().collect();
+    if !missing.is_empty() {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for chunk in missing.chunks(500) {
+            delete_ids_chunk(&tx, chunk)?;
+        }
+        tx.commit()?;
     }
     Ok(())
+}
+
+fn load_key_hashes(conn: &Connection) -> rusqlite::Result<HashSet<u64>> {
+    let mut stmt = conn.prepare("SELECT ns, key FROM entries")?;
+    let mut hashes = HashSet::new();
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let ns = row.get_ref(0)?.as_str()?;
+        let key = row.get_ref(1)?.as_blob()?;
+        hashes.insert(hash_key(ns, key));
+    }
+    Ok(hashes)
+}
+
+fn refresh_key_index_consistent(conn: &Connection, shared: &Shared) {
+    let s1 = shared.shm_stamp();
+    let hashes = match load_key_hashes(conn) {
+        Ok(h) => h,
+        Err(_) => {
+            let mut idx = shared.key_index.write().unwrap_or_else(|e| e.into_inner());
+            idx.stamp = None;
+            idx.hashes.clear();
+            return;
+        }
+    };
+    let s2 = shared.shm_stamp();
+    let mut idx = shared.key_index.write().unwrap_or_else(|e| e.into_inner());
+    idx.hashes = hashes;
+    idx.stamp = if s1.is_some() && s1 == s2 { s1 } else { None };
 }
 
 impl Store {
@@ -317,39 +540,51 @@ impl Store {
     pub fn open_with(dir: &Path, options: Options) -> Result<Store> {
         let budget = options.budget;
         fs::create_dir_all(dir.join("blobs"))?;
-        let writer_conn = open_index(dir)?;
-        reconcile(&writer_conn, dir, options.orphan_age)?;
+        let mut writer_conn = open_index(dir)?;
+        reconcile(&mut writer_conn, dir, options.orphan_age)?;
         let (entries, bytes): (i64, i64) =
             writer_conn.query_row("SELECT COUNT(*), COALESCE(SUM(size), 0) FROM entries", [], |r| {
                 Ok((r.get(0)?, r.get(1)?))
             })?;
-        let mut readers = Vec::with_capacity(READERS);
-        for _ in 0..READERS {
-            readers.push(open_connection(&dir.join("index.sqlite"))?);
+        let reader_cap = reader_pool_cap();
+        let mut readers = Vec::with_capacity(reader_cap);
+        for _ in 0..reader_cap {
+            readers.push(open_reader_connection(&dir.join("index.sqlite"))?);
         }
+        let shm = ShmMap::open(dir);
+        let touches = std::array::from_fn(|_| Mutex::new(HashMap::new()));
         let shared = Arc::new(Shared {
+            store_id: NEXT_STORE_ID.fetch_add(1, Ordering::Relaxed),
             dir: dir.to_path_buf(),
             readers: Mutex::new(readers),
-            touches: Mutex::new(HashMap::new()),
+            reader_cap,
+            touches,
+            key_index: RwLock::new(KeyIndex::default()),
+            shm: Mutex::new(shm),
             budget: AtomicU64::new(budget),
             app: AtomicU32::new(0),
             bytes: AtomicU64::new(bytes as u64),
             entries: AtomicU64::new(entries as u64),
+            queued_bytes: AtomicUsize::new(0),
+            coarse_now: AtomicI64::new(now_ms()),
+            closed: AtomicBool::new(false),
             counters: Counters::default(),
             clock: AtomicU64::new(0),
         });
+        refresh_key_index_consistent(&writer_conn, &shared);
+
         let (tx, rx) = mpsc::channel();
         let writer_shared = shared.clone();
         let writer = std::thread::Builder::new()
             .name("shader-store writer".into())
-            .spawn(move || Writer { shared: writer_shared, conn: writer_conn }.run(rx))?;
+            .spawn(move || Writer { shared: writer_shared, conn: writer_conn, needs_recount: false }.run(rx))?;
         let store = Store { shared, tx: Mutex::new(tx), writer: Mutex::new(Some(writer)) };
         store.send(Op::Evict);
         Ok(store)
     }
 
     fn send(&self, op: Op) -> bool {
-        self.tx.lock().unwrap().send(op).is_ok()
+        self.tx.lock().unwrap_or_else(|e| e.into_inner()).send(op).is_ok()
     }
 
     pub fn set_app(&self, app: u32) {
@@ -366,30 +601,97 @@ impl Store {
         self.shared.clock.store(ms, Ordering::Relaxed);
     }
 
+    pub fn queued_bytes(&self) -> usize {
+        self.shared.queued_bytes.load(Ordering::Relaxed)
+    }
+
+    pub fn dropped(&self) -> u64 {
+        self.shared.counters.dropped.load(Ordering::Relaxed)
+    }
+
     fn with_reader<T>(&self, f: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> Result<T> {
-        let conn = {
-            let mut readers = self.shared.readers.lock().unwrap();
-            readers.pop()
-        };
-        let conn = match conn {
+        let store_id = self.shared.store_id;
+        let tls_conn = TLS_READERS.with(|cell| {
+            let mut list = cell.borrow_mut();
+            list.retain(|(_, w, _)| w.strong_count() > 0);
+            if let Some(pos) = list.iter().position(|(id, _, _)| *id == store_id) {
+                Some(list.swap_remove(pos).2)
+            } else {
+                None
+            }
+        });
+        let conn = match tls_conn {
             Some(c) => c,
-            None => open_connection(&self.shared.dir.join("index.sqlite"))?,
+            None => {
+                let pooled = {
+                    let mut readers = self.shared.readers.lock().unwrap_or_else(|e| e.into_inner());
+                    readers.pop()
+                };
+                match pooled {
+                    Some(c) => c,
+                    None => open_reader_connection(&self.shared.dir.join("index.sqlite"))?,
+                }
+            }
         };
         let res = f(&conn);
-        if res.is_ok() {
-            let mut readers = self.shared.readers.lock().unwrap();
-            if readers.len() < READERS {
-                readers.push(conn);
+        if res.is_ok() && !self.shared.closed.load(Ordering::Acquire) {
+            let overflow = TLS_READERS.with(|cell| {
+                let mut list = cell.borrow_mut();
+                if list.len() < 4 {
+                    list.push((store_id, Arc::downgrade(&self.shared), conn));
+                    None
+                } else {
+                    Some(conn)
+                }
+            });
+            if let Some(conn) = overflow {
+                let mut readers = self.shared.readers.lock().unwrap_or_else(|e| e.into_inner());
+                if readers.len() < self.shared.reader_cap {
+                    readers.push(conn);
+                }
             }
         }
         Ok(res?)
     }
 
+    fn record_touch(&self, id: i64, row_last_used: i64, row_app: u32) {
+        let app = self.shared.app.load(Ordering::Relaxed);
+        let (now, is_test_clock) = self.shared.coarse_or_test_now();
+        let shard = &self.shared.touches[touch_shard(id)];
+        if !is_test_clock && row_app == app && now.saturating_sub(row_last_used) < TOUCH_COOLDOWN_MS {
+            if let Ok(map) = shard.try_lock() {
+                if !map.contains_key(&id) {
+                    return;
+                }
+            }
+        }
+        let mut map = shard.lock().unwrap_or_else(|e| e.into_inner());
+        if !is_test_clock {
+            if let Some(prev) = map.get(&id) {
+                if prev.app == app && now.saturating_sub(prev.at) < TOUCH_COOLDOWN_MS {
+                    return;
+                }
+            } else if row_app == app && now.saturating_sub(row_last_used) < TOUCH_COOLDOWN_MS {
+                return;
+            }
+        }
+        map.insert(id, Touch { at: now, app });
+    }
+
     pub fn get(&self, ns: &str, key: &[u8]) -> Result<Option<Vec<u8>>> {
         check(ns, key, 0)?;
+        if let Some(live_stamp) = self.shared.shm_stamp() {
+            let h = hash_key(ns, key);
+            let idx = self.shared.key_index.read().unwrap_or_else(|e| e.into_inner());
+            if idx.stamp == Some(live_stamp) && !idx.hashes.contains(&h) {
+                self.shared.counters.misses.fetch_add(1, Ordering::Relaxed);
+                return Ok(None);
+            }
+        }
+
         let row = self.with_reader(|conn| {
             let mut stmt = conn.prepare_cached(
-                "SELECT id, size, crc, value, in_file FROM entries WHERE ns = ?1 AND key = ?2",
+                "SELECT id, size, crc, value, in_file, last_used, app FROM entries WHERE ns = ?1 AND key = ?2",
             )?;
             stmt.query_row(params![ns, key], |r| {
                 Ok((
@@ -398,11 +700,13 @@ impl Store {
                     r.get::<_, u32>(2)?,
                     r.get::<_, Option<Vec<u8>>>(3)?,
                     r.get::<_, bool>(4)?,
+                    r.get::<_, i64>(5)?,
+                    r.get::<_, u32>(6)?,
                 ))
             })
             .optional()
         })?;
-        let Some((id, size, crc, inline, in_file)) = row else {
+        let Some((id, size, crc, inline, in_file, row_last_used, row_app)) = row else {
             self.shared.counters.misses.fetch_add(1, Ordering::Relaxed);
             return Ok(None);
         };
@@ -421,8 +725,7 @@ impl Store {
         };
         match value {
             Some(v) if v.len() as i64 == size && crc32fast::hash(&v) == crc => {
-                let app = self.shared.app.load(Ordering::Relaxed);
-                self.shared.touches.lock().unwrap().insert(id, Touch { at: self.shared.now(), app });
+                self.record_touch(id, row_last_used, row_app);
                 self.shared.counters.hits.fetch_add(1, Ordering::Relaxed);
                 Ok(Some(v))
             }
@@ -440,6 +743,23 @@ impl Store {
     pub fn put(&self, ns: &str, key: &[u8], value: &[u8]) -> Result<()> {
         check(ns, key, value.len())?;
         self.shared.counters.puts.fetch_add(1, Ordering::Relaxed);
+        let size = value.len();
+        let mut cur = self.shared.queued_bytes.load(Ordering::Relaxed);
+        loop {
+            if cur >= MAX_QUEUED_BYTES || (cur > 0 && cur.saturating_add(size) > MAX_QUEUED_BYTES) {
+                self.shared.counters.dropped.fetch_add(1, Ordering::Relaxed);
+                return Ok(());
+            }
+            match self.shared.queued_bytes.compare_exchange_weak(
+                cur,
+                cur + size,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
         let op = Op::Put {
             ns: ns.to_owned(),
             key: key.to_vec(),
@@ -450,6 +770,7 @@ impl Store {
         if self.send(op) {
             Ok(())
         } else {
+            sub_queued_bytes(&self.shared.queued_bytes, size);
             Err(Error::Closed)
         }
     }
@@ -551,10 +872,12 @@ impl Store {
     }
 
     pub fn close(&self) {
-        let writer = self.writer.lock().unwrap().take();
+        let writer = self.writer.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(writer) = writer {
             self.send(Op::Close);
             let _ = writer.join();
+            self.shared.closed.store(true, Ordering::Release);
+            self.shared.readers.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
     }
 }
@@ -604,12 +927,18 @@ impl StagedBlob {
     fn stage(dir: &Path, value: &[u8]) -> io::Result<Self> {
         let tmp_dir = dir.join("tmp");
         let pid = std::process::id();
+        let mut retried_dir = false;
         loop {
             let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
             let path = tmp_dir.join(format!("stage.{pid}.{seq}"));
             let mut f = match fs::OpenOptions::new().write(true).create_new(true).open(&path) {
                 Ok(f) => f,
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) if e.kind() == io::ErrorKind::NotFound && !retried_dir => {
+                    retried_dir = true;
+                    fs::create_dir_all(&tmp_dir)?;
+                    continue;
+                }
                 Err(e) => return Err(e),
             };
             if let Err(e) = f.write_all(value) {
@@ -648,12 +977,40 @@ enum BatchOp {
     ClearApp(u32),
 }
 
+enum Waiter {
+    Flush(Sender<bool>),
+    Control(Sender<bool>),
+}
+
+struct PreparedBatch {
+    ops: Vec<BatchOp>,
+    waiters: Vec<Waiter>,
+    evict: bool,
+    closing: bool,
+    staging_failed: bool,
+}
+
+#[derive(Default)]
+struct BatchDelta {
+    entries: i64,
+    bytes: i64,
+}
+
+fn drain_touches(shared: &Shared) -> Vec<(i64, Touch)> {
+    let mut all = Vec::new();
+    for shard in &shared.touches {
+        let mut map = shard.lock().unwrap_or_else(|e| e.into_inner());
+        all.extend(map.drain());
+    }
+    all
+}
+
 fn restore_touches(shared: &Shared, touches: Vec<(i64, Touch)>) {
     if touches.is_empty() {
         return;
     }
-    let mut map = shared.touches.lock().unwrap();
     for (id, touch) in touches {
+        let mut map = shared.touches[touch_shard(id)].lock().unwrap_or_else(|e| e.into_inner());
         map.entry(id)
             .and_modify(|cur| {
                 if touch.at > cur.at {
@@ -667,6 +1024,7 @@ fn restore_touches(shared: &Shared, touches: Vec<(i64, Touch)>) {
 struct Writer {
     shared: Arc<Shared>,
     conn: Connection,
+    needs_recount: bool,
 }
 
 impl Writer {
@@ -677,6 +1035,7 @@ impl Writer {
                 Err(RecvTimeoutError::Timeout) => None,
                 Err(RecvTimeoutError::Disconnected) => Some(Op::Close),
             };
+            self.shared.coarse_now.store(now_ms(), Ordering::Relaxed);
             let mut ops: Vec<Op> = first.into_iter().collect();
             while ops.len() < BATCH_MAX {
                 match rx.try_recv() {
@@ -684,89 +1043,93 @@ impl Writer {
                     Err(_) => break,
                 }
             }
-            let closing = ops.iter().any(|op| matches!(op, Op::Close));
-            let mut waiters = Vec::new();
-            let mut evict = false;
-            let mut ok = match self.prepare_batch(ops, &mut waiters, &mut evict) {
-                Ok(staged) => match self.batch(staged) {
-                    Ok(()) => true,
-                    Err(e) => {
-                        eprintln!("shader-store: write batch failed: {e}");
-                        false
-                    }
-                },
+            let prepared = self.prepare_batch(ops);
+            let batch_ok = match self.batch(prepared.ops) {
+                Ok(()) => true,
                 Err(e) => {
-                    eprintln!("shader-store: write batch staging failed: {e}");
+                    eprintln!("shader-store: write batch failed: {e}");
                     false
                 }
             };
-            if evict || self.shared.bytes.load(Ordering::Relaxed) > self.shared.budget.load(Ordering::Relaxed) {
+            let mut evict_ok = true;
+            if prepared.evict
+                || self.shared.bytes.load(Ordering::Relaxed) > self.shared.budget.load(Ordering::Relaxed)
+            {
                 if let Err(e) = self.evict() {
                     eprintln!("shader-store: eviction failed: {e}");
-                    ok = false;
+                    evict_ok = false;
                 }
             }
-            for waiter in waiters {
-                let _ = waiter.send(ok);
+            for waiter in prepared.waiters {
+                match waiter {
+                    Waiter::Control(tx) => {
+                        let _ = tx.send(batch_ok && evict_ok);
+                    }
+                    Waiter::Flush(tx) => {
+                        let _ = tx.send(batch_ok && evict_ok && !prepared.staging_failed);
+                    }
+                }
             }
-            if closing {
+            if prepared.closing {
+                self.shared.queued_bytes.store(0, Ordering::Relaxed);
                 break;
             }
         }
     }
 
-    fn prepare_batch(
-        &mut self,
-        ops: Vec<Op>,
-        waiters: &mut Vec<Sender<bool>>,
-        evict: &mut bool,
-    ) -> Result<Vec<BatchOp>> {
-        let mut staged = Vec::with_capacity(ops.len());
-        let mut staging_err: Option<Error> = None;
+    fn prepare_batch(&mut self, ops: Vec<Op>) -> PreparedBatch {
+        let mut out = Vec::with_capacity(ops.len());
+        let mut waiters = Vec::new();
+        let mut evict = false;
+        let mut closing = false;
+        let mut staging_failed = false;
         for op in ops {
             match op {
-                Op::Flush(waiter) => waiters.push(waiter),
-                Op::Evict => *evict = true,
-                Op::Close => {}
+                Op::Flush(waiter) => waiters.push(Waiter::Flush(waiter)),
+                Op::Evict => evict = true,
+                Op::Close => closing = true,
                 Op::Clear(done) => {
-                    waiters.push(done);
-                    staged.push(BatchOp::Clear);
+                    waiters.push(Waiter::Control(done));
+                    out.push(BatchOp::Clear);
                 }
                 Op::ClearApp { app, done } => {
-                    waiters.push(done);
-                    staged.push(BatchOp::ClearApp(app));
+                    waiters.push(Waiter::Control(done));
+                    out.push(BatchOp::ClearApp(app));
                 }
-                Op::Delete { id } => staged.push(BatchOp::Delete(id)),
+                Op::Delete { id } => out.push(BatchOp::Delete(id)),
                 Op::Put { ns, key, value, at, app } => {
-                    if staging_err.is_some() {
-                        continue;
-                    }
                     let size = value.len();
+                    sub_queued_bytes(&self.shared.queued_bytes, size);
                     let crc = crc32fast::hash(&value);
                     let payload = if size > INLINE_MAX {
                         match StagedBlob::stage(&self.shared.dir, &value) {
                             Ok(blob) => StagedPayload::Staged(blob),
                             Err(e) => {
-                                staging_err = Some(e.into());
+                                eprintln!("shader-store: blob staging failed (skipping put): {e}");
+                                staging_failed = true;
                                 continue;
                             }
                         }
                     } else {
                         StagedPayload::Inline(value)
                     };
-                    staged.push(BatchOp::Put { ns, key, size, crc, payload, at, app });
+                    out.push(BatchOp::Put { ns, key, size, crc, payload, at, app });
                 }
             }
         }
-        if let Some(e) = staging_err {
-            return Err(e);
-        }
-        Ok(staged)
+        PreparedBatch { ops: out, waiters, evict, closing, staging_failed }
     }
 
     fn batch(&mut self, ops: Vec<BatchOp>) -> Result<()> {
-        let touches: Vec<(i64, Touch)> = self.shared.touches.lock().unwrap().drain().collect();
+        if self.needs_recount && self.recount().is_ok() {
+            self.needs_recount = false;
+        }
+        let touches = drain_touches(&self.shared);
+        if ops.is_empty() && touches.is_empty() {
+            return Ok(());
+        }
         let shared = self.shared.clone();
+        let pre_stamp = shared.shm_stamp();
         // IMMEDIATE: take the write lock first (waiting for another process' writer up to the busy
         // timeout); a deferred transaction that reads first fails at once when it upgrades
         let tx = match self.conn.transaction_with_behavior(TransactionBehavior::Immediate) {
@@ -777,10 +1140,14 @@ impl Writer {
             }
         };
         let mut files = Files::default();
+        let mut delta = BatchDelta::default();
+        let mut added_hashes = Vec::new();
+        let mut cleared_all = false;
+        let mut need_index_rebuild = false;
         let result = (|| -> Result<()> {
             // Reads happened before the ops queued after them: a game's clear or an eviction
             // in this batch must see who used an entry last
-            {
+            if !touches.is_empty() {
                 let mut stmt = tx
                     .prepare_cached("UPDATE entries SET last_used = MAX(last_used, ?2), app = ?3 WHERE id = ?1")?;
                 for (id, touch) in &touches {
@@ -790,28 +1157,63 @@ impl Writer {
             for op in ops {
                 match op {
                     BatchOp::Put { ns, key, size, crc, payload, at, app } => {
-                        put(&tx, &shared, &mut files, &ns, &key, size, crc, payload, at, app)?
-                    }
-                    BatchOp::Delete(id) => delete(&tx, &shared, &mut files, id)?,
-                    BatchOp::Clear => {
-                        let ids: Vec<i64> = {
-                            let mut stmt = tx.prepare_cached("SELECT id FROM entries")?;
-                            let rows = stmt.query_map([], |r| r.get(0))?;
-                            rows.collect::<rusqlite::Result<_>>()?
-                        };
-                        for id in ids {
-                            delete(&tx, &shared, &mut files, id)?;
+                        let replaced = put(&tx, &shared, &mut files, &mut delta, &ns, &key, size, crc, payload, at, app)?;
+                        if replaced {
+                            need_index_rebuild = true;
+                        } else {
+                            added_hashes.push(hash_key(&ns, &key));
                         }
+                    }
+                    BatchOp::Delete(id) => {
+                        if delete(&tx, &shared, &mut files, &mut delta, id)? {
+                            need_index_rebuild = true;
+                        }
+                    }
+                    BatchOp::Clear => {
+                        let mut deleted_blobs = Vec::new();
+                        {
+                            let mut stmt = tx.prepare_cached("SELECT id FROM entries WHERE in_file = 1")?;
+                            let rows = stmt.query_map([], |r| r.get::<_, i64>(0))?;
+                            for id in rows {
+                                deleted_blobs.push(id?);
+                            }
+                        }
+                        let (count, total_bytes): (i64, i64) = tx.query_row(
+                            "SELECT COUNT(*), COALESCE(SUM(size), 0) FROM entries",
+                            [],
+                            |r| Ok((r.get(0)?, r.get(1)?)),
+                        )?;
+                        tx.execute("DELETE FROM entries", [])?;
+                        for id in deleted_blobs {
+                            files.removed.push(shared.blob_path(id));
+                        }
+                        delta.entries -= count;
+                        delta.bytes -= total_bytes;
+                        cleared_all = true;
+                        added_hashes.clear();
+                        need_index_rebuild = false;
                     }
                     BatchOp::ClearApp(app) => {
-                        let ids: Vec<i64> = {
-                            let mut stmt = tx.prepare_cached("SELECT id FROM entries WHERE app = ?1")?;
-                            let rows = stmt.query_map(params![app], |r| r.get(0))?;
-                            rows.collect::<rusqlite::Result<_>>()?
-                        };
-                        for id in ids {
-                            delete(&tx, &shared, &mut files, id)?;
+                        let mut deleted_blobs = Vec::new();
+                        {
+                            let mut stmt = tx.prepare_cached("SELECT id FROM entries WHERE app = ?1 AND in_file = 1")?;
+                            let rows = stmt.query_map(params![app], |r| r.get::<_, i64>(0))?;
+                            for id in rows {
+                                deleted_blobs.push(id?);
+                            }
                         }
+                        let (count, total_bytes): (i64, i64) = tx.query_row(
+                            "SELECT COUNT(*), COALESCE(SUM(size), 0) FROM entries WHERE app = ?1",
+                            params![app],
+                            |r| Ok((r.get(0)?, r.get(1)?)),
+                        )?;
+                        tx.execute("DELETE FROM entries WHERE app = ?1", params![app])?;
+                        for id in deleted_blobs {
+                            files.removed.push(shared.blob_path(id));
+                        }
+                        delta.entries -= count;
+                        delta.bytes -= total_bytes;
+                        need_index_rebuild = true;
                     }
                 }
             }
@@ -820,12 +1222,40 @@ impl Writer {
         match result.and_then(|()| tx.commit().map_err(Error::from)) {
             Ok(()) => {
                 files.committed();
+                apply_signed_delta(&shared.entries, delta.entries);
+                apply_signed_delta(&shared.bytes, delta.bytes);
+                let post_stamp = shared.shm_stamp();
+                let clean_single_step = matches!(
+                    (pre_stamp, post_stamp),
+                    (Some(a), Some(b)) if b[0] == a[0].wrapping_add(1) && b[2] == a[2] && b[3] == a[3]
+                );
+                if need_index_rebuild {
+                    refresh_key_index_consistent(&self.conn, &shared);
+                } else {
+                    let mut idx = shared.key_index.write().unwrap_or_else(|e| e.into_inner());
+                    if cleared_all {
+                        idx.hashes.clear();
+                        idx.hashes.extend(added_hashes);
+                        idx.stamp = if clean_single_step { post_stamp } else { None };
+                    } else if clean_single_step && idx.stamp == pre_stamp {
+                        idx.hashes.extend(added_hashes);
+                        idx.stamp = post_stamp;
+                    } else {
+                        drop(idx);
+                        refresh_key_index_consistent(&self.conn, &shared);
+                    }
+                }
                 Ok(())
             }
             Err(e) => {
                 files.rolled_back();
                 restore_touches(&shared, touches);
-                let _ = self.recount();
+                if self.recount().is_err() {
+                    self.needs_recount = true;
+                } else {
+                    self.needs_recount = false;
+                }
+                refresh_key_index_consistent(&self.conn, &shared);
                 Err(e)
             }
         }
@@ -842,39 +1272,69 @@ impl Writer {
     /// Least recently used entries go until the store is at EVICT_TARGET_PERCENT of the budget.
     /// The total is recounted first: another process may have written to the same store.
     fn evict(&mut self) -> Result<()> {
-        self.recount()?;
+        if let Err(e) = self.recount() {
+            self.needs_recount = true;
+            return Err(e);
+        }
+        self.needs_recount = false;
         let budget = self.shared.budget.load(Ordering::Relaxed);
-        if self.shared.bytes.load(Ordering::Relaxed) <= budget {
+        let mut running_bytes = self.shared.bytes.load(Ordering::Relaxed);
+        if running_bytes <= budget {
             return Ok(());
         }
         let target = (budget as u128 * EVICT_TARGET_PERCENT as u128 / 100) as u64;
         let shared = self.shared.clone();
-        while shared.bytes.load(Ordering::Relaxed) > target {
+        let mut evicted_any = false;
+        while running_bytes > target {
             let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let victims: Vec<i64> = {
-                let mut stmt = tx.prepare_cached("SELECT id FROM entries ORDER BY last_used, id LIMIT 256")?;
-                let rows = stmt.query_map([], |r| r.get(0))?;
+            let victims: Vec<(i64, i64, bool)> = {
+                let mut stmt =
+                    tx.prepare_cached("SELECT id, size, in_file FROM entries ORDER BY last_used, id LIMIT 256")?;
+                let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
                 rows.collect::<rusqlite::Result<_>>()?
             };
             if victims.is_empty() {
                 break;
             }
             let mut files = Files::default();
-            for id in victims {
-                if shared.bytes.load(Ordering::Relaxed) <= target {
+            let mut victim_ids = Vec::with_capacity(victims.len());
+            let mut bytes_freed: i64 = 0;
+            for (id, size, in_file) in victims {
+                if running_bytes <= target {
                     break;
                 }
-                delete(&tx, &shared, &mut files, id)?;
-                shared.counters.evicted.fetch_add(1, Ordering::Relaxed);
+                victim_ids.push(id);
+                if in_file {
+                    files.removed.push(shared.blob_path(id));
+                }
+                bytes_freed += size;
+                running_bytes = running_bytes.saturating_sub(size.max(0) as u64);
             }
+            if victim_ids.is_empty() {
+                break;
+            }
+            delete_ids_chunk(&tx, &victim_ids)?;
+            let evict_count = victim_ids.len() as u64;
             match tx.commit() {
-                Ok(()) => files.committed(),
+                Ok(()) => {
+                    files.committed();
+                    apply_signed_delta(&shared.entries, -(evict_count as i64));
+                    apply_signed_delta(&shared.bytes, -bytes_freed);
+                    shared.counters.evicted.fetch_add(evict_count, Ordering::Relaxed);
+                    evicted_any = true;
+                }
                 Err(e) => {
                     files.rolled_back();
-                    self.recount()?;
+                    if self.recount().is_err() {
+                        self.needs_recount = true;
+                    }
+                    refresh_key_index_consistent(&self.conn, &shared);
                     return Err(e.into());
                 }
             }
+        }
+        if evicted_any {
+            refresh_key_index_consistent(&self.conn, &shared);
         }
         Ok(())
     }
@@ -908,6 +1368,7 @@ fn put(
     tx: &rusqlite::Transaction,
     shared: &Shared,
     files: &mut Files,
+    delta: &mut BatchDelta,
     ns: &str,
     key: &[u8],
     size: usize,
@@ -915,13 +1376,14 @@ fn put(
     mut payload: StagedPayload,
     at: i64,
     app: u32,
-) -> Result<()> {
+) -> Result<bool> {
     let old: Option<i64> = {
         let mut stmt = tx.prepare_cached("SELECT id FROM entries WHERE ns = ?1 AND key = ?2")?;
         stmt.query_row(params![ns, key], |r| r.get(0)).optional()?
     };
+    let mut replaced = false;
     if let Some(id) = old {
-        delete(tx, shared, files, id)?;
+        replaced = delete(tx, shared, files, delta, id)?;
     }
     let (inline, in_file) = match &payload {
         StagedPayload::Inline(v) => (Some(v.as_slice()), false),
@@ -935,22 +1397,28 @@ fn put(
         stmt.execute(params![ns, key, size as i64, crc, inline, in_file, at, app])?;
     }
     let id = tx.last_insert_rowid();
-    shared.bytes.fetch_add(size as u64, Ordering::Relaxed);
-    shared.entries.fetch_add(1, Ordering::Relaxed);
+    delta.bytes += size as i64;
+    delta.entries += 1;
     if let StagedPayload::Staged(blob) = &mut payload {
         let path = shared.blob_path(id);
         blob.move_to(&path)?;
         files.written.push(path);
     }
-    Ok(())
+    Ok(replaced)
 }
 
-fn delete(tx: &rusqlite::Transaction, shared: &Shared, files: &mut Files, id: i64) -> Result<()> {
+fn delete(
+    tx: &rusqlite::Transaction,
+    shared: &Shared,
+    files: &mut Files,
+    delta: &mut BatchDelta,
+    id: i64,
+) -> Result<bool> {
     let row: Option<(i64, bool)> = {
         let mut stmt = tx.prepare_cached("SELECT size, in_file FROM entries WHERE id = ?1")?;
         stmt.query_row(params![id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?
     };
-    let Some((size, in_file)) = row else { return Ok(()) };
+    let Some((size, in_file)) = row else { return Ok(false) };
     {
         let mut stmt = tx.prepare_cached("DELETE FROM entries WHERE id = ?1")?;
         stmt.execute(params![id])?;
@@ -958,9 +1426,9 @@ fn delete(tx: &rusqlite::Transaction, shared: &Shared, files: &mut Files, id: i6
     if in_file {
         files.removed.push(shared.blob_path(id));
     }
-    shared.bytes.fetch_sub((size as u64).min(shared.bytes.load(Ordering::Relaxed)), Ordering::Relaxed);
-    shared.entries.fetch_sub(1u64.min(shared.entries.load(Ordering::Relaxed)), Ordering::Relaxed);
-    Ok(())
+    delta.bytes -= size;
+    delta.entries -= 1;
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -977,26 +1445,25 @@ mod tests {
         s.put("dxmt", b"k2", b"v2").unwrap();
         assert!(s.flush());
 
-        let initial_handles: Vec<usize> = {
+        let expected_cap = reader_pool_cap();
+        {
             let readers = s.shared.readers.lock().unwrap();
-            assert_eq!(readers.len(), READERS);
-            readers.iter().map(|c| unsafe { c.handle() as usize }).collect()
-        };
+            assert_eq!(readers.len(), expected_cap);
+        }
 
+        let mut seen = HashSet::new();
         for _ in 0..50 {
             let apps = s.usage_by_app_cached().unwrap();
             assert_eq!(apps.len(), 2);
             let nss = s.usage_by_namespace_cached().unwrap();
             assert_eq!(nss.len(), 2);
+            s.with_reader(|conn| {
+                seen.insert(unsafe { conn.handle() as usize });
+                Ok(())
+            })
+            .unwrap();
         }
-
-        let after_handles: Vec<usize> = {
-            let readers = s.shared.readers.lock().unwrap();
-            assert_eq!(readers.len(), READERS);
-            readers.iter().map(|c| unsafe { c.handle() as usize }).collect()
-        };
-        let initial_set: std::collections::HashSet<usize> = initial_handles.into_iter().collect();
-        let after_set: std::collections::HashSet<usize> = after_handles.into_iter().collect();
-        assert_eq!(initial_set, after_set, "usage queries must reuse pooled reader connections");
+        assert_eq!(seen.len(), 1, "repeated queries on one thread must reuse one thread-local reader");
+        assert!(s.shared.readers.lock().unwrap().len() <= expected_cap);
     }
 }

@@ -23,7 +23,10 @@ marker="# steamac frame latency (steamac.frame_latency): dxgi.maxFrameLatency = 
 
 on=0
 for w in $(cat "$cmdline" 2>/dev/null); do
-    case $w in steamac.frame_latency=1) on=1 ;; esac
+    case $w in
+        steamac.frame_latency=1) on=1 ;;
+        steamac.frame_latency=*) on=0 ;;
+    esac
 done
 
 # The file without the block this script writes: the marker line and the option line after it.
