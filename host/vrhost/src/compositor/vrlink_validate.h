@@ -23,6 +23,7 @@ inline uint32_t vrl_format_bpe(uint32_t mtl_format)
 		case 71: // MTLPixelFormatRGBA8Unorm_sRGB
 		case 80: // MTLPixelFormatBGRA8Unorm
 		case 81: // MTLPixelFormatBGRA8Unorm_sRGB
+		case 90: // MTLPixelFormatRGB10A2Unorm
 			return 4;
 		case 115: // MTLPixelFormatRGBA16Float
 			return 8;

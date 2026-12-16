@@ -44,6 +44,7 @@ int main()
 	CHECK(vrl_swapchain_ok(chain(1, 1, 70, 1)));
 	CHECK(vrl_swapchain_ok(chain(16384, 1, 71, 2)));
 	CHECK(vrl_swapchain_ok(chain(1, 16384, 81, 3)));
+	CHECK(vrl_swapchain_ok(chain(100, 100, 90, 3)));
 	CHECK(vrl_swapchain_ok(chain(16384, 16384, 115, 4)));
 	CHECK(not vrl_swapchain_ok(chain(0, 100)));
 	CHECK(not vrl_swapchain_ok(chain(100, 0)));

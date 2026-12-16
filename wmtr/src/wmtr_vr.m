@@ -2,8 +2,10 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <IOSurface/IOSurface.h>
+#include <dispatch/dispatch.h>
 #include <servers/bootstrap.h>
 #include <mach/mach.h>
+#include <objc/message.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <stdatomic.h>
@@ -40,8 +42,9 @@ _Static_assert(sizeof(struct svr_wmtvr_submit) == sizeof(struct WMTVRSubmitInfo)
 #define STATUS_NOT_SUPPORTED ((int)0xC00000BB)
 #define STATUS_UNSUCCESSFUL ((int)0xC0000001)
 
-#define VR_IMAGES 3 /* per eye: one being written, one in the compositor, one spare */
+#define VR_IMAGES 3 /* Copy #2 fallback images per eye */
 #define VR_SIGNALS 64 /* DXMT signals its queue event once per command chunk: several frames' worth */
+#define VR_EVENT_CACHE 32
 
 struct vr_active_blit {
   uint64_t seq;
@@ -58,10 +61,28 @@ struct vr_gate {
 };
 
 struct vr_swapchain {
-  uint32_t id, width, height, format, flags;
+  _Atomic uint32_t id;
+  uint32_t width, height, format, flags;
   IOSurfaceRef surface[VR_IMAGES];
   id<MTLTexture> image[VR_IMAGES];
   _Atomic int busy[VR_IMAGES]; /* between the blit and VRL_RELEASE */
+};
+
+struct vr_direct_swapchain {
+  _Atomic uint32_t id;
+  uint32_t tex_w, tex_h, format, flags;
+  uint32_t count;
+  IOSurfaceID ios_id[VRL_MAX_IMAGES];
+  IOSurfaceRef surface[VRL_MAX_IMAGES];
+  _Atomic int busy[VRL_MAX_IMAGES];
+  id<MTLSharedEvent> sig_ev[VRL_MAX_IMAGES];
+  uint64_t sig_val[VRL_MAX_IMAGES];
+};
+
+struct vr_event_entry {
+  id<MTLSharedEvent> ev;
+  uint32_t id;
+  uint64_t last_used;
 };
 
 struct wmtr_vr {
@@ -70,14 +91,27 @@ struct wmtr_vr {
   mach_port_t service;
   id<MTLDevice> device;
   id<MTLCommandQueue> queue;
-  struct vr_swapchain sc[2]; /* one per eye; ids 1 and 2 */
+  id<MTLCommandBuffer> last_cb;
+  id<MTLSharedEvent> copy_ev;
+  uint64_t copy_val;
+  uint32_t copy_ev_id;
+  MTLSharedEventListener *listener;
+  dispatch_queue_t listener_queue;
+  struct vr_swapchain sc[2]; /* Copy #2 staging swapchains */
+  struct vr_direct_swapchain direct_sc[2]; /* zero-copy IOSurface swapchains */
+  struct vr_event_entry ev_cache[VR_EVENT_CACHE];
+  uint32_t next_ev_id;
+  uint64_t ev_lru_seq;
   uint32_t generation;       /* bumps swapchain ids on recreate: id = eye + 1 + 2 * generation */
+  _Atomic uint32_t host_caps;
   _Atomic uint64_t submits, sent, dropped, released, errors, swapchains;
-  int warned;
-  _Atomic int inflight; /* command buffers whose completion handler has not run */
+  _Atomic int warned;
+  _Atomic int inflight; /* command buffers / listeners whose completion handler has not run */
   struct vr_gate *gate;
   struct vr_active_blit *blits_head, *blits_tail;
   uint64_t blit_seq;
+  /* submit serialization across multi-context shared_vr */
+  pthread_mutex_t submit_lock;
   /* newest host state for the guest's polls; under `lock` (the reader thread and the executor both drain) */
   pthread_mutex_t lock;
   pthread_t reader;
@@ -85,6 +119,10 @@ struct wmtr_vr {
   struct vrl_state state;
   struct vrl_timing timing;
   struct wmtr_vr_cadence cadence; /* SVR_FRAME ids/times (wmtr_vr_frame_cadence), under `lock` */
+  /* poll deduplication for SVR_FRAME retries while awaiting pacer frame */
+  int poll_valid;
+  uint64_t poll_guest, poll_host, poll_id;
+  int64_t poll_wake, poll_disp;
   struct vrl_poses poses;
   struct vrl_input input;
   _Atomic uint64_t queries, haptics;
@@ -114,7 +152,7 @@ now_ns(void) {
 
 static void
 vr_log(struct wmtr_vr *vr, const char *msg) {
-  if (vr->warned++ < 16) fprintf(stderr, "wmtr-vr: %s\n", msg);
+  if (atomic_fetch_add(&vr->warned, 1) < 16) fprintf(stderr, "wmtr-vr: %s\n", msg);
 }
 
 /* IOSurface layout for the pixel formats VR eye textures use */
@@ -124,6 +162,7 @@ format_info(uint32_t mtl, uint32_t *fourcc, uint32_t *bpe) {
   case MTLPixelFormatRGBA8Unorm: case MTLPixelFormatRGBA8Unorm_sRGB: *fourcc = 'RGBA'; *bpe = 4; return 1;
   case MTLPixelFormatBGRA8Unorm: case MTLPixelFormatBGRA8Unorm_sRGB: *fourcc = 'BGRA'; *bpe = 4; return 1;
   case MTLPixelFormatRGBA16Float: *fourcc = 'RGhA'; *bpe = 8; return 1;
+  case MTLPixelFormatRGB10A2Unorm: *fourcc = 0; *bpe = 4; return 1;
   default: return 0;
   }
 }
@@ -144,6 +183,28 @@ service_port(struct wmtr_vr *vr) {
   return vr->service;
 }
 
+static struct vr_gate *
+gate_ref(struct vr_gate *g) {
+  if (g) atomic_fetch_add(&g->refs, 1);
+  return g;
+}
+
+static void
+gate_unref(struct vr_gate *g) {
+  if (g && atomic_fetch_sub(&g->refs, 1) == 1) free(g);
+}
+
+static os_unfair_lock null_cpu_sig_lock = OS_UNFAIR_LOCK_INIT;
+
+static void
+signal_cpu_event(struct vr_gate *gate, id<MTLSharedEvent> ev, uint64_t val) {
+  if (!ev || !val) return;
+  os_unfair_lock *lk = gate ? &gate->cpu_sig_lock : &null_cpu_sig_lock;
+  os_unfair_lock_lock(lk);
+  if (ev.signaledValue < val) ev.signaledValue = val;
+  os_unfair_lock_unlock(lk);
+}
+
 static void
 swapchain_free(struct vr_swapchain *s) {
   for (int i = 0; i < VR_IMAGES; i++) {
@@ -152,37 +213,45 @@ swapchain_free(struct vr_swapchain *s) {
     s->surface[i] = NULL;
     atomic_store(&s->busy[i], 0);
   }
-  s->id = 0;
+  atomic_store(&s->id, 0);
 }
 
-/* (re)create eye `eye`'s swapchain: images, ports to the host (Mach first), then VRL_SWAPCHAIN */
+static void
+direct_swapchain_reset(struct vr_direct_swapchain *s, struct vr_gate *gate) {
+  atomic_store(&s->id, 0);
+  for (uint32_t i = 0; i < VRL_MAX_IMAGES; i++) {
+    id<MTLSharedEvent> ev = s->sig_ev[i];
+    uint64_t val = s->sig_val[i];
+    s->sig_ev[i] = nil;
+    s->sig_val[i] = 0;
+    if (ev) {
+      signal_cpu_event(gate, ev, val);
+      [ev release];
+    }
+    if (s->surface[i]) CFRelease(s->surface[i]);
+    s->surface[i] = NULL;
+    s->ios_id[i] = 0;
+    atomic_store(&s->busy[i], 0);
+  }
+  s->count = 0;
+  s->tex_w = s->tex_h = s->format = s->flags = 0;
+}
+
 static int
-swapchain_make(struct wmtr_vr *vr, int eye, uint32_t w, uint32_t h, uint32_t format, uint32_t flags) {
-  struct vr_swapchain *s = &vr->sc[eye];
-  uint32_t fourcc, bpe;
-  if (!format_info(format, &fourcc, &bpe)) { vr_log(vr, "unsupported eye texture format"); return 0; }
+send_mach_swapchain(struct wmtr_vr *vr, uint32_t sc_id, IOSurfaceRef const *surfaces, uint32_t count,
+                    uint32_t width, uint32_t height, uint32_t format, uint32_t flags) {
   mach_port_t svc = service_port(vr);
   if (svc == MACH_PORT_NULL) { vr_log(vr, "vrhost mach service not found"); return 0; }
-  swapchain_free(s);
-  vr->generation++;
-  s->id = (uint32_t)eye + 1 + 2 * vr->generation;
-  s->width = w; s->height = h; s->format = format; s->flags = flags;
   struct vrl_mach_swapchain m;
   memset(&m, 0, sizeof m);
-  for (int i = 0; i < VR_IMAGES; i++) {
-    NSDictionary *props = @{
-      (id)kIOSurfaceWidth : @(w), (id)kIOSurfaceHeight : @(h), (id)kIOSurfaceBytesPerElement : @(bpe),
-      (id)kIOSurfacePixelFormat : @(fourcc),
-    };
-    s->surface[i] = IOSurfaceCreate((CFDictionaryRef)props);
-    if (!s->surface[i]) { swapchain_free(s); vr_log(vr, "IOSurfaceCreate failed"); return 0; }
-    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format width:w height:h mipmapped:NO];
-    d.usage = MTLTextureUsageShaderRead;
-    d.storageMode = MTLStorageModeShared;
-    s->image[i] = [vr->device newTextureWithDescriptor:d iosurface:s->surface[i] plane:0];
-    if (!s->image[i]) { swapchain_free(s); vr_log(vr, "IOSurface texture failed"); return 0; }
-    m.ports[i].name = IOSurfaceCreateMachPort(s->surface[i]);
+  for (uint32_t i = 0; i < count; i++) {
+    m.ports[i].name = IOSurfaceCreateMachPort(surfaces[i]);
     m.ports[i].disposition = MACH_MSG_TYPE_MOVE_SEND;
+    m.ports[i].type = MACH_MSG_PORT_DESCRIPTOR;
+  }
+  for (uint32_t i = count; i < VRL_MAX_IMAGES; i++) {
+    m.ports[i].name = MACH_PORT_NULL;
+    m.ports[i].disposition = MACH_MSG_TYPE_COPY_SEND;
     m.ports[i].type = MACH_MSG_PORT_DESCRIPTOR;
   }
   m.header.msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, 0) | MACH_MSGH_BITS_COMPLEX;
@@ -190,22 +259,106 @@ swapchain_make(struct wmtr_vr *vr, int eye, uint32_t w, uint32_t h, uint32_t for
   m.header.msgh_remote_port = svc;
   m.header.msgh_id = VRL_MACH_SWAPCHAIN_ID;
   m.body.msgh_descriptor_count = VRL_MAX_IMAGES;
-  for (int i = VR_IMAGES; i < VRL_MAX_IMAGES; i++) { m.ports[i].name = MACH_PORT_NULL; m.ports[i].disposition = MACH_MSG_TYPE_COPY_SEND; m.ports[i].type = MACH_MSG_PORT_DESCRIPTOR; }
-  m.swapchain_id = s->id;
-  m.image_count = VR_IMAGES;
+  m.swapchain_id = sc_id;
+  m.image_count = count;
   kern_return_t kr = mach_msg(&m.header, MACH_SEND_MSG | MACH_SEND_TIMEOUT, sizeof m, 0, MACH_PORT_NULL, 1000, MACH_PORT_NULL);
   if (kr != KERN_SUCCESS) {
-    for (int i = 0; i < VR_IMAGES; i++) mach_port_deallocate(mach_task_self(), m.ports[i].name);
+    for (uint32_t i = 0; i < count; i++) mach_port_deallocate(mach_task_self(), m.ports[i].name);
     mach_port_deallocate(mach_task_self(), vr->service);
     vr->service = MACH_PORT_NULL;
-    swapchain_free(s);
     vr_log(vr, "mach send of swapchain ports failed");
     return 0;
   }
-  struct vrl_swapchain p = {{VRL_SWAPCHAIN, sizeof p}, s->id, VR_IMAGES, w, h, format, flags};
-  if (!send_packet(vr, &p, sizeof p)) { swapchain_free(s); return 0; }
+  struct vrl_swapchain p = {{VRL_SWAPCHAIN, sizeof p}, sc_id, count, width, height, format, flags};
+  if (!send_packet(vr, &p, sizeof p)) return 0;
   atomic_fetch_add(&vr->swapchains, 1);
   return 1;
+}
+
+/* (re)create eye `eye`'s Copy #2 swapchain: images, ports to the host (Mach first), then VRL_SWAPCHAIN */
+static int
+swapchain_make(struct wmtr_vr *vr, int eye, uint32_t w, uint32_t h, uint32_t format, uint32_t flags) {
+  struct vr_swapchain *s = &vr->sc[eye];
+  uint32_t fourcc, bpe;
+  if (!format_info(format, &fourcc, &bpe)) { vr_log(vr, "unsupported eye texture format"); return 0; }
+  if (service_port(vr) == MACH_PORT_NULL) { vr_log(vr, "vrhost mach service not found"); return 0; }
+  swapchain_free(s);
+  vr->generation++;
+  uint32_t sc_id = (uint32_t)eye + 1 + 2 * vr->generation;
+  s->width = w; s->height = h; s->format = format; s->flags = flags;
+  for (int i = 0; i < VR_IMAGES; i++) {
+    NSMutableDictionary *props = [NSMutableDictionary dictionaryWithObjectsAndKeys:
+      @(w), (id)kIOSurfaceWidth,
+      @(h), (id)kIOSurfaceHeight,
+      @(bpe), (id)kIOSurfaceBytesPerElement,
+      nil];
+    if (fourcc) [props setObject:@(fourcc) forKey:(id)kIOSurfacePixelFormat];
+    s->surface[i] = IOSurfaceCreate((CFDictionaryRef)props);
+    if (!s->surface[i]) { swapchain_free(s); vr_log(vr, "IOSurfaceCreate failed"); return 0; }
+    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format width:w height:h mipmapped:NO];
+    d.usage = MTLTextureUsageShaderRead;
+    d.storageMode = MTLStorageModeShared;
+    s->image[i] = [vr->device newTextureWithDescriptor:d iosurface:s->surface[i] plane:0];
+    if (!s->image[i]) { swapchain_free(s); vr_log(vr, "IOSurface texture failed"); return 0; }
+  }
+  if (!send_mach_swapchain(vr, sc_id, s->surface, VR_IMAGES, w, h, format, flags)) {
+    swapchain_free(s);
+    return 0;
+  }
+  atomic_store(&s->id, sc_id);
+  return 1;
+}
+
+static uint32_t
+export_shared_event_locked(struct wmtr_vr *vr, id<MTLSharedEvent> ev) {
+  if (!vr || !ev) return 0;
+  if (!(atomic_load(&vr->host_caps) & VRL_CAP_SHARED_EVENT)) return 0;
+  SEL port_sel = @selector(eventPort);
+  if (![ev respondsToSelector:port_sel]) return 0;
+  mach_port_t svc = service_port(vr);
+  if (svc == MACH_PORT_NULL) return 0;
+
+  uint64_t seq = ++vr->ev_lru_seq;
+  int empty = -1, oldest = 0;
+  for (int i = 0; i < VR_EVENT_CACHE; i++) {
+    if (vr->ev_cache[i].ev == ev) {
+      vr->ev_cache[i].last_used = seq;
+      return vr->ev_cache[i].id;
+    }
+    if (!vr->ev_cache[i].ev && empty < 0) empty = i;
+    if (vr->ev_cache[i].ev && vr->ev_cache[i].last_used < vr->ev_cache[oldest].last_used) oldest = i;
+  }
+
+  mach_port_t ev_port = ((mach_port_t (*)(id, SEL))objc_msgSend)((id)ev, port_sel);
+  if (ev_port == MACH_PORT_NULL) return 0;
+
+  uint32_t eid = ++vr->next_ev_id;
+  if (!eid) eid = ++vr->next_ev_id;
+
+  struct vrl_mach_event m;
+  memset(&m, 0, sizeof m);
+  m.header.msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, 0) | MACH_MSGH_BITS_COMPLEX;
+  m.header.msgh_size = sizeof m;
+  m.header.msgh_remote_port = svc;
+  m.header.msgh_id = VRL_MACH_EVENT_ID;
+  m.body.msgh_descriptor_count = 1;
+  m.port.name = ev_port;
+  m.port.disposition = MACH_MSG_TYPE_COPY_SEND;
+  m.port.type = MACH_MSG_PORT_DESCRIPTOR;
+  m.event_id = eid;
+
+  kern_return_t kr = mach_msg(&m.header, MACH_SEND_MSG | MACH_SEND_TIMEOUT, sizeof m, 0, MACH_PORT_NULL, 1000, MACH_PORT_NULL);
+  if (kr != KERN_SUCCESS) return 0;
+
+  int slot = empty >= 0 ? empty : oldest;
+  if (vr->ev_cache[slot].ev) {
+    [vr->ev_cache[slot].ev release];
+    vr->ev_cache[slot].ev = nil;
+  }
+  vr->ev_cache[slot].ev = [ev retain];
+  vr->ev_cache[slot].id = eid;
+  vr->ev_cache[slot].last_used = seq;
+  return eid;
 }
 
 /* host packets (non-blocking): VRL_RELEASE marks images free; state, timing, poses and input replace the cached
@@ -213,25 +366,54 @@ swapchain_make(struct wmtr_vr *vr, int eye, uint32_t w, uint32_t h, uint32_t for
  * query (recursive lock: wmtr_vr_query holds it while answering). */
 static void
 drain_releases(struct wmtr_vr *vr) {
+  struct {
+    id<MTLSharedEvent> ev;
+    uint64_t val;
+  } rel_sigs[32];
+  int n_rel_sigs = 0;
+
   pthread_mutex_lock(&vr->lock);
   union {
-    struct vrl_header h; struct vrl_release r; struct vrl_state s; struct vrl_timing t; struct vrl_poses p;
-    struct vrl_input i; uint8_t raw[2048];
+    struct vrl_header h; struct vrl_hello hello; struct vrl_release r; struct vrl_state s;
+    struct vrl_timing t; struct vrl_poses p; struct vrl_input i; uint8_t raw[2048];
   } u;
   for (;;) {
-    ssize_t n = recv(vr->fd, &u, sizeof u, MSG_DONTWAIT);
+    ssize_t n;
+    do n = recv(vr->fd, &u, sizeof u, MSG_DONTWAIT); while (n < 0 && errno == EINTR);
     if (n <= 0) break;
     if (n < (ssize_t)sizeof u.h || u.h.size != (uint32_t)n) continue;
     switch (u.h.type) {
+    case VRL_HELLO:
+      if (n >= (ssize_t)(offsetof(struct vrl_hello, caps) + sizeof u.hello.caps) && u.hello.version == VRL_VERSION)
+        atomic_store(&vr->host_caps, u.hello.caps);
+      break;
     case VRL_RELEASE:
       if (n < (ssize_t)sizeof u.r) break;
-      for (int e = 0; e < 2; e++)
-        if (vr->sc[e].id == u.r.swapchain && u.r.image < VR_IMAGES) atomic_store(&vr->sc[e].busy[u.r.image], 0);
+      for (int e = 0; e < 2; e++) {
+        if (atomic_load(&vr->sc[e].id) == u.r.swapchain && u.r.image < VR_IMAGES)
+          atomic_store(&vr->sc[e].busy[u.r.image], 0);
+        if (atomic_load(&vr->direct_sc[e].id) == u.r.swapchain && u.r.image < VRL_MAX_IMAGES) {
+          struct vr_direct_swapchain *ds = &vr->direct_sc[e];
+          if (ds->sig_ev[u.r.image]) {
+            if (n_rel_sigs < 32) {
+              rel_sigs[n_rel_sigs].ev = ds->sig_ev[u.r.image];
+              rel_sigs[n_rel_sigs].val = ds->sig_val[u.r.image];
+              n_rel_sigs++;
+            } else {
+              [ds->sig_ev[u.r.image] release];
+            }
+            ds->sig_ev[u.r.image] = nil;
+            ds->sig_val[u.r.image] = 0;
+          }
+          atomic_store(&ds->busy[u.r.image], 0);
+        }
+      }
       atomic_fetch_add(&vr->released, 1);
       break;
     case VRL_STATE:
       if (n == sizeof u.s) {
         vr->state = u.s;
+        if (!u.s.connected) vr->poll_valid = 0;
         atomic_store(&vr->have_state, 1);
       }
       break;
@@ -242,6 +424,11 @@ drain_releases(struct wmtr_vr *vr) {
     }
   }
   pthread_mutex_unlock(&vr->lock);
+
+  for (int i = 0; i < n_rel_sigs; i++) {
+    signal_cpu_event(vr->gate, rel_sigs[i].ev, rel_sigs[i].val);
+    [rel_sigs[i].ev release];
+  }
 }
 
 /* The host sends timing and poses every frame whether or not the guest calls in; read them as they come so they
@@ -317,7 +504,7 @@ query_locked(struct wmtr_vr *vr, void *buf, uint32_t size) {
   switch (q->op) {
   case SVR_HELLO: {
     if (q->size != sizeof(struct svr_hello_req) || size < sizeof(struct svr_hello_rep)) return STATUS_INVALID_PARAMETER;
-    struct svr_hello_rep r = {{SVR_HELLO, sizeof r}};
+    struct svr_hello_rep r = {.h = {SVR_HELLO, sizeof r}};
     r.version = SVR_VERSION;
     r.connected = connected;
     if (st) {
@@ -332,18 +519,43 @@ query_locked(struct wmtr_vr *vr, void *buf, uint32_t size) {
   case SVR_FRAME: {
     if (q->size != sizeof(struct svr_frame_req) || size < sizeof(struct svr_frame_rep)) return STATUS_INVALID_PARAMETER;
     uint64_t last = ((struct svr_frame_req *)buf)->last_frame_id;
-    struct svr_frame_rep r = {{SVR_FRAME, sizeof r}};
+    struct svr_frame_rep r = {.h = {SVR_FRAME, sizeof r}};
     int64_t now = now_ns();
     float hz = vr && vr->timing.refresh_hz > 0 ? vr->timing.refresh_hz : st && st->refresh_hz > 0 ? st->refresh_hz : 90.0f;
     int64_t period = (int64_t)(1e9f / hz);
     int64_t render_period = vr && vr->timing.render_divisor > 1 ? period * vr->timing.render_divisor : period;
-    /* the pacer's next frame, or the local cadence with no headset (WaitGetPoses keeps pacing either way) */
     uint64_t f;
     int64_t wake, disp;
-    struct wmtr_vr_cadence none = {0};
-    r.flags = wmtr_vr_frame_cadence(vr ? &vr->cadence : &none, vr ? vr->timing.frame_id : 0,
-                                    vr ? vr->timing.wake_up : 0, vr ? vr->timing.predicted_display : 0, last, now,
-                                    period, render_period, &f, &wake, &disp);
+    if (vr) {
+      uint64_t hid = vr->timing.frame_id;
+      int64_t hw = vr->timing.wake_up;
+      int64_t win = 4 * period > WMTR_VR_PACER_LIVE_NS ? 4 * period : WMTR_VR_PACER_LIVE_NS;
+      int live = hid && hw > now - win;
+      int fresh = hid && hid != vr->cadence.host_last && hw > now - 4 * period;
+      if (live && !fresh && vr->poll_valid && vr->poll_guest == last && vr->poll_host == hid) {
+        /* Repeated poll while awaiting the live pacer's next frame: do NOT push c->last_wake out by another period. */
+        f = vr->poll_id;
+        wake = vr->poll_wake > now ? vr->poll_wake : now;
+        disp = vr->poll_disp + (wake - vr->poll_wake);
+        r.flags = SVR_FRAME_PACER_LIVE;
+      } else {
+        r.flags = wmtr_vr_frame_cadence(&vr->cadence, hid, hw, vr->timing.predicted_display, last, now,
+                                        period, render_period, &f, &wake, &disp);
+        if ((r.flags & WMTR_VR_FRAME_PACER_LIVE) && !(r.flags & WMTR_VR_FRAME_FROM_PACER)) {
+          vr->poll_valid = 1;
+          vr->poll_guest = last;
+          vr->poll_host = hid;
+          vr->poll_id = f;
+          vr->poll_wake = wake;
+          vr->poll_disp = disp;
+        } else {
+          vr->poll_valid = 0;
+        }
+      }
+    } else {
+      struct wmtr_vr_cadence none = {0};
+      r.flags = wmtr_vr_frame_cadence(&none, 0, 0, 0, last, now, period, render_period, &f, &wake, &disp);
+    }
     r.frame_id = f, r.host_now = now, r.wake_up = wake, r.predicted_display = disp;
     r.refresh_hz = hz;
     r.connected = connected;
@@ -394,7 +606,8 @@ wmtr_vr_query(struct wmtr_vr *vr, void *buf, uint32_t size) {
       if (atomic_load(&vr->have_state)) break;
       usleep(1000);
       if (now_ns() - asked > VR_STATE_ASK_NS) {
-        struct vrl_hello hello = {{VRL_HELLO, sizeof hello}, VRL_VERSION, (uint32_t)getpid()};
+        struct vrl_hello hello = {{VRL_HELLO, sizeof hello}, VRL_VERSION, (uint32_t)getpid(),
+                                  VRL_CAP_SHARED_EVENT | VRL_CAP_DIRECT_IOSURFACE, 0};
         send_packet(vr, &hello, sizeof hello);
         asked = now_ns();
       }
@@ -442,28 +655,6 @@ stage_account(struct wmtr_vr *vr, int64_t t_submit, int64_t t_signal, id<MTLComm
   atomic_fetch_add_explicit(&vr->stage_frames, 1, memory_order_relaxed);
 }
 
-static struct vr_gate *
-gate_ref(struct vr_gate *g) {
-  if (g) atomic_fetch_add(&g->refs, 1);
-  return g;
-}
-
-static void
-gate_unref(struct vr_gate *g) {
-  if (g && atomic_fetch_sub(&g->refs, 1) == 1) free(g);
-}
-
-static os_unfair_lock null_cpu_sig_lock = OS_UNFAIR_LOCK_INIT;
-
-static void
-signal_cpu_event(struct vr_gate *gate, id<MTLSharedEvent> ev, uint64_t val) {
-  if (!ev || !val) return;
-  os_unfair_lock *lk = gate ? &gate->cpu_sig_lock : &null_cpu_sig_lock;
-  os_unfair_lock_lock(lk);
-  if (ev.signaledValue < val) ev.signaledValue = val;
-  os_unfair_lock_unlock(lk);
-}
-
 static void
 extract_signal_events(const struct WMTVRSubmitInfo *info, id<MTLSharedEvent> out_ev[2], uint64_t out_val[2]) {
   out_ev[0] = out_ev[1] = nil;
@@ -485,15 +676,16 @@ extract_signal_events(const struct WMTVRSubmitInfo *info, id<MTLSharedEvent> out
 }
 
 /* Schedule non-error deferred / drop / SIGNAL_ONLY signals on FIFO vr->queue so GPU writes to
- * MTLSharedEvent stay strictly ordered with adjacent blits without CPU-vs-GPU signaledValue TOCTOU races.
- * CPU writes only run when no queue exists, command-buffer allocation fails, or a CB fails / times out. */
+ * MTLSharedEvent stay strictly ordered with adjacent blits AND wait_ev without CPU-vs-GPU TOCTOU races. */
 static void
-enqueue_signal_or_cpu(struct wmtr_vr *vr, id<MTLSharedEvent> sig_ev[2], uint64_t sig_val[2]) {
+enqueue_signal_or_cpu(struct wmtr_vr *vr, id<MTLSharedEvent> wait_ev, uint64_t wait_val,
+                      id<MTLSharedEvent> sig_ev[2], uint64_t sig_val[2]) {
   if (!sig_ev[0] && !sig_ev[1]) return;
   if (vr && vr->queue) {
     id<MTLCommandBuffer> cb = [vr->queue commandBuffer];
     struct vr_active_blit *blit = cb ? calloc(1, sizeof *blit) : NULL;
     if (cb && blit) {
+      if (wait_ev && wait_val) [cb encodeWaitForEvent:wait_ev value:wait_val];
       for (int e = 0; e < 2; e++) {
         if (sig_ev[e] && sig_val[e]) {
           blit->ev[e] = [sig_ev[e] retain];
@@ -544,10 +736,15 @@ enqueue_signal_or_cpu(struct wmtr_vr *vr, id<MTLSharedEvent> sig_ev[2], uint64_t
         os_unfair_lock_unlock(&gate->lock);
         gate_unref(gate);
       }];
+      if (vr->last_cb != cb) { [vr->last_cb release]; vr->last_cb = [cb retain]; }
       [cb commit];
       return;
     }
     free(blit);
+  }
+  if (vr && vr->last_cb && [vr->last_cb respondsToSelector:@selector(waitUntilCompleted)] &&
+      vr->last_cb.status < MTLCommandBufferStatusCompleted) {
+    [vr->last_cb waitUntilCompleted];
   }
   struct vr_gate *gate = vr ? vr->gate : NULL;
   for (int e = 0; e < 2; e++) {
@@ -559,13 +756,217 @@ enqueue_signal_or_cpu(struct wmtr_vr *vr, id<MTLSharedEvent> sig_ev[2], uint64_t
   }
 }
 
+static void
+release_direct_pending(struct wmtr_vr *vr, int const img[2], int clear_busy) {
+  pthread_mutex_lock(&vr->lock);
+  for (int e = 0; e < 2; e++) {
+    if (img[e] >= 0) {
+      struct vr_direct_swapchain *ds = &vr->direct_sc[e];
+      if (ds->sig_ev[img[e]]) {
+        [ds->sig_ev[img[e]] release];
+        ds->sig_ev[img[e]] = nil;
+        ds->sig_val[img[e]] = 0;
+      }
+      if (clear_busy) atomic_store(&ds->busy[img[e]], 0);
+    }
+  }
+  pthread_mutex_unlock(&vr->lock);
+}
+
+static int
+try_direct_submit_locked(struct wmtr_vr *vr, const struct WMTVRSubmitInfo *info, int64_t t_submit,
+                         id<MTLTexture> const src[2], uint32_t const rx[2], uint32_t const ry[2],
+                         uint32_t const rw[2], uint32_t const rh[2],
+                         id<MTLSharedEvent> wait_ev, uint64_t wait_val,
+                         id<MTLSharedEvent> sig_ev[2], uint64_t sig_val[2], int *out_rc) {
+  if (!(atomic_load(&vr->host_caps) & VRL_CAP_DIRECT_IOSURFACE)) return 0;
+  SEL ios_sel = @selector(iosurface);
+  IOSurfaceRef surf[2] = {NULL, NULL};
+  uint32_t tex_w[2] = {0, 0}, tex_h[2] = {0, 0}, fmt[2] = {0, 0}, flags[2] = {0, 0};
+  for (int e = 0; e < 2; e++) {
+    if (src[e].arrayLength != 1 || info->eye[e].slice != 0) return 0;
+    if (![src[e] respondsToSelector:ios_sel]) return 0;
+    surf[e] = [src[e] iosurface];
+    if (!surf[e]) return 0;
+    uint32_t fourcc = 0, bpe = 0;
+    fmt[e] = (uint32_t)src[e].pixelFormat;
+    if (!format_info(fmt[e], &fourcc, &bpe)) return 0;
+    tex_w[e] = (uint32_t)src[e].width;
+    tex_h[e] = (uint32_t)src[e].height;
+    flags[e] = (info->eye[e].flags & WMTVR_EYE_SRGB) || fmt[e] == MTLPixelFormatRGBA8Unorm_sRGB ||
+                       fmt[e] == MTLPixelFormatBGRA8Unorm_sRGB
+                   ? VRL_SWAPCHAIN_SRGB : 0;
+  }
+
+  /* Match or register each eye's IOSurface into its K<=VRL_MAX_IMAGES direct swapchain. */
+  int img[2] = {-1, -1};
+  int need_export[2] = {0, 0};
+  for (int e = 0; e < 2; e++) {
+    struct vr_direct_swapchain *ds = &vr->direct_sc[e];
+    uint32_t cur_id = atomic_load(&ds->id);
+    if (!cur_id || ds->tex_w != tex_w[e] || ds->tex_h != tex_h[e] || ds->format != fmt[e] || ds->flags != flags[e]) {
+      direct_swapchain_reset(ds, vr->gate);
+      vr->generation++;
+      cur_id = (uint32_t)e + 1 + 2 * vr->generation;
+      atomic_store(&ds->id, cur_id);
+      ds->tex_w = tex_w[e]; ds->tex_h = tex_h[e]; ds->format = fmt[e]; ds->flags = flags[e];
+    }
+    IOSurfaceID sid = IOSurfaceGetID(surf[e]);
+    for (uint32_t i = 0; i < ds->count; i++) {
+      if (ds->ios_id[i] == sid) { img[e] = (int)i; break; }
+    }
+    if (img[e] < 0) {
+      if (ds->count >= VRL_MAX_IMAGES) return 0; /* caller rotates >4 surfaces: use Copy #2 */
+      uint32_t idx = ds->count++;
+      ds->ios_id[idx] = sid;
+      ds->surface[idx] = (IOSurfaceRef)CFRetain(surf[e]);
+      atomic_store(&ds->busy[idx], 0);
+      img[e] = (int)idx;
+      need_export[e] = 1;
+    }
+  }
+
+  for (int e = 0; e < 2; e++) {
+    if (need_export[e]) {
+      struct vr_direct_swapchain *ds = &vr->direct_sc[e];
+      if (!send_mach_swapchain(vr, atomic_load(&ds->id), ds->surface, ds->count, ds->tex_w, ds->tex_h, ds->format, ds->flags)) {
+        direct_swapchain_reset(ds, vr->gate);
+        atomic_fetch_add(&vr->errors, 1);
+        enqueue_signal_or_cpu(vr, wait_ev, wait_val, sig_ev, sig_val);
+        *out_rc = STATUS_UNSUCCESSFUL;
+        return 1;
+      }
+    }
+  }
+
+  int claimed[2] = {-1, -1};
+  for (int e = 0; e < 2; e++) {
+    int expect = 0;
+    if (atomic_compare_exchange_strong(&vr->direct_sc[e].busy[img[e]], &expect, 1))
+      claimed[e] = img[e];
+  }
+  if (claimed[0] < 0 || claimed[1] < 0) {
+    for (int e = 0; e < 2; e++)
+      if (claimed[e] >= 0) atomic_store(&vr->direct_sc[e].busy[claimed[e]], 0);
+    atomic_fetch_add(&vr->dropped, 1);
+    enqueue_signal_or_cpu(vr, wait_ev, wait_val, sig_ev, sig_val);
+    *out_rc = STATUS_SUCCESS;
+    return 1;
+  }
+
+  struct vrl_submit p;
+  memset(&p, 0, sizeof p);
+  p.h.type = VRL_SUBMIT;
+  p.h.size = sizeof p;
+  pthread_mutex_lock(&vr->lock);
+  int64_t host_id = (int64_t)info->frame_id - vr->cadence.offset;
+  for (int e = 0; e < 2; e++) {
+    if (sig_ev[e] && sig_val[e]) {
+      struct vr_direct_swapchain *ds = &vr->direct_sc[e];
+      if (ds->sig_ev[img[e]]) [ds->sig_ev[img[e]] release];
+      ds->sig_ev[img[e]] = [sig_ev[e] retain];
+      ds->sig_val[img[e]] = sig_val[e];
+    }
+  }
+  pthread_mutex_unlock(&vr->lock);
+
+  p.frame_id = host_id > 0 ? (uint64_t)host_id : info->frame_id;
+  p.display_time = (int64_t)info->display_time;
+  p.app_submit_time = t_submit;
+  for (int e = 0; e < 2; e++) {
+    p.eye[e] = (struct vrl_eye){atomic_load(&vr->direct_sc[e].id), (uint32_t)img[e], rx[e], ry[e], rw[e], rh[e],
+                                (info->eye[e].flags & WMTVR_EYE_FLIP_Y) ? VRL_EYE_FLIP_Y : 0, 0};
+  }
+  memcpy(p.pose, info->pose, sizeof p.pose);
+  memcpy(p.fov, info->fov, sizeof p.fov);
+
+  p.wait_event_id = wait_ev && wait_val ? export_shared_event_locked(vr, wait_ev) : 0;
+  p.wait_value = p.wait_event_id ? wait_val : 0;
+  for (int e = 0; e < 2; e++) {
+    if (sig_ev[e] && sig_val[e]) {
+      p.signal_event_id[e] = export_shared_event_locked(vr, sig_ev[e]);
+      p.signal_value[e] = p.signal_event_id[e] ? sig_val[e] : 0;
+    }
+  }
+
+  if (!wait_ev || !wait_val || p.wait_event_id != 0) {
+    p.ready_time = p.wait_event_id ? 0 : now_ns();
+    ssize_t r;
+    do r = send(vr->fd, &p, sizeof p, MSG_DONTWAIT); while (r < 0 && errno == EINTR);
+    if (r == (ssize_t)sizeof p) {
+      atomic_fetch_add(&vr->sent, 1);
+    } else {
+      if (r < 0 && (errno == EAGAIN || errno == ENOBUFS)) atomic_fetch_add(&vr->dropped, 1);
+      else atomic_fetch_add(&vr->errors, 1);
+      release_direct_pending(vr, img, 1);
+      enqueue_signal_or_cpu(vr, wait_ev, wait_val, sig_ev, sig_val);
+    }
+    *out_rc = STATUS_SUCCESS;
+    return 1;
+  }
+
+  /* Mach event export unavailable: wait asynchronously on listener before sending VRL_SUBMIT. */
+  if (!vr->listener) {
+    vr->listener_queue = dispatch_queue_create("com.steamac.wmtr.vr.ev", DISPATCH_QUEUE_SERIAL);
+    vr->listener = [[MTLSharedEventListener alloc] initWithDispatchQueue:vr->listener_queue];
+  }
+  struct vr_gate *gate = gate_ref(vr->gate);
+  atomic_fetch_add(&vr->inflight, 1);
+  [wait_ev notifyListener:vr->listener atValue:wait_val block:^(id<MTLSharedEvent> ev, uint64_t val) {
+    (void)ev; (void)val;
+    struct vrl_submit q = p;
+    q.ready_time = now_ns();
+    id<MTLSharedEvent> fail_ev[2] = {nil, nil};
+    uint64_t fail_val[2] = {0, 0};
+    os_unfair_lock_lock(&gate->lock);
+    struct wmtr_vr *v = gate->vr;
+    if (v) {
+      ssize_t r;
+      do r = send(v->fd, &q, sizeof q, MSG_DONTWAIT); while (r < 0 && errno == EINTR);
+      if (r == (ssize_t)sizeof q) {
+        atomic_fetch_add(&v->sent, 1);
+      } else {
+        if (r < 0 && (errno == EAGAIN || errno == ENOBUFS)) atomic_fetch_add(&v->dropped, 1);
+        else atomic_fetch_add(&v->errors, 1);
+        pthread_mutex_lock(&v->lock);
+        for (int e = 0; e < 2; e++) {
+          if (atomic_load(&v->direct_sc[e].id) == q.eye[e].swapchain && q.eye[e].image < VRL_MAX_IMAGES) {
+            fail_ev[e] = v->direct_sc[e].sig_ev[q.eye[e].image];
+            fail_val[e] = v->direct_sc[e].sig_val[q.eye[e].image];
+            v->direct_sc[e].sig_ev[q.eye[e].image] = nil;
+            v->direct_sc[e].sig_val[q.eye[e].image] = 0;
+            atomic_store(&v->direct_sc[e].busy[q.eye[e].image], 0);
+          }
+        }
+        pthread_mutex_unlock(&v->lock);
+      }
+      atomic_fetch_sub(&v->inflight, 1);
+    }
+    os_unfair_lock_unlock(&gate->lock);
+    for (int e = 0; e < 2; e++) {
+      if (fail_ev[e]) {
+        signal_cpu_event(gate, fail_ev[e], fail_val[e]);
+        [fail_ev[e] release];
+      }
+    }
+    gate_unref(gate);
+  }];
+  *out_rc = STATUS_SUCCESS;
+  return 1;
+}
+
 int
 wmtr_vr_submit(struct wmtr_vr *vr, const struct WMTVRSubmitInfo *info) {
   id<MTLSharedEvent> sig_ev[2];
   uint64_t sig_val[2];
   extract_signal_events(info, sig_ev, sig_val);
+  id<MTLSharedEvent> wait_ev = info && info->wait_event && info->wait_value
+                                   ? (id<MTLSharedEvent>)(uintptr_t)info->wait_event
+                                   : nil;
+  uint64_t wait_val = wait_ev ? info->wait_value : 0;
+
   if (!vr) {
-    enqueue_signal_or_cpu(NULL, sig_ev, sig_val);
+    enqueue_signal_or_cpu(NULL, wait_ev, wait_val, sig_ev, sig_val);
     return STATUS_NOT_SUPPORTED;
   }
   if (!info) {
@@ -574,11 +975,14 @@ wmtr_vr_submit(struct wmtr_vr *vr, const struct WMTVRSubmitInfo *info) {
   }
   int64_t t_submit = now_ns();
   atomic_fetch_add(&vr->submits, 1);
+  pthread_mutex_lock(&vr->submit_lock);
   drain_releases(vr);
   if (info->flags & WMTVR_SUBMIT_SIGNAL_ONLY) {
-    enqueue_signal_or_cpu(vr, sig_ev, sig_val);
+    enqueue_signal_or_cpu(vr, wait_ev, wait_val, sig_ev, sig_val);
+    pthread_mutex_unlock(&vr->submit_lock);
     return STATUS_SUCCESS;
   }
+
   id<MTLTexture> src[2];
   uint32_t rx[2], ry[2], rw[2], rh[2];
   for (int e = 0; e < 2; e++) {
@@ -586,29 +990,51 @@ wmtr_vr_submit(struct wmtr_vr *vr, const struct WMTVRSubmitInfo *info) {
     src[e] = (id<MTLTexture>)in->texture;
     if (!src[e] || src[e].sampleCount != 1 || in->slice >= src[e].arrayLength) {
       atomic_fetch_add(&vr->errors, 1); vr_log(vr, "bad eye texture");
-      enqueue_signal_or_cpu(vr, sig_ev, sig_val);
+      enqueue_signal_or_cpu(vr, wait_ev, wait_val, sig_ev, sig_val);
+      pthread_mutex_unlock(&vr->submit_lock);
       return STATUS_INVALID_PARAMETER;
     }
+    uint32_t tw = (uint32_t)src[e].width, th = (uint32_t)src[e].height;
     rx[e] = in->x; ry[e] = in->y;
-    rw[e] = in->w ? in->w : (uint32_t)src[e].width;
-    rh[e] = in->w ? in->h : (uint32_t)src[e].height;
-    if (!rw[e] || !rh[e] || (uint64_t)rx[e] + rw[e] > src[e].width || (uint64_t)ry[e] + rh[e] > src[e].height) {
+    if (rx[e] >= tw || ry[e] >= th) {
+      atomic_fetch_add(&vr->errors, 1); vr_log(vr, "eye rect origin out of bounds");
+      enqueue_signal_or_cpu(vr, wait_ev, wait_val, sig_ev, sig_val);
+      pthread_mutex_unlock(&vr->submit_lock);
+      return STATUS_INVALID_PARAMETER;
+    }
+    rw[e] = in->w ? in->w : tw - rx[e];
+    rh[e] = in->h ? in->h : th - ry[e];
+    if (!rw[e] || !rh[e] || (uint64_t)rx[e] + rw[e] > tw || (uint64_t)ry[e] + rh[e] > th) {
       atomic_fetch_add(&vr->errors, 1); vr_log(vr, "eye rect out of bounds");
-      enqueue_signal_or_cpu(vr, sig_ev, sig_val);
+      enqueue_signal_or_cpu(vr, wait_ev, wait_val, sig_ev, sig_val);
+      pthread_mutex_unlock(&vr->submit_lock);
       return STATUS_INVALID_PARAMETER;
     }
     if (!vr->device) { vr->device = [src[e].device retain]; vr->queue = [vr->device newCommandQueue]; }
+  }
+
+  int direct_rc = STATUS_SUCCESS;
+  if (try_direct_submit_locked(vr, info, t_submit, src, rx, ry, rw, rh, wait_ev, wait_val, sig_ev, sig_val, &direct_rc)) {
+    pthread_mutex_unlock(&vr->submit_lock);
+    return direct_rc;
+  }
+
+  for (int e = 0; e < 2; e++) {
+    const struct WMTVREye *in = &info->eye[e];
     uint32_t fmt = (uint32_t)src[e].pixelFormat;
     uint32_t flags = (in->flags & WMTVR_EYE_SRGB) || fmt == MTLPixelFormatRGBA8Unorm_sRGB || fmt == MTLPixelFormatBGRA8Unorm_sRGB
                          ? VRL_SWAPCHAIN_SRGB : 0;
     struct vr_swapchain *s = &vr->sc[e];
-    if (!s->id || s->width != rw[e] || s->height != rh[e] || s->format != fmt || s->flags != flags)
+    if (!atomic_load(&s->id) || s->width != rw[e] || s->height != rh[e] || s->format != fmt || s->flags != flags) {
       if (!swapchain_make(vr, e, rw[e], rh[e], fmt, flags)) {
         atomic_fetch_add(&vr->errors, 1);
-        enqueue_signal_or_cpu(vr, sig_ev, sig_val);
+        enqueue_signal_or_cpu(vr, wait_ev, wait_val, sig_ev, sig_val);
+        pthread_mutex_unlock(&vr->submit_lock);
         return STATUS_UNSUCCESSFUL;
       }
+    }
   }
+
   int img[2];
   for (int e = 0; e < 2; e++) {
     img[e] = -1;
@@ -620,14 +1046,14 @@ wmtr_vr_submit(struct wmtr_vr *vr, const struct WMTVRSubmitInfo *info) {
   if (img[0] < 0 || img[1] < 0) {
     for (int e = 0; e < 2; e++) if (img[e] >= 0) atomic_store(&vr->sc[e].busy[img[e]], 0);
     atomic_fetch_add(&vr->dropped, 1);
-    enqueue_signal_or_cpu(vr, sig_ev, sig_val);
+    enqueue_signal_or_cpu(vr, wait_ev, wait_val, sig_ev, sig_val);
+    pthread_mutex_unlock(&vr->submit_lock);
     return STATUS_SUCCESS;
   }
+
   struct vrl_submit p;
   memset(&p, 0, sizeof p);
   p.h.type = VRL_SUBMIT; p.h.size = sizeof p;
-  /* back to the host's pacer id (wmtr_vr_frame_cadence offset); a locally paced frame maps to an id the pacer
-   * does not know, which it ignores */
   pthread_mutex_lock(&vr->lock);
   int64_t host_id = (int64_t)info->frame_id - vr->cadence.offset;
   pthread_mutex_unlock(&vr->lock);
@@ -636,43 +1062,70 @@ wmtr_vr_submit(struct wmtr_vr *vr, const struct WMTVRSubmitInfo *info) {
   p.app_submit_time = t_submit;
   memcpy(p.pose, info->pose, sizeof p.pose);
   memcpy(p.fov, info->fov, sizeof p.fov);
+
   id<MTLCommandBuffer> cb = [vr->queue commandBuffer];
   if (!cb) {
     for (int e = 0; e < 2; e++) atomic_store(&vr->sc[e].busy[img[e]], 0);
     atomic_fetch_add(&vr->errors, 1);
-    enqueue_signal_or_cpu(vr, sig_ev, sig_val);
+    enqueue_signal_or_cpu(vr, wait_ev, wait_val, sig_ev, sig_val);
+    pthread_mutex_unlock(&vr->submit_lock);
     return STATUS_UNSUCCESSFUL;
   }
+  if (wait_ev && wait_val) [cb encodeWaitForEvent:wait_ev value:wait_val];
+  id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
+  if (!be) {
+    for (int e = 0; e < 2; e++) atomic_store(&vr->sc[e].busy[img[e]], 0);
+    atomic_fetch_add(&vr->errors, 1);
+    enqueue_signal_or_cpu(vr, wait_ev, wait_val, sig_ev, sig_val);
+    pthread_mutex_unlock(&vr->submit_lock);
+    return STATUS_UNSUCCESSFUL;
+  }
+  for (int e = 0; e < 2; e++) {
+    [be copyFromTexture:src[e] sourceSlice:info->eye[e].slice sourceLevel:0 sourceOrigin:MTLOriginMake(rx[e], ry[e], 0)
+             sourceSize:MTLSizeMake(rw[e], rh[e], 1) toTexture:vr->sc[e].image[img[e]] destinationSlice:0
+       destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+    p.eye[e] = (struct vrl_eye){atomic_load(&vr->sc[e].id), (uint32_t)img[e], 0, 0, rw[e], rh[e],
+                                (info->eye[e].flags & WMTVR_EYE_FLIP_Y) ? VRL_EYE_FLIP_Y : 0, 0};
+  }
+  [be endEncoding];
+
   struct vr_active_blit *blit = NULL;
   if (sig_ev[0] || sig_ev[1]) {
     blit = calloc(1, sizeof *blit);
     if (!blit) {
       for (int e = 0; e < 2; e++) atomic_store(&vr->sc[e].busy[img[e]], 0);
       atomic_fetch_add(&vr->errors, 1);
-      enqueue_signal_or_cpu(vr, sig_ev, sig_val);
+      enqueue_signal_or_cpu(vr, wait_ev, wait_val, sig_ev, sig_val);
+      pthread_mutex_unlock(&vr->submit_lock);
       return STATUS_UNSUCCESSFUL;
     }
     for (int e = 0; e < 2; e++) {
-      if (sig_ev[e]) {
+      if (sig_ev[e] && sig_val[e]) {
         blit->ev[e] = [sig_ev[e] retain];
         blit->val[e] = sig_val[e];
+        [cb encodeSignalEvent:sig_ev[e] value:sig_val[e]];
       }
     }
   }
-  uint64_t wait_event = info->wait_event, wait_value = info->wait_value;
-  if (wait_event && wait_value) [cb encodeWaitForEvent:(id<MTLSharedEvent>)wait_event value:wait_value];
-  id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
-  for (int e = 0; e < 2; e++) {
-    [be copyFromTexture:src[e] sourceSlice:info->eye[e].slice sourceLevel:0 sourceOrigin:MTLOriginMake(rx[e], ry[e], 0)
-             sourceSize:MTLSizeMake(rw[e], rh[e], 1) toTexture:vr->sc[e].image[img[e]] destinationSlice:0
-       destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
-    p.eye[e] = (struct vrl_eye){vr->sc[e].id, (uint32_t)img[e], 0, 0, rw[e], rh[e],
-                                (info->eye[e].flags & WMTVR_EYE_FLIP_Y) ? VRL_EYE_FLIP_Y : 0, 0};
+
+  /* When host supports Mach SharedEvents, signal copy_ev and send VRL_SUBMIT eagerly so EyeCompositor
+   * waits directly on GPU without Copy #2 completion callback latency. */
+  BOOL eager_send = NO;
+  if ((atomic_load(&vr->host_caps) & VRL_CAP_SHARED_EVENT) && [vr->device respondsToSelector:@selector(newSharedEvent)]) {
+    if (!vr->copy_ev) {
+      vr->copy_ev = [vr->device newSharedEvent];
+      vr->copy_ev_id = export_shared_event_locked(vr, vr->copy_ev);
+    }
+    if (vr->copy_ev && vr->copy_ev_id) {
+      uint64_t cv = ++vr->copy_val;
+      [cb encodeSignalEvent:vr->copy_ev value:cv];
+      p.wait_event_id = vr->copy_ev_id;
+      p.wait_value = cv;
+      p.ready_time = 0;
+      eager_send = YES;
+    }
   }
-  [be endEncoding];
-  for (int e = 0; e < 2; e++) {
-    if (sig_ev[e] && sig_val[e]) [cb encodeSignalEvent:sig_ev[e] value:sig_val[e]];
-  }
+
   struct vr_gate *gate = gate_ref(vr->gate);
   uint64_t blit_seq = 0;
   os_unfair_lock_lock(&gate->lock);
@@ -684,6 +1137,8 @@ wmtr_vr_submit(struct wmtr_vr *vr, const struct WMTVRSubmitInfo *info) {
   }
   atomic_fetch_add(&vr->inflight, 1);
   os_unfair_lock_unlock(&gate->lock);
+
+  uint64_t raw_wait_ev = (uint64_t)(uintptr_t)wait_ev;
   [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
     struct vrl_submit q = p;
     id<MTLSharedEvent> ev[2] = {nil, nil};
@@ -713,20 +1168,21 @@ wmtr_vr_submit(struct wmtr_vr *vr, const struct WMTVRSubmitInfo *info) {
     if (failed) {
       atomic_fetch_add(&v->errors, 1);
       for (int e = 0; e < 2; e++)
-        if (v->sc[e].id == q.eye[e].swapchain) atomic_store(&v->sc[e].busy[q.eye[e].image], 0);
+        if (atomic_load(&v->sc[e].id) == q.eye[e].swapchain) atomic_store(&v->sc[e].busy[q.eye[e].image], 0);
     } else {
-      q.ready_time = now_ns();
-      stage_account(v, q.app_submit_time, wait_event && wait_value ? signal_time(v, wait_event, wait_value) : 0, done, q.ready_time);
-      /* Never block Metal's completion thread on the link (a stalled host would stall every completion handler of
-       * the process, the game's too): when the host's buffer is full the frame is dropped and its images freed. */
-      ssize_t r;
-      do r = send(v->fd, &q, sizeof q, MSG_DONTWAIT); while (r < 0 && errno == EINTR);
-      if (r == (ssize_t)sizeof q) atomic_fetch_add(&v->sent, 1);
-      else {
-        if (r < 0 && (errno == EAGAIN || errno == ENOBUFS)) atomic_fetch_add(&v->dropped, 1);
-        else atomic_fetch_add(&v->errors, 1);
-        for (int e = 0; e < 2; e++)
-          if (v->sc[e].id == q.eye[e].swapchain) atomic_store(&v->sc[e].busy[q.eye[e].image], 0);
+      int64_t t_done = now_ns();
+      stage_account(v, q.app_submit_time, raw_wait_ev && wait_val ? signal_time(v, raw_wait_ev, wait_val) : 0, done, t_done);
+      if (!eager_send) {
+        q.ready_time = t_done;
+        ssize_t r;
+        do r = send(v->fd, &q, sizeof q, MSG_DONTWAIT); while (r < 0 && errno == EINTR);
+        if (r == (ssize_t)sizeof q) atomic_fetch_add(&v->sent, 1);
+        else {
+          if (r < 0 && (errno == EAGAIN || errno == ENOBUFS)) atomic_fetch_add(&v->dropped, 1);
+          else atomic_fetch_add(&v->errors, 1);
+          for (int e = 0; e < 2; e++)
+            if (atomic_load(&v->sc[e].id) == q.eye[e].swapchain) atomic_store(&v->sc[e].busy[q.eye[e].image], 0);
+        }
       }
     }
     os_unfair_lock_unlock(&gate->lock);
@@ -741,7 +1197,19 @@ wmtr_vr_submit(struct wmtr_vr *vr, const struct WMTVRSubmitInfo *info) {
     os_unfair_lock_unlock(&gate->lock);
     gate_unref(gate);
   }];
+  if (vr->last_cb != cb) { [vr->last_cb release]; vr->last_cb = [cb retain]; }
   [cb commit];
+  if (eager_send) {
+    ssize_t r;
+    do r = send(vr->fd, &p, sizeof p, MSG_DONTWAIT); while (r < 0 && errno == EINTR);
+    if (r == (ssize_t)sizeof p) atomic_fetch_add(&vr->sent, 1);
+    else {
+      if (r < 0 && (errno == EAGAIN || errno == ENOBUFS)) atomic_fetch_add(&vr->dropped, 1);
+      else atomic_fetch_add(&vr->errors, 1);
+      for (int e = 0; e < 2; e++) atomic_store(&vr->sc[e].busy[img[e]], 0);
+    }
+  }
+  pthread_mutex_unlock(&vr->submit_lock);
   return STATUS_SUCCESS;
 }
 
@@ -761,22 +1229,18 @@ wmtr_vr_create(int link_fd, const char *mach_name) {
   snprintf(vr->mach_name, sizeof vr->mach_name, "%s", mach_name);
   int on = 1;
   setsockopt(link_fd, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof on);
+  pthread_mutex_init(&vr->submit_lock, NULL);
   pthread_mutexattr_t ma;
   pthread_mutexattr_init(&ma);
   pthread_mutexattr_settype(&ma, PTHREAD_MUTEX_RECURSIVE);
   pthread_mutex_init(&vr->lock, &ma);
   pthread_mutexattr_destroy(&ma);
-  /* the host sends VRL_TIMING/VRL_POSES every frame and they are read only when the guest calls in; the default
-   * AF_UNIX datagram space (net.local.dgram.recvspace, 4 KiB) fills in a few frames and would block the host's
-   * VRL_RELEASE sends behind them */
   int space = VRL_SOCKET_BUFFER;
   setsockopt(link_fd, SOL_SOCKET, SO_RCVBUF, &space, sizeof space);
-  /* WMTR_VR_FD outlives its links: while no context was attached the host kept sending (timing and poses every
-   * frame) and the socket is full of packets for nobody. They are dropped here, before the hello: the host's answer
-   * (its state) is sent without waiting and would be lost against the full buffer. */
   uint8_t stale[2048];
   for (int i = 0; i < 65536 && recv(link_fd, stale, sizeof stale, MSG_DONTWAIT) > 0; i++) {}
-  struct vrl_hello hello = {{VRL_HELLO, sizeof hello}, VRL_VERSION, (uint32_t)getpid()};
+  struct vrl_hello hello = {{VRL_HELLO, sizeof hello}, VRL_VERSION, (uint32_t)getpid(),
+                            VRL_CAP_SHARED_EVENT | VRL_CAP_DIRECT_IOSURFACE, 0};
   send_packet(vr, &hello, sizeof hello);
   pthread_create(&vr->reader, NULL, reader_main, vr);
   return vr;
@@ -784,8 +1248,6 @@ wmtr_vr_create(int link_fd, const char *mach_name) {
 
 struct wmtr_vr *
 wmtr_vr_connect(const char *path, const char *mach_name) {
-  /* the listener (steamac-vrhost, or a test) answers with one end of a SOCK_DGRAM socketpair (SCM_RIGHTS):
-     macOS has no AF_UNIX SOCK_SEQPACKET */
   int s = socket(AF_UNIX, SOCK_STREAM, 0);
   if (s < 0) return NULL;
   struct sockaddr_un a = {.sun_family = AF_UNIX};
@@ -813,7 +1275,6 @@ wmtr_vr_destroy(struct wmtr_vr *vr) {
   if (!vr) return;
   atomic_store(&vr->quit, 1);
   pthread_join(vr->reader, NULL);
-  /* completion handlers reference vr through gate; a bound keeps destroy from hanging on a wedged GPU */
   for (int i = 0; i < 2000 && atomic_load(&vr->inflight); i++) usleep(1000);
   struct vr_gate *gate = vr->gate;
   struct vr_active_blit *orphans = NULL;
@@ -835,12 +1296,22 @@ wmtr_vr_destroy(struct wmtr_vr *vr) {
     free(orphans);
     orphans = next;
   }
+  for (int e = 0; e < 2; e++) direct_swapchain_reset(&vr->direct_sc[e], gate);
   gate_unref(gate);
+  [vr->last_cb release];
+  [vr->copy_ev release];
+  [vr->listener release];
+  if (vr->listener_queue) dispatch_release(vr->listener_queue);
+  for (int i = 0; i < VR_EVENT_CACHE; i++) {
+    [vr->ev_cache[i].ev release];
+    vr->ev_cache[i].ev = nil;
+  }
   [vr->queue release];
   close(vr->fd);
   for (int e = 0; e < 2; e++) swapchain_free(&vr->sc[e]);
   if (vr->service) mach_port_deallocate(mach_task_self(), vr->service);
   [vr->device release];
+  pthread_mutex_destroy(&vr->submit_lock);
   pthread_mutex_destroy(&vr->lock);
   free(vr);
 }

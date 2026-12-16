@@ -22,6 +22,8 @@
 
 #define VRL_VERSION 1
 #define VRL_MAX_IMAGES 4 /* images per swapchain */
+#define VRL_CAP_SHARED_EVENT (1u << 0)
+#define VRL_CAP_DIRECT_IOSURFACE (1u << 1)
 
 enum vrl_type {
   VRL_HELLO = 1,     /* both directions, first packet: struct vrl_hello */
@@ -47,6 +49,8 @@ struct vrl_hello {
   struct vrl_header h;
   uint32_t version; /* VRL_VERSION */
   uint32_t pid;
+  uint32_t caps;     /* VRL_CAP_* */
+  uint32_t reserved;
 };
 
 #define VRL_SWAPCHAIN_SRGB 1u /* image data is gamma encoded; the host samples it through an sRGB view */
@@ -77,10 +81,15 @@ struct vrl_submit {
   uint64_t frame_id;
   int64_t display_time; /* predicted display time the app rendered for */
   int64_t app_submit_time; /* when the guest's submit reached the vm side */
-  int64_t ready_time;      /* when the copy into the swapchain image completed (packet send time) */
+  int64_t ready_time;      /* when the copy into the swapchain image completed (packet send time), or 0 if wait_event_id != 0 */
   struct vrl_eye eye[2];
   float pose[2][7]; /* per eye: orientation x,y,z,w, position x,y,z; stage space */
   float fov[2][4];  /* per eye: left, right, up, down; radians, left/down negative */
+  uint32_t wait_event_id;     /* optional Mach-exported MTLSharedEvent id (0 = ready on arrival) */
+  uint32_t submit_flags;      /* reserved */
+  uint64_t wait_value;
+  uint32_t signal_event_id[2];/* optional Mach-exported MTLSharedEvent ids for compositor GPU signal */
+  uint64_t signal_value[2];
 };
 
 struct vrl_release {
@@ -164,6 +173,19 @@ struct vrl_mach_swapchain {
 };
 struct vrl_mach_swapchain_rcv {
   struct vrl_mach_swapchain msg;
+  mach_msg_trailer_t trailer;
+};
+
+#define VRL_MACH_EVENT_ID 0x56524c45 /* "VRLE" */
+struct vrl_mach_event {
+  mach_msg_header_t header;
+  mach_msg_body_t body;
+  mach_msg_port_descriptor_t port;
+  uint32_t event_id;
+  uint32_t reserved;
+};
+struct vrl_mach_event_rcv {
+  struct vrl_mach_event msg;
   mach_msg_trailer_t trailer;
 };
 #endif
