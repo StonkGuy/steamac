@@ -285,6 +285,21 @@ enum SettingsSelfTest {
             }
         }
 
+        // Traverse ObjC NSAccessibility child arrays untyped: macOS 27 SwiftUI scrollers can return
+        // elements (e.g. NSAccessibilityScrollerPart) that trap Swift's checked array bridge.
+        func walkAccessibilityChildren(_ node: AnyObject, _ visit: (AnyObject) -> Void) {
+            guard let obj = node as? NSObject else { return }
+            for sel in [
+                #selector(NSAccessibilityProtocol.accessibilityChildren),
+                #selector(NSAccessibilityProtocol.accessibilityChildrenInNavigationOrder),
+            ] {
+                if obj.responds(to: sel),
+                   let arr = obj.perform(sel)?.takeUnretainedValue() as? NSArray {
+                    for child in arr { visit(child as AnyObject) }
+                }
+            }
+        }
+
         /// The Display tab with the real window-size popup items drawn next to it (a popup menu is
         /// its own window, which cacheDisplay cannot draw and screen capture needs permission for).
         func withMenuItems(_ tab: NSBitmapImageRep, _ items: [String], selected: String) -> NSBitmapImageRep? {
@@ -530,8 +545,7 @@ enum SettingsSelfTest {
                         if let a = ax.accessibilityValue() as? NSAttributedString, !a.string.isEmpty { out.append(a.string) }
                         if let s = ax.accessibilityLabel(), !s.isEmpty { out.append(s) }
                         if let s = ax.accessibilityTitle(), !s.isEmpty { out.append(s) }
-                        for child in ax.accessibilityChildren() ?? [] { walkCocoa(child as AnyObject, depth: depth + 1) }
-                        for child in ax.accessibilityChildrenInNavigationOrder() ?? [] { walkCocoa(child as AnyObject, depth: depth + 1) }
+                        walkAccessibilityChildren(node) { walkCocoa($0, depth: depth + 1) }
                     }
                     if let view = node as? NSView {
                         for sub in view.subviews { walkCocoa(sub, depth: depth + 1) }
@@ -720,16 +734,7 @@ enum SettingsSelfTest {
                                 || (node as? NSAccessibilityProtocol)?.accessibilityRole() == .popUpButton {
                                 count += 1
                             }
-                            if let obj = node as? NSObject {
-                                if obj.responds(to: #selector(NSAccessibilityProtocol.accessibilityChildren)),
-                                   let children = obj.perform(#selector(NSAccessibilityProtocol.accessibilityChildren))?.takeUnretainedValue() as? NSArray {
-                                    for child in children { walk(child as AnyObject, depth: depth + 1) }
-                                }
-                                if obj.responds(to: #selector(NSAccessibilityProtocol.accessibilityChildrenInNavigationOrder)),
-                                   let navChildren = obj.perform(#selector(NSAccessibilityProtocol.accessibilityChildrenInNavigationOrder))?.takeUnretainedValue() as? NSArray {
-                                    for child in navChildren { walk(child as AnyObject, depth: depth + 1) }
-                                }
-                            }
+                            walkAccessibilityChildren(node) { walk($0, depth: depth + 1) }
                             if let view = node as? NSView {
                                 for sub in view.subviews { walk(sub, depth: depth + 1) }
                             }
