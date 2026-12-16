@@ -67,13 +67,35 @@ fn valid_appid(appid: &str) -> bool {
     !appid.is_empty() && appid.bytes().all(|b| b.is_ascii_digit())
 }
 
+const ENV_PREFIXES: &[&str] = &[
+    "VKD3D_", "DXVK_", "PROTON_", "WINE_", "MESA_", "RADV_", "VK_", "DXMT_", "MTL_", "STEAMAC_",
+];
+
+fn valid_env_word(word: &str) -> bool {
+    let Some((name, val)) = word.split_once('=') else { return false };
+    if !ENV_PREFIXES.iter().any(|p| name.starts_with(p)) {
+        return false;
+    }
+    if !name.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_') {
+        return false;
+    }
+    if val.contains("%command%") {
+        return false;
+    }
+    val.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.,:;+/=-".contains(&b))
+}
+
 fn valid_env(env: &str) -> bool {
-    !env.chars().any(char::is_control) && env.split_whitespace().all(|word| {
-        let Some((name, _)) = word.split_once('=') else { return false };
-        let mut chars = name.bytes();
-        chars.next().is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
-            && chars.all(|b| b.is_ascii_alphanumeric() || b == b'_')
-    })
+    if env.len() > 256 || env.chars().any(char::is_control) {
+        return false;
+    }
+    if env.is_empty() {
+        return true;
+    }
+    if env.starts_with(' ') || env.ends_with(' ') || env.contains("  ") {
+        return false;
+    }
+    env.split(' ').all(valid_env_word)
 }
 
 fn validate(bytes: &[u8]) -> io::Result<()> {
@@ -103,18 +125,41 @@ fn runtime() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(format!("/run/user/{}", unsafe { libc::getuid() }))).join("steamac")
 }
 
+static WRITE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let parent = path.parent().unwrap();
+    let parent = path.parent().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no parent"))?;
     std::fs::create_dir_all(parent)?;
-    let tmp = parent.join(format!(".game-profiles-{}.tmp", std::process::id()));
-    let result = (|| {
-        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        std::fs::rename(&tmp, path)
-    })();
-    let _ = std::fs::remove_file(tmp);
-    result
+    let pid = std::process::id();
+    let tmp = loop {
+        let seq = WRITE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let candidate = parent.join(format!(".game-profiles-{pid}-{seq}.tmp"));
+        match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&candidate) {
+            Ok(mut file) => {
+                let res = (|| {
+                    file.write_all(bytes)?;
+                    file.sync_all()
+                })();
+                if let Err(e) = res {
+                    drop(file);
+                    let _ = std::fs::remove_file(&candidate);
+                    return Err(e);
+                }
+                break candidate;
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    };
+    let result = std::fs::rename(&tmp, path);
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return result;
+    }
+    if let Ok(dir) = std::fs::File::open(parent) {
+        let _ = dir.sync_all();
+    }
+    Ok(())
 }
 
 fn steam_projection(bytes: &[u8]) -> Option<BTreeMap<String, (Option<String>, Option<String>)>> {
@@ -137,6 +182,10 @@ fn steam_projection(bytes: &[u8]) -> Option<BTreeMap<String, (Option<String>, Op
 
 fn status(sha: &str, applied: &str, active: bool) -> &'static str {
     if active && sha != applied.trim() { "pending" } else { "applied" }
+}
+
+fn state_is_active(state: &str) -> bool {
+    matches!(state.trim(), "active" | "activating" | "reloading")
 }
 
 fn sync_status(bytes: &[u8], sha: &str, runtime: &Path, active: bool) -> &'static str {
@@ -163,8 +212,13 @@ fn apply(encoded: &str) -> io::Result<String> {
     let rt = runtime();
     persist(&bytes, &home, &rt)?;
     let sha = codec::sha256_hex(&bytes);
-    let active = Command::new("systemctl").args(["--user", "is-active", "--quiet", "steam.service"])
-        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success());
+    let active = Command::new("systemctl")
+        .args(["--user", "show", "-p", "ActiveState", "--value", "steam.service"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .is_some_and(|out| out.status.success() && state_is_active(&String::from_utf8_lossy(&out.stdout)));
     Ok(format!("profiles-ok {sha} {}", sync_status(&bytes, &sha, &rt, active)))
 }
 
@@ -197,7 +251,7 @@ mod tests {
     fn profile_shape_and_words() {
         for valid in [
             r#"{"v":1,"games":{}}"#,
-            r#"{"v":1,"games":{"570":{"gfx":"dxmt","env":"FOO=1 BAR=;"},"12":{}}}"#,
+            r#"{"v":1,"games":{"570":{"gfx":"dxmt","env":"DXMT_CONFIG=d3d11.preferredMaxFrameRate=120;a=b PROTON_EAC_RUNTIME=/path/to/eac VKD3D_CONFIG=dxr"},"12":{}}}"#,
             r#"{"v":1,"games":{"894020":{"gfx":"dxmt","dxmt_upscale":1.5,"dxmt_fps":60}}}"#,
             r#"{"v":1,"games":{"894020":{"gfx":"dxmt","dxmt_upscale":2,"dxmt_fps":1}}}"#,
             r#"{"v":1,"games":{"894020":{"gfx":"dxmt","dxmt_upscale":1.25,"dxmt_fps":240}}}"#,
@@ -213,6 +267,10 @@ mod tests {
             r#"{"v":1,"games":{"1":{"env":"FOO=1 command"}}}"#,
             r#"{"v":1,"games":{"1":{"env":"1BAD=x"}}}"#,
             r#"{"v":1,"games":{"1":{"env":"FOO=1\nBAR=2"}}}"#,
+            r#"{"v":1,"games":{"1":{"env":"LD_PRELOAD=/tmp/evil.so"}}}"#,
+            r#"{"v":1,"games":{"1":{"env":"PATH=/tmp"}}}"#,
+            r#"{"v":1,"games":{"1":{"env":"DXVK_A=%command%"}}}"#,
+            r#"{"v":1,"games":{"1":{"env":"DXVK_A=$(id)"}}}"#,
             r#"{"v":1,"games":{"1":{"gfx":"dxmt","dxmt_upscale":1.0}}}"#,
             r#"{"v":1,"games":{"1":{"gfx":"dxmt","dxmt_upscale":0.75}}}"#,
             r#"{"v":1,"games":{"1":{"gfx":"dxmt","dxmt_upscale":2.01}}}"#,
@@ -228,6 +286,17 @@ mod tests {
             assert!(validate(bad.as_bytes()).is_err(), "{bad}");
         }
         for bad in ["", "-1", "12/3", "１２", "1 2"] { assert!(!valid_appid(bad)); }
+    }
+
+
+    #[test]
+    fn steam_active_states_include_activating_and_reloading() {
+        for s in ["active", "activating\n", "reloading"] {
+            assert!(state_is_active(s), "{s:?}");
+        }
+        for s in ["inactive", "failed", "deactivating", ""] {
+            assert!(!state_is_active(s), "{s:?}");
+        }
     }
 
     #[test]

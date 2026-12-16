@@ -67,6 +67,30 @@ impl Port {
         self.readable = false;
     }
 
+    /// Read any currently queued bytes into internal buffer and run `parser` over them.
+    pub fn read_with<T>(&mut self, mut parser: impl FnMut(&mut Vec<u8>) -> Vec<T>) -> Vec<T> {
+        if !self.readable {
+            return Vec::new();
+        }
+        let mut buf = [0u8; 4096];
+        loop {
+            let n = unsafe { libc::read(self.fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+            if n > 0 {
+                self.rx.extend_from_slice(&buf[..n as usize]);
+                continue;
+            }
+            if n < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+        let out = parser(&mut self.rx);
+        if self.rx.len() > 1024 * 1024 {
+            self.rx.clear();
+        }
+        out
+    }
+
     /// Complete host -> guest lines received so far; never blocks.
     pub fn read_lines(&mut self) -> Vec<String> {
         if !self.readable {

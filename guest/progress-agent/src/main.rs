@@ -460,7 +460,37 @@ fn report_boot(
             eprintln!("fx-progress: no Steam UI after {} min, stop reporting boot progress", GIVE_UP.as_secs() / 60);
             return;
         }
-        nap(cursor.wait_ms().map_or(TICK_MS, |ms| TICK_MS.min(ms as u64)));
+        let mut pfds = Vec::with_capacity(8);
+        pfds.extend_from_slice(&[
+            libc::pollfd { fd: focus.fd().unwrap_or(-1), events: libc::POLLIN, revents: 0 },
+            libc::pollfd { fd: heartbeat.map_or(-1, |h| h.fd()), events: libc::POLLIN, revents: 0 },
+            libc::pollfd { fd: rep.port.read_fd().unwrap_or(-1), events: libc::POLLIN, revents: 0 },
+            libc::pollfd { fd: collector.wake_fd(), events: libc::POLLIN, revents: 0 },
+            libc::pollfd { fd: profiles.wake_fd(), events: libc::POLLIN, revents: 0 },
+            libc::pollfd { fd: compact.wake_fd(), events: libc::POLLIN, revents: 0 },
+        ]);
+        cursor.poll_fds(&mut pfds);
+        let mut wait_ms = TICK_MS as i64;
+        for deadline in [
+            rep.port.has_pending().then_some(50i64),
+            freezer.wait_ms(),
+            cursor.wait_ms(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            wait_ms = wait_ms.min(deadline);
+        }
+        let ts = libc::timespec {
+            tv_sec: (wait_ms / 1000) as _,
+            tv_nsec: ((wait_ms % 1000) * 1_000_000) as _,
+        };
+        unsafe { libc::ppoll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, &ts, std::ptr::null()) };
+        if pfds[2].revents & libc::POLLHUP != 0 && pfds[2].revents & libc::POLLIN == 0 {
+            eprintln!("fx-progress: host closed the port; no more host requests");
+            rep.port.stop_reading();
+            cursor.set_tracking(false);
+        }
     }
 }
 
@@ -484,6 +514,7 @@ fn main() {
     };
     // Old hosts ignore this; new hosts resend their current cursor-track policy.
     port.send_quiet("cursor-ready");
+    alive::beat(&mut port);
     install_signals();
     let home = std::env::var("HOME").unwrap_or_else(|_| "/home/steamos".into());
     let steam_root = std::env::var("FX_PROGRESS_STEAM_ROOT").unwrap_or_else(|_| format!("{home}/.local/share/Steam"));

@@ -123,6 +123,78 @@ pub enum Command {
     HidSetReply { id: u32, err: u16 },
 }
 
+const BIN_EV: u8 = 0x81;
+const BIN_HID_INPUT: u8 = 0x82;
+
+/// Decode complete binary frames (`0x81` ev, `0x82` hid-input) and ASCII newline commands from `rx`.
+pub fn decode_pad_stream(rx: &mut Vec<u8>) -> Vec<Command> {
+    let mut cmds = Vec::new();
+    while let Some(&first) = rx.first() {
+        match first {
+            BIN_EV => {
+                if rx.len() < 2 {
+                    break;
+                }
+                let count = rx[1] as usize;
+                if count == 0 || count > 64 {
+                    rx.drain(..2);
+                    continue;
+                }
+                let total = 2 + count * 8;
+                if rx.len() < total {
+                    break;
+                }
+                let mut events = Vec::with_capacity(count);
+                let mut valid = true;
+                for i in 0..count {
+                    let base = 2 + i * 8;
+                    let t = u16::from_le_bytes([rx[base], rx[base + 1]]);
+                    let c = u16::from_le_bytes([rx[base + 2], rx[base + 3]]);
+                    let v = i32::from_le_bytes([rx[base + 4], rx[base + 5], rx[base + 6], rx[base + 7]]);
+                    if !matches!(t, EV_KEY | EV_ABS) {
+                        valid = false;
+                        break;
+                    }
+                    events.push((t, c, v));
+                }
+                rx.drain(..total);
+                if valid {
+                    cmds.push(Command::Frame(events));
+                }
+            }
+            BIN_HID_INPUT => {
+                if rx.len() < 3 {
+                    break;
+                }
+                let len = u16::from_le_bytes([rx[1], rx[2]]) as usize;
+                if len == 0 || len > uhid::DATA_MAX {
+                    rx.clear();
+                    break;
+                }
+                let total = 3 + len;
+                if rx.len() < total {
+                    break;
+                }
+                cmds.push(Command::HidInput(rx[3..total].to_vec()));
+                rx.drain(..total);
+            }
+            _ => {
+                let Some(nl) = rx.iter().position(|&b| b == b'\n') else {
+                    break;
+                };
+                let line = String::from_utf8_lossy(&rx[..nl]).into_owned();
+                rx.drain(..=nl);
+                match parse(&line) {
+                    Some(cmd) => cmds.push(cmd),
+                    None if !line.trim().is_empty() => eprintln!("fx-pad: ignoring {:?}", line.trim()),
+                    None => {}
+                }
+            }
+        }
+    }
+    cmds
+}
+
 /// One host line; None for anything malformed.
 pub fn parse(line: &str) -> Option<Command> {
     let line = line.trim_end_matches(['\r', '\n']);
@@ -500,10 +572,11 @@ pub fn run() -> i32 {
     eprintln!("fx-pad: > hello");
     port.send_quiet("hello");
     port.send_quiet("caps hid");
+    port.send_quiet("caps bin");
     loop {
-        for line in port.read_lines() {
-            match parse(&line) {
-                Some(Command::Create(spec)) => {
+        for cmd in port.read_with(decode_pad_stream) {
+            match cmd {
+                Command::Create(spec)) => {
                     pad = None;
                     rumble = Rumble::default();
                     match Device::create(&uinput, &spec) {
@@ -514,7 +587,7 @@ pub fn run() -> i32 {
                         Err(e) => eprintln!("fx-pad: cannot create \"{}\" on {uinput}: {e}", spec.name),
                     }
                 }
-                Some(Command::HidCreate(spec)) => {
+                Command::HidCreate(spec)) => {
                     pad = None;
                     rumble = Rumble::default();
                     match uhid::Device::create(&uhid_path, &spec) {
@@ -528,41 +601,40 @@ pub fn run() -> i32 {
                         Err(e) => eprintln!("fx-pad: cannot create HID \"{}\" on {uhid_path}: {e}", spec.name),
                     }
                 }
-                Some(Command::Remove) => {
+                Command::Remove) => {
                     if pad.take().is_some() {
                         eprintln!("fx-pad: removed the pad");
                     }
                     rumble = Rumble::default();
                 }
-                Some(Command::Frame(events)) => {
+                Command::Frame(events)) => {
                     if let Some(Pad::Uinput(d)) = &pad {
                         if let Err(e) = d.write_frame(&events) {
                             eprintln!("fx-pad: write: {e}");
                         }
                     }
                 }
-                Some(Command::HidInput(report)) => {
+                Command::HidInput(report)) => {
                     if let Some(Pad::Hid(d)) = &pad {
                         if let Err(e) = d.write(&uhid::encode_input(&report)) {
                             eprintln!("fx-pad: HID input: {e}");
                         }
                     }
                 }
-                Some(Command::HidGetReply { id, err, data }) => {
+                Command::HidGetReply { id, err, data }) => {
                     if let Some(Pad::Hid(d)) = &pad {
                         if let Err(e) = d.write(&uhid::encode_get_reply(id, err, &data)) {
                             eprintln!("fx-pad: HID get reply {id}: {e}");
                         }
                     }
                 }
-                Some(Command::HidSetReply { id, err }) => {
+                Command::HidSetReply { id, err }) => {
                     if let Some(Pad::Hid(d)) = &pad {
                         if let Err(e) = d.write(&uhid::encode_set_reply(id, err)) {
                             eprintln!("fx-pad: HID set reply {id}: {e}");
                         }
                     }
                 }
-                None => eprintln!("fx-pad: ignoring {:?}", line.trim()),
             }
         }
         match &pad {
@@ -674,6 +746,41 @@ mod tests {
         assert_eq!(parse("ev"), None);
         assert_eq!(parse("remove now"), None);
         assert_eq!(parse("hello"), None);
+    }
+
+
+    #[test]
+    fn decodes_binary_ev_and_hid_frames_with_ascii_and_partial_reads() {
+        let mut rx = Vec::new();
+        // Partial binary ev frame followed by second half + binary hid report containing 0x0A newline byte + ASCII remove
+        let mut ev = vec![BIN_EV, 2];
+        ev.extend_from_slice(&EV_KEY.to_le_bytes());
+        ev.extend_from_slice(&304u16.to_le_bytes());
+        ev.extend_from_slice(&1i32.to_le_bytes());
+        ev.extend_from_slice(&EV_ABS.to_le_bytes());
+        ev.extend_from_slice(&0u16.to_le_bytes());
+        ev.extend_from_slice(&(-32768i32).to_le_bytes());
+
+        rx.extend_from_slice(&ev[..5]);
+        assert!(decode_pad_stream(&mut rx).is_empty());
+
+        rx.extend_from_slice(&ev[5..]);
+        let hid_payload = [0x01u8, 0x0a, 0x80, 0x7f];
+        rx.push(BIN_HID_INPUT);
+        rx.extend_from_slice(&(hid_payload.len() as u16).to_le_bytes());
+        rx.extend_from_slice(&hid_payload);
+        rx.extend_from_slice(b"remove\n");
+
+        let cmds = decode_pad_stream(&mut rx);
+        assert_eq!(
+            cmds,
+            vec![
+                Command::Frame(vec![(EV_KEY, 304, 1), (EV_ABS, 0, -32768)]),
+                Command::HidInput(hid_payload.to_vec()),
+                Command::Remove,
+            ]
+        );
+        assert!(rx.is_empty());
     }
 
     #[test]
