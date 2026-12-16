@@ -42,6 +42,32 @@ r grep -qw pids /sys/fs/cgroup/cgroup.controllers
 r test -e /sys/kernel/btf/vmlinux
 r test -d /sys/kernel/sched_ext
 r ip link show eth0
+# Adaptive idle polling (patch 0009): default cap is 0 (off); with a window set, an idle CPU
+# polls (cpu_idle state 0) before sleeping (state 1), and waking it skips the IPI.
+r grep -qx 0 /sys/module/kernel/parameters/idle_poll_us
+idle_poll_skips_ipi() {
+	p=/sys/module/kernel/parameters/idle_poll_us t=/sys/kernel/tracing
+	polled() { grep -q 'cpu_idle: state=0 ' $t/trace && grep -q sched_wake_idle_without_ipi $t/trace; }
+	# Only the poll state: every sleep traced as well would make a failing run crawl under TCG.
+	echo 'state == 0' > $t/events/power/cpu_idle/filter
+	echo 1 > $t/events/power/cpu_idle/enable
+	echo 1 > $t/events/sched/sched_wake_idle_without_ipi/enable
+	# Warm adaptive poll and keep it active so every idle CPU polls during wakeups.
+	s=/sys/module/kernel/parameters/idle_poll_start_us
+	echo 100000 > $s
+	echo 1000000 > $p
+	i=0
+	while [ $i -lt 200 ] && ! polled; do
+		echo | cat > /dev/null
+		i=$((i + 1))
+	done
+	echo 0 > $p
+	echo 10 > $s
+	echo 0 > $t/events/power/cpu_idle/enable
+	echo 0 > $t/events/sched/sched_wake_idle_without_ipi/enable
+	polled
+}
+r idle_poll_skips_ipi
 dmesg | grep -iE 'virtio_gpu|\[drm\]|fbcon|frame buffer|gpio-keys|pl031|rtc-pl031|TSO|panic|BUG|Oops|WARNING' | sed 's/^/SMOKE dmesg /'
 echo "SMOKE done"
 poweroff -f

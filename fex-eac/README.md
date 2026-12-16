@@ -55,7 +55,7 @@ env FEX_NEEDSSECCOMP=1 %command%
 
 | you need | why |
 |---|---|
-| steamac 1.8.x on an Apple silicon Mac | verified: M2 MacBook Air, 16 GB, macOS 27.0 (other Macs and macOS versions are untested) |
+| steamac 1.10.x on an Apple silicon Mac | verified: M2 MacBook Air, 16 GB, macOS 27.0 (other Macs and macOS versions are untested) |
 | VRChat installed in the SteamOS guest, and Proton Experimental available as a compat tool | ARM64 Steam otherwise installs the Android build, which no FEX change can fix |
 | the guest's own clang 19, cmake, ninja, lld, git, python3 | all shipped in the Steam Frame image, so FEX builds natively inside the guest |
 
@@ -118,7 +118,7 @@ Measured on an Apple M2 MacBook Air 16 GB, macOS 27.0, steamac 1.8.1/1.8.2, thre
 | join → world | 86 s first run, 32 s second run |
 | hardware TSO | active in the guest |
 
-Patch details: <https://github.com/StonkGuy/eac-arm64-emulation-poc>; code and test suite: <https://github.com/StonkGuy/FEX/tree/eac-2610>
+Patch details: <https://github.com/StonkGuy/eac-arm64-emulation-poc>; code and test suite: <https://github.com/StonkGuy/FEX/tree/eac-2611>
 
 ## Optional: environment realism
 

@@ -1,0 +1,406 @@
+#!/usr/bin/python3
+"""proton-fx: a private, patched copy of Proton Experimental (ARM64) as its own Steam compatibility tool.
+
+Steam's updates only ever replace the stock Proton, so the patched files live in a copy under
+compatibilitytools.d that Steam never rewrites. Going back to stock is a choice in the game's
+Properties > Compatibility; refreshing after a Proton update is "proton-fx build".
+
+Patches (x86-64 games on ARM64EC Wine under FEX): the exported x64 entry stubs of trivial TEB
+accessors are replaced by native x64 code, so translated game code no longer leaves the JIT for them:
+  kernel32!GetCurrentThreadId          mov eax, gs:[0x48]; ret
+  kernelbase!TlsGetValue               TEB TlsSlots read for index < 64, ARM64EC fallback otherwise
+  kernelbase/kernel32!GetCurrentProcessId  mov eax, gs:[0x40]; ret (when unique match)
+  kernelbase/kernel32!GetLastError     mov eax, gs:[0x68]; ret (when unique match)
+  kernelbase/kernel32!SetLastError     mov gs:[0x68], ecx; ret (when unique match)
+
+Both core patches go in together or the build is refused: a Proton build this tool does not
+recognise gets no patched copy rather than a half-patched one.
+
+Files built from source (prebuilt/<name> with prebuilt/<name>.json beside this script) replace
+their stock counterpart only when that is byte for byte the file they were built against.
+
+Runs in the guest as the Steam user, with no game running on the patched tool.
+Usage: proton-fx status | build | remove
+Test overrides: PROTON_FX_STOCK, PROTON_FX_TOOL.
+"""
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import struct
+import sys
+import tempfile
+
+STEAM = Path.home() / ".local/share/Steam"
+STOCK = Path(os.environ.get("PROTON_FX_STOCK") or STEAM / "steamapps/common/Proton Experimental (ARM64)")
+TOOL = Path(os.environ.get("PROTON_FX_TOOL") or STEAM / "compatibilitytools.d/proton-exp-arm64-fx")
+TOOL_NAME = "proton_exp_arm64_fx"
+RECEIPT = "proton-fx.json"
+PREBUILT = Path(__file__).resolve().parent / "prebuilt"
+DLL_DIR = "files/lib/wine/aarch64-windows"
+
+# mov rax, rsp; mov [rax+0x20], rbx; push rbp; pop rbp; jmp rel32; int3; int3
+FFS_HEAD = bytes.fromhex("488bc448895820555de9")
+FFS_TAIL = b"\xcc\xcc"
+STUB_SIZE = 16
+
+# ARM64EC bodies the stubs must lead to, as proof that a stub belongs to the function we mean.
+#   ldr w0, [x18, #0x48]; ret
+EC_GET_CURRENT_THREAD_ID = bytes.fromhex("404a40b9c0035fd6")
+#   cmp w0, #0x3f; str wzr, [x18, #0x68]; b.hi +0x10; add x8, x18, w0, uxtw #3
+EC_TLS_GET_VALUE = bytes.fromhex("1ffc00715f6a00b988000054484e208b")
+#   ldr w0, [x18, #0x40]; ret
+EC_GET_CURRENT_PROCESS_ID = bytes.fromhex("404240b9c0035fd6")
+#   ldr w0, [x18, #0x68]; ret
+EC_GET_LAST_ERROR = bytes.fromhex("406a40b9c0035fd6")
+#   str w0, [x18, #0x68]; ret
+EC_SET_LAST_ERROR = bytes.fromhex("406a00b9c0035fd6")
+
+# Native x64 TEB accessors (each verified to fit inside STUB_SIZE=16 without a cave except TlsGetValue).
+# mov eax, gs:[0x48]; ret  (TEB.ClientId.UniqueThread)
+X64_GET_CURRENT_THREAD_ID = bytes.fromhex("658b042548000000c3")
+# mov eax, gs:[0x40]; ret  (TEB.ClientId.UniqueProcess)
+X64_GET_CURRENT_PROCESS_ID = bytes.fromhex("658b042540000000c3")
+# mov eax, gs:[0x68]; ret  (TEB.LastErrorValue)
+X64_GET_LAST_ERROR = bytes.fromhex("658b042568000000c3")
+# mov gs:[0x68], ecx; ret  (TEB.LastErrorValue)
+X64_SET_LAST_ERROR = bytes.fromhex("65890c2568000000c3")
+# cmp ecx, 0x40; jae slow; mov dword ptr gs:[0x68], 0; mov rax, gs:[ecx*8+0x1480]; ret; slow: jmp rel32
+X64_TLS_GET_VALUE = bytes.fromhex("83f940" "7317" "65c704256800000000000000" "6567488b04cd80140000" "c3")
+X64_TLS_SLOW_JMP_AT = len(X64_TLS_GET_VALUE)
+
+
+class PatchError(Exception):
+    pass
+
+
+def log(text):
+    print("proton-fx: " + text, file=sys.stderr)
+
+
+def sha256(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as stream:
+        for block in iter(lambda: stream.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def hexpthk_section(image, name):
+    """(rva, virtual size, file offset, raw size, header entry offset) of the x64 entry-stub section."""
+    pe = struct.unpack_from("<I", image, 0x3C)[0]
+    if image[pe:pe + 4] != b"PE\0\0":
+        raise PatchError(f"{name}: not a PE file")
+    count = struct.unpack_from("<H", image, pe + 6)[0]
+    table = pe + 24 + struct.unpack_from("<H", image, pe + 20)[0]
+    for index in range(count):
+        entry = table + 40 * index
+        if image[entry:entry + 8].rstrip(b"\0") == b".hexpthk":
+            vsize, rva, rsize, raw = struct.unpack_from("<IIII", image, entry + 8)
+            if rva != raw:
+                raise PatchError(f"{name}: .hexpthk rva {rva:#x} != file offset {raw:#x}; "
+                                 "this tool only handles images whose sections are stored where they load")
+            return rva, vsize, raw, rsize, entry
+    raise PatchError(f"{name}: no .hexpthk section (not an ARM64X image?)")
+
+
+def find_stub(image, name, section, ec_body, required=True):
+    """(stub_offset, target_offset) of the one x64 stub whose jump lands on ec_body."""
+    _, vsize, raw, _, _ = section
+    found = []
+    for offset in range(raw, raw + vsize - STUB_SIZE + 1, STUB_SIZE):
+        stub = image[offset:offset + STUB_SIZE]
+        if stub[:10] != FFS_HEAD or stub[14:] != FFS_TAIL:
+            continue
+        target = offset + 14 + struct.unpack_from("<i", stub, 10)[0]
+        if 0 <= target <= len(image) - len(ec_body) and image[target:target + len(ec_body)] == ec_body:
+            found.append((offset, target))
+    if not found:
+        if required:
+            raise PatchError(f"{name}: expected exactly one entry stub for the function, found 0")
+        return None
+    if len(found) != 1:
+        raise PatchError(f"{name}: expected exactly one entry stub for the function, found {len(found)}")
+    return found[0]
+
+
+def claim_cave_after_stubs(image, name, section, size):
+    """File offset of size bytes of int3 padding right after the stubs, now part of the section.
+
+    The padding shares the last page of the stubs, but x64 code beyond the section's
+    VirtualSize faults when executed (seen with FEX-2611: access violation on execute),
+    so the section is grown to cover what is used.
+    """
+    _, vsize, raw, rsize, entry = section
+    start = raw + (vsize + 15 & ~15)
+    page_end = raw + (vsize + 0xFFF & ~0xFFF)
+    if start + size > min(page_end, raw + rsize):
+        raise PatchError(f"{name}: no room for {size} bytes after the stubs in their last page")
+    if image[start:start + size] != b"\xcc" * size:
+        raise PatchError(f"{name}: the padding after the stubs is not int3 at {start:#x}")
+    struct.pack_into("<I", image, entry + 8, start + size - raw + 15 & ~15)
+    return start
+
+
+def patch_inline_teb(image, name, section, label, ec_body, x64_code, required):
+    hit = find_stub(image, name, section, ec_body, required=required)
+    if hit is None:
+        return None
+    stub, _ = hit
+    image[stub:stub + STUB_SIZE] = x64_code + b"\xcc" * (STUB_SIZE - len(x64_code))
+    return f"{label} stub at {stub:#x}"
+
+
+def patch_tls_get_value(image, name, section, required=True):
+    hit = find_stub(image, name, section, EC_TLS_GET_VALUE, required=required)
+    if hit is None:
+        return None
+    stub, target = hit
+    size = X64_TLS_SLOW_JMP_AT + 5
+    cave = claim_cave_after_stubs(image, name, section, size)
+    slow = cave + X64_TLS_SLOW_JMP_AT
+    code = X64_TLS_GET_VALUE + b"\xe9" + struct.pack("<i", target - (slow + 5))
+    image[cave:cave + size] = code
+    jump = b"\xe9" + struct.pack("<i", cave - (stub + 5))
+    image[stub:stub + STUB_SIZE] = jump + b"\xcc" * (STUB_SIZE - len(jump))
+    return f"TlsGetValue stub at {stub:#x}, code at {cave:#x}"
+
+
+def patch_kernel32(image, name):
+    section = hexpthk_section(image, name)
+    notes = [patch_inline_teb(image, name, section, "GetCurrentThreadId", EC_GET_CURRENT_THREAD_ID, X64_GET_CURRENT_THREAD_ID, True)]
+    for label, ec, x64 in (
+        ("GetCurrentProcessId", EC_GET_CURRENT_PROCESS_ID, X64_GET_CURRENT_PROCESS_ID),
+        ("GetLastError", EC_GET_LAST_ERROR, X64_GET_LAST_ERROR),
+        ("SetLastError", EC_SET_LAST_ERROR, X64_SET_LAST_ERROR),
+    ):
+        note = patch_inline_teb(image, name, section, label, ec, x64, False)
+        if note:
+            notes.append(note)
+    return "; ".join(notes)
+
+
+def patch_kernelbase(image, name):
+    section = hexpthk_section(image, name)
+    notes = [patch_tls_get_value(image, name, section, required=True)]
+    for label, ec, x64 in (
+        ("GetCurrentThreadId", EC_GET_CURRENT_THREAD_ID, X64_GET_CURRENT_THREAD_ID),
+        ("GetCurrentProcessId", EC_GET_CURRENT_PROCESS_ID, X64_GET_CURRENT_PROCESS_ID),
+        ("GetLastError", EC_GET_LAST_ERROR, X64_GET_LAST_ERROR),
+        ("SetLastError", EC_SET_LAST_ERROR, X64_SET_LAST_ERROR),
+    ):
+        note = patch_inline_teb(image, name, section, label, ec, x64, False)
+        if note:
+            notes.append(note)
+    return "; ".join(notes)
+
+
+PATCHES = (
+    ("kernel32.dll", patch_kernel32),
+    ("kernelbase.dll", patch_kernelbase),
+)
+
+
+def patched_image(path, patch):
+    """(patched bytes, description) for one stock file; nothing is written."""
+    image = bytearray(path.read_bytes())
+    return image, patch(image, path.name)
+
+
+def patch_file(path, patch):
+    before = sha256(path)
+    image, what = patched_image(path, patch)
+    temporary = path.with_name(path.name + ".fx-new")
+    temporary.write_bytes(image)
+    shutil.copymode(path, temporary)
+    os.replace(temporary, path)
+    return {"file": str(Path(DLL_DIR) / path.name), "patch": what, "stock_sha256": before, "sha256": sha256(path)}
+
+
+def install_prebuilt(staging):
+    """(replaced records, reasons for the ones left stock)"""
+    replaced, left_stock = [], []
+    for manifest in sorted(PREBUILT.glob("*.json")):
+        record = json.loads(manifest.read_text())
+        source, target = manifest.with_suffix(""), staging / record["file"]
+        if sha256(source) != record["sha256"]:
+            raise PatchError(f"{source} is not the file its manifest describes")
+        if sha256(target) != record["for_stock_sha256"]:
+            left_stock.append(f"{record['what']}: built for another Proton build, {target.name} left stock")
+            continue
+        temporary = target.with_name(target.name + ".fx-new")
+        shutil.copyfile(source, temporary)
+        shutil.copymode(target, temporary)
+        os.replace(temporary, target)
+        replaced.append({"file": record["file"], "patch": record["what"],
+                         "stock_sha256": record["for_stock_sha256"], "sha256": record["sha256"]})
+    return replaced, left_stock
+
+
+def stock_version():
+    version = STOCK / "version"
+    if not version.is_file():
+        raise PatchError(f"no stock Proton at {STOCK}")
+    return version.read_text().strip()
+
+
+def is_owned_tool(path):
+    """True only if path is a compatibility tool directory created by proton-fx."""
+    receipt = path / RECEIPT
+    if not path.is_dir() or not receipt.is_file():
+        return False
+    try:
+        data = json.loads(receipt.read_text())
+        return isinstance(data, dict) and isinstance(data.get("stock_version"), str) and isinstance(data.get("applied"), list)
+    except Exception:
+        return False
+
+
+def tool_in_use():
+    """A Wine process whose executable lives in the private tool is running."""
+    prefix = str(TOOL) + os.sep
+    proc = Path("/proc")
+    if not proc.is_dir():
+        return False
+    for entry in proc.iterdir():
+        if not entry.name.isdecimal():
+            continue
+        try:
+            executable = os.readlink(entry / "exe")
+        except (FileNotFoundError, ProcessLookupError, PermissionError):
+            continue
+        if executable.startswith(prefix):
+            return True
+    return False
+
+
+def compatibilitytool_vdf(version):
+    return ('"compatibilitytools"\n{\n\t"compat_tools"\n\t{\n'
+            f'\t\t"{TOOL_NAME}"\n\t\t{{\n'
+            '\t\t\t"install_path" "."\n'
+            f'\t\t\t"display_name" "Proton Experimental ARM64 + FX patches ({version.split()[-1]})"\n'
+            '\t\t\t"from_oslist" "windows"\n\t\t\t"to_oslist" "linux"\n'
+            '\t\t}\n\t}\n}\n')
+
+
+def refuse_if_in_use():
+    if tool_in_use():
+        raise PatchError("a game is running on the patched tool; quit it first")
+
+
+def refuse_links_out_of(tree):
+    """Proton rebuilds a prefix's DLL links from links in its own tree; one that led back to
+    the stock install would make the game load unpatched files without any sign of it."""
+    root = os.path.realpath(tree)
+    for directory, names, files in os.walk(tree):
+        for name in names + files:
+            path = os.path.join(directory, name)
+            if os.path.islink(path) and not os.path.realpath(path).startswith(root + os.sep):
+                raise PatchError(f"{path} links outside the copy ({os.readlink(path)})")
+
+
+def stage_patched_copy(staging, version):
+    shutil.copytree(STOCK, staging, symlinks=True, dirs_exist_ok=True)
+    refuse_links_out_of(staging)
+    applied = [patch_file(staging / DLL_DIR / name, patch) for name, patch in PATCHES]
+    replaced, left_stock = install_prebuilt(staging)
+    applied += replaced
+    (staging / "compatibilitytool.vdf").write_text(compatibilitytool_vdf(version))
+    (staging / RECEIPT).write_text(json.dumps({"stock_version": version, "applied": applied, "left_stock": left_stock}, indent=2) + "\n")
+    return applied, left_stock
+
+
+def swap_in(staging):
+    """Replace an owned (or absent) TOOL by the staged copy using private sibling staging."""
+    had_existing = TOOL.exists() or TOOL.is_symlink()
+    if had_existing and not is_owned_tool(TOOL):
+        raise PatchError(f"{TOOL} exists without a valid {RECEIPT} receipt; refusing to overwrite")
+    backup_root = None
+    backup_path = None
+    if had_existing:
+        backup_root = Path(tempfile.mkdtemp(prefix=f".{TOOL.name}.old.", dir=TOOL.parent))
+        backup_path = backup_root / TOOL.name
+        os.rename(TOOL, backup_path)
+    try:
+        os.rename(staging, TOOL)
+    except OSError:
+        if backup_path and backup_path.exists():
+            os.rename(backup_path, TOOL)
+        if backup_root and backup_root.exists():
+            shutil.rmtree(backup_root, ignore_errors=True)
+        raise
+    if backup_root and backup_root.exists():
+        shutil.rmtree(backup_root)
+
+
+def build():
+    version = stock_version()
+    refuse_if_in_use()
+    if (TOOL.exists() or TOOL.is_symlink()) and not is_owned_tool(TOOL):
+        raise PatchError(f"{TOOL} exists without a valid {RECEIPT} receipt; refusing to overwrite")
+    for name, patch in PATCHES:
+        patched_image(STOCK / DLL_DIR / name, patch)
+    TOOL.parent.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(prefix=f".{TOOL.name}.new.", dir=TOOL.parent))
+    log(f"copying {STOCK.name} ({version}) ...")
+    try:
+        applied, left_stock = stage_patched_copy(staging, version)
+        refuse_if_in_use()
+        swap_in(staging)
+    finally:
+        if staging.exists():
+            shutil.rmtree(staging)
+    for item in applied:
+        log("patched " + item["patch"])
+    for reason in left_stock:
+        log("NOT applied: " + reason)
+    log(f"built {TOOL}; restart Steam once so that it lists the tool")
+
+
+def status():
+    version = stock_version()
+    print(f"stock:   {version}")
+    receipt = TOOL / RECEIPT
+    if not receipt.is_file():
+        print("patched: not built (run: proton-fx build)")
+        return
+    record = json.loads(receipt.read_text())
+    same_stock = record["stock_version"] == version and all(
+        sha256(STOCK / item["file"]) == item["stock_sha256"] for item in record["applied"])
+    state = "current" if same_stock else "STOCK HAS CHANGED (run: proton-fx build)"
+    print(f"patched: {record['stock_version']}  [{state}]")
+    for item in record["applied"]:
+        intact = sha256(TOOL / item["file"]) == item["sha256"]
+        print(f"  {item['patch']}: {'in place' if intact else 'FILE CHANGED since the build'}")
+    for reason in record.get("left_stock", []):
+        print(f"  NOT applied: {reason}")
+    print(f"in use:  {'yes' if tool_in_use() else 'no'}")
+
+
+def remove():
+    refuse_if_in_use()
+    if not TOOL.exists() and not TOOL.is_symlink():
+        log(f"nothing to remove at {TOOL}")
+        return
+    if not is_owned_tool(TOOL):
+        raise PatchError(f"{TOOL} does not contain a {RECEIPT} receipt; refusing to remove")
+    shutil.rmtree(TOOL)
+    log(f"removed {TOOL}")
+
+
+def main(arguments):
+    commands = {"status": status, "build": build, "remove": remove}
+    if len(arguments) != 2 or arguments[1] not in commands:
+        print("Usage: proton-fx status | build | remove", file=sys.stderr)
+        return 2
+    try:
+        commands[arguments[1]]()
+    except PatchError as error:
+        log("error: " + str(error))
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

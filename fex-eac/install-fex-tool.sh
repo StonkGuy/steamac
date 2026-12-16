@@ -20,7 +20,7 @@ need() { for b in $BINS; do [ -s "$1/usr/bin/$b" ] || { echo "$2: $1/usr/bin/$b 
 # always Valve's (FEX-...): a manually installed patched build has its own describe string, spaces included.
 backup() { n=0; S=; for d in "$B"/*/; do [ -d "$d" ] || continue; n=$((n + 1)); S=${d%/}; done
            [ $n -le 1 ] || { echo "more than one backup in $B" >&2; exit 1; }; }
-busy() { if pgrep -x FEXServer >/dev/null; then echo "FEXServer running: stop Steam games first (or wait for it to exit)"; exit 1; fi; }
+busy() { if pgrep -x FEXServer >/dev/null; then echo "FEXServer running: stop Steam games first (or wait for it to exit)" >&2; exit 1; fi; }
 case "${1:-install}" in
 status) echo "installed: $(cur)"; echo "staged:    $(new)"; for b in $BINS; do sha256sum "$V/usr/bin/$b" | cut -c1-12; done | tr "\n" " "; echo; exit 0;;
 restore) backup
@@ -31,21 +31,24 @@ restore) backup
          for b in $BINS; do cp "$S/usr/bin/$b" "$V/usr/bin/.$b.new" && mv -f "$V/usr/bin/.$b.new" "$V/usr/bin/$b"; done
          for f in $FILES; do cp "$S/$f" "$V/.$f.new" && mv -f "$V/.$f.new" "$V/$f"; done; echo "restored: $(cur)"; exit 0;;
 esac
+# Every file the swap will check/copy must exist first: otherwise cmp/cp acts on incomplete trees.
+need "$N" "stage incomplete"; need "$V" "tool incomplete"
 # Already installed when every managed file matches the staged build (the describe string is fixed at configure time, so a
 # rebuild with a new patch can carry the old one).
 same=1; for b in $BINS; do cmp -s "$N/usr/bin/$b" "$V/usr/bin/$b" || same=0; done
 for f in $FILES; do cmp -s "$N/$f" "$V/$f" || same=0; done
 [ $same = 1 ] && { echo "already installed: $(cur)"; exit 0; }
-# Every file the swap will copy must exist in the stage first: otherwise the copy loop leaves the tool half-old,
-# half-new (a mixed FEX, exactly what the FEXServer guard warns about) while still reporting success.
-need "$N" "stage incomplete"; need "$V" "tool incomplete"
 # FEXServer holds the old binaries open; swapping under it leaves a half-old, half-new tool.
 busy
 # Back up only once, while Valve's build is still in place: a later upgrade of the patched build must not
 # overwrite (or add a second) backup with a patched build.
 backup
 if [ -z "$S" ]; then
-  S="$B/$(cur)"; mkdir -p "$S/usr/bin"
+  cur_desc=$(cur)
+  case "$cur_desc" in
+    ""|.|..|*/*) echo "invalid FEX describe string in $V/VERSIONS.txt: '$cur_desc'" >&2; exit 1 ;;
+  esac
+  S="$B/$cur_desc"; mkdir -p "$S/usr/bin"
   for b in $BINS; do cp "$V/usr/bin/$b" "$S/usr/bin/$b"; done; for f in $FILES; do cp "$V/$f" "$S/$f"; done
 fi
 for b in $BINS; do cp "$N/usr/bin/$b" "$V/usr/bin/.$b.new" && mv -f "$V/usr/bin/.$b.new" "$V/usr/bin/$b"; done

@@ -10,10 +10,10 @@ REPO=https://github.com/StonkGuy/FEX.git
 FEX_EAC_TAG=eac-2611.3
 FEX_EAC_SHA=0a3f5ed6616b170168d6c12a3bb213082c1a67c1
 
-# Clone the exact tag with shallow submodules unless the tree is already there.
+# Clone the exact tag shallowly unless the tree is already there.
 if [ ! -d "$SRC/.git" ]; then
   mkdir -p "$WORK"
-  git clone --recurse-submodules --shallow-submodules --branch "$FEX_EAC_TAG" "$REPO" "$SRC"
+  git clone --depth 1 --branch "$FEX_EAC_TAG" "$REPO" "$SRC"
 fi
 cd "$SRC"
 git diff --quiet --ignore-submodules=none HEAD -- ||
@@ -36,7 +36,13 @@ if [ "$HEADSHA" != "$FEX_EAC_SHA" ]; then
 fi
 [ "$(git rev-parse "$FEX_EAC_TAG^{commit}")" = "$FEX_EAC_SHA" ] ||
   { echo "$FEX_EAC_TAG is $(git rev-parse "$FEX_EAC_TAG^{commit}"), expected $FEX_EAC_SHA" >&2; exit 1; }
-git submodule update --init --recursive --depth 1
+if grep -q 'path = External/fmt' .gitmodules 2>/dev/null; then
+  git submodule update --init --recursive --depth 1 -- \
+    Source/Common/cpp-optparse External/fmt External/drm-headers External/xxhash \
+    External/jemalloc_glibc External/range-v3 External/unordered_dense External/rpmalloc
+else
+  git submodule update --init --recursive --depth 1
+fi
 
 # Release Steam-mode build: no tests, thunks or FEXConfig, native CPU tuning, module scanning off for clang 19.
 cmake -S . -B build-steam -G Ninja \
@@ -53,10 +59,11 @@ cmake -S . -B build-steam -G Ninja \
   -DCMAKE_CXX_SCAN_FOR_MODULES=OFF \
   -DCMAKE_INSTALL_PREFIX=/usr
 
-# Build and stage only the Runtime component: that is what Valve's compat tool ships.
-cmake --build build-steam -j"${JOBS:-$(nproc)}"
+# Build and stage only the Runtime tools Valve ships, stripping staged copies.
+cmake --build build-steam --target FEX FEXBash FEXGetConfig FEXOfflineCompiler FEXServer FEXServerManager FEXpidof FEXCompatTool \
+  -j"${JOBS:-$(nproc)}"
 rm -f "$STAGE/.steamac-fex-source"
-DESTDIR=$STAGE cmake --install build-steam --component Runtime
+DESTDIR=$STAGE cmake --install build-steam --component Runtime --strip
 echo "$FEX_EAC_SHA" > "$STAGE/.steamac-fex-source.new" && mv -f "$STAGE/.steamac-fex-source.new" "$STAGE/.steamac-fex-source"
 
 echo "staged: $STAGE ($FEX_EAC_TAG)"

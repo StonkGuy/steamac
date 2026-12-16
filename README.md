@@ -191,7 +191,7 @@ whose peak needs more than the VM and the Mac have (see *Limits*).
 | component | licence |
 |---|---|
 | steamac (this fork) | Apache-2.0, © FX GAMES FZ LLC and contributors (`LICENSE`, `NOTICE`) |
-| patched FEX ([StonkGuy/FEX](https://github.com/StonkGuy/FEX/tree/eac-2610), built by `fex-eac/build-fex.sh`) | MIT, as FEX-Emu |
+| patched FEX ([StonkGuy/FEX](https://github.com/StonkGuy/FEX/tree/eac-2611), built by `fex-eac/build-fex.sh`) | MIT, as FEX-Emu |
 | DXMT, with this fork's patches (`host/dxmt/patches/`) | LGPL-2.1 |
 | wmtr (the DXMT remoting layer, `wmtr/`) | BSD-3-Clause |
 | libkrun and its patches | Apache-2.0 |
