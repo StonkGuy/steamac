@@ -581,7 +581,7 @@ jobs:
   release:
     name: Attach to the release
     needs: app
-    if: github.event_name == 'push' || inputs.release_tag != ''
+    if: ${{ !cancelled() && needs.app.result == 'success' && (github.event_name == 'push' || inputs.release_tag != '') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
