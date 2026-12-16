@@ -49,12 +49,22 @@ on:
         type: string
         required: false
         default: macos-26
+      linux_x64_runner:
+        description: Linux x86-64 runner pool for the vr job (default ubuntu-24.04)
+        type: string
+        required: false
+        default: ubuntu-24.04
+      linux_arm64_runner:
+        description: Linux arm64 runner pool for the guest and layer jobs (default ubuntu-24.04-arm)
+        type: string
+        required: false
+        default: ubuntu-24.04-arm
 
 permissions:
   contents: read
 
 concurrency:
-  group: release-dmg-${{ inputs.ref || github.ref }}-${{ inputs.dxmt_runner || 'macos-26' }}
+  group: release-dmg-${{ inputs.ref || github.ref }}-${{ inputs.dxmt_runner || 'macos-26' }}-${{ inputs.linux_arm64_runner || 'ubuntu-24.04-arm' }}
   cancel-in-progress: false
 
 env:
@@ -169,7 +179,7 @@ jobs:
   guest:
     name: Guest kernel, Mesa, initramfs
     needs: compatibility-checks
-    runs-on: ubuntu-24.04-arm
+    runs-on: ${{ inputs.linux_arm64_runner || 'ubuntu-24.04-arm' }}
     timeout-minutes: 300
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -179,7 +189,7 @@ jobs:
       - *packaging
       - name: Runner, disk, amd64 emulation for the x86_64 + i386 Mesa and DXMT client containers
         run: |
-          echo "runner image: $ImageOS $ImageVersion, $(nproc) cpus"
+          echo "runner image: ${ImageOS:-custom} ${ImageVersion:-}, $(nproc) cpus"
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
           # QEMU 10.2 user emulation (the Ubuntu package, 8.2, crashes on the x86 fault reporter's own SIGSEGV
           # test in guest/mesa verify); the same installer docker/setup-qemu-action uses, pinned
@@ -292,7 +302,7 @@ jobs:
     # Steam Runtime 3 sniper SDK) and Proton's vrclient_x64 with guest/proton-vrclient/patches, both x86-64
     # Linux builds in containers. 30-layer.sh ships them in the layer; without them the VR setting stays off.
     name: VR guest payload
-    runs-on: ubuntu-24.04
+    runs-on: ${{ inputs.linux_x64_runner || 'ubuntu-24.04' }}
     timeout-minutes: 240
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -331,7 +341,7 @@ jobs:
   layer:
     name: DXMT guest payload and layer
     needs: [dxmt, guest, vr]
-    runs-on: ubuntu-24.04-arm
+    runs-on: ${{ inputs.linux_arm64_runner || 'ubuntu-24.04-arm' }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
