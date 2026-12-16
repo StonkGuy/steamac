@@ -41,27 +41,20 @@ on:
         default: false
       dxmt_runner:
         description: macOS runner pool for the dxmt job (default macos-26)
-        type: choice
+        type: string
         required: false
         default: macos-26
-        options:
-          - macos-26
-          - macos-15
-          - xcode-27
       app_runner:
         description: macOS runner pool for the app job (needs macOS 26+ OS; default macos-26)
-        type: choice
+        type: string
         required: false
         default: macos-26
-        options:
-          - macos-26
-          - xcode-27
 
 permissions:
   contents: read
 
 concurrency:
-  group: release-dmg-${{ inputs.ref || github.ref }}
+  group: release-dmg-${{ inputs.ref || github.ref }}-${{ inputs.dxmt_runner || 'macos-26' }}
   cancel-in-progress: false
 
 env:
@@ -103,7 +96,7 @@ jobs:
     runs-on: ${{ inputs.dxmt_runner || 'macos-26' }}
     timeout-minutes: 120
     env:
-      DEVELOPER_DIR: ${{ (inputs.dxmt_runner || 'macos-26') == 'macos-15' && '/Applications/Xcode_26.3.app/Contents/Developer' || ((inputs.dxmt_runner || 'macos-26') == 'xcode-27' && '/Applications/Xcode_27.1.app/Contents/Developer' || '/Applications/Xcode_26.6.app/Contents/Developer') }}
+      DEVELOPER_DIR: ${{ (inputs.dxmt_runner || 'macos-26') == 'macos-15' && '/Applications/Xcode_26.3.app/Contents/Developer' || ((inputs.dxmt_runner || 'macos-26') == 'xcode-27' && '/Applications/Xcode_27.1.app/Contents/Developer' || ((inputs.dxmt_runner || 'macos-26') == 'macos-26' && '/Applications/Xcode_26.6.app/Contents/Developer' || '')) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -125,9 +118,24 @@ jobs:
       - &xcode
         name: Xcode, Metal toolchain, Rosetta
         run: |
-          echo "runner image: $ImageOS $ImageVersion"
+          export PATH="/opt/homebrew/bin:$PATH"
+          echo "/opt/homebrew/bin" >> "$GITHUB_PATH"
+          echo "runner image: ${ImageOS:-custom} ${ImageVersion:-}"
           sw_vers
-          sudo xcode-select -s "$DEVELOPER_DIR"
+          if [ -n "${DEVELOPER_DIR:-}" ] && [ -d "$DEVELOPER_DIR" ]; then
+            sudo xcode-select -s "$DEVELOPER_DIR"
+          else
+            unset DEVELOPER_DIR
+            best=$(xcode-select -p 2>/dev/null || true)
+            for d in /Applications/Xcode.app /Applications/Xcode_26*.app /Applications/Xcode*.app; do
+              [ -d "$d/Contents/Developer" ] && best="$d/Contents/Developer"
+            done
+            if [ -n "$best" ] && [ -d "$best" ]; then
+              sudo xcode-select -s "$best" 2>/dev/null || true
+              echo "DEVELOPER_DIR=$best" >> "$GITHUB_ENV"
+              export DEVELOPER_DIR="$best"
+            fi
+          fi
           xcodebuild -version
           xcrun -sdk macosx -f metal >/dev/null 2>&1 || xcodebuild -downloadComponent MetalToolchain
           xcrun -sdk macosx -f metal
@@ -139,7 +147,7 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: work/out/host/llvm15
-          key: llvm15-${{ runner.os }}-${{ runner.arch }}-${{ (inputs.dxmt_runner || 'macos-26') == 'macos-15' && 'xcode26.3' || ((inputs.dxmt_runner || 'macos-26') == 'xcode-27' && 'xcode27.1' || 'xcode26.6') }}-${{ hashFiles('host/dxmt/build.sh', 'host/dxmt/pin.env') }}
+          key: llvm15-${{ runner.os }}-${{ runner.arch }}-${{ (inputs.dxmt_runner || 'macos-26') == 'macos-26' && 'xcode26.6' || ((inputs.dxmt_runner || 'macos-26') == 'macos-15' && 'xcode26.3' || ((inputs.dxmt_runner || 'macos-26') == 'xcode-27' && 'xcode27.1' || inputs.dxmt_runner)) }}-${{ hashFiles('host/dxmt/build.sh', 'host/dxmt/pin.env') }}
       - name: DXMT source, LLVM 15
         run: host/dxmt/build.sh fetch llvm
       - if: steps.llvm.outputs.cache-hit != 'true'
@@ -384,7 +392,7 @@ jobs:
     runs-on: ${{ inputs.app_runner || 'macos-26' }}
     timeout-minutes: 240
     env:
-      DEVELOPER_DIR: ${{ (inputs.app_runner || 'macos-26') == 'xcode-27' && '/Applications/Xcode_27.1.app/Contents/Developer' || '/Applications/Xcode_26.6.app/Contents/Developer' }}
+      DEVELOPER_DIR: ${{ (inputs.app_runner || 'macos-26') == 'xcode-27' && '/Applications/Xcode_27.1.app/Contents/Developer' || ((inputs.app_runner || 'macos-26') == 'macos-26' && '/Applications/Xcode_26.6.app/Contents/Developer' || '') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -419,9 +427,9 @@ jobs:
       - name: Host stack and app (./build.sh host)
         run: |
           system_profiler SPDisplaysDataType || true
-          if [ "$RUNNER_ENVIRONMENT" = github-hosted ]; then
+          if [ "${RUNNER_ENVIRONMENT:-}" = github-hosted ] || [ "$(sysctl -n kern.hv_support 2>/dev/null || echo 0)" != 1 ]; then
             export MVK_SKIP_REPRO=1 KK_SKIP_HOST_TESTS=1
-            echo "::notice::GitHub-hosted runner (paravirtual GPU): MoltenVK repros and KosmicKrisp host tests skipped"
+            echo "::notice::Virtualized runner (paravirtual GPU / no HVF): MoltenVK repros and KosmicKrisp host tests skipped"
           fi
           ./build.sh host
       - name: Launcher self-tests (no VM)
@@ -441,7 +449,7 @@ jobs:
             # The runner's video encoder is a VM's paravirtual one: H.264 there returns only the
             # forced key frames. Its other components (HTTP, pairing, RTSP, control, input, capture,
             # audio, HEVC) still gate; the video encoder check runs on a Mac (docs/release-build.md).
-            if [ "$RUNNER_ENVIRONMENT" = github-hosted ] && ! grep 'stream selftest: FAIL' stream-selftest.log \
+            if { [ "${RUNNER_ENVIRONMENT:-}" = github-hosted ] || [ "$(sysctl -n kern.hv_support 2>/dev/null || echo 0)" != 1 ]; } && ! grep 'stream selftest: FAIL' stream-selftest.log \
                 | grep -v -E '^stream selftest: FAIL video(: video h264 .*Encoder frame/IDR check failed.*)?$' | grep -q .; then
               echo "::warning::stream self-test: H.264 encoder check fails on this runner's paravirtual encoder (other components pass)"
             else
@@ -496,7 +504,7 @@ jobs:
           {
             echo "sources: $(git rev-parse HEAD) ($SOURCE_REF)"
             echo "workflow: $GITHUB_SHA, run $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
-            echo "runner: $ImageOS $ImageVersion, $(xcodebuild -version | tr '\n' ' ')"
+            echo "runner: ${ImageOS:-custom} ${ImageVersion:-}, $(xcodebuild -version | tr '\n' ' ')"
             cat upload/*.sha256
           } | tee upload/BUILD.txt >> "$GITHUB_STEP_SUMMARY"
       # The feed SUFeedURL names (dist.sh: the appcast.xml asset of the latest release): one item for
