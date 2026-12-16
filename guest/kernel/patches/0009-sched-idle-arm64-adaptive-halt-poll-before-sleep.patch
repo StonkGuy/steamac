@@ -143,13 +143,14 @@ idle_poll_us=N on the kernel command line, or written to
  
  	if (cpu_is_offline(cpu)) {
  		local_irq_disable();
-@@ -351,6 +438,43 @@
+@@ -351,8 +438,43 @@
  		if (cpu_idle_force_poll || tick_check_broadcast_expired()) {
  			tick_nohz_idle_restart_tick();
  			cpu_idle_poll();
 +			if (tick_nohz_idle_got_tick())
 +				got_tick = true;
-+		} else {
+ 		} else {
+-			cpuidle_idle_call(got_tick);
 +			unsigned int poll_us = READ_ONCE(idle_poll_us);
 +			u64 max_ns = min((u64)poll_us * NSEC_PER_USEC, (u64)TICK_NSEC);
 +
