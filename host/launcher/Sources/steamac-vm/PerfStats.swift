@@ -105,6 +105,10 @@ final class PerfStats {
             instance.refreshesPerFrame.removeAll(); instance.latencyMs.removeAll(); instance.uploadMs.removeAll()
             instance.drawableWaitMs.removeAll(); instance.taken = 0; instance.allocAt = 0
             instance.lastFlush = 0; instance.lastShown = 0
+            instance.lastFlushAt = 0; instance.lastFlushDeltaMs = 0; instance.lastCopyMs = 0
+            instance.presentedZero = 0; instance.presentedTimes.removeAll()
+            instance.presentedIntervalMs.removeAll(); instance.presentWaitMs.removeAll()
+            instance.presentPhaseMs.removeAll(); instance.frameBuf.removeAll(); instance.lastFrameShown = 0
         }
         enabled.store(on, ordering: .relaxed)
         if on { instance.start() } else { instance.stop() }
@@ -150,13 +154,13 @@ final class PerfStats {
         perfLog("perf: per-frame export to \(path)")
     }
 
-    /// Main thread: stop accepting frames, write what is buffered, close the file.
+    /// Main thread: stop accepting frames, write what is buffered, close the file asynchronously.
     private func stopFrames() {
         guard let t = frameTimer else { return }
         locked { framesOn = false }
         frameTimer = nil
         t.cancel()
-        frameQueue.sync {
+        frameQueue.async { [self] in
             writeFrames()
             if let f = frameFile { fclose(f); frameFile = nil }
         }
@@ -171,7 +175,7 @@ final class PerfStats {
         fflush(f)
     }
 
-    /// Main thread: follow the refreshes of the display showing `view` (while stats are on).
+    /// Main thread: calibrate refresh phase/period for the display showing `view` (while stats are on).
     func attach(view: NSView) {
         self.view = view
         displayLink?.invalidate()
@@ -188,6 +192,10 @@ final class PerfStats {
             guard let stats, link.duration > 0 else { return }
             let (t, d) = (link.timestamp, link.duration)
             stats.locked { stats.vsyncBase = t; stats.vsyncPeriod = d }
+            if stats.displayLink === link {
+                stats.displayLink = nil
+            }
+            link.invalidate()
         }
     }
 
@@ -244,6 +252,7 @@ final class PerfStats {
     // Metal completion thread: the drawable's command buffer completed.
     func rendered(_ stamp: FrameStamp) {
         let now = CACurrentMediaTime()
+        var csvRow: (tNs: UInt64, shownMs: Double, refreshes: Int)?
         locked {
             var shown = now
             var refreshes = 0
@@ -263,19 +272,84 @@ final class PerfStats {
                     refreshesPerFrame[refreshes, default: 0] += 1
                 }
             }
-            if framesOn { appendFrame(shown: shown, refreshes: refreshes, stamp: stamp) }
+            if framesOn {
+                let shownMs = lastFrameShown > 0 ? (shown - lastFrameShown) * 1000 : 0
+                lastFrameShown = shown
+                csvRow = (UInt64(max(0, shown) * 1e9), shownMs, refreshes)
+            }
             shownTimes.append(shown)
             if stamp.flushedAt > 0 { latencyMs.append((shown - stamp.flushedAt) * 1000) }
         }
+        if let row = csvRow {
+            appendFrame(tNs: row.tNs, flushMs: stamp.flushMs, shownMs: row.shownMs,
+                        copyMs: stamp.copyMs, uploadMs: stamp.uploadMs, refreshes: row.refreshes)
+        }
     }
 
-    /// Under `lock` (Metal thread): one CSV line into the buffer; the writer drains it.
-    private func appendFrame(shown: CFTimeInterval, refreshes: Int, stamp: FrameStamp) {
-        let shownMs = lastFrameShown > 0 ? (shown - lastFrameShown) * 1000 : 0
-        lastFrameShown = shown
-        let line = String(format: "%llu,%.3f,%.3f,%.3f,%.3f,%ld\n",
-                          UInt64(max(0, shown) * 1e9), stamp.flushMs, shownMs, stamp.copyMs, stamp.uploadMs, refreshes)
-        frameBuf.append(contentsOf: line.utf8)
+    /// Formats a CSV frame line outside `lock` into a stack byte buffer (zero Foundation formatting).
+    private func appendFrame(tNs: UInt64, flushMs: Double, shownMs: Double,
+                             copyMs: Double, uploadMs: Double, refreshes: Int) {
+        withUnsafeTemporaryAllocation(of: UInt8.self, capacity: 160) { buf in
+            var count = 0
+            @inline(__always)
+            func pushByte(_ b: UInt8) {
+                if count < buf.count {
+                    buf[count] = b
+                    count += 1
+                }
+            }
+            @inline(__always)
+            func pushUInt64(_ v: UInt64) {
+                if v == 0 { pushByte(UInt8(ascii: "0")); return }
+                var n = v
+                let start = count
+                while n > 0 && count < buf.count {
+                    let q = n / 10
+                    buf[count] = UInt8(n - q * 10) &+ UInt8(ascii: "0")
+                    count += 1
+                    n = q
+                }
+                var l = start, r = count - 1
+                while l < r { buf.swapAt(l, r); l += 1; r -= 1 }
+            }
+            @inline(__always)
+            func pushFixed3(_ value: Double) {
+                guard value.isFinite else { pushByte(UInt8(ascii: "0")); return }
+                var scaled = (value * 1000.0).rounded()
+                if scaled < 0 {
+                    pushByte(UInt8(ascii: "-"))
+                    scaled = -scaled
+                }
+                let millis = UInt64(scaled)
+                let whole = millis / 1000
+                let frac = millis % 1000
+                pushUInt64(whole)
+                pushByte(UInt8(ascii: "."))
+                pushByte(UInt8(frac / 100) &+ UInt8(ascii: "0"))
+                pushByte(UInt8((frac / 10) % 10) &+ UInt8(ascii: "0"))
+                pushByte(UInt8(frac % 10) &+ UInt8(ascii: "0"))
+            }
+            @inline(__always)
+            func pushInt(_ v: Int) {
+                if v < 0 {
+                    pushByte(UInt8(ascii: "-"))
+                    pushUInt64(UInt64(truncatingIfNeeded: 0 &- v))
+                } else {
+                    pushUInt64(UInt64(v))
+                }
+            }
+            pushUInt64(tNs); pushByte(UInt8(ascii: ","))
+            pushFixed3(flushMs); pushByte(UInt8(ascii: ","))
+            pushFixed3(shownMs); pushByte(UInt8(ascii: ","))
+            pushFixed3(copyMs); pushByte(UInt8(ascii: ","))
+            pushFixed3(uploadMs); pushByte(UInt8(ascii: ","))
+            pushInt(refreshes); pushByte(UInt8(ascii: "\n"))
+            let bytes = UnsafeBufferPointer(start: buf.baseAddress, count: count)
+            locked {
+                guard framesOn else { return }
+                frameBuf.append(contentsOf: bytes)
+            }
+        }
     }
 
     private func report() {
@@ -357,24 +431,66 @@ final class PerfStats {
         var rendererPct: Int?
         var tilerPct: Int?
 
-        /// Reads `PerformanceStatistics` passively without waking or suspending any process.
-        static func sample() -> GPUUtilization? {
+        private static var serviceLock = os_unfair_lock()
+        private static var cachedService: io_service_t = 0
+
+        private static func readStats(from service: io_service_t) -> GPUUtilization? {
+            guard service != 0,
+                  let cfProps = IORegistryEntryCreateCFProperty(service, "PerformanceStatistics" as CFString,
+                                                              kCFAllocatorDefault, 0)?.takeRetainedValue(),
+                  let stats = cfProps as? [String: Any] else { return nil }
+            return parse(performanceStatistics: stats)
+        }
+
+        private static func resolveService() -> io_service_t {
+            if let registryID = MTLCreateSystemDefaultDevice()?.registryID {
+                let direct = IOServiceGetMatchingService(kIOMainPortDefault, IORegistryEntryIDMatching(registryID))
+                if direct != 0 {
+                    if readStats(from: direct) != nil { return direct }
+                    IOObjectRelease(direct)
+                }
+            }
             var iter: io_iterator_t = 0
             guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOAccelerator"), &iter) == KERN_SUCCESS else {
-                return nil
+                return 0
             }
             defer { IOObjectRelease(iter) }
             while true {
                 let service = IOIteratorNext(iter)
                 guard service != 0 else { break }
-                defer { IOObjectRelease(service) }
-                guard let cfProps = IORegistryEntryCreateCFProperty(service, "PerformanceStatistics" as CFString,
-                                                                    kCFAllocatorDefault, 0)?.takeRetainedValue(),
-                      let stats = cfProps as? [String: Any],
-                      let parsed = parse(performanceStatistics: stats) else { continue }
-                return parsed
+                if readStats(from: service) != nil { return service }
+                IOObjectRelease(service)
             }
-            return nil
+            return 0
+        }
+
+        /// Reads `PerformanceStatistics` passively without waking or suspending any process.
+        static func sample() -> GPUUtilization? {
+            os_unfair_lock_lock(&serviceLock)
+            let service = cachedService
+            if service != 0 { IOObjectRetain(service) }
+            os_unfair_lock_unlock(&serviceLock)
+            if service != 0 {
+                defer { IOObjectRelease(service) }
+                if let parsed = readStats(from: service) { return parsed }
+                os_unfair_lock_lock(&serviceLock)
+                if cachedService == service {
+                    IOObjectRelease(cachedService)
+                    cachedService = 0
+                }
+                os_unfair_lock_unlock(&serviceLock)
+            }
+            let fresh = resolveService()
+            guard fresh != 0 else { return nil }
+            let parsed = readStats(from: fresh)
+            os_unfair_lock_lock(&serviceLock)
+            if cachedService == 0 {
+                cachedService = fresh
+            } else {
+                IOObjectRelease(fresh)
+            }
+            os_unfair_lock_unlock(&serviceLock)
+            return parsed
         }
 
         static func parse(performanceStatistics stats: [String: Any]) -> GPUUtilization? {
@@ -382,6 +498,11 @@ final class PerfStats {
                 guard let raw = stats[key] else { return nil }
                 let obj = raw as AnyObject
                 guard CFGetTypeID(obj) != CFBooleanGetTypeID(), let n = raw as? NSNumber else { return nil }
+                if CFNumberIsFloatType(n as CFNumber) {
+                    let d = n.doubleValue
+                    guard d.isFinite, d.rounded() == d, d >= 0, d <= 100 else { return nil }
+                    return Int(d)
+                }
                 let v = n.intValue
                 return (0...100).contains(v) ? v : nil
             }
@@ -451,7 +572,10 @@ final class PerfStats {
         if GPUUtilization.parse(performanceStatistics: [:]) != nil
             || GPUUtilization.parse(performanceStatistics: ["Device Utilization %": "bad"]) != nil
             || GPUUtilization.parse(performanceStatistics: ["Device Utilization %": true, "Renderer Utilization %": NSNumber(value: true)]) != nil
-            || GPUUtilization.parse(performanceStatistics: ["Device Utilization %": 101, "Tiler Utilization %": -1]) != nil {
+            || GPUUtilization.parse(performanceStatistics: ["Device Utilization %": 101, "Tiler Utilization %": -1]) != nil
+            || GPUUtilization.parse(performanceStatistics: ["Device Utilization %": Double.nan]) != nil
+            || GPUUtilization.parse(performanceStatistics: ["Device Utilization %": Double.infinity]) != nil
+            || GPUUtilization.parse(performanceStatistics: ["Device Utilization %": 42.5]) != nil {
             failures.append("perf GPU stats parser accepted missing, boolean, out-of-range or non-numeric utilization")
         }
         let fullStats: [String: Any] = [
@@ -579,9 +703,12 @@ final class VMMemoryDiagnostics: @unchecked Sendable {
     }
 
     func history() -> String {
+        var malloc = malloc_statistics_t()
+        malloc_zone_statistics(nil, &malloc)
+        let mallocSummary = "malloc-in-use=\(malloc.size_in_use >> 20) malloc-allocated=\(malloc.size_allocated >> 20)"
         lock.lock(); defer { lock.unlock() }
-        return "VM memory snapshots (MiB; overlapping logical categories, not additive):\n"
-            + samples.joined(separator: "\n")
+        let body = samples.joined(separator: "\n")
+        return "VM memory snapshots (MiB; overlapping logical categories, not additive; \(mallocSummary)):\n" + body
     }
 
     fileprivate func sample() {
@@ -610,9 +737,6 @@ final class VMMemoryDiagnostics: @unchecked Sendable {
         } else {
             line += " task-info-error=\(result)"
         }
-        var malloc = malloc_statistics_t()
-        malloc_zone_statistics(nil, &malloc)
-        line += " malloc-in-use=\(malloc.size_in_use >> 20) malloc-allocated=\(malloc.size_allocated >> 20)"
         if let device {
             line += " metal-allocated=\(device.currentAllocatedSize >> 20)"
                 + " metal-recommended=\(device.recommendedMaxWorkingSetSize >> 20)"

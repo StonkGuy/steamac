@@ -12,6 +12,7 @@ final class StreamVideoStream {
     private let encodeQueue = DispatchQueue(label: "steamac.stream.video.encode", qos: .userInteractive)
     private let sendQueue = DispatchQueue(label: "steamac.stream.video.send", qos: .userInteractive)
     private let stateLock = NSLock()
+    private let stopLock = NSLock()
     private let packetizer = StreamVideoPacketizer()
     private var source: DispatchSourceRead?
     private var socketClosed: DispatchGroup?
@@ -38,8 +39,8 @@ final class StreamVideoStream {
         self.config = config
         self.capture = capture
         encoder = try StreamVideoEncoder(config: config)
-        encoder.output = { [weak self] result in
-            self?.sendQueue.async { [weak self] in self?.encoded(result) }
+        encoder.sampleOutput = { [weak self] result in
+            self?.sendQueue.async { [weak self] in self?.encodedSample(result) }
         }
         encoder.onForcedFrameDropped = { [weak self] in self?.requestKeyFrame() }
     }
@@ -127,6 +128,8 @@ final class StreamVideoStream {
     func invalidateReferenceFrames(first: Int64, last: Int64) { requestKeyFrame() }
 
     func stop() {
+        stopLock.lock()
+        defer { stopLock.unlock() }
         stateLock.lock()
         _running = false
         stateLock.unlock()
@@ -137,12 +140,14 @@ final class StreamVideoStream {
             socketClosed = nil
             return closed
         }
-        encodeQueue.sync { forceKeyFrame = true }
+        encodeQueue.sync {
+            forceKeyFrame = true
+            encoder.stop()
+        }
         // The cancel handler owns close; wait outside its queue so /resume can rebind immediately.
         closed?.wait()
         if Thread.isMainThread { capture.stop() }
         else { DispatchQueue.main.async { [capture] in capture.stop() } }
-        encoder.stop()
     }
 
     private func receivePing() {
@@ -190,6 +195,75 @@ final class StreamVideoStream {
         return UInt32(truncatingIfNeeded: max(0, relative.value))
     }
 
+    private struct DarwinMsgHdrX {
+        var msg_name: UnsafeMutableRawPointer?
+        var msg_namelen: socklen_t
+        var msg_iov: UnsafeMutablePointer<iovec>?
+        var msg_iovlen: Int32
+        var msg_control: UnsafeMutableRawPointer?
+        var msg_controllen: socklen_t
+        var msg_flags: Int32
+        var msg_datalen: Int
+    }
+    private typealias SendMsgXFn = @convention(c) (Int32, UnsafeRawPointer, UInt32, Int32) -> Int
+    private static let sendMsgX: SendMsgXFn? = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "sendmsg_x").map {
+        unsafeBitCast($0, to: SendMsgXFn.self)
+    }
+
+    private static func sendBatchUDP(fd: Int32, block: StreamVideoPacketizer.Block, range: Range<Int>,
+                                     peer: inout sockaddr_storage, peerLength: socklen_t,
+                                     shouldContinue: () -> Bool) throws -> Int32 {
+        guard fd >= 0 else {
+            throw StreamError("Video socket unavailable: \(String(cString: strerror(EBADF)))")
+        }
+        var index = range.lowerBound
+        let end = range.upperBound
+        if let sendMsgX, end - index > 1 {
+            let maxBatch = 16
+            while index < end, shouldContinue() {
+                let batchCount = min(maxBatch, end - index)
+                if batchCount == 1 { break }
+                let sentCount: Int = withUnsafeTemporaryAllocation(of: iovec.self, capacity: batchCount) { iovs in
+                    withUnsafeTemporaryAllocation(of: DarwinMsgHdrX.self, capacity: batchCount) { msgs in
+                        withUnsafeMutablePointer(to: &peer) { peerPtr in
+                            let peerRaw = UnsafeMutableRawPointer(peerPtr)
+                            for i in 0..<batchCount {
+                                iovs[i] = iovec(iov_base: UnsafeMutableRawPointer(block.pointer(index + i)),
+                                                iov_len: block.size)
+                                msgs[i] = DarwinMsgHdrX(msg_name: peerRaw, msg_namelen: peerLength,
+                                                        msg_iov: iovs.baseAddress!.advanced(by: i), msg_iovlen: 1,
+                                                        msg_control: nil, msg_controllen: 0, msg_flags: 0, msg_datalen: 0)
+                            }
+                            return sendMsgX(fd, msgs.baseAddress!, UInt32(batchCount), 0)
+                        }
+                    }
+                }
+                if sentCount == batchCount {
+                    index += sentCount
+                    continue
+                }
+                if sentCount > 0 {
+                    index += sentCount
+                    continue
+                }
+                let err = errno
+                if err == EBADF || err == ENOTSOCK {
+                    throw StreamError("Video socket unavailable: \(String(cString: strerror(err)))")
+                }
+                // Fall through to individual POLLOUT-aware sendUDP for EAGAIN/ENOBUFS/ENOSYS/other.
+                break
+            }
+        }
+        var lastError: Int32 = 0
+        while index < end, shouldContinue() {
+            let err = try sendUDP(fd: fd, data: block.pointer(index), count: block.size,
+                                  peer: &peer, peerLength: peerLength, shouldContinue: shouldContinue)
+            if err != 0 { lastError = err }
+            index += 1
+        }
+        return lastError
+    }
+
     private static func sendUDP(fd: Int32, data: UnsafePointer<UInt8>, count: Int,
                                 peer: inout sockaddr_storage, peerLength: socklen_t,
                                 shouldContinue: () -> Bool) throws -> Int32 {
@@ -230,31 +304,97 @@ final class StreamVideoStream {
         return error
     }
 
-    private func encoded(_ result: Result<StreamVideoEncoder.Frame, Error>) {
+    private static let annexBStartCode: [UInt8] = [0, 0, 0, 1]
+
+    private func encodedSample(_ result: Result<StreamVideoEncoder.EncodedSample, Error>) {
         guard isRunning, peerLength > 0 else { return }
         do {
-            let frame = try result.get()
-            if firstFrameTime == nil { firstFrameTime = frame.time }
-            let timestamp = Self.timestamp(frame.time, since: firstFrameTime!)
-            let blocks = try packetizer.packetize(frame.bytes, keyFrame: frame.keyFrame, config: config,
-                                                  frameIndex: frameIndex, timestamp: timestamp)
-            frameIndex &+= 1
-            let started = DispatchTime.now().uptimeNanoseconds
-            var sentBytes = 0
-            // Spread a large IDR across at most half a frame instead of overflowing a Wi-Fi queue.
-            let bytesPerSecond = max(Double(config.bitrateKbps) * 125 * 2, 1_000_000)
-            let maxDelay = 0.5 / Double(config.fps)
-            for block in blocks {
-                for index in 0..<block.count {
+            let encoded = try result.get()
+            if firstFrameTime == nil { firstFrameTime = encoded.time }
+            let timestamp = Self.timestamp(encoded.time, since: firstFrameTime!)
+            guard let format = CMSampleBufferGetFormatDescription(encoded.sample),
+                  let dataBuffer = CMSampleBufferGetDataBuffer(encoded.sample) else {
+                throw StreamError("Encoder returned no bitstream")
+            }
+            var parameterCount = 0, lengthBytes: Int32 = 0
+            if config.codec == .h264 {
+                try StreamVideoEncoder.check(CMVideoFormatDescriptionGetH264ParameterSetAtIndex(format, parameterSetIndex: 0,
+                    parameterSetPointerOut: nil, parameterSetSizeOut: nil, parameterSetCountOut: &parameterCount,
+                    nalUnitHeaderLengthOut: &lengthBytes), "read H264 format")
+            } else {
+                try StreamVideoEncoder.check(CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(format, parameterSetIndex: 0,
+                    parameterSetPointerOut: nil, parameterSetSizeOut: nil, parameterSetCountOut: &parameterCount,
+                    nalUnitHeaderLengthOut: &lengthBytes), "read HEVC format")
+            }
+            guard (1...4).contains(Int(lengthBytes)) else { throw StreamError("Invalid NAL length prefix") }
+
+            var slices: [(UnsafePointer<UInt8>, Int)] = []
+            var totalBytes = 0
+            let nalHeaderLen = Int(lengthBytes)
+            let total = CMBlockBufferGetDataLength(dataBuffer)
+            var contiguous: CMBlockBuffer?
+            var blockPtr: UnsafePointer<UInt8>?
+            if total > 0 {
+                var lengthAtOffset = 0
+                var rawBytes: UnsafeMutablePointer<Int8>?
+                let directStatus = CMBlockBufferGetDataPointer(dataBuffer, atOffset: 0, lengthAtOffsetOut: &lengthAtOffset,
+                                                               totalLengthOut: nil, dataPointerOut: &rawBytes)
+                if directStatus != kCMBlockBufferNoErr || lengthAtOffset < total || rawBytes == nil {
+                    try StreamVideoEncoder.check(CMBlockBufferCreateContiguous(allocator: kCFAllocatorDefault,
+                        sourceBuffer: dataBuffer, blockAllocator: kCFAllocatorDefault, customBlockSource: nil,
+                        offsetToData: 0, dataLength: 0, flags: 0, blockBufferOut: &contiguous), "read encoded sample")
+                    try StreamVideoEncoder.check(CMBlockBufferGetDataPointer(contiguous!, atOffset: 0,
+                        lengthAtOffsetOut: &lengthAtOffset, totalLengthOut: nil, dataPointerOut: &rawBytes), "read NAL bytes")
+                }
+                guard let rawBytes, lengthAtOffset >= total else { throw StreamError("Truncated NAL block") }
+                blockPtr = UnsafeRawPointer(rawBytes).assumingMemoryBound(to: UInt8.self)
+            }
+            try Self.annexBStartCode.withUnsafeBufferPointer { startBuf in
+                let startPtr = startBuf.baseAddress!
+                if encoded.keyFrame {
+                    slices.reserveCapacity(parameterCount * 2 + 8)
+                    for index in 0..<parameterCount {
+                        var ptr: UnsafePointer<UInt8>?, size = 0
+                        let status = config.codec == .h264
+                            ? CMVideoFormatDescriptionGetH264ParameterSetAtIndex(format, parameterSetIndex: index, parameterSetPointerOut: &ptr, parameterSetSizeOut: &size, parameterSetCountOut: nil, nalUnitHeaderLengthOut: nil)
+                            : CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(format, parameterSetIndex: index, parameterSetPointerOut: &ptr, parameterSetSizeOut: &size, parameterSetCountOut: nil, nalUnitHeaderLengthOut: nil)
+                        try StreamVideoEncoder.check(status, "read codec parameter set")
+                        guard let ptr else { throw StreamError("Missing codec parameter set") }
+                        slices.append((startPtr, 4)); totalBytes += 4
+                        slices.append((ptr, size)); totalBytes += size
+                    }
+                }
+                if let ptr = blockPtr, total > 0 {
+                    var offset = 0
+                    while offset < total {
+                        guard offset + nalHeaderLen <= total else { throw StreamError("Truncated NAL length") }
+                        var size = 0
+                        for i in 0..<nalHeaderLen { size = size << 8 | Int(ptr[offset + i]) }
+                        offset += nalHeaderLen
+                        guard size > 0, size <= total - offset else { throw StreamError("Truncated NAL unit") }
+                        slices.append((startPtr, 4)); totalBytes += 4
+                        slices.append((ptr.advanced(by: offset), size)); totalBytes += size
+                        offset += size
+                    }
+                }
+                let indexForFrame = frameIndex
+                frameIndex &+= 1
+                let started = DispatchTime.now().uptimeNanoseconds
+                var sentBytes = 0
+                let paceBurst = totalBytes + 8 > 65_536
+                // Spread a large IDR across at most half a frame instead of overflowing a Wi-Fi queue.
+                let bytesPerSecond = max(Double(config.bitrateKbps) * 125 * 2, 1_000_000)
+                let maxDelay = 0.5 / Double(config.fps)
+                try packetizer.packetize(slices: slices, totalBytes: totalBytes, keyFrame: encoded.keyFrame,
+                                         config: config, frameIndex: indexForFrame, timestamp: timestamp) { block, range in
                     guard isRunning else { return }
-                    if index % 16 == 0 {
+                    if paceBurst, sentBytes >= 65_536 {
                         let target = min(Double(sentBytes) / bytesPerSecond, maxDelay)
                         let elapsed = Double(DispatchTime.now().uptimeNanoseconds - started) / 1_000_000_000
                         if target > elapsed { usleep(useconds_t((target - elapsed) * 1_000_000)) }
                     }
-                    let data = block.pointer(index)
-                    let sendError = try Self.sendUDP(fd: fd, data: data, count: block.size,
-                                                     peer: &peer, peerLength: peerLength) { isRunning }
+                    let sendError = try Self.sendBatchUDP(fd: fd, block: block, range: range,
+                                                          peer: &peer, peerLength: peerLength) { isRunning }
                     if sendError != 0 {
                         let now = DispatchTime.now().uptimeNanoseconds
                         if lastSendErrorLog == nil || now - lastSendErrorLog! >= 5_000_000_000 {
@@ -262,9 +402,10 @@ final class StreamVideoStream {
                             lastSendErrorLog = now
                         }
                     }
-                    sentBytes += block.size
+                    sentBytes += range.count * block.size
                 }
             }
+            withExtendedLifetime((encoded.sample, format, dataBuffer, contiguous)) {}
         } catch { fail(String(describing: error)) }
     }
 
@@ -323,6 +464,21 @@ final class StreamVideoStream {
                 }
             } catch { threwInvalidFD = true }
             if !threwInvalidFD { failures.append("video sendUDP did not throw on invalid fd") }
+            if MemoryLayout<DarwinMsgHdrX>.size != 56 {
+                failures.append("DarwinMsgHdrX size \(MemoryLayout<DarwinMsgHdrX>.size) != 56")
+            }
+            let batchBlock = StreamVideoPacketizer.Block(dataCount: 4, parityCount: 0, size: 512)
+            for i in 0..<4 {
+                batchBlock.pointer(i).initialize(repeating: UInt8(0x30 + i), count: 512)
+            }
+            let batchErr = try sendBatchUDP(fd: tx, block: batchBlock, range: 0..<4, peer: &boundStorage, peerLength: boundLen) { true }
+            if batchErr != 0 { failures.append("video loopback sendBatchUDP returned errno \(batchErr)") }
+            for i in 0..<4 {
+                var rbuf = [UInt8](repeating: 0, count: 512)
+                if recv(rx, &rbuf, rbuf.count, 0) != 512 || !rbuf.allSatisfy({ $0 == UInt8(0x30 + i) }) {
+                    failures.append("video loopback sendBatchUDP packet \(i) mismatch")
+                }
+            }
         } catch { failures.append("video loopback sendUDP: \(error)") }
 
         for codec in [StreamCodec.h264, .hevc] {
@@ -341,11 +497,19 @@ private final class StreamVideoEncoder {
         let keyFrame: Bool
         let time: CMTime
     }
+    struct EncodedSample {
+        let sample: CMSampleBuffer
+        let keyFrame: Bool
+        let time: CMTime
+    }
     let config: StreamVideoConfig
+    private let stateLock = NSLock()
+    private var stopped = false
     private var session: VTCompressionSession?
     private var transfer: VTPixelTransferSession?
     private(set) var lastEncodeUsedDirectSurface = false
     var output: ((Result<Frame, Error>) -> Void)?
+    var sampleOutput: ((Result<EncodedSample, Error>) -> Void)?
     var onForcedFrameDropped: (() -> Void)?
     // Opaque per-frame context, never dereferenced or retained; no per-frame allocation.
     private static let forcedFrame = UnsafeMutableRawPointer(bitPattern: 1)!
@@ -406,15 +570,32 @@ private final class StreamVideoEncoder {
 
     private func didEncode(sourceFrame: UnsafeMutableRawPointer?, status: OSStatus,
                            flags: VTEncodeInfoFlags, sample: CMSampleBuffer?) {
+        stateLock.lock()
+        let isStopped = stopped
+        let frameOut = output
+        let sampleOut = sampleOutput
+        let droppedCb = onForcedFrameDropped
+        stateLock.unlock()
+        guard !isStopped else { return }
         if status == noErr && flags.contains(.frameDropped) {
-            if sourceFrame == Self.forcedFrame { onForcedFrameDropped?() }
+            if sourceFrame == Self.forcedFrame { droppedCb?() }
             return
         }
         guard status == noErr, let sample else {
-            output?(.failure(StreamError("Video encoder callback: \(status)"))); return
+            let err = StreamError("Video encoder callback: \(status)")
+            frameOut?(.failure(err))
+            sampleOut?(.failure(err))
+            return
         }
-        do { output?(.success(try annexB(sample))) }
-        catch { output?(.failure(error)) }
+        if let sampleOut {
+            let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false) as? [[CFString: Any]]
+            let keyFrame = attachments?.first?[kCMSampleAttachmentKey_NotSync] as? Bool != true
+            sampleOut(.success(EncodedSample(sample: sample, keyFrame: keyFrame, time: CMSampleBufferGetPresentationTimeStamp(sample))))
+        }
+        if let frameOut {
+            do { frameOut(.success(try annexB(sample))) }
+            catch { frameOut(.failure(error)) }
+        }
     }
 
     private var colorPrimaries: CFString {
@@ -434,12 +615,17 @@ private final class StreamVideoEncoder {
         let result = VTSessionSetProperty(session!, key: key, value: value)
         if result != noErr { log("stream: encoder does not support \(key) (\(result))") }
     }
-    private static func check(_ status: OSStatus, _ operation: String) throws {
+    fileprivate static func check(_ status: OSStatus, _ operation: String) throws {
         guard status == noErr else { throw StreamError("\(operation): \(status)") }
     }
 
     func encode(_ image: CVPixelBuffer, time: CMTime, keyFrame: Bool) throws {
-        guard let session, let transfer, let pool = VTCompressionSessionGetPixelBufferPool(session) else {
+        stateLock.lock()
+        let isStopped = stopped
+        let session = self.session
+        let transfer = self.transfer
+        stateLock.unlock()
+        guard !isStopped, let session, let transfer, let pool = VTCompressionSessionGetPixelBufferPool(session) else {
             throw StreamError("Video encoder stopped or has no pixel buffer pool")
         }
         let sourceBuffer: CVPixelBuffer
@@ -467,15 +653,27 @@ private final class StreamVideoEncoder {
     }
 
     func complete() throws {
+        stateLock.lock()
+        let session = self.session
+        stateLock.unlock()
         if let session { try Self.check(VTCompressionSessionCompleteFrames(session, untilPresentationTimeStamp: .invalid), "flush video encoder") }
     }
     func stop() {
+        stateLock.lock()
+        stopped = true
+        let session = self.session
+        let transfer = self.transfer
+        self.session = nil
+        self.transfer = nil
+        self.output = nil
+        self.sampleOutput = nil
+        self.onForcedFrameDropped = nil
+        stateLock.unlock()
         if let session {
             _ = VTCompressionSessionCompleteFrames(session, untilPresentationTimeStamp: .invalid)
             VTCompressionSessionInvalidate(session)
-            self.session = nil
         }
-        if let transfer { VTPixelTransferSessionInvalidate(transfer); self.transfer = nil }
+        if let transfer { VTPixelTransferSessionInvalidate(transfer) }
     }
     deinit { stop() }
 

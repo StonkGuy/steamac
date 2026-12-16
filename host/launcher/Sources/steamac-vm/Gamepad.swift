@@ -125,6 +125,11 @@ final class PadPort {
     private static let compactionThreshold = 4096
     private var writable: DispatchSourceWrite?
     private var writableArmed = false
+    private var _binaryCapable = false
+    var binaryCapable: Bool {
+        get { os_unfair_lock_lock(&lock); defer { os_unfair_lock_unlock(&lock) }; return _binaryCapable }
+        set { os_unfair_lock_lock(&lock); _binaryCapable = newValue; os_unfair_lock_unlock(&lock) }
+    }
     /// Guards `pending`, `latest*`, `writable`/`writableArmed` and their suspend/resume balance: HID
     /// input reports call `sendLatest` on `hidQueue` while the main thread calls `send` (pad create /
     /// remove, hid replies), so access is serialised — an unbalanced source or a torn `pending`
@@ -176,18 +181,95 @@ final class PadPort {
         // A remove/create or feature reply is a barrier: older input belongs before it,
         // never after the next device has been created on the same port.
         promoteLatest()
+        if pendingCount == 0 && latest.isEmpty {
+            pending.removeAll(keepingCapacity: true)
+            pendingHead = 0
+            var nl: UInt8 = 10
+            let written: Int = withUnsafeMutablePointer(to: &nl) { nlPtr in
+                var iovs = (
+                    iovec(iov_base: UnsafeMutableRawPointer(mutating: line.baseAddress), iov_len: line.count),
+                    iovec(iov_base: UnsafeMutableRawPointer(nlPtr), iov_len: 1)
+                )
+                return withUnsafeMutablePointer(to: &iovs) {
+                    $0.withMemoryRebound(to: iovec.self, capacity: 2) { p in
+                        while true {
+                            let n = Darwin.writev(writeFd, p, 2)
+                            if n < 0 && errno == EINTR { continue }
+                            return n
+                        }
+                    }
+                }
+            }
+            if written == total {
+                armWritable(false)
+                return true
+            }
+            if written > 0 {
+                if total > PadPort.maxPending { return false }
+                let rem = total - written
+                pending.reserveCapacity(rem)
+                if written < line.count {
+                    pending.append(contentsOf: line[written..<line.count])
+                }
+                pending.append(10)
+                armWritable(true)
+                return true
+            }
+        }
         if pendingCount + total > PadPort.maxPending {
             pending.removeAll(keepingCapacity: true)
             pendingHead = 0
             if total > PadPort.maxPending { return false }
             // A dropped partial line would merge with the next one: a newline ends it.
-            pending.append(UInt8(ascii: "\n"))
+            if !_binaryCapable { pending.append(UInt8(ascii: "\n")) }
         } else if pendingHead > 0 && pending.count + total > pending.capacity {
             compactPending()
         }
         pending.reserveCapacity(pending.count + total)
         pending.append(contentsOf: line)
         pending.append(UInt8(ascii: "\n"))
+        flushLocked()
+        return true
+    }
+
+    /// Zero-alloc variant for complete pre-framed binary packets (e.g. `0x81` ev batches).
+    @discardableResult
+    func sendRawBytes(_ frame: UnsafeBufferPointer<UInt8>) -> Bool {
+        let total = frame.count
+        guard total > 0 else { return true }
+        os_unfair_lock_lock(&lock)
+        defer { os_unfair_lock_unlock(&lock) }
+        promoteLatest()
+        if pendingCount == 0 && latest.isEmpty {
+            pending.removeAll(keepingCapacity: true)
+            pendingHead = 0
+            var off = 0
+            while off < total {
+                let n = Darwin.write(writeFd, frame.baseAddress! + off, total - off)
+                if n > 0 { off += n; continue }
+                if n < 0 && errno == EINTR { continue }
+                break
+            }
+            if off == total {
+                armWritable(false)
+                return true
+            }
+            if total - off <= PadPort.maxPending {
+                pending.append(contentsOf: frame[off..<total])
+                armWritable(true)
+                return true
+            }
+            return false
+        }
+        if pendingCount + total > PadPort.maxPending {
+            pending.removeAll(keepingCapacity: true)
+            pendingHead = 0
+            if total > PadPort.maxPending { return false }
+        } else if pendingHead > 0 && pending.count + total > pending.capacity {
+            compactPending()
+        }
+        pending.reserveCapacity(pending.count + total)
+        pending.append(contentsOf: frame)
         flushLocked()
         return true
     }
@@ -206,20 +288,31 @@ final class PadPort {
         }
     }
 
-    /// Zero-alloc HID report input coalescing: formats `hid-input <hex>\n` directly into
-    /// `pending` or a pooled/swapped `latest[reportID]` buffer.
+    /// Zero-alloc HID report input coalescing: uses compact binary `0x82` frame when
+    /// negotiated (`caps bin`), else formats `hid-input <hex>\n`.
     @discardableResult
     func sendLatestHIDReport(_ report: UnsafeBufferPointer<UInt8>, reportID: UInt8) -> Bool {
-        let lineLength = PadPort.hidInputPrefix.count + report.count * 2 + 1
-        return enqueueLatest(reportID: reportID, lineLength: lineLength) { buf in
-            PadPort.appendHIDInputLine(report, to: &buf)
+        guard !report.isEmpty, report.count <= Int(UInt16.max) else { return false }
+        os_unfair_lock_lock(&lock)
+        defer { os_unfair_lock_unlock(&lock) }
+        let lineLength = _binaryCapable ? (3 + report.count) : (PadPort.hidInputPrefix.count + report.count * 2 + 1)
+        return enqueueLatestLocked(reportID: reportID, lineLength: lineLength) { buf in
+            if _binaryCapable {
+                PadPort.appendBinaryHIDInputFrame(report, to: &buf)
+            } else {
+                PadPort.appendHIDInputLine(report, to: &buf)
+            }
         }
     }
 
     private func enqueueLatest(reportID: UInt8, lineLength: Int, writeInto: (inout [UInt8]) -> Void) -> Bool {
-        if lineLength > PadPort.maxPending { return false }
         os_unfair_lock_lock(&lock)
         defer { os_unfair_lock_unlock(&lock) }
+        return enqueueLatestLocked(reportID: reportID, lineLength: lineLength, writeInto: writeInto)
+    }
+
+    private func enqueueLatestLocked(reportID: UInt8, lineLength: Int, writeInto: (inout [UInt8]) -> Void) -> Bool {
+        if lineLength > PadPort.maxPending { return false }
         if pendingCount > 0 {
             let previousSize = latest[reportID]?.count ?? 0
             guard pendingCount + latestBytes - previousSize + lineLength <= PadPort.maxPending else { return false }
@@ -243,6 +336,15 @@ final class PadPort {
         writeInto(&pending)
         flushLocked()
         return true
+    }
+
+    private static func appendBinaryHIDInputFrame(_ report: UnsafeBufferPointer<UInt8>, to buf: inout [UInt8]) {
+        let len = UInt16(report.count)
+        buf.reserveCapacity(buf.count + 3 + report.count)
+        buf.append(0x82)
+        buf.append(UInt8(truncatingIfNeeded: len))
+        buf.append(UInt8(truncatingIfNeeded: len >> 8))
+        buf.append(contentsOf: report)
     }
 
     private static func appendHIDInputLine(_ report: UnsafeBufferPointer<UInt8>, to buf: inout [UInt8]) {
@@ -535,6 +637,8 @@ private final class PadSlot {
     private(set) var serviceReady = false
     /// ... and `caps hid`: it can create a uhid device.
     private(set) var hidCapable = false
+    /// ... and `caps bin`: accepts binary `0x81`/`0x82` input frames.
+    private(set) var binaryCapable = false
     /// --input-selftest, control `pad on`: a pad even without a controller.
     private var testPad = false
     private var paused = false
@@ -653,6 +757,8 @@ private final class PadSlot {
             log("\(tag): the guest's pad service is ready")
             serviceReady = true
             hidCapable = false
+            binaryCapable = false
+            port.binaryCapable = false
             if let d = guestHID {
                 hid?.deactivate(d, owner: self)
                 Self.hidQueue.sync {}
@@ -668,6 +774,9 @@ private final class PadSlot {
             advertisedHID = true
             onServiceChange?(firstHIDReady)
             reconcile()
+        } else if w == ["caps", "bin"] {
+            binaryCapable = true
+            port.binaryCapable = true
         } else if w.count == 3, w[0] == "rumble", let strong = UInt16(w[1]), let weak = UInt16(w[2]) {
             if let remote {
                 if !paused && remote.capabilities & 2 != 0 { remoteRumble?(strong, weak) }
@@ -869,6 +978,58 @@ private final class PadSlot {
         let axesChanged = next.axes != state.axes
         guard buttonDiff != 0 || axesChanged else { return }
 
+        let homeChanged = (buttonDiff & GamepadBridge.PadState.buttonBit(BTN.MODE)) != 0
+        let homePressed = (next.buttons.mask & GamepadBridge.PadState.buttonBit(BTN.MODE)) != 0
+        if binaryCapable {
+            evScratch.removeAll(keepingCapacity: true)
+            if evScratch.capacity < 256 { evScratch.reserveCapacity(256) }
+            evScratch.append(0x81)
+            evScratch.append(0)
+            var evCount: UInt8 = 0
+            @inline(__always)
+            func pushEvent(_ type: UInt16, _ code: UInt16, _ value: Int32) {
+                evScratch.append(UInt8(truncatingIfNeeded: type))
+                evScratch.append(UInt8(truncatingIfNeeded: type >> 8))
+                evScratch.append(UInt8(truncatingIfNeeded: code))
+                evScratch.append(UInt8(truncatingIfNeeded: code >> 8))
+                let u = UInt32(bitPattern: value)
+                evScratch.append(UInt8(truncatingIfNeeded: u))
+                evScratch.append(UInt8(truncatingIfNeeded: u >> 8))
+                evScratch.append(UInt8(truncatingIfNeeded: u >> 16))
+                evScratch.append(UInt8(truncatingIfNeeded: u >> 24))
+                evCount &+= 1
+            }
+            if buttonDiff != 0 {
+                for c in pad.buttonCodes {
+                    let bit = GamepadBridge.PadState.buttonBit(c)
+                    if (buttonDiff & bit) != 0 {
+                        pushEvent(EV.KEY, c, (next.buttons.mask & bit) != 0 ? 1 : 0)
+                    }
+                }
+            }
+            if axesChanged {
+                let prevAxes = state.axes
+                let nextAxes = next.axes
+                if prevAxes.x != nextAxes.x { pushEvent(EV.ABS, ABS.X, nextAxes.x) }
+                if prevAxes.y != nextAxes.y { pushEvent(EV.ABS, ABS.Y, nextAxes.y) }
+                if prevAxes.z != nextAxes.z { pushEvent(EV.ABS, ABS.Z, nextAxes.z) }
+                if prevAxes.rx != nextAxes.rx { pushEvent(EV.ABS, ABS.RX, nextAxes.rx) }
+                if prevAxes.ry != nextAxes.ry { pushEvent(EV.ABS, ABS.RY, nextAxes.ry) }
+                if prevAxes.rz != nextAxes.rz { pushEvent(EV.ABS, ABS.RZ, nextAxes.rz) }
+                if prevAxes.hat0x != nextAxes.hat0x { pushEvent(EV.ABS, ABS.HAT0X, nextAxes.hat0x) }
+                if prevAxes.hat0y != nextAxes.hat0y { pushEvent(EV.ABS, ABS.HAT0Y, nextAxes.hat0y) }
+            }
+            state = next
+            if evCount > 0 {
+                evScratch[1] = evCount
+                let accepted = evScratch.withUnsafeBufferPointer { port.sendRawBytes($0) }
+                if homeChanged {
+                    log("\(tag): Home/PS \(homePressed ? "pressed" : "released") "
+                        + (accepted ? "queued for SteamOS" : "dropped before pad port"))
+                }
+            }
+            return
+        }
         evScratch.removeAll(keepingCapacity: true)
         if evScratch.capacity < 256 { evScratch.reserveCapacity(256) }
         evScratch.append(UInt8(ascii: "e"))
@@ -889,12 +1050,11 @@ private final class PadSlot {
         if axesChanged {
             GamepadBridge.appendChangedAxes(from: state.axes, to: next.axes, into: &evScratch)
         }
-        let homeChanged = (buttonDiff & GamepadBridge.PadState.buttonBit(BTN.MODE)) != 0
         state = next
         if evScratch.count > 2 {
             let accepted = evScratch.withUnsafeBufferPointer { port.sendLineBytes($0) }
             if homeChanged {
-                log("\(tag): Home/PS \((next.buttons.mask & GamepadBridge.PadState.buttonBit(BTN.MODE)) != 0 ? "pressed" : "released") "
+                log("\(tag): Home/PS \(homePressed ? "pressed" : "released") "
                     + (accepted ? "queued for SteamOS" : "dropped before pad port"))
             }
         }
@@ -1528,6 +1688,19 @@ final class GamepadBridge {
     /// Moonlight's controllers (by controller number). They take the first usable players ahead of
     /// the Mac's controllers and keep them while present (sticky). Removing the last remote pad
     /// restores pre-stream local players; newly connected controllers fill the remaining players.
+    func setRemotePad(_ pad: RemotePad,
+                      rumble: @escaping (_ controller: UInt16, _ lowFrequency: UInt16, _ highFrequency: UInt16) -> Void) {
+        remoteRumble = rumble
+        if remotePads[pad.number]?.kind == pad.kind, let player = remotePlayers[pad.number] {
+            remotePads[pad.number] = pad
+            slots[player].setRemote(pad)
+            return
+        }
+        if localPlayersBeforeStream == nil { saveLocalPlayers() }
+        remotePads[pad.number] = pad
+        assignControllers()
+    }
+
     func setRemotePads(_ pads: [UInt16: RemotePad],
                        rumble: @escaping (_ controller: UInt16, _ lowFrequency: UInt16, _ highFrequency: UInt16) -> Void) {
         remoteRumble = rumble
@@ -2035,6 +2208,11 @@ final class GamepadBridge {
         return s
     }
 
+    private static let remoteButtonMap: [(UInt16, UInt32)] = [
+        (BTN.TL, 0x100), (BTN.TR, 0x200), (BTN.SELECT, 0x20),
+        (BTN.START, 0x10), (BTN.MODE, 0x400), (BTN.THUMBL, 0x40), (BTN.THUMBR, 0x80)
+    ]
+
     static func read(_ p: RemotePad, as pad: GuestPad, swapABXY: Bool, deadzone: Float) -> PadState {
         var s = rest(pad)
         let flags = p.buttons & p.supportedButtons
@@ -2043,9 +2221,7 @@ final class GamepadBridge {
         s.buttons[BTN.EAST] = down(swapABXY ? 0x1000 : 0x2000)
         s.buttons[pad.sony ? BTN.WEST : BTN.NORTH] = down(swapABXY ? 0x8000 : 0x4000)
         s.buttons[pad.sony ? BTN.NORTH : BTN.WEST] = down(swapABXY ? 0x4000 : 0x8000)
-        for (code, bit): (UInt16, UInt32) in [(BTN.TL, 0x100), (BTN.TR, 0x200), (BTN.SELECT, 0x20),
-                                            (BTN.START, 0x10), (BTN.MODE, 0x400),
-                                            (BTN.THUMBL, 0x40), (BTN.THUMBR, 0x80)] {
+        for (code, bit) in remoteButtonMap {
             s.buttons[code] = down(bit)
         }
         if pad.sony {
