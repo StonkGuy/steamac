@@ -343,5 +343,23 @@ int main()
 		CHECK(reader_bad == 0);
 	}
 
+	// Mode::exact sanitizes NaN/Inf/zero-norm orientation & velocities (Bug #12)
+	{
+		PoseHistory dirty;
+		float nan = std::numeric_limits<float>::quiet_NaN();
+		dirty.add({.device = Device::head,
+		           .time = 5000,
+		           .pose = {.orientation = {0, 0, 0, 0}, .position = {nan, 1.0f, -nan}},
+		           .linear_velocity = {nan, 2.0f, 3.0f},
+		           .angular_velocity = {0.1f, nan, 0.2f},
+		           .orientation_valid = true,
+		           .position_valid = true});
+		auto ex = dirty.at(5000);
+		REQUIRE(ex);
+		CHECK(quat_unit_finite(ex->pose.orientation));
+		CHECK(vec_finite(ex->pose.position) and near(ex->pose.position[1], 0.0f));
+		CHECK(vec_finite(ex->linear_velocity) and near(ex->linear_velocity[1], 0.0f));
+		CHECK(vec_finite(ex->angular_velocity) and near(ex->angular_velocity[0], 0.0f));
+	}
 	return test_result("pose_history");
 }

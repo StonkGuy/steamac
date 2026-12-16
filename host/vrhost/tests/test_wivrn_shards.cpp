@@ -348,5 +348,28 @@ int main()
 	tcp_wire(false, tcp_golden);
 	tcp_wire(true, tcp_golden);
 	concurrent_eyes();
+	// Multi-batch UDP (>32 shards via sendmsg_x) & capped deserialization_error::hexdump
+	{
+		UdpPeer peer;
+		auto sender = udp_sender(peer, true);
+		Bytes big = eye_data(120'000, 99);
+		auto expected = reference_packets(first_shard(0, 77), big, false);
+		auto shard = first_shard(0, 77);
+		Bytes send_copy = big;
+		size_t sent = send_video_shards(nullptr, sender.get(), shard, send_copy, timing, fixed_now);
+		CHECK(sent == big.size() and expected.size() > 32);
+		auto got = peer.receive(expected.size());
+		REQUIRE(got.size() == expected.size());
+		for (size_t i = 0; i < expected.size(); ++i)
+			CHECK(decrypt_datagram(got[i]) == expected[i]);
+
+		// Non-blocking EAGAIN returns empty packet rather than throwing
+		CHECK(not sender->receive().has_value());
+
+		// Large malformed buffer hexdump is bounded (< 4 KiB)
+		std::vector<uint8_t> huge(1024 * 1024, 0xab);
+		wivrn::deserialization_error err(huge);
+		CHECK(strlen(err.what()) < 4096 and strstr(err.what(), "1048576 bytes total") != nullptr);
+	}
 	return test_result("wivrn_shards");
 }

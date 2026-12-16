@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <limits>
+#include <vector>
 
 namespace vrhost
 {
@@ -15,42 +16,77 @@ size_t send_video_shards(control_socket * control, stream_socket * stream, th::v
 {
 	bool on_control = stream == nullptr;
 	ssize_t max_payload = on_control ? std::numeric_limits<uint32_t>::max() : th::video_stream_data_shard::max_payload_size;
-	// Serialized in place, no copy of the shard per packet: the packet's buffers keep their capacity across shards and
-	// frames (typed_socket::send does the same with its own thread_local packet; send_raw only reads it).
-	thread_local wivrn::serialization_packet packet;
 	size_t sent = 0;
 	auto begin = data.begin(), end = data.end();
-	while (begin != end)
+	if (on_control)
 	{
-		size_t payload_size = std::max<ssize_t>(0, max_payload - ssize_t(wivrn::serialized_size(shard.view_info)));
-		auto next = end - begin > ssize_t(payload_size) ? begin + payload_size : end;
-		if (next == end)
+		thread_local wivrn::serialization_packet packet;
+		while (begin != end)
 		{
-			timing.send_end = headset_now();
-			shard.timing_info = timing;
-		}
-		shard.payload = {&*begin, size_t(next - begin)};
-		try
-		{
-			if (on_control)
+			size_t payload_size = std::max<ssize_t>(0, max_payload - ssize_t(wivrn::serialized_size(shard.view_info)));
+			auto next = end - begin > ssize_t(payload_size) ? begin + payload_size : end;
+			if (next == end)
+			{
+				timing.send_end = headset_now();
+				shard.timing_info = timing;
+			}
+			shard.payload = {&*begin, size_t(next - begin)};
+			try
 			{
 				control_socket::serialize(packet, shard);
 				control->send_raw(std::move(packet));
 			}
-			else
+			catch (...)
 			{
-				stream_socket::serialize(packet, shard);
-				stream->send_raw(std::move(packet));
 			}
+			sent += size_t(next - begin);
+			++shard.shard_idx;
+			shard.view_info.reset();
+			begin = next;
+		}
+		return sent;
+	}
+
+	constexpr size_t kBatchSize = 32;
+	thread_local std::vector<wivrn::serialization_packet> batch(kBatchSize);
+	// serialization_packet holds non-owning spans into shard fields (including view_info vectors);
+	// keep per-slot shard storage alive until send_many_raw finishes.
+	thread_local std::vector<th::video_stream_data_shard> batch_shards(kBatchSize);
+	while (begin != end)
+	{
+		size_t n = 0;
+		size_t batch_bytes = 0;
+		while (begin != end and n < kBatchSize)
+		{
+			size_t payload_size = std::max<ssize_t>(0, max_payload - ssize_t(wivrn::serialized_size(shard.view_info)));
+			auto next = end - begin > ssize_t(payload_size) ? begin + payload_size : end;
+			if (next == end)
+			{
+				timing.send_end = headset_now();
+				shard.timing_info = timing;
+			}
+			shard.payload = {&*begin, size_t(next - begin)};
+			batch_shards[n] = shard;
+			stream_socket::serialize(batch[n], batch_shards[n]);
+			batch_bytes += size_t(next - begin);
+			++n;
+			++shard.shard_idx;
+			shard.view_info.reset();
+			begin = next;
+		}
+		try
+		{
+			stream->send_many_raw(std::span(batch.data(), n));
 		}
 		catch (...)
 		{
-			// network errors are handled by the receive loop
 		}
-		sent += next - begin;
-		++shard.shard_idx;
-		shard.view_info.reset();
-		begin = next;
+		for (size_t i = 0; i < n; ++i)
+		{
+			batch_shards[i].view_info.reset();
+			batch_shards[i].timing_info.reset();
+		}
+		sent += batch_bytes;
 	}
 	return sent;
 }

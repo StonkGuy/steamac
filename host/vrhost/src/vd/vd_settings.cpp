@@ -1,3 +1,4 @@
+#include <cmath>
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "vd/vd_settings.h"
 
@@ -168,7 +169,7 @@ std::optional<double> Settings::number(const std::string & key) const
 		return std::nullopt;
 	char * end = nullptr;
 	double v = strtod(r->c_str(), &end);
-	if (end != r->c_str() + r->size())
+	if (end != r->c_str() + r->size() or not std::isfinite(v))
 		return std::nullopt;
 	return v;
 }

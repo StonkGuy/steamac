@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "vd/vd_crypto.h"
 
+#include <CommonCrypto/CommonCryptor.h>
 #include <openssl/bn.h>
 #include <openssl/core_names.h>
 #include <openssl/evp.h>
@@ -28,17 +29,20 @@ AesKey AesKey::random()
 	return k;
 }
 
-CbcStream::CbcStream(const AesKey & k, bool encrypt) : ctx(EVP_CIPHER_CTX_new())
+CbcStream::CbcStream(const AesKey & k, bool encrypt)
 {
-	auto c = static_cast<EVP_CIPHER_CTX *>(ctx);
-	if (not c or EVP_CipherInit_ex(c, EVP_aes_256_cbc(), nullptr, k.key.data(), k.iv.data(), encrypt) != 1)
+	CCCryptorRef ref = nullptr;
+	if (CCCryptorCreate(encrypt ? kCCEncrypt : kCCDecrypt, kCCAlgorithmAES, 0, k.key.data(), kCCKeySizeAES256,
+	                    k.iv.data(), &ref) != kCCSuccess or
+	    not ref)
 		throw std::runtime_error("vd: AES init failed");
-	EVP_CIPHER_CTX_set_padding(c, 0);
+	ctx = ref;
 }
 
 CbcStream::~CbcStream()
 {
-	EVP_CIPHER_CTX_free(static_cast<EVP_CIPHER_CTX *>(ctx));
+	if (ctx)
+		CCCryptorRelease(static_cast<CCCryptorRef>(ctx));
 }
 
 std::vector<uint8_t> CbcStream::update(std::span<const uint8_t> in)
@@ -46,8 +50,8 @@ std::vector<uint8_t> CbcStream::update(std::span<const uint8_t> in)
 	if (in.size() % 16)
 		throw std::runtime_error("vd: CBC input not block aligned");
 	std::vector<uint8_t> out(in.size() + 16);
-	int n = 0;
-	if (EVP_CipherUpdate(static_cast<EVP_CIPHER_CTX *>(ctx), out.data(), &n, in.data(), int(in.size())) != 1)
+	size_t n = 0;
+	if (CCCryptorUpdate(static_cast<CCCryptorRef>(ctx), in.data(), in.size(), out.data(), out.size(), &n) != kCCSuccess)
 		throw std::runtime_error("vd: AES update failed");
 	out.resize(n);
 	return out;
@@ -57,10 +61,10 @@ size_t CbcStream::update(std::span<const uint8_t> in, uint8_t * out)
 {
 	if (in.empty())
 		return 0;
-	int n = 0;
-	if (EVP_CipherUpdate(static_cast<EVP_CIPHER_CTX *>(ctx), out, &n, in.data(), int(in.size())) != 1)
+	size_t n = 0;
+	if (CCCryptorUpdate(static_cast<CCCryptorRef>(ctx), in.data(), in.size(), out, in.size() + 16, &n) != kCCSuccess)
 		throw std::runtime_error("vd: AES update failed");
-	return size_t(n);
+	return n;
 }
 
 std::vector<uint8_t> chunk_wrap(const AesKey & k, std::span<const std::vector<uint8_t>> payloads)

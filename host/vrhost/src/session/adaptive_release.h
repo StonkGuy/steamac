@@ -61,7 +61,7 @@ public:
 	}
 
 	// Frame `id` came back: the game submitted it at `submit` and its image was copied (GPU done) at `copied`.
-	void frame(uint64_t id, ns submit, ns copied)
+	void frame(uint64_t id, ns submit, ns copied, bool superseded_now = false)
 	{
 		if (id <= last_id or copied < submit)
 			return;
@@ -72,11 +72,11 @@ public:
 		push(gpu, g);
 		last_id = id;
 		last_copied = copied;
-		arrived(copied);
+		arrived(copied, superseded_now);
 	}
 
 	// A frame arrived at the host at `t` (used when submit/copied timestamps are absent, or from frame()).
-	void arrived(ns t)
+	void arrived(ns t, bool superseded_now = false)
 	{
 		if (has_frame_t and t > last_frame_t)
 		{
@@ -88,7 +88,8 @@ public:
 		}
 		last_frame_t = t;
 		has_frame_t = true;
-		on_clean_frame();
+		if (not superseded_now)
+			on_clean_frame();
 	}
 
 	// SessionEncoderSink replaced `count` composed frame(s) before encode started at host time `t`.
@@ -190,6 +191,21 @@ public:
 			on_clean_frame();
 	}
 
+	void reset()
+	{
+		rel.fill({});
+		cpu = {};
+		gpu = {};
+		in_period = {};
+		enc_period = {};
+		enc_dur = {};
+		last_id = last_rel_id = 0;
+		last_copied = last_rel_t = last_frame_t = last_sup_t = last_encoded_t = 0;
+		last_enc_period = last_enc_dur = 0;
+		has_rel = has_frame_t = has_sup_t = has_encoded_t = false;
+		reset_throttle();
+	}
+
 	void reset_throttle()
 	{
 		throttle = 0;
@@ -205,17 +221,20 @@ public:
 	ns release_time(uint64_t issued) const
 	{
 		ns target = 0;
-		if (gpu_bound())
+		if (gpu_bound() and last_id < issued)
 		{
 			ns c = cpu.median(), g = gpu.median();
-			// predicted GPU end of each frame sent after the last one that came back, in order
+			// predicted GPU end of each frame sent after the last one that came back, in order (bounded to ring size)
 			ns done = last_copied;
-			for (uint64_t id = last_id + 1; id <= issued; id++)
+			uint64_t tail = issued >= rel.size() ? issued - rel.size() + 1 : 1;
+			uint64_t start = std::max(last_id + 1, tail);
+			for (uint64_t id = start; ; id++)
 			{
 				const Rel & r = rel[id % rel.size()];
-				if (r.id != id)
-					continue; // not sent (pacer ids may skip) or too old to matter
-				done = std::max(r.t + c, done) + g;
+				if (r.id == id)
+					done = std::max(r.t + c, done) + g;
+				if (id == issued)
+					break;
 			}
 			target = done - c - margin();
 		}

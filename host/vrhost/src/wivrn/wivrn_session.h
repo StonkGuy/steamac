@@ -49,6 +49,7 @@ struct WivrnConfig
 	// Encoder options (Settings > VR "Video codec"): see EncoderConfig.
 	float keyframe_interval_s = 0; // > 0: an IDR at least this often (else only when the headset reports a loss)
 	bool prioritize_speed = false;
+	bool fast_encode = false;
 	// Video codec: automatic = HEVC when the headset lists it, else H.264 (WiVRn's default choice for these clients).
 	enum class Codec
 	{
@@ -89,6 +90,7 @@ public:
 	void haptics(Device, float duration_s, float frequency, float amplitude) override;
 	void request_idr() override;
 	void send_audio(std::span<const int16_t> pcm) override;
+	void send_audio(std::span<const int16_t> pcm, ns timestamp_ns) override;
 	void set_microphone(bool on) override;
 
 	int port() const;

@@ -35,6 +35,8 @@ struct VdConfig
 	uint16_t control_port = 38810, data_port = 38820, video_port = 38830, audio_port = 38840, discovery_port = 38850;
 	std::optional<vd::AesKey> discovery_key; // nullopt: no discovery responder (and no encryption)
 	bool encrypt_local = true;               // AES stream wrapper on the LAN (needs discovery_key)
+	bool sbs = false;                        // single side-by-side stereo encoder (stream_count = 1)
+	bool fast_encode = false;                // low_latency_rc = false + prioritize_speed + max_frame_delay = 1
 	std::string accounts_file;               // empty = KnownKeys::default_dir()/vd_accounts
 	bool pairing = false;                    // allow a new account now (also when none is allowed yet)
 	std::string computer_name;               // empty = host name
@@ -86,10 +88,12 @@ public:
 	FrameTiming next_frame_timing() override;
 	bool views_at(ns t, std::array<Pose, 2> & pose, std::array<Fov, 2> & fov) override;
 	std::optional<TrackedPose> pose_at(Device, ns t) override;
+	bool prefers_sbs() const override;
 	void submit(const Frame &) override;
 	void haptics(Device, float duration_s, float frequency, float amplitude) override;
 	void request_idr() override;
 	void send_audio(std::span<const int16_t> pcm) override;
+	void send_audio(std::span<const int16_t> pcm, ns timestamp_ns) override;
 	void set_microphone(bool on) override;
 
 	struct Ports

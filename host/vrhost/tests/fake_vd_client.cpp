@@ -306,6 +306,15 @@ FakeVdResult run_fake_vd_client(const FakeVdOptions & o, const std::function<voi
 						std::this_thread::sleep_for(std::chrono::nanoseconds(w));
 				}
 				decode(0, bits);
+				if (not r.formats.empty() and r.formats.back().stream_count == 1)
+				{
+					++complete;
+					if (o.on_frame)
+					{
+						o.on_frame(cur_md, pic[0], pic[0], cur_arrival);
+						keep(0, nullptr);
+					}
+				}
 			}
 			else if (tag == tag_slice)
 			{

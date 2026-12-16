@@ -52,7 +52,7 @@ static std::string g_control_socket;              // --control-socket
 static std::atomic<double> g_pipeline_p50_ms{0}; // last link report, for the control socket
 static std::atomic<double> g_compose_gpu_p50_ms{0}, g_submit_copied_p50_ms{0}, g_game_fps{0};
 static CompositorOptions g_quality;                // --upscaler / --sharpness / --force-srgb
-static uint32_t g_frames_in_flight = 0;            // --frames-in-flight
+static uint32_t g_frames_in_flight = FramesInFlight::adaptive; // --frames-in-flight
 
 static void usage()
 {
@@ -73,7 +73,9 @@ static void usage()
 	        "  --sharpness F       sharpening in the compositor, 0-1 (default 0)\n"
 	        "  --force-srgb        decode 8-bit eye images as sRGB even when the format is not marked sRGB\n"
 	        "  --frames-in-flight N|auto  hold the game's next frame until all but N-1 issued frames are copied (default\n"
-	        "                      0: off; 2 keeps CPU/GPU overlap, 1 is the lowest latency); auto: a GPU-bound game's\n"
+	        "                      auto: adaptive queue-ahead; 0: off; 2: CPU/GPU overlap; 1: lowest latency);\n"
+	        "  --fast-encode       VideoToolbox fast preset (disable low-latency RC, speed over quality, max delay 1)\n"
+	        "  --vd-sbs            Virtual Desktop single side-by-side stereo encoder (stream_count = 1)\n"
 	        "                      CPU work is timed to end as the GPU finishes the frame before (latency of 1, frame\n"
 	        "                      rate of 0)\n"
 	        "  --keyframe-interval S  an IDR at least every S seconds (default: only when the headset asks)\n"
@@ -385,13 +387,15 @@ struct VdOptions
 	int discovery_key_fd = -1;
 	VdConfig::Spacewarp spacewarp = VdConfig::Spacewarp::headset;
 	bool encrypt = true;
+	bool sbs = false;
+	bool fast_encode = false;
 	float render_scale = 0; // 0 = the VD adapter's default
 };
 
 static Adapter make_vd(const VdOptions & o, uint32_t w, uint32_t h, uint32_t bitrate, bool pair,
                        std::vector<std::pair<std::string, std::string>> applications)
 {
-	VdConfig cfg{.encrypt_local = o.encrypt, .pairing = pair, .bitrate_bps = bitrate, .width = w, .height = h,
+	VdConfig cfg{.encrypt_local = o.encrypt, .sbs = o.sbs, .fast_encode = o.fast_encode, .pairing = pair, .bitrate_bps = bitrate, .width = w, .height = h,
 	             .spacewarp = o.spacewarp, .applications = std::move(applications), .log = log_line};
 	if (o.render_scale > 0)
 		cfg.render_scale = o.render_scale;
@@ -489,15 +493,17 @@ static int testpattern(Adapter & adapter)
 			nanosleep(&ts, nullptr);
 			continue;
 		}
-		if (bw != info->eye_width or bh != info->eye_height)
+		uint32_t target_w = session.prefers_sbs() ? info->eye_width * 2 : info->eye_width;
+		if (bw != target_w or bh != info->eye_height)
 		{
-			for (auto & b: bufs)
+			int n_bufs = session.prefers_sbs() ? 1 : 2;
+			for (int i = 0; i < 2; ++i)
 			{
-				if (b)
-					CVPixelBufferRelease(b);
-				b = make_nv12(info->eye_width, info->eye_height);
+				if (bufs[i])
+					CVPixelBufferRelease(bufs[i]);
+				bufs[i] = i < n_bufs ? make_nv12(target_w, info->eye_height) : nullptr;
 			}
-			bw = info->eye_width;
+			bw = target_w;
 			bh = info->eye_height;
 		}
 		FrameTiming t = session.next_frame_timing();
@@ -505,9 +511,11 @@ static int testpattern(Adapter & adapter)
 		f.frame_id = t.frame_id;
 		f.display_time = t.predicted_display;
 		session.views_at(t.predicted_display, f.pose, f.fov);
-		for (int i = 0; i < 2; ++i)
+		int n_bufs = session.prefers_sbs() ? 1 : 2;
+		for (int i = 0; i < n_bufs; ++i)
 		{
 			pattern.render(bufs[i], f.pose[i], f.fov[i], f.frame_id);
+			f.eye[i].pixel_buffer = bufs[i];
 			f.eye[i].surface = CVPixelBufferGetIOSurface(bufs[i]);
 		}
 		session.submit(f);
@@ -745,6 +753,10 @@ int main(int argc, char ** argv)
 			st.enc.low_latency_rc = false;
 		else if (a == "--prioritize-speed")
 			st.enc.prioritize_speed = cfg.prioritize_speed = true;
+		else if (a == "--fast-encode")
+			st.enc.low_latency_rc = false, st.enc.prioritize_speed = true, st.enc.max_frame_delay = 1, cfg.fast_encode = vd_opts.fast_encode = true;
+		else if (a == "--vd-sbs")
+			vd_opts.sbs = true;
 		else if (a == "--max-frame-delay")
 			st.enc.max_frame_delay = std::stoi(next());
 		else if (a == "--qp")

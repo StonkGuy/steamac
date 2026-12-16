@@ -363,5 +363,45 @@ int main()
 	run(EncoderConfig::Codec::h264, VtEncoder::BitstreamFormat::length_prefixed_4b);
 	run_length_prefixed_parity();
 	run_watchdog();
+	// M1: empty sample buffer produces empty annexb (no orphaned VPS/SPS/PPS)
+	{
+		VtEncoder h264({.codec = EncoderConfig::Codec::h264, .width = 640, .height = 704, .fps = 72, .bitrate_bps = 10000000});
+		CVPixelBufferRef buf = make_nv12(640, 704);
+		REQUIRE(buf);
+		EncodedFrame idr_f = h264.encode(buf, 0, true);
+		auto nals = annexb::split(idr_f.annexb);
+		REQUIRE(nals.size() >= 2);
+		const uint8_t * ps[] = {nals[0].data(), nals[1].data()};
+		const size_t sz[] = {nals[0].size(), nals[1].size()};
+		CMFormatDescriptionRef fmt = nullptr;
+		REQUIRE(CMVideoFormatDescriptionCreateFromH264ParameterSets(nullptr, 2, ps, sz, 4, &fmt) == noErr);
+		CMBlockBufferRef empty_bb = nullptr;
+		REQUIRE(CMBlockBufferCreateEmpty(nullptr, 0, 0, &empty_bb) == noErr);
+		CMSampleBufferRef sb = nullptr;
+		CMSampleTimingInfo tm{kCMTimeInvalid, CMTimeMake(0, 1000), kCMTimeInvalid};
+		REQUIRE(CMSampleBufferCreateReady(nullptr, empty_bb, fmt, 1, 1, &tm, 0, nullptr, &sb) == noErr);
+		EncodedFrame ef = VtEncoder::test_convert_sample(EncoderConfig::Codec::h264, VtEncoder::BitstreamFormat::annexb, sb);
+		CHECK(ef.annexb.empty());
+		CHECK(not ef.idr);
+		CFRelease(sb);
+		CFRelease(empty_bb);
+		CFRelease(fmt);
+		CVPixelBufferRelease(buf);
+	}
+	// [VR-2] fast encode preset (low_latency_rc = false + prioritize_speed = true + max_frame_delay = 1)
+	{
+		VtEncoder fast({.codec = EncoderConfig::Codec::hevc, .width = 640, .height = 704, .fps = 90,
+		               .bitrate_bps = 20'000'000, .low_latency_rc = false, .prioritize_speed = true, .max_frame_delay = 1});
+		CHECK(fast.hardware());
+		CHECK(not fast.low_latency());
+		CVPixelBufferRef buf = make_nv12(640, 704);
+		REQUIRE(buf);
+		TestPattern pattern;
+		pattern.render(buf, Pose{}, Fov{}, 7);
+		EncodedFrame f = fast.encode(buf, 0, true);
+		CHECK(not f.annexb.empty());
+		CHECK(f.idr);
+		CVPixelBufferRelease(buf);
+	}
 	return test_result("encoder");
 }

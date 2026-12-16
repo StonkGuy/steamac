@@ -135,7 +135,7 @@ bool Runtime::init_secondary_locked() {
     return false;
   }
   for (int i = 0; i < 25 && !trk_view_.mirror_live(trk_, now_ns(), &m); i++) sleep_until(now_ns() + 10000000);
-  secondary_ = true;
+  secondary_.store(true, std::memory_order_release);
   hello_ = svr_hello_rep{};
   hello_.h = {SVR_HELLO, sizeof(hello_)};
   hello_.version = SVR_VERSION;
@@ -159,13 +159,14 @@ void Runtime::shutdown() {
   svr_wmtvr_submit to_flush{};
   std::shared_ptr<Transport> t;
   PendingAction act = PendingAction::None;
+  std::unique_lock<std::mutex> sg(submit_m_);
   {
     std::lock_guard<std::mutex> g(m_);
     act = take_pending_locked(&to_flush, &t);
     transport_.reset();
     trk_.close();
     trk_view_ = TrackerView{};
-    secondary_ = false;
+    secondary_.store(false, std::memory_order_release);
     hello_ = {};
     hello_view_ = false;
     latest_ = {};
@@ -185,7 +186,7 @@ void Runtime::shutdown() {
     events_.clear();
     memset(connected_, 0, sizeof(connected_));
   }
-  flush_pending_action(act, to_flush, t);
+  flush_pending_locked(act, to_flush, t);
 }
 
 svr_hello_rep Runtime::hello() const {
@@ -257,7 +258,7 @@ bool Runtime::fetch(svr_frame_rep *out) {
   bool sec = false, need_view = false;
   {
     std::lock_guard<std::mutex> g(m_);
-    sec = secondary_;
+    sec = secondary_.load(std::memory_order_acquire);
     if (!sec) {
       if (!transport_) return false;
       t = transport_;
@@ -283,7 +284,7 @@ bool Runtime::fetch(svr_frame_rep *out) {
 bool Runtime::fetch_mirror(svr_frame_rep *out) {
   int64_t now = now_ns();
   std::lock_guard<std::mutex> g(m_);
-  if (!secondary_) return false;
+  if (!secondary_.load(std::memory_order_acquire)) return false;
   svr_trk_mirror m{};
   bool live = trk_view_.mirror_live(trk_, now, &m);
   svr_frame_rep rep{};
@@ -367,7 +368,7 @@ bool Runtime::poll_recent(int64_t max_age_ns) {
   int64_t now = now_ns();
   {
     std::lock_guard<std::mutex> g(m_);
-    if (last_fetch_ns_ && (transport_ || secondary_) && now - last_fetch_ns_ < max_age_ns) return true;
+    if (last_fetch_ns_ && (transport_ || secondary_.load(std::memory_order_acquire)) && now - last_fetch_ns_ < max_age_ns) return true;
   }
   return fetch(nullptr);
 }
@@ -381,21 +382,24 @@ bool Runtime::wait_frame(vr::TrackedDevicePose_t *render, uint32_t nrender, vr::
   uint64_t last_fid = 0;
   float sec_hz = 90.0f;
   {
-    std::lock_guard<std::mutex> g(m_);
-    flush_act = take_pending_locked(&to_flush, &flush_t);
-    sec = secondary_;
-    t = transport_;
-    last_fid = frame_.frame_id;
-    need_view = !hello_view_;
-    sec_hz = latest_.refresh_hz > 0 ? latest_.refresh_hz : hello_.refresh_hz > 0 ? hello_.refresh_hz : 90.0f;
+    std::lock_guard<std::mutex> sg(submit_m_);
+    {
+      std::lock_guard<std::mutex> g(m_);
+      flush_act = take_pending_locked(&to_flush, &flush_t);
+      sec = secondary_.load(std::memory_order_acquire);
+      t = transport_;
+      last_fid = frame_.frame_id;
+      need_view = !hello_view_;
+      sec_hz = latest_.refresh_hz > 0 ? latest_.refresh_hz : hello_.refresh_hz > 0 ? hello_.refresh_hz : 90.0f;
+    }
+    flush_pending_locked(flush_act, to_flush, flush_t);
   }
-  flush_pending_action(flush_act, to_flush, flush_t);
   svr_frame_rep rep{};
   if (sec) {
     sleep_until(now_ns() + (int64_t)(1e9f / sec_hz));  // no host frame clock: pace at refresh
     if (!fetch_mirror(&rep)) return false;
     std::lock_guard<std::mutex> g(m_);
-    if (!secondary_) return false;
+    if (!secondary_.load(std::memory_order_acquire)) return false;
     int64_t now = last_fetch_ns_;
     if (frame_.frame_id) last_vsync_ = host_to_guest(frame_.predicted_display);
     frame_ = rep;
@@ -617,8 +621,7 @@ void Runtime::fill_frame_poses_locked(vr::TrackedDevicePose_t *render, uint32_t 
 void Runtime::last_poses(vr::TrackedDevicePose_t *render, uint32_t nrender, vr::TrackedDevicePose_t *game,
                          uint32_t ngame) const {
   std::lock_guard<std::mutex> g(m_);
-  fill_frame_poses_locked(render, nrender, nullptr, 0);
-  fill_frame_poses_locked(game, ngame, nullptr, 0);
+  fill_frame_poses_locked(render, nrender, game, ngame);
 }
 
 void Runtime::poses_at(float seconds_from_now, vr::TrackedDevicePose_t *out, uint32_t count) const {
@@ -732,6 +735,7 @@ vr::EVRCompositorError Runtime::submit(vr::EVREye eye, const vr::Texture_t *tex,
   svr_wmtvr_submit to_flush{}, to_send{};
   std::shared_ptr<Transport> flush_t, send_t;
   PendingAction do_flush = PendingAction::None, do_send = PendingAction::None;
+  std::unique_lock<std::mutex> sg(submit_m_);
   {
     std::lock_guard<std::mutex> g(m_);
     if (!transport_) return vr::VRCompositorError_DoNotHaveFocus;
@@ -790,8 +794,8 @@ vr::EVRCompositorError Runtime::submit(vr::EVREye eye, const vr::Texture_t *tex,
     pending_eye_[eye] = true;
     if (pending_eye_[0] && pending_eye_[1]) do_send = take_pending_locked(&to_send, &send_t);
   }
-  flush_pending_action(do_flush, to_flush, flush_t);
-  return flush_pending_action(do_send, to_send, send_t);
+  flush_pending_locked(do_flush, to_flush, flush_t);
+  return flush_pending_locked(do_send, to_send, send_t);
 }
 
 Runtime::PendingAction Runtime::take_pending_locked(svr_wmtvr_submit *out, std::shared_ptr<Transport> *t) {
@@ -817,50 +821,56 @@ Runtime::PendingAction Runtime::take_pending_locked(svr_wmtvr_submit *out, std::
   return PendingAction::Submit;
 }
 
-vr::EVRCompositorError Runtime::flush_pending_action(PendingAction act, const svr_wmtvr_submit &info,
+vr::EVRCompositorError Runtime::flush_pending_locked(PendingAction act, const svr_wmtvr_submit &info,
                                                      const std::shared_ptr<Transport> &t) {
-  if (act == PendingAction::Submit) return submit_now(info, t);
-  if (act == PendingAction::SignalOnly) signal_now(info, t);
-  return vr::VRCompositorError_None;
-}
-
-vr::EVRCompositorError Runtime::submit_now(const svr_wmtvr_submit &info, const std::shared_ptr<Transport> &t) {
-  std::lock_guard<std::mutex> sg(submit_m_);
-  int r = t ? t->submit(info) : -ENOTCONN;
-  if (!r) {
-    frames_presented_.fetch_add(1, std::memory_order_relaxed);
-    return vr::VRCompositorError_None;
+  if (act == PendingAction::Submit) {
+    int r = t ? t->submit(info) : -ENOTCONN;
+    if (!r) {
+      frames_presented_.fetch_add(1, std::memory_order_relaxed);
+      return vr::VRCompositorError_None;
+    }
+    SVR_ERR("submit of frame %llu failed (%d)", (unsigned long long)info.frame_id, r);
+    if (t && ((info.signal_event[0] && info.signal_value[0]) || (info.signal_event[1] && info.signal_value[1]))) {
+      svr_wmtvr_submit sig{};
+      sig.frame_id = info.frame_id;
+      sig.signal_event[0] = info.signal_event[0];
+      sig.signal_event[1] = info.signal_event[1];
+      sig.signal_value[0] = info.signal_value[0];
+      sig.signal_value[1] = info.signal_value[1];
+      sig.flags = SVR_SUBMIT_SIGNAL_ONLY;
+      (void)t->signal_only(sig);
+    }
+    return r == -ENOTCONN ? vr::VRCompositorError_DoNotHaveFocus : vr::VRCompositorError_RequestFailed;
   }
-  SVR_ERR("submit of frame %llu failed (%d)", (unsigned long long)info.frame_id, r);
-  return r == -ENOTCONN ? vr::VRCompositorError_DoNotHaveFocus : vr::VRCompositorError_RequestFailed;
-}
-
-void Runtime::signal_now(const svr_wmtvr_submit &info, const std::shared_ptr<Transport> &t) {
-  std::lock_guard<std::mutex> sg(submit_m_);
-  int r = t ? t->signal_only(info) : -ENOTCONN;
-  if (r) SVR_ERR("signal_only of frame %llu failed (%d)", (unsigned long long)info.frame_id, r);
+  if (act == PendingAction::SignalOnly) {
+    int r = t ? t->signal_only(info) : -ENOTCONN;
+    if (r) SVR_ERR("signal_only of frame %llu failed (%d)", (unsigned long long)info.frame_id, r);
+  }
+  return vr::VRCompositorError_None;
 }
 
 void Runtime::post_present_handoff() {
   svr_wmtvr_submit info{};
   std::shared_ptr<Transport> t;
   PendingAction act = PendingAction::None;
+  std::lock_guard<std::mutex> sg(submit_m_);
   {
     std::lock_guard<std::mutex> g(m_);
     act = take_pending_locked(&info, &t);
   }
-  flush_pending_action(act, info, t);
+  flush_pending_locked(act, info, t);
 }
 
 void Runtime::clear_frame() {
   svr_wmtvr_submit info{};
   std::shared_ptr<Transport> t;
   PendingAction act = PendingAction::None;
+  std::lock_guard<std::mutex> sg(submit_m_);
   {
     std::lock_guard<std::mutex> g(m_);
     act = take_pending_locked(&info, &t);
   }
-  flush_pending_action(act, info, t);
+  flush_pending_locked(act, info, t);
 }
 
 void Runtime::haptic(int hand, float duration_s, float frequency, float amplitude) {

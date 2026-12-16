@@ -8,7 +8,10 @@
 #include "foveation_params.h"
 #include <CoreVideo/CoreVideo.h>
 #include <IOSurface/IOSurface.h>
+#include <cstdint>
+#include <functional>
 #include <memory>
+#include <span>
 
 namespace vrhost
 {
@@ -53,8 +56,22 @@ public:
 	// Encodes both eyes and waits for the GPU (the encoder reads the buffers right after). out[i] must be
 	// '420f' IOSurface-backed CVPixelBuffers of out_w x out_h (VtEncoder::pool()). Returns false on error.
 	// params[i] receives the foveation parameters to send to the headset with the frame.
+	struct ComposeFence
+	{
+		void * wait_event = nullptr; // id<MTLSharedEvent>
+		uint64_t wait_value = 0;
+		void * signal_event[2] = {}; // optional id<MTLSharedEvent> per eye
+		uint64_t signal_value[2] = {};
+	};
+	using AsyncDone = std::function<void(bool ok, int64_t gpu_ns)>;
+
+	// Encodes both eyes and waits for the GPU (out[1] == nullptr writes side-by-side stereo 2*out_w x out_h into out[0]).
 	bool compose(const EyeSource src[2], const EyeFov fov[2], const float eye_x[2], CVPixelBufferRef out[2],
 	             FoveationParams params[2]);
+	void compose_async(const EyeSource src[2], const EyeFov fov[2], const float eye_x[2], CVPixelBufferRef out[2],
+	                   FoveationParams params[2], const ComposeFence & fence, AsyncDone done);
+	void drop_surfaces(std::span<const IOSurfaceID> sids);
+	void wait_idle();
 
 	// GPU time of the last compose() in ns (MTLCommandBuffer GPUEndTime - GPUStartTime)
 	int64_t last_gpu_ns() const;

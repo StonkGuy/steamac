@@ -196,14 +196,27 @@ std::vector<uint32_t> vd_foveation_boundaries(bool flip, uint32_t offset, uint32
 		b[k] = flip ? offset + size - px : offset + px;
 	}
 	// every output pixel reads at least one source pixel (magnified regions repeat a pixel)
-	for (uint32_t k = 0; k < out_dim; ++k)
-		if (b[k] == b[k + 1])
-		{
-			if (flip)
-				b[k] = std::min(b[k] + 1, offset + size);
-			else
-				b[k + 1] = std::min(b[k + 1] + 1, offset + size);
-		}
+	if (size > 0)
+		for (uint32_t k = 0; k < out_dim; ++k)
+			if (b[k] == b[k + 1])
+			{
+				if (flip)
+				{
+					if (b[k] < offset + size)
+						b[k]++;
+					else if (b[k + 1] > offset)
+						b[k + 1]--;
+				}
+				else
+				{
+					if (b[k + 1] < offset + size)
+						b[k + 1]++;
+					else if (b[k] > offset)
+						b[k]--;
+				}
+			}
+	for (uint32_t k = 0; k <= out_dim; ++k)
+		b[k] = std::clamp(b[k], offset, offset + size);
 	return b;
 }
 } // namespace vrhost

@@ -541,8 +541,8 @@ void check_pixel_accuracy()
 					{
 						int xm = int(xmin + xmax) / 2, ym = int(ymin + ymax) / 2;
 						auto samp = [&](int sx, int sy, int k) {
-							sx = std::clamp(sx, 0, int(tex_w) - 1);
-							sy = std::clamp(sy, 0, int(sh) - 1);
+							sx = std::clamp(sx, int(src[e].x), int(src[e].x + sw) - 1);
+							sy = std::clamp(sy, int(src[e].y), int(src[e].y + sh) - 1);
 							return img_rgb[(sy * tex_w + sx) * 3 + k];
 						};
 						for (int k = 0; k < 3; k++)

@@ -236,6 +236,7 @@ static int handle(int fd, const void *buf, size_t n) {
   switch (h->op) {
     case SVR_HELLO: {
       const struct svr_hello_req *q = buf;
+      if (n != sizeof(*q)) return -1;
       struct svr_hello_rep r = {{SVR_HELLO, sizeof(r)}};
       r.version = SVR_VERSION;
       r.connected = 1;
@@ -250,6 +251,7 @@ static int handle(int fd, const void *buf, size_t n) {
     }
     case SVR_FRAME: {
       const struct svr_frame_req *q = buf;
+      if (n != sizeof(*q)) return -1;
       struct svr_frame_rep r = {{SVR_FRAME, sizeof(r)}};
       int64_t now = now_ns();
       /* the next frame after the client's last; a client that fell behind skips to the frame whose
@@ -290,6 +292,7 @@ static int handle(int fd, const void *buf, size_t n) {
     }
     case SVR_SUBMIT: {
       const struct svr_wmtvr_submit *q = &((const struct svr_submit_req *)buf)->info;
+      if (n != sizeof(struct svr_submit_req)) return -1;
       const char *why = NULL;
       uint64_t f = q->frame_id;
       struct svr_ack a = {{SVR_SUBMIT, sizeof(a)}, 0, 0};
@@ -344,6 +347,7 @@ static int handle(int fd, const void *buf, size_t n) {
     }
     case SVR_HAPTIC: {
       const struct svr_haptic_req *q = buf;
+      if (n != sizeof(*q)) return -1;
       struct svr_ack a = {{SVR_HAPTIC, sizeof(a)}, 0, 0};
       stats.haptics++;
       if (logf_)

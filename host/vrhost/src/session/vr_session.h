@@ -10,6 +10,7 @@
 #include <string>
 #include <vector>
 
+#include <CoreVideo/CoreVideo.h>
 #include <IOSurface/IOSurfaceRef.h>
 
 namespace vrhost
@@ -126,6 +127,7 @@ struct FrameTiming
 struct EyeImage
 {
 	IOSurfaceRef surface = nullptr;
+	CVPixelBufferRef pixel_buffer = nullptr;
 };
 
 // WiVRn foveation_parameter per eye (source-pixel counts per ratio, middle entry 1:1, see compositor/foveation_params.h).
@@ -178,7 +180,9 @@ public:
 	virtual void haptics(Device, float duration_s, float frequency, float amplitude) = 0;
 	virtual void request_idr() = 0;
 	// Speaker PCM for the headset, HeadsetInfo::speaker format; send at the audio quantum (5 ms), not buffered.
+	virtual bool prefers_sbs() const { return false; }
 	virtual void send_audio(std::span<const int16_t> pcm) = 0;
+	virtual void send_audio(std::span<const int16_t> pcm, ns /*timestamp_ns*/) { send_audio(pcm); }
 	// Ask the headset to start/stop sending its microphone (WiVRn feature_control). Remembered across reconnects.
 	virtual void set_microphone(bool on) = 0;
 };

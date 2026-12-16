@@ -1,14 +1,19 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include <cmath>
 #include "vrlink_server.h"
+#include "session/thread_qos.h"
 #include "vrlink.h"
 #include "vrlink_validate.h"
 
+#import <Metal/Metal.h>
 #include <IOSurface/IOSurface.h>
+#include <algorithm>
 #include <cerrno>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <mach/mach.h>
+#include <objc/message.h>
 #include <poll.h>
 #include <servers/bootstrap.h>
 #include <stdexcept>
@@ -17,6 +22,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <unordered_map>
+#include <vector>
 
 extern "C" kern_return_t bootstrap_register2(mach_port_t, name_t, mach_port_t, uint64_t);
 
@@ -33,6 +39,7 @@ struct Swapchain
 {
 	vrl_swapchain desc{};
 	IOSurfaceRef surface[VRL_MAX_IMAGES]{};
+	uint64_t last_used = 0;
 	~Swapchain()
 	{
 		for (auto s: surface)
@@ -40,64 +47,179 @@ struct Swapchain
 				CFRelease(s);
 	}
 };
+
+struct ImportedEvent
+{
+	id<MTLSharedEvent> ev = nil;
+	uint64_t last_used = 0;
+};
+
+constexpr size_t kMaxSwapchains = 4;
+constexpr size_t kMaxImportedEvents = 64;
 } // namespace
 
 struct VrLinkServer::impl
 {
 	int fd;
 	mach_port_t port = MACH_PORT_NULL;
+	id<MTLDevice> dev = nil;
+	bool can_import_event = false;
+	bool async_release = false;
 	Sink sink;
 	MessageHandler other;
 	SinkError on_sink_error;
+	DropSurfaces on_drop_surfaces;
 	std::thread thread;
 	std::atomic<bool> quit{false}, closed{false};
 	std::atomic<uint64_t> frames{0};
+	uint64_t seq = 0;
 	std::unordered_map<uint32_t, std::unique_ptr<Swapchain>> chains;
+	std::unordered_map<uint32_t, ImportedEvent> events;
 
-	bool receive_ports(uint32_t id, Swapchain & sc)
+	void import_event(uint32_t event_id, mach_port_t sp)
 	{
-		// the vm side sends the Mach message before the VRL_SWAPCHAIN packet; ports for other (older) ids
-		// that are still queued are dropped
-		for (int tries = 0; tries < 8; tries++)
+		if (sp == MACH_PORT_NULL)
+			return;
+		if (can_import_event && dev && event_id != 0)
 		{
-			vrl_mach_swapchain_rcv m{};
-			kern_return_t kr = mach_msg(&m.msg.header, MACH_RCV_MSG | MACH_RCV_TIMEOUT, 0, sizeof m, port, 2000,
-			                            MACH_PORT_NULL);
-			if (kr != KERN_SUCCESS)
-				return false;
-			bool match = m.msg.header.msgh_id == VRL_MACH_SWAPCHAIN_ID && m.msg.swapchain_id == id;
-			for (uint32_t i = 0; i < VRL_MAX_IMAGES; i++)
+			using NewSharedEventFn = __attribute__((ns_returns_retained)) ::id (*)(::id, SEL, mach_port_t);
+			id<MTLSharedEvent> sh_ev = ((NewSharedEventFn)objc_msgSend)(
+			        dev, @selector(newSharedEventWithMachPort:), sp);
+			if (sh_ev)
 			{
-				mach_port_t sp = m.msg.ports[i].name;
-				if (sp == MACH_PORT_NULL)
-					continue;
-				if (match && i < m.msg.image_count && i < sc.desc.image_count)
+				if (events.size() >= kMaxImportedEvents && !events.contains(event_id))
 				{
-					IOSurfaceRef s = IOSurfaceLookupFromMachPort(sp);
-					if (s && !vrl_surface_ok(sc.desc, IOSurfaceGetWidth(s), IOSurfaceGetHeight(s), IOSurfaceGetBytesPerElement(s)))
-					{
-						fprintf(stderr, "vrhost: swapchain %u image %u does not match its description\n", id, i);
-						CFRelease(s);
-						s = nullptr;
-					}
-					sc.surface[i] = s;
+					auto oldest = events.begin();
+					for (auto it = events.begin(); it != events.end(); ++it)
+						if (it->second.last_used < oldest->second.last_used)
+							oldest = it;
+					events.erase(oldest);
 				}
-				mach_port_deallocate(mach_task_self(), sp);
+				events[event_id] = ImportedEvent{sh_ev, ++seq};
 			}
-			if (match)
-				return true;
 		}
-		return false;
+		mach_port_deallocate(mach_task_self(), sp);
+	}
+
+	id<MTLSharedEvent> lookup_event(uint32_t id)
+	{
+		if (!id)
+			return nil;
+		auto it = events.find(id);
+		if (it == events.end())
+			return nil;
+		it->second.last_used = ++seq;
+		return it->second.ev;
+	}
+
+	bool drain_mach(uint32_t want_sc_id, Swapchain * sc)
+	{
+		union
+		{
+			vrl_mach_swapchain_rcv sc;
+			vrl_mach_event_rcv ev;
+			struct
+			{
+				mach_msg_header_t header;
+				uint8_t body[1024];
+			} raw;
+		} m{};
+		bool found_sc = (want_sc_id == 0);
+		int tries = want_sc_id ? 16 : 8;
+		while (tries-- > 0)
+		{
+			memset(&m, 0, sizeof m.raw.header);
+			mach_msg_timeout_t to = (want_sc_id && !found_sc) ? 2000 : 0;
+			kern_return_t kr = mach_msg(&m.raw.header, MACH_RCV_MSG | MACH_RCV_TIMEOUT, 0, sizeof m, port, to, MACH_PORT_NULL);
+			if (kr != KERN_SUCCESS)
+				return found_sc;
+			if (m.raw.header.msgh_id == VRL_MACH_EVENT_ID)
+			{
+				import_event(m.ev.msg.event_id, m.ev.msg.port.name);
+				continue;
+			}
+			bool match = want_sc_id && sc && m.raw.header.msgh_id == VRL_MACH_SWAPCHAIN_ID &&
+			             m.sc.msg.swapchain_id == want_sc_id;
+			if (m.sc.msg.header.msgh_id == VRL_MACH_SWAPCHAIN_ID)
+			{
+				for (uint32_t i = 0; i < VRL_MAX_IMAGES; i++)
+				{
+					mach_port_t sp = m.sc.msg.ports[i].name;
+					if (sp == MACH_PORT_NULL)
+						continue;
+					if (match && i < m.sc.msg.image_count && i < sc->desc.image_count)
+					{
+						IOSurfaceRef s = IOSurfaceLookupFromMachPort(sp);
+						if (s && !vrl_surface_ok(sc->desc, IOSurfaceGetWidth(s), IOSurfaceGetHeight(s),
+						                        IOSurfaceGetBytesPerElement(s)))
+						{
+							fprintf(stderr, "vrhost: swapchain %u image %u does not match its description\n", want_sc_id, i);
+							CFRelease(s);
+							s = nullptr;
+						}
+						sc->surface[i] = s;
+					}
+					mach_port_deallocate(mach_task_self(), sp);
+				}
+				if (match)
+					return true;
+			}
+		}
+		return found_sc;
+	}
+
+	void evict_excess_chains()
+	{
+		if (chains.size() <= kMaxSwapchains)
+			return;
+		std::vector<IOSurfaceID> dropped;
+		while (chains.size() > kMaxSwapchains)
+		{
+			auto oldest = chains.begin();
+			for (auto it = chains.begin(); it != chains.end(); ++it)
+				if (it->second->last_used < oldest->second->last_used)
+					oldest = it;
+			for (auto s: oldest->second->surface)
+				if (s)
+				{
+					IOSurfaceID sid = IOSurfaceGetID(s);
+					if (sid)
+						dropped.push_back(sid);
+				}
+			chains.erase(oldest);
+		}
+		if (!dropped.empty() && on_drop_surfaces)
+			on_drop_surfaces(dropped);
+	}
+
+	uint32_t host_caps() const
+	{
+		return VRL_CAP_DIRECT_IOSURFACE | (can_import_event ? VRL_CAP_SHARED_EVENT : 0u);
+	}
+
+	void send_hello()
+	{
+		struct vrl_hello hello = {{VRL_HELLO, sizeof hello}, VRL_VERSION, uint32_t(getpid()), host_caps(), 0};
+		ssize_t r;
+		do
+			r = ::send(fd, &hello, sizeof hello, MSG_DONTWAIT);
+		while (r < 0 && errno == EINTR);
 	}
 
 	void send_release(uint32_t chain, uint32_t image, uint64_t frame)
 	{
+		if (!chain)
+			return;
 		vrl_release r{{VRL_RELEASE, sizeof r}, chain, image, frame, now_ns()};
-		::send(fd, &r, sizeof r, 0);
+		ssize_t sr;
+		do
+			sr = ::send(fd, &r, sizeof r, MSG_DONTWAIT);
+		while (sr < 0 && errno == EINTR);
 	}
 
 	void run()
 	{
+		set_encode_thread_qos();
 		union
 		{
 			vrl_header h;
@@ -109,10 +231,11 @@ struct VrLinkServer::impl
 		while (!quit)
 		{
 			pollfd pf{fd, POLLIN, 0};
-			if (poll(&pf, 1, 100) <= 0)
+			int pr = poll(&pf, 1, 100);
+			if (pr < 0 && errno == EINTR)
+				continue;
+			if (pr <= 0)
 			{
-				// a datagram socketpair gives no end-of-file when the vm side closes (macOS): the peer is gone
-				// when the socket is no longer connected
 				sockaddr_storage peer;
 				socklen_t len = sizeof peer;
 				if (getpeername(fd, (sockaddr *)&peer, &len) != 0 && errno == ENOTCONN)
@@ -122,7 +245,12 @@ struct VrLinkServer::impl
 				}
 				continue;
 			}
-			ssize_t n = recv(fd, &u, sizeof u, 0);
+			ssize_t n;
+			do
+				n = recv(fd, &u, sizeof u, 0);
+			while (n < 0 && errno == EINTR);
+			if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+				continue;
 			if (n <= 0)
 			{
 				closed = true;
@@ -133,11 +261,12 @@ struct VrLinkServer::impl
 			switch (u.h.type)
 			{
 				case VRL_HELLO:
-					if (n != sizeof u.hello or u.hello.version != VRL_VERSION)
+					if (n < ssize_t(offsetof(vrl_hello, caps)) || u.hello.version != VRL_VERSION)
 					{
 						fprintf(stderr, "vrhost: vrlink version %u, expected %u\n", u.hello.version, VRL_VERSION);
 						break;
 					}
+					send_hello();
 					if (other)
 						other(&u, size_t(n));
 					break;
@@ -149,17 +278,20 @@ struct VrLinkServer::impl
 					}
 					auto sc = std::make_unique<Swapchain>();
 					sc->desc = u.sc;
-					if (!receive_ports(u.sc.id, *sc))
+					sc->last_used = ++seq;
+					if (!drain_mach(u.sc.id, sc.get()))
 					{
 						fprintf(stderr, "vrhost: swapchain %u: no ports\n", u.sc.id);
 						break;
 					}
 					chains[u.sc.id] = std::move(sc);
+					evict_excess_chains();
 					break;
 				}
 				case VRL_SUBMIT: {
 					if (n != sizeof u.sub)
 						break;
+					drain_mach(0, nullptr);
 					LinkFrame f{};
 					f.frame_id = u.sub.frame_id;
 					f.display_time = u.sub.display_time;
@@ -172,6 +304,8 @@ struct VrLinkServer::impl
 					for (int e = 0; e < 2; e++)
 					{
 						const vrl_eye & ve = u.sub.eye[e];
+						f.swapchain_id[e] = ve.swapchain;
+						f.image_index[e] = ve.image;
 						auto it = chains.find(ve.swapchain);
 						if (it == chains.end() || ve.image >= it->second->desc.image_count || !it->second->surface[ve.image] ||
 						    !vrl_eye_rect_ok(ve, it->second->desc))
@@ -179,17 +313,41 @@ struct VrLinkServer::impl
 							ok = false;
 							continue;
 						}
+						it->second->last_used = ++seq;
 						const auto & d = it->second->desc;
 						f.eye[e] = EyeSource{it->second->surface[ve.image], d.pixel_format, (d.flags & VRL_SWAPCHAIN_SRGB) != 0,
 						                     ve.x, ve.y, ve.w, ve.h, (ve.flags & VRL_EYE_FLIP_Y) != 0};
 						f.fov[e] = fov_ok ? EyeFov{u.sub.fov[e][0], u.sub.fov[e][1], u.sub.fov[e][2], u.sub.fov[e][3]} : EyeFov{};
 					}
+					if (u.sub.wait_event_id && u.sub.wait_value)
+					{
+						id<MTLSharedEvent> ev = lookup_event(u.sub.wait_event_id);
+						if (ev)
+						{
+							f.wait_event = (__bridge void *)ev;
+							f.wait_value = u.sub.wait_value;
+						}
+					}
+					for (int e = 0; e < 2; e++)
+					{
+						if (u.sub.signal_event_id[e] && u.sub.signal_value[e])
+						{
+							id<MTLSharedEvent> ev = lookup_event(u.sub.signal_event_id[e]);
+							if (ev)
+							{
+								f.signal_event[e] = (__bridge void *)ev;
+								f.signal_value[e] = u.sub.signal_value[e];
+							}
+						}
+					}
+					bool handed_off = false;
 					if (ok)
 					{
 						try
 						{
 							sink(f);
 							frames++;
+							handed_off = true;
 						}
 						catch (const std::exception & e)
 						{
@@ -204,8 +362,11 @@ struct VrLinkServer::impl
 								on_sink_error();
 						}
 					}
-					for (int e = 0; e < 2; e++)
-						send_release(u.sub.eye[e].swapchain, u.sub.eye[e].image, u.sub.frame_id);
+					if (!async_release || !handed_off)
+					{
+						for (int e = 0; e < 2; e++)
+							send_release(u.sub.eye[e].swapchain, u.sub.eye[e].image, u.sub.frame_id);
+					}
 					break;
 				}
 				default:
@@ -217,47 +378,77 @@ struct VrLinkServer::impl
 	}
 };
 
-VrLinkServer::VrLinkServer(int link_fd, const std::string & mach_name, Sink sink, MessageHandler other, SinkError on_sink_error) :
+VrLinkServer::VrLinkServer(int link_fd, const std::string & mach_name, Sink sink, MessageHandler other,
+                           SinkError on_sink_error, bool async_release, DropSurfaces on_drop_surfaces) :
         p(std::make_unique<impl>())
 {
 	p->fd = link_fd;
+	p->async_release = async_release;
 	p->sink = std::move(sink);
 	p->other = std::move(other);
 	p->on_sink_error = std::move(on_sink_error);
+	p->on_drop_surfaces = std::move(on_drop_surfaces);
+	p->dev = MTLCreateSystemDefaultDevice();
+	p->can_import_event = p->dev && [p->dev respondsToSelector:@selector(newSharedEventWithMachPort:)];
 	int on = 1;
 	setsockopt(link_fd, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof on);
 	int space = VRL_SOCKET_BUFFER;
 	setsockopt(link_fd, SOL_SOCKET, SO_RCVBUF, &space, sizeof space);
-	if (mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &p->port) != KERN_SUCCESS ||
-	    mach_port_insert_right(mach_task_self(), p->port, p->port, MACH_MSG_TYPE_MAKE_SEND) != KERN_SUCCESS)
+	if (mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &p->port) != KERN_SUCCESS)
 		throw std::runtime_error("mach port");
-	// same mechanism as DXMT's WMTBootstrapRegister (bootstrap_register2 is deprecated but still served
-	// for per-session names)
+	if (mach_port_insert_right(mach_task_self(), p->port, p->port, MACH_MSG_TYPE_MAKE_SEND) != KERN_SUCCESS)
+	{
+		mach_port_mod_refs(mach_task_self(), p->port, MACH_PORT_RIGHT_RECEIVE, -1);
+		p->port = MACH_PORT_NULL;
+		throw std::runtime_error("mach port send right");
+	}
 	if (bootstrap_register2(bootstrap_port, const_cast<char *>(mach_name.c_str()), p->port, 0) != KERN_SUCCESS)
+	{
+		mach_port_deallocate(mach_task_self(), p->port);
+		mach_port_mod_refs(mach_task_self(), p->port, MACH_PORT_RIGHT_RECEIVE, -1);
+		p->port = MACH_PORT_NULL;
 		throw std::runtime_error("bootstrap_register2 " + mach_name);
-	struct vrl_hello hello = {{VRL_HELLO, sizeof hello}, VRL_VERSION, uint32_t(getpid())};
-	::send(link_fd, &hello, sizeof hello, 0);
+	}
+	p->send_hello();
 	p->thread = std::thread([this] { p->run(); });
+}
+
+void VrLinkServer::stop()
+{
+	if (!p)
+		return;
+	p->quit = true;
+	if (p->thread.joinable())
+		p->thread.join();
 }
 
 VrLinkServer::~VrLinkServer()
 {
-	p->quit = true;
-	if (p->thread.joinable())
-		p->thread.join();
+	stop();
 	close(p->fd);
+	p->events.clear();
 	p->chains.clear();
 	if (p->port)
+	{
+		mach_port_deallocate(mach_task_self(), p->port);
 		mach_port_mod_refs(mach_task_self(), p->port, MACH_PORT_RIGHT_RECEIVE, -1);
+	}
 }
 
 bool VrLinkServer::send(const void * msg, size_t size)
 {
-	// MSG_DONTWAIT: a stalled vm side (full socket buffer) must never stall the host's frame clock
-	ssize_t n = ::send(p->fd, msg, size, MSG_DONTWAIT);
+	ssize_t n;
+	do
+		n = ::send(p->fd, msg, size, MSG_DONTWAIT);
+	while (n < 0 && errno == EINTR);
 	if (n < 0 && (errno == EPIPE || errno == ENOTCONN || errno == ECONNRESET))
 		p->closed = true;
 	return n == ssize_t(size);
+}
+
+void VrLinkServer::release(uint32_t chain, uint32_t image, uint64_t frame)
+{
+	p->send_release(chain, image, frame);
 }
 
 uint64_t VrLinkServer::frames() const
@@ -272,8 +463,6 @@ bool VrLinkServer::peer_closed() const
 
 int VrLinkServer::accept_one(const std::string & path, int timeout_ms)
 {
-	// listener for wmtr_vr_connect: hands over one end of a SOCK_DGRAM socketpair (macOS has no AF_UNIX
-	// SOCK_SEQPACKET), keeps the other
 	int ls = socket(AF_UNIX, SOCK_STREAM, 0);
 	sockaddr_un a{};
 	a.sun_family = AF_UNIX;
@@ -332,8 +521,6 @@ CompositorBridge::CompositorBridge(uint32_t out_w, uint32_t out_h, EyeEncoderSin
 
 void CompositorBridge::eye_offsets(const LinkFrame & f, float eye_x[2])
 {
-	// The eye positions are in stage space; their distance does not depend on where the head looks, their stage x
-	// difference does (0 at 90 degrees yaw), and the foveation centre must not move with the head.
 	float d2 = 0;
 	for (int i = 4; i < 7; i++)
 		d2 += (f.pose[1][i] - f.pose[0][i]) * (f.pose[1][i] - f.pose[0][i]);
@@ -342,18 +529,67 @@ void CompositorBridge::eye_offsets(const LinkFrame & f, float eye_x[2])
 	eye_x[1] = half;
 }
 
+void CompositorBridge::submit_async(const LinkFrame & f, std::function<void(bool ok, int64_t gpu_ns, bool superseded)> on_done)
+{
+	const bool sbs = encoder.is_sbs();
+	CVPixelBufferRef out[2] = {encoder.acquire(0), sbs ? nullptr : encoder.acquire(1)};
+	if (!out[0] || (!sbs && !out[1]))
+	{
+		for (auto b: out)
+			if (b)
+				CVPixelBufferRelease(b);
+		if (on_done)
+			on_done(false, 0, false);
+		return;
+	}
+	auto params = std::make_shared<std::array<FoveationParams, 2>>();
+	float eye_x[2];
+	eye_offsets(f, eye_x);
+	EyeCompositor::ComposeFence fence{
+		f.wait_event,
+		f.wait_value,
+		{f.signal_event[0], f.signal_event[1]},
+		{f.signal_value[0], f.signal_value[1]},
+	};
+	LinkFrame f_copy = f;
+	for (auto & e: f_copy.eye)
+		e.surface = nullptr;
+	int64_t t0 = now_ns();
+	compositor.compose_async(f.eye, f.fov, eye_x, out, params->data(), fence,
+	                         [this, out, params, f_copy = std::move(f_copy), t0,
+	                          on_done = std::move(on_done)](bool ok, int64_t gpu_ns) mutable {
+		int64_t t1 = now_ns();
+		bool sup = false;
+		if (ok)
+			sup = encoder.encode_frame(out, f_copy, params->data());
+		int64_t t2 = now_ns();
+		timing = {t1 - t0, gpu_ns, t2 - t1};
+		for (auto b: out)
+			if (b)
+				CVPixelBufferRelease(b);
+		if (on_done)
+			on_done(ok, gpu_ns, sup);
+	});
+}
+
 void CompositorBridge::operator()(const LinkFrame & f)
 {
-	CVPixelBufferRef out[2] = {encoder.acquire(0), encoder.acquire(1)};
+	const bool sbs = encoder.is_sbs();
+	CVPixelBufferRef out[2] = {encoder.acquire(0), sbs ? nullptr : encoder.acquire(1)};
 	FoveationParams params[2];
 	float eye_x[2];
 	eye_offsets(f, eye_x);
 	int64_t t0 = now_ns();
-	bool ok = out[0] && out[1] && compositor.compose(f.eye, f.fov, eye_x, out, params);
+	bool ok = out[0] && (sbs || out[1]) && compositor.compose(f.eye, f.fov, eye_x, out, params);
 	int64_t t1 = now_ns();
 	if (ok)
-		for (int e = 0; e < 2; e++)
-			encoder.encode(e, out[e], f, params[e]);
+	{
+		if (sbs)
+			encoder.encode(0, out[0], f, params[0]);
+		else
+			for (int e = 0; e < 2; e++)
+				encoder.encode(e, out[e], f, params[e]);
+	}
 	int64_t t2 = now_ns();
 	timing = {t1 - t0, compositor.last_gpu_ns(), t2 - t1};
 	for (auto b: out)

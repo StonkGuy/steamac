@@ -622,6 +622,30 @@ static void test_trackers() {
           !strcmp(v.dev[s3].d.serial, "unit-takeover") && !strcmp(v.dev[s3].d.model, "model-2"));
   }
 
+  // concurrent claim() across threads never assigns the same slot to two distinct serials
+  {
+    for (int i = 0; i < SVR_TRK_MAX; i++) w.release(i);
+    std::vector<int> claimed(8, -1);
+    std::vector<std::thread> ths;
+    for (int i = 0; i < 8; i++) {
+      ths.emplace_back([&, i] {
+        svr_trk_device td{};
+        snprintf(td.serial, sizeof td.serial, "conc-%d", i);
+        claimed[i] = w.claim(td);
+      });
+    }
+    for (auto &th : ths) th.join();
+    bool unique = true;
+    for (int i = 0; i < 8; i++) {
+      if (claimed[i] < 0) unique = false;
+      for (int j = i + 1; j < 8; j++)
+        if (claimed[i] == claimed[j]) unique = false;
+    }
+    CHECK(unique);
+    for (int s : claimed)
+      if (s >= 0) w.release(s);
+  }
+
   // an incompatible file is refused
   w.raw()->version = 99;
   TrackerTable bad;
@@ -1000,9 +1024,12 @@ static void test_runtime_and_interfaces(const std::string &dir) {
     CHECK(comp->Submit(vr::Eye_Right, &tex[1], nullptr, vr::Submit_Default) == vr::VRCompositorError_RequestFailed);
     CHECK(rt.frames_presented() == presented_before);
 
+    CHECK(mock->signal_only_calls == 5);  // Bug #1 recovery emitted signal_only on failed submit
+
     mock->next_submit_err = -ENOTCONN;
     CHECK(comp->Submit(vr::Eye_Left, &tex[0], nullptr, vr::Submit_Default) == vr::VRCompositorError_None);
     CHECK(comp->Submit(vr::Eye_Right, &tex[1], nullptr, vr::Submit_Default) == vr::VRCompositorError_DoNotHaveFocus);
+    CHECK(mock->signal_only_calls == 6);
     CHECK(rt.frames_presented() == presented_before);
 
     // Bounds clamping and invalid bounds validation

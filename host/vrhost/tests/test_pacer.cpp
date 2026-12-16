@@ -118,5 +118,11 @@ int main()
 		CHECK(phase_err_ms < 0.5);
 		CHECK(std::abs((tdisplay - tpresent) / 1e6 - expect) < 0.5);
 	}
+	// Rapid construct/destruct stress (must not lose stop wakeup and deadlock ~pacer)
+	for (int i = 0; i < 64; ++i)
+	{
+		wivrn::pacer quick(period);
+		quick.mark_timing_point(COMP_TARGET_TIMING_POINT_SUBMIT_END, 0, os_monotonic_get_ns());
+	}
 	return test_result("pacer");
 }

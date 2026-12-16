@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "audio/audio_bridge.h"
+#include "session/clock.h"
+#include "session/thread_qos.h"
 
 #include <chrono>
 #include <cstdio>
@@ -49,6 +51,7 @@ AudioBridge::AudioBridge(vra_region * region, VrSession & s, SessionListener * n
 	if (not run_thread)
 		return;
 	tick = std::thread([this] {
+		set_encode_thread_qos();
 		auto t = std::chrono::steady_clock::now();
 		while (not quit)
 		{
@@ -136,7 +139,7 @@ void AudioBridge::pump_speaker()
 	}
 	size_t avail = pcm::ring_available(r->play);
 	uint32_t rate = load32(r->play.rate);
-	if (not fmt or fmt->channels == 0 or fmt->rate == 0 or rate == 0 or not session.connected())
+	if (not fmt or fmt->channels == 0 or fmt->rate == 0 or rate < 8000 or rate > 192000 or not session.connected())
 	{
 		// Nobody listens: keep the ring empty so a headset that connects starts with fresh audio.
 		st.speaker_discarded += pcm::ring_skip(r->play, avail);
@@ -189,10 +192,14 @@ void AudioBridge::pump_speaker()
 	const size_t quantum = size_t(fmt->rate) * quantum_ms / 1000 * fmt->channels;
 	if (quantum == 0)
 		return;
+	ns base_ts = now_ns();
+	size_t total_frames = send_pcm.size() / fmt->channels;
 	for (size_t off = 0; off < send_pcm.size(); off += quantum)
 	{
 		size_t len = std::min(quantum, send_pcm.size() - off);
-		session.send_audio(send_pcm.subspan(off, len));
+		size_t rem_frames = total_frames - off / fmt->channels;
+		ns chunk_ts = base_ts - ns(double(rem_frames) * 1e9 / fmt->rate);
+		session.send_audio(send_pcm.subspan(off, len), chunk_ts);
 		st.speaker_packets++;
 	}
 	st.speaker_frames += send_pcm.size() / fmt->channels;
@@ -224,6 +231,7 @@ void AudioBridge::on_microphone(std::span<const int16_t> pcm, ns time)
 		return;
 	// The ring carries the headset's own rate (libkrun converts to the guest's); only the channels change.
 	std::atomic_ref<uint32_t>(r->mic.rate).store(fmt->rate, std::memory_order_release);
+	std::lock_guard mic_lock(mic_mutex);
 	if (fmt->channels == VRA_MIC_CHANNELS)
 	{
 		size_t n = pcm::ring_write(r->mic, r->mic_data, pcm.data(), frames);
@@ -231,7 +239,6 @@ void AudioBridge::on_microphone(std::span<const int16_t> pcm, ns time)
 		st.mic_dropped += frames - n;
 		return;
 	}
-	std::lock_guard mic_lock(mic_mutex);
 	size_t off = 0;
 	while (off < frames)
 	{

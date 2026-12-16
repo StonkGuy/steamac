@@ -672,5 +672,39 @@ int main()
 	settings();
 	malformed_wire();
 	pacing();
+	// Zero-length encrypted chunk rejected cleanly without hanging (Bug #13)
+	{
+		int sv[2];
+		REQUIRE(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+		AesKey k = AesKey::random();
+		Channel reader(sv[0]);
+		reader.encrypt(k);
+		std::vector<uint8_t> zero_chunk(16, 0x77);
+		zero_chunk[0] = 0; // varint length = 0
+		CbcStream enc(k, true);
+		auto ct = enc.update(zero_chunk);
+		REQUIRE(send(sv[1], ct.data(), ct.size(), 0) == ssize_t(ct.size()));
+		uint8_t byte = 0;
+		CHECK(not reader.read_exact(&byte, 1, 200));
+		CHECK(reader.closed());
+		close(sv[1]);
+	}
+	// Settings rejects NaN/Inf and unescape advances search offset (Bug #13)
+	{
+		Settings st;
+		st.set_raw("NaNKey", "NaN");
+		st.set_raw("InfKey", "inf");
+		st.set_raw("OkKey", "72");
+		CHECK(not st.number("NaNKey").has_value());
+		CHECK(not st.number("InfKey").has_value());
+		CHECK(st.number("OkKey") == 72.0);
+		ComputerRecord cr;
+		cr.id = "1234";
+		cr.name = "A&lt;B&C<D>E&amp;";
+		cr.description = "d";
+		cr.channel_key = AesKey::random();
+		auto decoded = parse_record(encode_record(cr));
+		CHECK(decoded and decoded->name == cr.name);
+	}
 	return test_result("vd_wire");
 }

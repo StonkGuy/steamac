@@ -24,6 +24,7 @@ void logf(int level, const char *fmt, ...) {
 }
 
 void stub_once(const char *name) {
+  if (!log_enabled(1)) return;
   static std::mutex m;
   static std::set<std::string> seen;
   std::lock_guard<std::mutex> g(m);

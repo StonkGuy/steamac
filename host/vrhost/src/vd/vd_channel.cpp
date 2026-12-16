@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "vd/vd_channel.h"
 
+#include "session/clock.h"
 #include "vd/vd_wire.h"
 
 #include <arpa/inet.h>
@@ -148,20 +149,28 @@ bool Channel::send_messages(std::span<const Parts> messages)
 	return write_all(iov.data(), iov.size(), need);
 }
 
-bool Channel::recv_raw(uint8_t * out, size_t n, int timeout_ms)
+bool Channel::recv_raw(uint8_t * out, size_t n, int timeout_ms, int64_t deadline_ns)
 {
 	size_t got = 0;
 	while (got < n)
 	{
 		if (dead)
 			return false;
+		int poll_ms = 200;
+		if (timeout_ms > 0)
+		{
+			int64_t rem_ns = deadline_ns ? (deadline_ns - now_ns()) : int64_t(timeout_ms) * 1'000'000;
+			if (rem_ns <= 0)
+				return false;
+			poll_ms = int(std::min<int64_t>(std::max<int64_t>(1, (rem_ns + 999'999) / 1'000'000), timeout_ms));
+		}
 		pollfd p{sock, POLLIN, 0};
-		int r = poll(&p, 1, timeout_ms > 0 ? timeout_ms : 200);
+		int r = poll(&p, 1, poll_ms);
 		if (r < 0 and errno != EINTR)
 			return false;
 		if (r <= 0)
 		{
-			if (timeout_ms > 0)
+			if (timeout_ms > 0 and (not deadline_ns or now_ns() >= deadline_ns))
 				return false;
 			continue;
 		}
@@ -178,43 +187,63 @@ bool Channel::recv_raw(uint8_t * out, size_t n, int timeout_ms)
 	return true;
 }
 
-bool Channel::next_chunk(int timeout_ms)
+bool Channel::next_chunk(int timeout_ms, int64_t deadline_ns)
 {
 	uint8_t first[16];
-	if (not recv_raw(first, 16, timeout_ms))
+	if (not recv_raw(first, 16, timeout_ms, deadline_ns))
 		return false;
-	auto block = dec->update(first);
+	dec->update(first, first);
 	size_t used = 0;
-	auto len = get_varint(block, used);
+	auto len = get_varint(first, used);
 	constexpr uint32_t max_chunk_bytes = 64u << 20;
-	if (not len or *len > max_chunk_bytes)
+	if (not len or *len == 0 or *len > max_chunk_bytes)
 	{
 		dead = true;
 		return false;
 	}
 	size_t total = used + *len;
 	total += (16 - total % 16) % 16;
-	std::vector<uint8_t> rest(total - 16);
-	if (not rest.empty())
+	size_t more = total - 16;
+
+	if (plain_pos == plain.size())
 	{
-		if (not recv_raw(rest.data(), rest.size(), timeout_ms))
-			return false;
-		auto more = dec->update(rest);
-		block.insert(block.end(), more.begin(), more.end());
+		plain.clear();
+		plain_pos = 0;
 	}
-	plain.erase(plain.begin(), plain.begin() + plain_pos);
-	plain_pos = 0;
-	plain.insert(plain.end(), block.begin() + used, block.begin() + used + *len);
+	else if (plain_pos > 0)
+	{
+		size_t rem = plain.size() - plain_pos;
+		memmove(plain.data(), plain.data() + plain_pos, rem);
+		plain.resize(rem);
+		plain_pos = 0;
+	}
+
+	size_t off = plain.size();
+	plain.resize(off + total);
+	size_t first_copy = std::min<size_t>(16 - used, *len);
+	memcpy(plain.data() + off, first + used, first_copy);
+	if (more > 0)
+	{
+		rx_buf.resize(more);
+		if (not recv_raw(rx_buf.data(), more, timeout_ms, deadline_ns))
+		{
+			plain.resize(off);
+			return false;
+		}
+		dec->update(rx_buf, plain.data() + off + (16 - used));
+	}
+	plain.resize(off + *len);
 	return true;
 }
 
 bool Channel::read_exact(void * out, size_t n, int timeout_ms)
 {
 	auto o = static_cast<uint8_t *>(out);
+	int64_t deadline = timeout_ms > 0 ? now_ns() + int64_t(timeout_ms) * 1'000'000 : 0;
 	if (not dec)
-		return recv_raw(o, n, timeout_ms);
+		return recv_raw(o, n, timeout_ms, deadline);
 	while (plain.size() - plain_pos < n)
-		if (not next_chunk(timeout_ms))
+		if (not next_chunk(timeout_ms, deadline))
 			return false;
 	memcpy(o, plain.data() + plain_pos, n);
 	plain_pos += n;
@@ -225,8 +254,15 @@ size_t send_video_frame(Channel & c, const FrameMetadata & md, std::span<const u
 {
 	// the same bytes as frame_message + slice_message, sent from the encoder's buffers in one write
 	static constexpr uint8_t frame_tag = tag_frame, slice_tag = tag_slice;
-	SliceHeader sh{.timestamp_us = md.timestamp_us, .stream_index = 1, .data_size = int32_t(eye1.size())};
 	std::span<const uint8_t> frame[] = {{&frame_tag, 1}, bytes_of(md), eye0};
+	if (eye1.empty())
+	{
+		Channel::Parts messages[] = {frame};
+		if (not c.send_messages(messages))
+			return 0;
+		return 1 + sizeof md + eye0.size();
+	}
+	SliceHeader sh{.timestamp_us = md.timestamp_us, .stream_index = 1, .data_size = int32_t(eye1.size())};
 	std::span<const uint8_t> slice[] = {{&slice_tag, 1}, bytes_of(sh), eye1};
 	Channel::Parts messages[] = {frame, slice};
 	if (not c.send_messages(messages))
