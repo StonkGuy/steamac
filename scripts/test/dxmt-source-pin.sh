@@ -31,6 +31,18 @@ done
 echo "ok: $n patches apply in order on the pinned source"
 [[ -f $tmp/src/COPYING.LIB && -f $tmp/src/src/airconv/airconv_public.h ]] || fail 'pinned source lacks the licence or airconv'
 
+python3 "$ROOT/wmtr/gen/gen_cmds.py" "$tmp/src/src/winemetal/unix/winemetal_unix.c" "$tmp/wmtr_cmds.inc" >/dev/null
+diff -u "$ROOT/wmtr/src/wmtr_cmds.inc" "$tmp/wmtr_cmds.inc" \
+    || fail 'wmtr/src/wmtr_cmds.inc is out of sync with the pinned DXMT source (run wmtr/gen/gen_cmds.py and gen_objects.py)'
+mkdir -p "$tmp/wmtr/gen" "$tmp/wmtr/src"
+cp "$ROOT/wmtr/gen/gen_objects.py" "$tmp/wmtr/gen/"
+cp "$ROOT/wmtr/src/wmtr_calls.inc" "$tmp/wmtr/src/"
+cp "$tmp/wmtr_cmds.inc" "$tmp/wmtr/src/wmtr_cmds.inc"
+python3 "$tmp/wmtr/gen/gen_objects.py" "$tmp/src/src/winemetal" >/dev/null
+diff -u "$ROOT/wmtr/src/wmtr_object_cmds.inc" "$tmp/wmtr/src/wmtr_object_cmds.inc" \
+    || fail 'wmtr/src/wmtr_object_cmds.inc is out of sync with wmtr/src/wmtr_cmds.inc (run wmtr/gen/gen_objects.py)'
+echo 'ok: wmtr/src/wmtr_cmds.inc and wmtr_object_cmds.inc match pinned DXMT source'
+
 if [[ ${DXMT_PIN_OFFLINE:-0} != 1 ]]; then
     [[ $DXMT_FORK_COMMIT =~ ^[[:xdigit:]]{40}$ ]] || fail 'DXMT_FORK_COMMIT is not a full commit id'
     "$ROOT/scripts/export-dxmt-patches.sh" "$tmp/export" >/dev/null || fail 'cannot export the pinned fork commit'

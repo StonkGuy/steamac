@@ -45,10 +45,64 @@ static NTSTATUS add_residency_set(void *p) {
   return 0;
 }
 static NTSTATUS queue(void *p) { ((struct unixcall_generic_obj_ret *)p)->ret = (uint64_t)[[MTLCreateSystemDefaultDevice() newCommandQueue] autorelease]; return 0; }
+@interface EncoderProbe : LifetimeProbe { @public int ended; }
+- (void)endEncoding;
+@end
+@implementation EncoderProbe
+- (void)endEncoding { ended++; }
+@end
+static id next_encoder_probe;
 static NTSTATUS blit_encoder(void *p) {
   atomic_fetch_add_explicit(&dispatched, 1, memory_order_relaxed);
   struct unixcall_generic_obj_obj_ret *args = p;
+  if (next_encoder_probe) { args->ret = (uint64_t)next_encoder_probe; next_encoder_probe = nil; return 0; }
   args->ret = (uint64_t)[(id<MTLCommandBuffer>)args->handle blitCommandEncoder];
+  return 0;
+}
+static NTSTATUS compute_encoder(void *p) {
+  atomic_fetch_add_explicit(&dispatched, 1, memory_order_relaxed);
+  struct unixcall_generic_obj_uint64_obj_ret *args = p;
+  if (next_encoder_probe) { args->ret = (uint64_t)next_encoder_probe; next_encoder_probe = nil; return 0; }
+  args->ret = (uint64_t)[(id<MTLCommandBuffer>)args->handle computeCommandEncoder];
+  return 0;
+}
+static NTSTATUS render_encoder(void *p) {
+  atomic_fetch_add_explicit(&dispatched, 1, memory_order_relaxed);
+  struct unixcall_generic_obj_uint64_obj_ret *args = p;
+  if (next_encoder_probe) { args->ret = (uint64_t)next_encoder_probe; next_encoder_probe = nil; return 0; }
+  struct WMTRenderPassInfo *ri = (void *)(uintptr_t)args->arg;
+  MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+  rpd.colorAttachments[0].texture = (id<MTLTexture>)(uintptr_t)ri->colors[0].texture;
+  rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
+  rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+  args->ret = (uint64_t)[(id<MTLCommandBuffer>)args->handle renderCommandEncoderWithDescriptor:rpd];
+  return 0;
+}
+static NTSTATUS blit_encoder_sb(void *p) {
+  atomic_fetch_add_explicit(&dispatched, 1, memory_order_relaxed);
+  struct unixcall_mtlcommandbuffer_blitcommandencoderwithsamplebuffers *args = p;
+  if (next_encoder_probe) { args->ret = (uint64_t)next_encoder_probe; next_encoder_probe = nil; return 0; }
+  args->ret = (uint64_t)[(id<MTLCommandBuffer>)args->cmdbuf blitCommandEncoder];
+  return 0;
+}
+static NTSTATUS encode_cmds(void *p) {
+  struct unixcall_generic_obj_cmd_noret *args = p;
+  for (const struct wmtcmd_base *c = args->cmd_head.ptr; c; c = c->next.ptr) {
+    if (c->type == WMTBlitCommandEndEncoding || c->type == WMTComputeCommandEndEncoding ||
+        c->type == WMTRenderCommandEndEncoding)
+      [(id<MTLCommandEncoder>)(uintptr_t)args->encoder endEncoding];
+  }
+  return 0;
+}
+static NTSTATUS new_shared_event(void *p) {
+  struct unixcall_generic_obj_obj_ret *args = p;
+  args->ret = (uint64_t)[(id<MTLDevice>)args->handle newSharedEvent];
+  return 0;
+}
+static NTSTATUS signal_event(void *p) {
+  atomic_fetch_add_explicit(&dispatched, 1, memory_order_relaxed);
+  struct unixcall_generic_obj_obj_uint64_noret *args = p;
+  [(id<MTLCommandBuffer>)args->handle encodeSignalEvent:(id<MTLSharedEvent>)args->arg0 value:args->arg1];
   return 0;
 }
 static NTSTATUS bad_string(void *p) { char buffer[8]; [(id)((struct unixcall_nsstring_getcstring *)p)->str getCString:buffer maxLength:sizeof buffer encoding:NSUTF8StringEncoding]; return 0; }
@@ -84,7 +138,7 @@ static NTSTATUS drawable_texture(void *p) {
   return 0;
 }
 static NTSTATUS end_encoder(void *p) { [(id<MTLCommandEncoder>)((struct unixcall_generic_obj_noret *)p)->handle endEncoding]; return 0; }
-const void *wmtr_impl_funcs[WMTR_NCALLS] = {[12]=commit_buffer, [13]=wait_buffer, [74]=sm50_init, [75]=sm50_destroy, [0]=retain_object, [1]=release_object, [4]=make_owned, [5]=query, [6]=fault_call, [47]=noop, [53]=make_probe, [62]=queue, [66]=drawable_texture, [67]=next_drawable, [70]=noop, [73]=noop, [11]=command_buffer, [9]=new_queue, [137]=add_residency_set, [30]=blit_encoder, [33]=end_encoder, [38]=noop, [8]=bad_string, [92]=query};
+const void *wmtr_impl_funcs[WMTR_NCALLS] = {[12]=commit_buffer, [13]=wait_buffer, [15]=new_shared_event, [17]=signal_event, [58]=noop, [59]=noop, [74]=sm50_init, [75]=sm50_destroy, [0]=retain_object, [1]=release_object, [4]=make_owned, [5]=query, [6]=fault_call, [47]=noop, [53]=make_probe, [62]=queue, [66]=drawable_texture, [67]=next_drawable, [70]=noop, [73]=noop, [11]=command_buffer, [9]=new_queue, [102]=noop, [137]=add_residency_set, [30]=blit_encoder, [31]=compute_encoder, [32]=render_encoder, [129]=blit_encoder_sb, [33]=end_encoder, [36]=encode_cmds, [37]=encode_cmds, [38]=encode_cmds, [8]=bad_string, [92]=query};
 uint64_t wmtr_test_present_create_view(void *c, uint64_t hwnd, void *dev, uint64_t *layer) { return 0; }
 void wmtr_test_present_release_view(void *c, uint64_t v) {}
 static void *blob(void *ctx, uint32_t n, uint64_t *size) { *size = WMTR_RING_BLOB_BYTES; return n ? NULL : ctx; }
@@ -103,6 +157,31 @@ static NTSTATUS call_flags(struct wmtr_host *h, uint16_t n, uint16_t flags, void
   r->payload_size=size; uint32_t off=wmtr_req_payload_offset(r); r->h.size=off+size;
   memcpy(record+off, params, size); execute(h, record, off+size);
   memcpy(params, h->slots[0].data, size); return h->slots[0].status;
+}
+static NTSTATUS call_cmd_end(struct wmtr_host *h, uint16_t call_id, uint64_t encoder, uint16_t end_type) {
+  struct { struct unixcall_generic_obj_cmd_noret p; struct wmtcmd_base end; } l = {0};
+  l.p.encoder = encoder; l.end.type = end_type;
+  uint8_t rec[8192] = {0};
+  struct wmtr_req_ext *r = (void *)rec;
+  r->h.call = call_id; r->h.flags = WMTR_F_SYNC; r->h.slot = 0; r->h.params_size = sizeof l.p;
+  r->payload_size = sizeof l; uint32_t off = wmtr_req_payload_offset(r); r->h.size = off + sizeof l;
+  l.p.cmd_head.ptr = (struct wmtcmd_base *)(rec + off + sizeof l.p);
+  memcpy(rec + off, &l, sizeof l); execute(h, rec, off + sizeof l);
+  return h->slots[0].status;
+}
+static NTSTATUS call_render_enc(struct wmtr_host *h, uint16_t flags, uint64_t cb_val, id<MTLTexture> tex, uint64_t cid) {
+  struct { struct unixcall_generic_obj_uint64_obj_ret p; struct WMTRenderPassInfo info; } l = {0};
+  l.p.handle = cb_val; l.p.ret = cid;
+  l.info.render_target_width = 4; l.info.render_target_height = 4; l.info.default_raster_sample_count = 1;
+  l.info.colors[0].texture = (obj_handle_t)(uintptr_t)tex;
+  l.info.colors[0].load_action = WMTLoadActionClear; l.info.colors[0].store_action = WMTStoreActionStore;
+  uint8_t rec[8192] = {0};
+  struct wmtr_req_ext *r = (void *)rec;
+  r->h.call = 32; r->h.flags = WMTR_F_SYNC | flags; r->h.slot = 0; r->h.params_size = sizeof l.p;
+  r->payload_size = sizeof l; uint32_t off = wmtr_req_payload_offset(r); r->h.size = off + sizeof l;
+  l.p.arg = (uint64_t)(rec + off + sizeof l.p);
+  memcpy(rec + off, &l, sizeof l); execute(h, rec, off + sizeof l);
+  return h->slots[0].status;
 }
 static NTSTATUS call(struct wmtr_host *h, uint16_t n, void *params, uint32_t size) { return call_flags(h, n, 0, params, size); }
 static uint64_t ring_push(struct wmtr_host *h, uint32_t slot, uint16_t n, uint16_t flags, const void *params, uint32_t size) {
@@ -237,7 +316,8 @@ int main(void) { @autoreleasepool {
   CHECK([(id<MTLCommandBuffer>)cb.ret commandQueue] == repl);
   enc = (struct unixcall_generic_obj_obj_ret){cbh,0};
   CHECK(call(a,30,&enc,sizeof enc)==0 && enc.ret && enc.handle==cbh);
-  if (enc.ret) [(id<MTLCommandEncoder>)enc.ret endEncoding];
+  struct unixcall_generic_obj_noret end_r = {enc.ret};
+  CHECK(enc.ret && call(a, 33, &end_r, sizeof end_r) == 0);
   enc = (struct unixcall_generic_obj_obj_ret){WMTR_HANDLE_TAG | 0x4321,0};
   CHECK(call(a,30,&enc,sizeof enc)==STATUS_INVALID_HANDLE); /* a handle no creation made */
   /* The client's last release removes the recovery state and drops its residency sets. */
@@ -645,6 +725,190 @@ int main(void) { @autoreleasepool {
     CHECK(alive == 0);
     dispatch_release(drawable_hold_enter);
     dispatch_release(drawable_hold_release);
+  }
+  { /* Batched EndEncoding (30/36, 31/37, 32/38, 129/36 + WMTR_F_CLIENT_HANDLE), >16 open encoders on one CB,
+     * mid-session object_drop open-encoder teardown (vpool_pop, VPOOL_LOOSE, call 1), and all guarded CB calls. */
+    id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:4 height:4 mipmapped:NO];
+    td.usage = MTLTextureUsageRenderTarget;
+    id<MTLTexture> rt_tex = [dev newTextureWithDescriptor:td];
+
+    /* 1. All 4 encoder creation paths + batched EndEncoding (normal handles) -> 17 + 12 + 13 succeed */
+    a = new_host();
+    struct unixcall_generic_obj_ret pool_b = {0}; CHECK(call(a, 10, &pool_b, sizeof pool_b) == 0);
+    struct unixcall_generic_obj_ret qr2 = {0}; CHECK(call(a, 62, &qr2, sizeof qr2) == 0);
+    struct unixcall_generic_obj_obj_ret sev = {(obj_handle_t)dev, 0}; CHECK(call(a, 15, &sev, sizeof sev) == 0 && sev.ret);
+    struct unixcall_generic_obj_obj_ret cb2 = {qr2.ret, 0}; CHECK(call(a, 11, &cb2, sizeof cb2) == 0 && cb2.ret);
+    struct unixcall_generic_obj_obj_ret benc = {cb2.ret, 0}; CHECK(call(a, 30, &benc, sizeof benc) == 0 && benc.ret);
+    CHECK(call_cmd_end(a, 36, benc.ret, WMTBlitCommandEndEncoding) == 0 && !a->faulted);
+    struct unixcall_generic_obj_uint64_obj_ret cenc = {cb2.ret, 0, 0}; CHECK(call(a, 31, &cenc, sizeof cenc) == 0 && cenc.ret);
+    CHECK(call_cmd_end(a, 37, cenc.ret, WMTComputeCommandEndEncoding) == 0 && !a->faulted);
+    CHECK(call_render_enc(a, 0, cb2.ret, rt_tex, 0) == 0 && !a->faulted);
+    uint64_t renc = ((struct unixcall_generic_obj_uint64_obj_ret *)a->slots[0].data)->ret; CHECK(renc);
+    CHECK(call_cmd_end(a, 38, renc, WMTRenderCommandEndEncoding) == 0 && !a->faulted);
+    struct unixcall_mtlcommandbuffer_blitcommandencoderwithsamplebuffers sbenc = {.cmdbuf = cb2.ret};
+    CHECK(call(a, 129, &sbenc, sizeof sbenc) == 0 && sbenc.ret);
+    CHECK(call_cmd_end(a, 36, sbenc.ret, WMTBlitCommandEndEncoding) == 0 && !a->faulted);
+    pthread_mutex_lock(&a->object_lock);
+    struct object_entry *eb = object_find(a, benc.ret, 0), *ec = object_find(a, cenc.ret, 0),
+                        *er = object_find(a, renc, 0), *es = object_find(a, sbenc.ret, 0), *ecb = object_find(a, cb2.ret, 0);
+    CHECK(eb && !eb->open_encoder && ec && !ec->open_encoder && er && !er->open_encoder &&
+          es && !es->open_encoder && ecb && ecb->cb_open_encoders == 0);
+    pthread_mutex_unlock(&a->object_lock);
+    struct unixcall_generic_obj_obj_uint64_noret sig = {cb2.ret, sev.ret, 9};
+    CHECK(call(a, 17, &sig, sizeof sig) == 0 && !a->faulted);
+    struct unixcall_generic_obj_noret cm = {cb2.ret};
+    CHECK(call(a, 12, &cm, sizeof cm) == 0 && !a->faulted);
+    CHECK(call(a, 13, &cm, sizeof cm) == 0);
+
+    /* 2. WMTR_F_CLIENT_HANDLE command buffer (11) + client-handle encoders (30/31/32) + batched EndEncoding */
+    uint64_t ch_cb = WMTR_HANDLE_TAG | WMTR_HANDLE_CB | 0x7001;
+    uint64_t ch_be = WMTR_HANDLE_TAG | 0x7002, ch_ce = WMTR_HANDLE_TAG | 0x7003, ch_re = WMTR_HANDLE_TAG | 0x7004;
+    struct unixcall_generic_obj_obj_ret ch_cb_req = {qr2.ret, ch_cb};
+    CHECK(call_flags(a, 11, WMTR_F_CLIENT_HANDLE, &ch_cb_req, sizeof ch_cb_req) == 0);
+    struct unixcall_generic_obj_obj_ret ch_be_req = {ch_cb, ch_be};
+    CHECK(call_flags(a, 30, WMTR_F_CLIENT_HANDLE, &ch_be_req, sizeof ch_be_req) == 0);
+    CHECK(call_cmd_end(a, 36, ch_be, WMTBlitCommandEndEncoding) == 0 && !a->faulted);
+    struct unixcall_generic_obj_uint64_obj_ret ch_ce_req = {ch_cb, 0, ch_ce};
+    CHECK(call_flags(a, 31, WMTR_F_CLIENT_HANDLE, &ch_ce_req, sizeof ch_ce_req) == 0);
+    CHECK(call_cmd_end(a, 37, ch_ce, WMTComputeCommandEndEncoding) == 0 && !a->faulted);
+    CHECK(call_render_enc(a, WMTR_F_CLIENT_HANDLE, ch_cb, rt_tex, ch_re) == 0 && !a->faulted);
+    CHECK(call_cmd_end(a, 38, ch_re, WMTRenderCommandEndEncoding) == 0 && !a->faulted);
+    sig = (struct unixcall_generic_obj_obj_uint64_noret){ch_cb, sev.ret, 10};
+    CHECK(call(a, 17, &sig, sizeof sig) == 0 && !a->faulted);
+    cm = (struct unixcall_generic_obj_noret){ch_cb};
+    CHECK(call(a, 12, &cm, sizeof cm) == 0 && !a->faulted);
+    CHECK(call(a, 13, &cm, sizeof cm) == 0);
+    destroy_host(a);
+
+    /* 3. >16 (20) open encoders on one CB: guard ends ALL 20, sets faulted, returns STATUS_INVALID_PARAMETER */
+    @autoreleasepool {
+    a = new_host();
+    pool_b = (struct unixcall_generic_obj_ret){0}; CHECK(call(a, 10, &pool_b, sizeof pool_b) == 0);
+    qr2 = (struct unixcall_generic_obj_ret){0}; CHECK(call(a, 62, &qr2, sizeof qr2) == 0);
+    cb2 = (struct unixcall_generic_obj_obj_ret){qr2.ret, 0}; CHECK(call(a, 11, &cb2, sizeof cb2) == 0 && cb2.ret);
+    EncoderProbe *probes[20];
+    for (int i = 0; i < 20; i++) {
+      struct unixcall_generic_obj_obj_ret cb_tmp = {qr2.ret, 0}; CHECK(call(a, 11, &cb_tmp, sizeof cb_tmp) == 0 && cb_tmp.ret);
+      probes[i] = [[EncoderProbe alloc] init];
+      next_encoder_probe = [probes[i] autorelease];
+      benc = (struct unixcall_generic_obj_obj_ret){cb_tmp.ret, 0};
+      CHECK(call(a, 30, &benc, sizeof benc) == 0 && benc.ret == (uint64_t)probes[i]);
+      next_encoder_probe = nil;
+      pthread_mutex_lock(&a->object_lock);
+      struct object_entry *ep = object_find(a, benc.ret, 0), *ecbt = object_find(a, cb_tmp.ret, 0), *ecb2 = object_find(a, cb2.ret, 0);
+      if (ecbt && ecbt->cb_open_encoders) ecbt->cb_open_encoders--;
+      if (ep) ep->encoder_cb = cb2.ret;
+      if (ecb2) ecb2->cb_open_encoders++;
+      pthread_mutex_unlock(&a->object_lock);
+    }
+    sig = (struct unixcall_generic_obj_obj_uint64_noret){cb2.ret, (obj_handle_t)0, 11};
+    before = dispatched;
+    CHECK(call(a, 17, &sig, sizeof sig) == STATUS_INVALID_PARAMETER && dispatched == before && a->faulted);
+    int all_ended = 1;
+    for (int i = 0; i < 20; i++) if (probes[i]->ended != 1) all_ended = 0;
+    CHECK(all_ended);
+    pthread_mutex_lock(&a->object_lock);
+    ecb = object_find(a, cb2.ret, 0);
+    CHECK(ecb && ecb->cb_open_encoders == 0);
+    pthread_mutex_unlock(&a->object_lock);
+    destroy_host(a);
+    next_encoder_probe = nil;
+    }
+    CHECK(alive == 0);
+
+    /* 4. Mid-session object_drop teardown (vpool_pop, call 1 NSObject_release, VPOOL_LOOSE eviction) ends open encoders */
+    @autoreleasepool {
+    a = new_host();
+    qr2 = (struct unixcall_generic_obj_ret){0}; CHECK(call(a, 62, &qr2, sizeof qr2) == 0);
+    cb2 = (struct unixcall_generic_obj_obj_ret){qr2.ret, 0}; CHECK(call(a, 11, &cb2, sizeof cb2) == 0 && cb2.ret);
+    /* (a) vpool_pop containing real MTLBlitCommandEncoder + retained probe still lets cb2 commit cleanly! */
+    struct unixcall_generic_obj_ret pool_inner = {0}; CHECK(call(a, 10, &pool_inner, sizeof pool_inner) == 0);
+    benc = (struct unixcall_generic_obj_obj_ret){cb2.ret, 0}; CHECK(call(a, 30, &benc, sizeof benc) == 0 && benc.ret);
+    uint64_t pool_rel = pool_inner.ret; CHECK(call(a, 1, &pool_rel, 8) == 0 && !a->faulted);
+    cm = (struct unixcall_generic_obj_noret){cb2.ret};
+    CHECK(call(a, 12, &cm, sizeof cm) == 0 && !a->faulted);
+    CHECK(call(a, 13, &cm, sizeof cm) == 0);
+    /* (b) call 1 dropping last ref after retain + vpool_pop ends EncoderProbe cleanly without fault */
+    cb2 = (struct unixcall_generic_obj_obj_ret){qr2.ret, 0}; CHECK(call(a, 11, &cb2, sizeof cb2) == 0 && cb2.ret);
+    pool_inner = (struct unixcall_generic_obj_ret){0}; CHECK(call(a, 10, &pool_inner, sizeof pool_inner) == 0);
+    EncoderProbe *retained_probe = [[EncoderProbe alloc] init];
+    next_encoder_probe = [retained_probe autorelease];
+    benc = (struct unixcall_generic_obj_obj_ret){cb2.ret, 0}; CHECK(call(a, 30, &benc, sizeof benc) == 0 && benc.ret);
+    uint64_t enc_h = benc.ret;
+    CHECK(call(a, 0, &enc_h, 8) == 0); /* retain beyond pool */
+    pool_rel = pool_inner.ret; CHECK(call(a, 1, &pool_rel, 8) == 0);
+    CHECK(retained_probe->ended == 0);
+    CHECK(call(a, 1, &enc_h, 8) == 0 && !a->faulted); /* drop last ref via call 1: must end before release */
+    CHECK(retained_probe->ended == 1);
+    pthread_mutex_lock(&a->object_lock);
+    ecb = object_find(a, cb2.ret, 0);
+    CHECK(ecb && ecb->cb_open_encoders == 0);
+    pthread_mutex_unlock(&a->object_lock);
+    /* (c) VPOOL_LOOSE eviction (no open vpool) ends evicted EncoderProbe before dealloc */
+    EncoderProbe *loose_probe = [[EncoderProbe alloc] init];
+    next_encoder_probe = loose_probe;
+    struct unixcall_generic_obj_obj_ret cb_loose = {qr2.ret, 0}; CHECK(call(a, 11, &cb_loose, sizeof cb_loose) == 0 && cb_loose.ret);
+    benc = (struct unixcall_generic_obj_obj_ret){cb_loose.ret, 0}; CHECK(call(a, 30, &benc, sizeof benc) == 0);
+    for (int i = 0; i < VPOOL_LOOSE; i++) {
+      struct unixcall_generic_obj_ret p53 = {0};
+      CHECK(call(a, 53, &p53, sizeof p53) == 0);
+    }
+    CHECK(loose_probe->ended == 1);
+    [loose_probe release];
+    destroy_host(a);
+    }
+    CHECK(alive == 0);
+
+    /* 5. Dangling-encoder refusal across every remaining guarded call (12, 17, 30, 31, 32, 58, 59, 102, 129) */
+    const uint16_t guarded_calls[] = {12, 17, 30, 31, 32, 58, 59, 102, 129};
+    for (size_t g = 0; g < sizeof guarded_calls / sizeof *guarded_calls; g++) {
+      uint16_t gc = guarded_calls[g];
+      a = new_host();
+      pool_b = (struct unixcall_generic_obj_ret){0}; CHECK(call(a, 10, &pool_b, sizeof pool_b) == 0);
+      qr2 = (struct unixcall_generic_obj_ret){0}; CHECK(call(a, 62, &qr2, sizeof qr2) == 0);
+      cb2 = (struct unixcall_generic_obj_obj_ret){qr2.ret, 0}; CHECK(call(a, 11, &cb2, sizeof cb2) == 0 && cb2.ret);
+      benc = (struct unixcall_generic_obj_obj_ret){cb2.ret, 0}; CHECK(call(a, 30, &benc, sizeof benc) == 0 && benc.ret);
+      before = dispatched;
+      NTSTATUS gst = STATUS_SUCCESS;
+      if (gc == 12) {
+        cm = (struct unixcall_generic_obj_noret){cb2.ret};
+        gst = call(a, gc, &cm, sizeof cm);
+      } else if (gc == 17 || gc == 102) {
+        struct unixcall_generic_obj_obj_uint64_noret evp = {cb2.ret, 0, 1};
+        gst = call(a, gc, &evp, sizeof evp);
+      } else if (gc == 30) {
+        struct unixcall_generic_obj_obj_ret p30 = {cb2.ret, 0};
+        gst = call(a, gc, &p30, sizeof p30);
+        CHECK(p30.ret == 0);
+      } else if (gc == 31) {
+        struct unixcall_generic_obj_uint64_obj_ret p31 = {cb2.ret, 0, 0};
+        gst = call(a, gc, &p31, sizeof p31);
+        CHECK(p31.ret == 0);
+      } else if (gc == 32) {
+        gst = call_render_enc(a, 0, cb2.ret, rt_tex, 0);
+        CHECK(((struct unixcall_generic_obj_uint64_obj_ret *)a->slots[0].data)->ret == 0);
+      } else if (gc == 58) {
+        struct unixcall_mtlcommandbuffer_temporal_scale p58 = {.cmdbuf = cb2.ret};
+        gst = call(a, gc, &p58, sizeof p58);
+      } else if (gc == 59) {
+        struct unixcall_mtlcommandbuffer_spatial_scale p59 = {.cmdbuf = cb2.ret};
+        gst = call(a, gc, &p59, sizeof p59);
+      } else if (gc == 129) {
+        sbenc = (struct unixcall_mtlcommandbuffer_blitcommandencoderwithsamplebuffers){.cmdbuf = cb2.ret};
+        gst = call(a, gc, &sbenc, sizeof sbenc);
+        CHECK(sbenc.ret == 0);
+      }
+      CHECK(gst == STATUS_INVALID_PARAMETER && dispatched == before && a->faulted);
+      pthread_mutex_lock(&a->object_lock);
+      ecb = object_find(a, cb2.ret, 0);
+      CHECK(ecb && ecb->cb_open_encoders == 0);
+      pthread_mutex_unlock(&a->object_lock);
+      destroy_host(a);
+    }
+    [rt_tex release];
+    [dev release];
+    CHECK(alive == 0);
   }
   printf("wmtr_lifetime_test: %s\n", failures ? "FAILED" : "all passed");
   return failures != 0;

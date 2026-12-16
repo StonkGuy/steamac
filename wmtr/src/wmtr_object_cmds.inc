@@ -38,6 +38,9 @@ CMD(BLIT, WMTBlitCommandResetCommandsInBuffer, wmtcmd_blit_resetcommands)
 #ifdef WMTR_COMMAND_BLIT
 CMD(BLIT, WMTBlitCommandCopyTexture, wmtcmd_blit_copy_texture)
 #endif
+#ifdef WMTR_COMMAND_BLIT
+CMD(BLIT, WMTBlitCommandEndEncoding, wmtcmd_base)
+#endif
 #ifdef WMTR_COMMAND_COMPUTE
 CMD(COMPUTE, WMTComputeCommandDispatch, wmtcmd_compute_dispatch)
 #endif
@@ -76,6 +79,9 @@ CMD(COMPUTE, WMTComputeCommandMemoryBarrier, wmtcmd_compute_memory_barrier)
 #endif
 #ifdef WMTR_COMMAND_COMPUTE
 CMD(COMPUTE, WMTComputeCommandExecuteCommandsInBuffer, wmtcmd_compute_executecommands)
+#endif
+#ifdef WMTR_COMMAND_COMPUTE
+CMD(COMPUTE, WMTComputeCommandEndEncoding, wmtcmd_base)
 #endif
 #ifdef WMTR_COMMAND_RENDER
 CMD(RENDER, WMTRenderCommandNop, wmtcmd_base)
@@ -205,4 +211,7 @@ CMD(RENDER, WMTRenderCommandDispatchThreadsPerTile, wmtcmd_render_dispatch_threa
 #endif
 #ifdef WMTR_COMMAND_RENDER
 CMD(RENDER, WMTRenderCommandExecuteCommandsInBuffer, wmtcmd_render_executecommands)
+#endif
+#ifdef WMTR_COMMAND_RENDER
+CMD(RENDER, WMTRenderCommandEndEncoding, wmtcmd_base)
 #endif

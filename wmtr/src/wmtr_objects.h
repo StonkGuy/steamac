@@ -41,22 +41,30 @@ static struct object_entry *object_find(struct wmtr_host *h, uint64_t value, int
   }
   return insert ? empty : NULL;
 }
-static void object_drop(struct wmtr_host *h, uint64_t obj, int pool) {
-  if (!obj || !object_checks(h)) return;
+static void object_encoder_ended(struct wmtr_host *h, uint64_t value);
+static id object_drop(struct wmtr_host *h, uint64_t obj, int pool) {
+  id end_enc = nil;
+  if (!obj || !object_checks(h)) return nil;
   pthread_mutex_lock(&h->object_lock);
   struct object_entry *e = object_find(h, obj, 0);
   if (pool && e && e->pool_refs) e->pool_refs--;
   if (e && e->refs && !--e->refs) {
     if (e->queue) qr_forget(h, obj);
-    e->value = UINT64_MAX; h->object_count--;
+    if (e->open_encoder) {
+      end_enc = [(id)(uintptr_t)obj retain];
+      object_encoder_ended(h, obj);
+    }
+    e->value = UINT64_MAX; e->encoder_cb = 0; e->cb_open_encoders = 0;
+    h->object_count--;
   }
   pthread_mutex_unlock(&h->object_lock);
+  return end_enc;
 }
 #define OBJECT_LEASE_INLINE 64
 struct object_walk {
   struct wmtr_host *h; uint8_t *base; uint32_t size; int mode; uint16_t call;
   id *leased; uint32_t n_leased, cap_leased; uint64_t last_leased;
-  uint64_t bad_handle; int saw_nil, saw_live;
+  uint64_t bad_handle; int saw_nil, saw_live, saw_end_encoding;
 };
 enum { OBJECT_VALIDATE, OBJECT_LEASE, OBJECT_UNLEASE, OBJECT_EXPORT, OBJECT_VALIDATE_LEASE, OBJECT_RESOLVE_CLIENT };
 static inline int object_validating(int mode) { return mode == OBJECT_VALIDATE || mode == OBJECT_VALIDATE_LEASE; }
@@ -146,10 +154,25 @@ static int object_field(struct object_walk *w, obj_handle_t *field) {
       }
       return 1;
     }
+    int is_enc = w->call == 30 || w->call == 31 || w->call == 32 || w->call == 129;
+    uint64_t cb = is_enc ? *(uint64_t *)w->base : 0;
     if (e->value != value) {
       w->h->object_count++;
-      e->value = value; e->refs = e->pool_refs = 0; e->plain = w->call == 108; e->queue = w->call == 9;
-      e->open_encoder = w->call == 30 || w->call == 31 || w->call == 32 || w->call == 129;
+      e->value = value; e->refs = e->pool_refs = e->cb_open_encoders = 0;
+      e->plain = w->call == 108; e->queue = w->call == 9;
+      e->open_encoder = 0; e->encoder_cb = 0;
+    }
+    if (is_enc && (!e->open_encoder || e->encoder_cb != cb)) {
+      if (e->open_encoder && e->encoder_cb) {
+        struct object_entry *old_cbe = object_find(w->h, e->encoder_cb, 0);
+        if (old_cbe && old_cbe->cb_open_encoders) old_cbe->cb_open_encoders--;
+      }
+      e->open_encoder = 1;
+      e->encoder_cb = cb;
+      if (cb) {
+        struct object_entry *cbe = object_find(w->h, cb, 0);
+        if (cbe) cbe->cb_open_encoders++;
+      }
     }
     e->refs++;
     switch (w->call) {
@@ -172,10 +195,17 @@ static int object_field(struct object_walk *w, obj_handle_t *field) {
   if (w->mode == OBJECT_LEASE && !e->plain) [(id)value retain];
   return 1;
 }
-/* endEncoding (call 33) ran: the encoder may be released (object_lock held) */
+/* endEncoding (call 33 or batched WMT*CommandEndEncoding) ran: the encoder may be released (object_lock held) */
 static void object_encoder_ended(struct wmtr_host *h, uint64_t value) {
   struct object_entry *e = value ? object_find(h, value, 0) : NULL;
-  if (e) e->open_encoder = 0;
+  if (!e || !e->open_encoder) return;
+  uint64_t cb = e->encoder_cb;
+  e->open_encoder = 0;
+  e->encoder_cb = 0;
+  if (cb) {
+    struct object_entry *cbe = object_find(h, cb, 0);
+    if (cbe && cbe->cb_open_encoders) cbe->cb_open_encoders--;
+  }
 }
 /* The client is gone (destroy): Metal aborts the process when an encoder is released without
  * endEncoding (STEAMAC-6Z/70, VRChat quitting on DXMT), so end every encoder still open first. */
@@ -183,7 +213,13 @@ static void objects_end_open_encoders(struct wmtr_host *h) {
   for (uint32_t i = 0; i < h->object_capacity; i++) {
     struct object_entry *e = &h->objects[i];
     if (!e->open_encoder || !e->value || e->value == UINT64_MAX) continue;
+    uint64_t cb = e->encoder_cb;
     e->open_encoder = 0;
+    e->encoder_cb = 0;
+    if (cb) {
+      struct object_entry *cbe = object_find(h, cb, 0);
+      if (cbe && cbe->cb_open_encoders) cbe->cb_open_encoders--;
+    }
     @try { [(id<MTLCommandEncoder>)(uintptr_t)e->value endEncoding]; } @catch (NSException *exception) {}
   }
 }
@@ -264,6 +300,10 @@ static int objects_walk(struct object_walk *w, uint8_t *payload, int output) {
       if (c->type == 0) { prev = c; c = next; continue; }
       int prev_nil = w->saw_nil;
       if (w->mode == OBJECT_RESOLVE_CLIENT) w->saw_nil = 0;
+      if ((call == 36 && c->type == WMTBlitCommandEndEncoding) ||
+          (call == 37 && c->type == WMTComputeCommandEndEncoding) ||
+          (call == 38 && c->type == WMTRenderCommandEndEncoding))
+        w->saw_end_encoding = 1;
       switch (call - 36) {
 #define CMDS(K) switch (c->type) {
 #define CMD(kind, value, type) case value: OBJECT_INFO(type, c); break;

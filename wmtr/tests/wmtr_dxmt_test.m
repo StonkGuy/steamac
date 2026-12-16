@@ -299,6 +299,44 @@ main(int argc, char **argv) { @autoreleasepool {
   CHECK(!memcmp(uncovered.contents, pattern, sizeof pattern), "MTLBuffer_updateContents on an uncovered buffer");
   [uncovered release];
 
+  /* DXMT 20a71e8 ends blit, compute and render encoders with batched WMT*CommandEndEncoding
+   * inside encodeCommands, then calls MTLCommandBuffer_encodeSignalEvent before commit. */
+  obj_handle_t ev = MTLDevice_newSharedEvent(device);
+  CHECK(ev, "MTLDevice_newSharedEvent");
+  if (ev) {
+    memset([HOST(src) contents], 0, 256);
+    cmdbuf = MTLCommandQueue_commandBuffer(queue);
+    blit = MTLCommandBuffer_blitCommandEncoder(cmdbuf);
+    struct wmtcmd_base blit_head = {.type = WMTBlitCommandNop};
+    struct wmtcmd_blit_fillbuffer blit_fill = {.type = WMTBlitCommandFillBuffer, .buffer = src, .length = 16, .value = 0x5a};
+    struct wmtcmd_base blit_end = {.type = WMTBlitCommandEndEncoding};
+    blit_head.next.ptr = &blit_fill; blit_fill.next.ptr = &blit_end;
+    MTLBlitCommandEncoder_encodeCommands(blit, &blit_head);
+
+    compute = MTLCommandBuffer_computeCommandEncoder(cmdbuf, false);
+    struct wmtcmd_base cmp_head = {.type = WMTComputeCommandNop};
+    struct wmtcmd_base cmp_end = {.type = WMTComputeCommandEndEncoding};
+    cmp_head.next.ptr = &cmp_end;
+    MTLComputeCommandEncoder_encodeCommands(compute, &cmp_head);
+
+    render = MTLCommandBuffer_renderCommandEncoder(cmdbuf, &pass2);
+    struct wmtcmd_base rnd_head = {.type = WMTRenderCommandNop};
+    struct wmtcmd_base rnd_end = {.type = WMTRenderCommandEndEncoding};
+    rnd_head.next.ptr = &rnd_end;
+    MTLRenderCommandEncoder_encodeCommands(render, &rnd_head);
+
+    MTLCommandBuffer_encodeSignalEvent(cmdbuf, ev, 7);
+    MTLCommandBuffer_commit(cmdbuf);
+    MTLCommandBuffer_waitUntilCompleted(cmdbuf);
+    CHECK(MTLCommandBuffer_status(cmdbuf) == WMTCommandBufferStatusCompleted,
+          "batched EndEncoding + encodeSignalEvent completed");
+    CHECK(MTLSharedEvent_signaledValue(ev) == 7,
+          "signaledValue %llu != 7", (unsigned long long)MTLSharedEvent_signaledValue(ev));
+    bad = 0;
+    for (int i = 0; i < 16; i++) bad += s[i] != 0x5a;
+    CHECK(!bad, "batched EndEncoding blit FillBuffer: %d of 16 bytes not 0x5a (first %#x)", bad, s[0]);
+  }
+
   /* The client goes away with an encoder still open (a game killed mid-frame, VRChat quitting): the
    * context's teardown ends it before releasing it. 1.9.6 aborted the VM: Command encoder released
    * without endEncoding (STEAMAC-6Z/70). */
@@ -308,6 +346,7 @@ main(int argc, char **argv) { @autoreleasepool {
   /* +1 objects go back through call 1 and its validation */
   obj_handle_t owned[] = {rpso, fs, vs, shaders, data, target2, pso, function, library, target, out, dst, src, queue, devices};
   for (size_t i = 0; i < sizeof owned / sizeof *owned; i++) NSObject_release(owned[i]);
+  if (ev) NSObject_release(ev);
   wmtr_host_destroy(H);
 
   printf("wmtr_dxmt_test: %s\n", failures ? "FAILED" : "all passed");

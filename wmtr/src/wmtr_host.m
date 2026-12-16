@@ -119,8 +119,9 @@ static void stream_capture_layer_changed(uint16_t call, uint8_t *params) {
 }
 
 struct pool_state;
-/* open_encoder: an encoder (calls 30/31/32/129) whose endEncoding (33) has not run yet; queue: from call 9 */
-struct object_entry { uint64_t value; uint32_t refs, pool_refs; uint8_t plain, open_encoder, queue; };
+/* open_encoder: an encoder (calls 30/31/32/129) whose endEncoding (33 or batched EndEncoding) has not run yet;
+ * encoder_cb: owning command buffer while open_encoder != 0; cb_open_encoders: active open encoders on this command buffer; queue: from call 9 */
+struct object_entry { uint64_t value, encoder_cb; uint32_t refs, pool_refs, cb_open_encoders; uint8_t plain, open_encoder, queue; };
 struct wmtr_host {
   struct wmtr_ring *ring;
   uint8_t *data;
@@ -856,7 +857,7 @@ reply(struct wmtr_host *h, const struct wmtr_req_ext *r, const struct wmtr_out *
  * all client threads share host threads, so real pools would interleave. Instead each client thread
  * (reply slot) has a stack of virtual pools; results that DXMT's implementation returns autoreleased
  * are retained into the slot's current virtual pool and released when DXMT releases that pool. */
-static void object_drop(struct wmtr_host *h, uint64_t obj, int pool);
+static id object_drop(struct wmtr_host *h, uint64_t obj, int pool);
 struct vpool {
   struct vpool *parent;
   uint64_t cid; /* the client's handle for it (WMTR_HANDLE_POOL), 0 if the host's address is the handle */
@@ -899,22 +900,58 @@ vpool_push(struct wmtr_host *h, uint32_t slot, uint64_t cid) {
 }
 
 static void
+end_dropped_encoder(id end_enc) {
+  if (!end_enc) return;
+  @try { [(id<MTLCommandEncoder>)end_enc endEncoding]; } @catch (NSException *exception) {}
+  [end_enc release];
+}
+
+static void
 vpool_pop(struct wmtr_host *h, struct vpool *target) {
   struct pool_state *s = h->pools;
+  struct detached_pool { id *objs; uint32_t n; } inline_det[16], *det = inline_det;
+  uint32_t n_det = 0, cap_det = 16;
   pthread_mutex_lock(&s->lock);
   uint32_t slot = target->slot;
   struct vpool *p = slot < WMTR_SLOTS ? s->top[slot] : target;
   /* release `target` and every pool pushed after it (released out of order = drained with it) */
   while (p) {
     struct vpool *parent = p->parent;
-    for (uint32_t i = 0; i < p->n; i++) { object_drop(h, (uint64_t)p->objs[i], 1); [p->objs[i] release]; }
-    p->n = 0;
+    if (p->n) {
+      if (n_det == cap_det) {
+        uint32_t nc = cap_det * 2;
+        struct detached_pool *np = det == inline_det ? malloc(nc * sizeof *np) : realloc(det, nc * sizeof *np);
+        if (np) {
+          if (det == inline_det) memcpy(np, inline_det, n_det * sizeof *np);
+          det = np;
+          cap_det = nc;
+        }
+      }
+      if (n_det < cap_det) {
+        det[n_det++] = (struct detached_pool){p->objs, p->n};
+        p->objs = NULL; p->n = 0; p->cap = 0;
+      } else {
+        for (uint32_t i = 0; i < p->n; i++) {
+          end_dropped_encoder(object_drop(h, (uint64_t)p->objs[i], 1));
+          [p->objs[i] release];
+        }
+        p->n = 0;
+      }
+    }
     atomic_store_explicit(&p->used, 0, memory_order_release);
     if (p == target) { p = parent; break; }
     p = parent;
   }
   if (slot < WMTR_SLOTS) s->top[slot] = p;
   pthread_mutex_unlock(&s->lock);
+  for (uint32_t d = 0; d < n_det; d++) {
+    for (uint32_t i = 0; i < det[d].n; i++) {
+      end_dropped_encoder(object_drop(h, (uint64_t)det[d].objs[i], 1));
+      [det[d].objs[i] release];
+    }
+    free(det[d].objs);
+  }
+  if (det != inline_det) free(det);
 }
 
 /* the open pool of the client handle `cid`, 0 if there is none */
@@ -934,6 +971,7 @@ static void
 vpool_keep(struct wmtr_host *h, uint32_t slot, uint64_t obj) {
   if (!obj || slot >= WMTR_SLOTS) return;
   struct pool_state *s = h->pools;
+  id evicted = nil;
   pthread_mutex_lock(&s->lock);
   struct vpool *p = s->top[slot];
   if (p) {
@@ -945,10 +983,14 @@ vpool_keep(struct wmtr_host *h, uint32_t slot, uint64_t obj) {
      * would free it at once. Keep the last VPOOL_LOOSE such results per slot alive instead. */
     id *ring = s->loose[slot];
     uint32_t i = s->loose_next[slot]++ % VPOOL_LOOSE;
-    if (ring[i]) { object_drop(h, (uint64_t)ring[i], 1); [ring[i] release]; }
+    evicted = ring[i];
     ring[i] = [(id)obj retain];
   }
   pthread_mutex_unlock(&s->lock);
+  if (evicted) {
+    end_dropped_encoder(object_drop(h, (uint64_t)evicted, 1));
+    [evicted release];
+  }
 }
 
 /* results returned autoreleased by DXMT's winemetal_unix.c; +1 (new/alloc/copy) results and non-object
@@ -1370,20 +1412,67 @@ ready_layer_clear(struct wmtr_host *h, uint64_t layer) {
 static NTSTATUS
 host_call(struct wmtr_host *h, uint16_t call, uint8_t *params, const struct wmtr_req_ext *r, const uint32_t *relocs,
           const uint64_t *orig) {
-  /* A stale/reused command-buffer handle used to reach Metal's fatal encoder assertion.
-   * Refuse late encoding, and retain the call/slot/status evidence instead of aborting the VM. */
-  if (object_checks(h) && (call == 30 || call == 31 || call == 32 || call == 129)) {
-    id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)*(uint64_t *)params;
-    MTLCommandBufferStatus status = cb.status;
-    if (status >= MTLCommandBufferStatusCommitted) {
-      LOG(0, "call %u slot %u: encoder requested on committed buffer %llx status %lu; losing context\n",
-          call, r->h.slot, (unsigned long long)(uintptr_t)cb, (unsigned long)status);
-      int off = call == 30 ? offsetof(struct unixcall_generic_obj_obj_ret, ret) :
-                call == 129 ? offsetof(struct unixcall_mtlcommandbuffer_blitcommandencoderwithsamplebuffers, ret) :
-                offsetof(struct unixcall_generic_obj_uint64_obj_ret, ret);
-      memset(params + off, 0, 8);
+  /* A stale/reused command-buffer handle or an uncommitted encoder used to reach Metal's fatal assertions.
+   * Refuse late/conflicting calls, end any dangling encoders safely, and lose the context instead of aborting the VM. */
+  if (object_checks(h) && (call == 12 || call == 17 || call == 30 || call == 31 || call == 32 ||
+                           call == 58 || call == 59 || call == 102 || call == 129)) {
+    uint64_t cb_val = *(uint64_t *)params;
+    id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)(uintptr_t)cb_val;
+    int bad_open = 0;
+    id<MTLCommandEncoder> inline_end[16];
+    id<MTLCommandEncoder> *to_end = inline_end;
+    uint32_t n_end = 0, cap_end = 16;
+    pthread_mutex_lock(&h->object_lock);
+    struct object_entry *cbe = cb_val ? object_find(h, cb_val, 0) : NULL;
+    if (cbe && cbe->cb_open_encoders > 0) {
+      bad_open = 1;
+      for (uint32_t i = 0; i < h->object_capacity; i++) {
+        struct object_entry *e = &h->objects[i];
+        if (!e->open_encoder || e->encoder_cb != cb_val || !e->value || e->value == UINT64_MAX) continue;
+        if (n_end == cap_end) {
+          uint32_t nc = cap_end * 2;
+          id<MTLCommandEncoder> *p = to_end == inline_end ? malloc(nc * sizeof *p) : realloc(to_end, nc * sizeof *p);
+          if (!p) continue;
+          if (to_end == inline_end) memcpy(p, inline_end, n_end * sizeof *p);
+          to_end = p;
+          cap_end = nc;
+        }
+        e->open_encoder = 0;
+        e->encoder_cb = 0;
+        if (cbe->cb_open_encoders) cbe->cb_open_encoders--;
+        to_end[n_end++] = [(id<MTLCommandEncoder>)(uintptr_t)e->value retain];
+      }
+    }
+    pthread_mutex_unlock(&h->object_lock);
+    for (uint32_t i = 0; i < n_end; i++) {
+      @try { [to_end[i] endEncoding]; } @catch (NSException *exception) {}
+      [to_end[i] release];
+    }
+    if (to_end != inline_end) free(to_end);
+    if (bad_open) {
+      LOG(0, "call %u slot %u: command buffer %llx has uncommitted encoder; ended %u encoder(s), losing context\n",
+          call, r->h.slot, (unsigned long long)cb_val, n_end);
+      if (call == 30 || call == 31 || call == 32 || call == 129) {
+        int off = call == 30 ? offsetof(struct unixcall_generic_obj_obj_ret, ret) :
+                  call == 129 ? offsetof(struct unixcall_mtlcommandbuffer_blitcommandencoderwithsamplebuffers, ret) :
+                  offsetof(struct unixcall_generic_obj_uint64_obj_ret, ret);
+        memset(params + off, 0, 8);
+      }
       __atomic_store_n(&h->faulted, 1, __ATOMIC_RELEASE);
       return STATUS_INVALID_PARAMETER;
+    }
+    if (call == 30 || call == 31 || call == 32 || call == 129) {
+      MTLCommandBufferStatus status = cb.status;
+      if (status >= MTLCommandBufferStatusCommitted) {
+        LOG(0, "call %u slot %u: encoder requested on committed buffer %llx status %lu; losing context\n",
+            call, r->h.slot, (unsigned long long)(uintptr_t)cb, (unsigned long)status);
+        int off = call == 30 ? offsetof(struct unixcall_generic_obj_obj_ret, ret) :
+                  call == 129 ? offsetof(struct unixcall_mtlcommandbuffer_blitcommandencoderwithsamplebuffers, ret) :
+                  offsetof(struct unixcall_generic_obj_uint64_obj_ret, ret);
+        memset(params + off, 0, 8);
+        __atomic_store_n(&h->faulted, 1, __ATOMIC_RELEASE);
+        return STATUS_INVALID_PARAMETER;
+      }
     }
   }
   switch (call) {
@@ -1893,19 +1982,26 @@ execute(struct wmtr_host *h, uint8_t *rec, uint32_t len) {
                     atomic_load_explicit(&h->ready_layer_count, memory_order_acquire))
                   dropped_cached = 1;
               }
+              id dropped_open_enc = nil;
               if (object_checks(h) && st == STATUS_SUCCESS && call_has_object_export[r->h.call]) {
                 walk.mode = OBJECT_EXPORT;
                 pthread_mutex_lock(&h->object_lock);
                 if (r->h.call == 0 && !is_vpool(h, *(uint64_t *)payload))
                   object_field(&walk, (void *)payload);
                 else if (r->h.call == 1 || r->h.call == 73) {
-                  object_drop(h, *(uint64_t *)payload, 0);
+                  dropped_open_enc = object_drop(h, *(uint64_t *)payload, 0);
                   if (r->h.call == 1 && atomic_load_explicit(&h->ready_layer_count, memory_order_relaxed)) {
                     struct object_entry *oe = object_find(h, dropped_val, 0);
                     dropped_cached = !oe || !oe->refs;
                   }
                 } else if (r->h.call == 33) object_encoder_ended(h, *(uint64_t *)payload);
                 else if (!objects_walk(&walk, payload, 1)) st = STATUS_UNSUCCESSFUL;
+                pthread_mutex_unlock(&h->object_lock);
+              }
+              end_dropped_encoder(dropped_open_enc);
+              if (object_checks(h) && st == STATUS_SUCCESS && walk.saw_end_encoding) {
+                pthread_mutex_lock(&h->object_lock);
+                object_encoder_ended(h, *(uint64_t *)payload);
                 pthread_mutex_unlock(&h->object_lock);
               }
               if (dropped_cached) {

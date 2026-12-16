@@ -13,7 +13,7 @@ for kind, fn in (('BLIT', '_MTLBlitCommandEncoder_encodeCommands'), ('COMPUTE', 
     pending = []
     for enum, st in cases:
         pending.append(enum)
-        if st or 'Nop' in enum:
+        if st or 'Nop' in enum or 'EndEncoding' in enum:
             for e in pending:
                 out.append(f'CMD({kind}, {e}, {st or "wmtcmd_base"})')
             pending = []
