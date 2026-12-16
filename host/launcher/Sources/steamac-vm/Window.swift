@@ -128,6 +128,7 @@ final class WindowController: NSObject, NSWindowDelegate {
     /// the screen's backing scale at boot, else 1) times the render scale (Settings > Display >
     /// "Render scale", below 1 to render fewer guest pixels for MetalFX to upscale).
     let pixelScale: Double
+    private let renderScale: Double
     /// This boot renders fewer guest pixels than the window (renderScale < 1): MetalFX super
     /// resolution is forced on so those pixels are upscaled with it instead of a plain blur.
     private let renderScaled: Bool
@@ -135,13 +136,14 @@ final class WindowController: NSObject, NSWindowDelegate {
     static let guestResizeDebounce: TimeInterval = 0.25
 
     /// `width` x `height`: initial content size in points; the guest display is that times `pixelScale`.
-    init(title: String, width: Int, height: Int, pixelScale: Double = 1, renderer: Renderer, inputs: VMInputs?,
-         mouseMode: MouseMode) {
+    init(title: String, width: Int, height: Int, pixelScale: Double = 1, renderScale: Double = 1,
+         renderer: Renderer, inputs: VMInputs?, mouseMode: MouseMode) {
         self.inputs = inputs
         self.mouseMode = mouseMode
         self.baseTitle = title
         self.pixelScale = pixelScale
-        self.renderScaled = pixelScale < 1
+        self.renderScale = renderScale
+        self.renderScaled = renderScale < 1
         let guest = WindowController.guestSize(points: CGSize(width: width, height: height), scale: pixelScale)
         self.scanoutSize = guest
         self.requestedGuestSize = guest
@@ -225,6 +227,10 @@ final class WindowController: NSObject, NSWindowDelegate {
         subscriptions.append(settings.$upscaleLowerResolutions.dropFirst().removeDuplicates().receive(on: DispatchQueue.main).sink { [weak self] _ in
             self?.refreshLowerResolution()
         })
+        syncFXConfig()
+        subscriptions.append(settings.$frameInterpolation.dropFirst().removeDuplicates().receive(on: DispatchQueue.main).sink { [weak self] _ in
+            self?.syncFXConfig()
+        })
     }
 
     func show() {
@@ -298,6 +304,7 @@ final class WindowController: NSObject, NSWindowDelegate {
         let cap: Double? = lower ? WindowController.lowResMetalFXMaxRatio : nil
         guard view.renderer.upscaleCap != cap else { return }
         view.renderer.upscaleCap = cap
+        syncFXConfig()
         view.redraw()
         refreshHostCursor()   // the black bars moved
     }
@@ -381,24 +388,40 @@ final class WindowController: NSObject, NSWindowDelegate {
         refreshHostCursor()
     }
 
-    func windowWillEnterFullScreen(_ notification: Notification) { inFullScreenTransition = true }
-    func windowWillExitFullScreen(_ notification: Notification) { inFullScreenTransition = true }
+    func windowWillEnterFullScreen(_ notification: Notification) {
+        inFullScreenTransition = true
+        view.inFullScreenTransition = true
+    }
+    func windowWillExitFullScreen(_ notification: Notification) {
+        inFullScreenTransition = true
+        view.inFullScreenTransition = true
+    }
     func windowDidEnterFullScreen(_ notification: Notification) {
         inFullScreenTransition = false
+        view.inFullScreenTransition = false
         scheduleGuestResize()
         refreshHostCursor()
+        log("display: entered fullscreen (\(GameModeDiagnostics.directToDisplaySnapshot(window: window)))")
     }
     func windowDidExitFullScreen(_ notification: Notification) {
         inFullScreenTransition = false
+        view.inFullScreenTransition = false
         scheduleGuestResize()
         refreshHostCursor()
+        log("display: exited fullscreen (\(GameModeDiagnostics.directToDisplaySnapshot(window: window)))")
         if let done = onDidExitFullScreen {
             onDidExitFullScreen = nil
             done()
         }
     }
-    func windowDidFailToEnterFullScreen(_ window: NSWindow) { inFullScreenTransition = false }
-    func windowDidFailToExitFullScreen(_ window: NSWindow) { inFullScreenTransition = false }
+    func windowDidFailToEnterFullScreen(_ window: NSWindow) {
+        inFullScreenTransition = false
+        view.inFullScreenTransition = false
+    }
+    func windowDidFailToExitFullScreen(_ window: NSWindow) {
+        inFullScreenTransition = false
+        view.inFullScreenTransition = false
+    }
 
     func setStatus(_ status: String?) {
         let title = status.map { String(localized: "\(baseTitle) — \($0)", comment: "Window title: app name and current status") } ?? baseTitle
@@ -615,10 +638,19 @@ final class WindowController: NSObject, NSWindowDelegate {
     private func applySuperResolution(_ on: Bool) {
         let effective = on || renderScaled   // renderScale < 1 needs the upscaler to be useful
         view.renderer.superResolution = effective
+        syncFXConfig()
         log("display: MetalFX super resolution \(effective ? "on" : "off")"
             + (effective && !Renderer.superResolutionSupported ? " (not supported on this GPU)" : "")
             + (renderScaled ? " (forced by render scale < 1)" : ""))
         view.redraw()   // an idle guest sends no new frame
+    }
+
+    private func syncFXConfig() {
+        let spatial = settings.superResolution || renderScaled
+        let frameInterp = settings.frameInterpolation && Renderer.frameInterpolationSupported
+        let cap = view.renderer.upscaleCap
+        WmtrHostBridge.configureFX(spatial: spatial, frameInterp: frameInterp, upscaleCap: cap, renderScale: renderScale)
+        log("display: DXMT FX config spatial=\(spatial) frame-interp=\(frameInterp) cap=\(cap.map { String(format: "%.2f", $0) } ?? "none") render-scale=\(String(format: "%.2f", renderScale))")
     }
 
     /// The GPU-idle indicator follows `ready`, the overlay (never while it is up or the guest shuts
@@ -709,6 +741,11 @@ final class WindowController: NSObject, NSWindowDelegate {
     /// GPU-idle indicator, the notice card, the progress pill, the "Game paused" / "SteamOS is sleeping" cards and
     /// the "Resuming…" chip on top, at 2x.
     func captureWindow(_ done: @escaping (_ drawable: CGImage?, _ composite: CGImage?) -> Void) {
+        if view.promotedGameLayer != nil {
+            let img = windowServerImage()
+            done(img, img)
+            return
+        }
         let wasFramebufferOnly = view.metalLayer.framebufferOnly
         view.renderer.captureNextDraw = { [weak self] bytes, w, h in
             DispatchQueue.main.async {
@@ -998,6 +1035,7 @@ extension WindowController {
         relPending = (0, 0)
         CGAssociateMouseAndMouseCursorPosition(0)
         NSCursor.hide()
+        view.setCursorSuppressed(true)
         refreshHostCursor()
         log("input: mouse captured")
         updateTitle()
@@ -1012,6 +1050,7 @@ extension WindowController {
         NSCursor.unhide()
         lastAbs = (-1, -1)
         guestCursor = nil
+        view.setCursorSuppressed(false)
         log("input: mouse released")
         updateTitle()
         window.invalidateCursorRects(for: pill)
@@ -1041,6 +1080,7 @@ extension WindowController {
         relRemainder = (0, 0)
         CGAssociateMouseAndMouseCursorPosition(0)
         NSCursor.hide()
+        view.setCursorSuppressed(true)
     }
 
     /// The game put its cursor back near the press point (where the Mac pointer still is); after a
@@ -1050,6 +1090,7 @@ extension WindowController {
         lookHold = false
         CGAssociateMouseAndMouseCursorPosition(1)
         NSCursor.unhide()
+        view.setCursorSuppressed(false)
         lastPointerMotion = Date()
         if lookMoved || reanchorAt != nil { reanchorAt = Date().addingTimeInterval(WindowController.lookReanchorDelay) }
     }
@@ -1088,7 +1129,14 @@ extension WindowController {
     }
 
     func guestCursorCovered(at location: NSPoint) -> Bool {
-        Self.guestCursorCovered(at: view.convert(location, from: nil), in: view.metalLayer)
+        let pt = view.convert(location, from: nil)
+        if let p = view.promotedGameLayer, !p.isHidden, p.isOpaque, p.opacity == 1, view.bounds.contains(pt) {
+            return true
+        }
+        if Self.guestCursorCovered(at: pt, in: view.metalLayer) { return true }
+        return view.allGameLayers.contains { layer in
+            !layer.isHidden && layer.isOpaque && layer.opacity == 1 && layer.contains(layer.convert(pt, from: view.metalLayer))
+        }
     }
 
     /// `location` in window coordinates. Also hidden only while this is the key window: a

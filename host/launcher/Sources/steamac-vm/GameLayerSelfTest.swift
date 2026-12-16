@@ -6,6 +6,7 @@ import QuartzCore
 /// The picture and non-Metal sublayers are untouched; the HUD follows the game/picture policy.
 /// DXMT frame reporting and live log limits are checked without booting a guest.
 enum GameLayerSelfTest {
+    @MainActor
     static func run() -> Never {
         let parent = CAMetalLayer()
         let game = CAMetalLayer(), other = CALayer()
@@ -80,6 +81,8 @@ enum GameLayerSelfTest {
                           renderer: Renderer(), contentPixelSize: hd)
         check(view.isOpaque && view.metalLayer.isOpaque && view.metalLayer.framebufferOnly,
               "VMView/metalLayer must default to opaque framebufferOnly for Direct-to-Display")
+        check((view.metalLayer.backgroundColor?.alpha ?? 0) >= 1,
+              "VMView metalLayer must default to opaque black backgroundColor")
         check(view.metalLayer.contentsScale == (NSScreen.main?.backingScaleFactor ?? 2),
               "metalLayer contentsScale uninitialized before window attach")
         let d2dSnapshot = MainActor.assumeIsolated { GameModeDiagnostics.snapshot(window: nil) }
@@ -138,6 +141,12 @@ enum GameLayerSelfTest {
                     && withCursorEval.reasons.contains("cursor-overlay-visible")
                     && withCursor.visibleGameLayers.count == 1,
                   "directToDisplayInput failed to capture visible cursor and game layer")
+            check(withCursor.visibleOverlaySubviews.isEmpty,
+                  "ScanoutLayerView must be excluded from visibleOverlaySubviews: \(withCursor.visibleOverlaySubviews)")
+            view.setCursorSuppressed(true)
+            check(!view.cursorOverlayVisible, "setCursorSuppressed(true) must hide cursor overlay")
+            view.setCursorSuppressed(false)
+            check(view.cursorOverlayVisible, "setCursorSuppressed(false) must restore cursor overlay")
             view.guestCursorVisibility(false)
             let hiddenCursor = GameModeDiagnostics.directToDisplayInput(window: offscreenWin)
             check(hiddenCursor.cursorLayerHidden, "directToDisplayInput failed to reflect hidden cursor")
@@ -159,6 +168,21 @@ enum GameLayerSelfTest {
         // This is the existing wmtr_present_release_view notification, not a scanout redraw.
         view.setValue(true, forKey: "gameLayersVisible")
         check(!view.cursorOverlayVisible && tracking == [true, false], "wmtr release leaves stale overlay/tracking")
+        let attachedGame = CAMetalLayer()
+        attachedGame.backgroundColor = nil
+        attachedGame.framebufferOnly = true
+        view.attachGameLayer(attachedGame)
+        check(view.allGameLayers.contains { $0 === attachedGame }
+                && (attachedGame.backgroundColor?.alpha ?? 0) >= 1,
+              "attachGameLayer must register layer and set opaque black background")
+        view.streamCaptureActive = true
+        check(!attachedGame.framebufferOnly, "streamCaptureActive must clear framebufferOnly on attached game layer")
+        view.streamCaptureActive = false
+        check(attachedGame.framebufferOnly, "ending streamCaptureActive must restore attached game layer framebufferOnly")
+        view.removeGameLayer(attachedGame)
+        check(!view.allGameLayers.contains { $0 === attachedGame },
+              "removeGameLayer must detach game layer cleanly")
+        view.gameLayersVisible = false
         check(overlay != nil && (overlay?.animationKeys()?.isEmpty ?? true), "cursor hiding implicitly animated")
         if !MetalHUD.loaded {
             let hudLoaded = (0..<_dyld_image_count()).contains { index in

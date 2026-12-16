@@ -528,7 +528,12 @@ do {
     PerfStats.setEnabled(options.perfStats)
     // Settings > General toggles the stats live unless --perf-stats / STEAMAC_PERF_STATS fixed them.
     let perfSubscription = settings.$perfStats.dropFirst().sink { on in
-        if settingsOverrides[.perfStats] == nil { DispatchQueue.main.async { PerfStats.setEnabled(on) } }
+        if settingsOverrides[.perfStats] == nil {
+            DispatchQueue.main.async {
+                PerfStats.setEnabled(on)
+                windowController?.view.updateDisplayDiagnosticTimer()
+            }
+        }
     }
 
     if options.headless {
@@ -549,7 +554,8 @@ do {
     let renderer = Renderer()
     let presenter = Presenter(display: display, renderer: renderer)
     let wc = WindowController(title: windowTitle, width: options.displayWidth, height: options.displayHeight,
-                              pixelScale: options.pixelScale * options.renderScale, renderer: renderer, inputs: inputs, mouseMode: options.mouseMode)
+                              pixelScale: options.pixelScale * options.renderScale, renderScale: options.renderScale,
+                              renderer: renderer, inputs: inputs, mouseMode: options.mouseMode)
     if let f = Supervisor.windowFrame, !f.isEmpty { wc.window.setFrame(NSRectFromString(f), display: false) }
     presenter.view = wc.view
     wc.view.guestRefreshRate = options.refreshRate

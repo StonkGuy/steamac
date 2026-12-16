@@ -1,14 +1,81 @@
 import AppKit
+import Darwin
 import Foundation
 import Metal
 import QuartzCore
 import os
 
-/// Main-thread side of the display path: takes frames from scanout 0, uploads them to the
-/// renderer and redraws the view (if any). GPU-thread notifications are coalesced.
+/// Optional runtime bridge to `libwmtr_host.dylib` (loaded on demand by `libkrun` with RTLD_LOCAL).
+enum WmtrHostBridge {
+    private static let lock = NSLock()
+    private static var cachedHandle: UnsafeMutableRawPointer?
+
+    private typealias SetBackingFn = @convention(c) (UInt32, UInt32, Float, Float, Float) -> Void
+    private typealias CursorImageFn = @convention(c) (UnsafeRawPointer?, UInt32, UInt32, UInt32, UInt64) -> Void
+    private typealias CursorStateFn = @convention(c) (Int32, Int32, Float, Float, Float, Float) -> Void
+    private typealias FXConfigureFn = @convention(c) (Int32, Int32, Float, Float) -> Void
+    private typealias FISupportedFn = @convention(c) () -> Int32
+
+    private static func resolveSym(_ name: String) -> UnsafeMutableRawPointer? {
+        let rtldDefault = UnsafeMutableRawPointer(bitPattern: -2)
+        if let s = dlsym(rtldDefault, name) { return s }
+        return lock.withLock { () -> UnsafeMutableRawPointer? in
+            if let h = cachedHandle, let s = dlsym(h, name) { return s }
+            var paths: [String] = []
+            if let env = getenv("STEAMAC_WMTR_LIB") { paths.append(String(cString: env)) }
+            paths.append("libwmtr_host.dylib")
+            paths.append("@rpath/libwmtr_host.dylib")
+            for p in paths {
+                if let h = dlopen(p, RTLD_NOLOAD | RTLD_LAZY), let s = dlsym(h, name) {
+                    cachedHandle = h
+                    return s
+                }
+            }
+            return nil
+        }
+    }
+
+    static func setViewBacking(widthPx: UInt32, heightPx: UInt32, scale: Float, viewW: Float, viewH: Float) {
+        guard let sym = resolveSym("wmtr_view_set_backing") else { return }
+        unsafeBitCast(sym, to: SetBackingFn.self)(widthPx, heightPx, scale, viewW, viewH)
+    }
+
+    static func setCursorImage(_ bgra: Data, width: Int, height: Int, bytesPerRow: Int, generation: UInt64) {
+        guard let sym = resolveSym("wmtr_cursor_set_image") else { return }
+        bgra.withUnsafeBytes { ptr in
+            unsafeBitCast(sym, to: CursorImageFn.self)(
+                ptr.baseAddress, UInt32(width), UInt32(height), UInt32(bytesPerRow), generation
+            )
+        }
+    }
+
+    static func setCursorState(visible: Bool, suppressed: Bool,
+                               normX: Float, normY: Float, normW: Float, normH: Float) {
+        guard let sym = resolveSym("wmtr_cursor_set_state") else { return }
+        unsafeBitCast(sym, to: CursorStateFn.self)(
+            visible ? 1 : 0, suppressed ? 1 : 0, normX, normY, normW, normH
+        )
+    }
+
+    static func configureFX(spatial: Bool, frameInterp: Bool, upscaleCap: Double?, renderScale: Double) {
+        guard let sym = resolveSym("wmtr_fx_configure") else { return }
+        unsafeBitCast(sym, to: FXConfigureFn.self)(
+            spatial ? 1 : 0, frameInterp ? 1 : 0, Float(upscaleCap ?? 0), Float(renderScale)
+        )
+    }
+
+    static func frameInterpolationSupported() -> Bool? {
+        guard let sym = resolveSym("wmtr_fx_frame_interpolation_supported") else { return nil }
+        return unsafeBitCast(sym, to: FISupportedFn.self)() != 0
+    }
+}
+
+/// Off-main display path: takes frames from scanout 0 on a `.userInteractive` queue, uploads
+/// them to the renderer, and presents the scanout layer (skipping redraws while D2D-covered).
 final class Presenter: DisplaySink {
     let display: DisplayBackend
     let renderer: Renderer
+    private let renderQueue = DispatchQueue(label: "steamac.presenter.render", qos: .userInteractive)
     weak var view: VMView?
     var onScanoutResize: ((Int, Int) -> Void)?
     private var lock = os_unfair_lock()
@@ -51,15 +118,20 @@ final class Presenter: DisplaySink {
         pending = true
         os_unfair_lock_unlock(&lock)
         if schedule {
-            DispatchQueue.main.async { [weak self] in self?.consume() }
+            renderQueue.async { [weak self] in self?.consume() }
         }
     }
 
-    /// Main thread.
+    /// Runs on `renderQueue` (or main thread if invoked directly by tests).
     func consume() {
         os_unfair_lock_lock(&lock)
         pending = false
+        let targetView = view
+        let nextCb = onNextFrame
+        if nextCb != nil { onNextFrame = nil }
+        let streamCb = onStreamFrame
         os_unfair_lock_unlock(&lock)
+
         guard let f = scanout.take() else { return }
         let perf = PerfStats.shared
         var stamp = perf?.frameTaken() ?? PerfStats.FrameStamp()
@@ -70,37 +142,134 @@ final class Presenter: DisplaySink {
             perf.uploaded(ms: ms)
             stamp.uploadMs = ms
         }
-        onStreamFrame?()
         scanout.release(f)
+
+        os_unfair_lock_lock(&lock)
         framesShown &+= 1
-        view?.redraw(stamp: stamp)
-        if let next = onNextFrame {
-            onNextFrame = nil
-            next()
+        os_unfair_lock_unlock(&lock)
+
+        if let targetView, !targetView.shouldSkipScanoutDraw {
+            renderer.draw(to: targetView.metalLayer, stamp: stamp)
+        }
+        if Thread.isMainThread {
+            streamCb?()
+            nextCb?()
+        } else if streamCb != nil || nextCb != nil {
+            DispatchQueue.main.async {
+                streamCb?()
+                nextCb?()
+            }
         }
     }
 }
 
-/// NSView backed by a CAMetalLayer showing the guest scanout, aspect-fit and Retina-aware.
+private final class ScanoutLayerView: NSView {
+    let metalLayer = CAMetalLayer()
+    override func makeBackingLayer() -> CALayer { metalLayer }
+    override var isOpaque: Bool { true }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        metalLayer.backgroundColor = NSColor.black.cgColor
+        metalLayer.isOpaque = true
+        wantsLayer = true
+        layerContentsRedrawPolicy = .never
+        autoresizingMask = [.width, .height]
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+}
+
+private final class GameLayerHostView: NSView {
+    let gameLayer: CAMetalLayer
+    override func makeBackingLayer() -> CALayer { gameLayer }
+    override var isOpaque: Bool { true }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    init(frame: NSRect, layer: CAMetalLayer) {
+        self.gameLayer = layer
+        super.init(frame: frame)
+        wantsLayer = true
+        layerContentsRedrawPolicy = .never
+        autoresizingMask = [.width, .height]
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+}
+
+/// Layer-backed container hosting the guest scanout child view and optional promoted D2D game layer view.
 final class VMView: NSView {
     let renderer: Renderer
-    let metalLayer = CAMetalLayer()
-    /// Transparent image layer above remoted game layers (DXMT), carrying only the X cursor.
-    /// Hidden on the Vulkan path and while the game hides its cursor.
+    private let scanoutView: ScanoutLayerView
+    var metalLayer: CAMetalLayer { scanoutView.metalLayer }
+    /// Transparent image layer above remoted game layers (DXMT), carrying only the X cursor
+    /// when not promoted into D2D Metal cursor mode.
     private let cursorLayer = CALayer()
     var onStreamChange: (() -> Void)?
     private var streamLayerPolicies: [CAMetalLayer: Bool] = [:]
+    private(set) var attachedGameLayers: [CAMetalLayer] = []
+    private(set) var promotedGameLayer: CAMetalLayer?
+    private var gameHostView: GameLayerHostView?
+    var isScanoutHidden: Bool { scanoutView.isHidden }
+    var isGameLayerHostedByView: Bool {
+        guard let g = promotedGameLayer, let host = gameHostView else { return false }
+        return g.delegate === host
+    }
+    func isHostContentSubview(_ subview: NSView) -> Bool {
+        subview === scanoutView || subview === gameHostView
+    }
+    private var skipScanoutLock = os_unfair_lock()
+    private var _skipScanoutDraw = false
+    var shouldSkipScanoutDraw: Bool {
+        os_unfair_lock_lock(&skipScanoutLock)
+        defer { os_unfair_lock_unlock(&skipScanoutLock) }
+        return _skipScanoutDraw
+    }
+    private func refreshSkipScanoutDraw() {
+        let covered = promotedGameLayer != nil
+            || (gameLayersVisible && !streamCaptureActive && activeGameLayer != nil)
+        os_unfair_lock_lock(&skipScanoutLock)
+        _skipScanoutDraw = covered && !streamCaptureActive
+        os_unfair_lock_unlock(&skipScanoutLock)
+    }
+
+    /// All game CAMetalLayers currently associated with this view (promoted, attached, or sublayer).
+    var allGameLayers: [CAMetalLayer] {
+        var out: [CAMetalLayer] = []
+        var seen: Set<ObjectIdentifier> = []
+        for l in attachedGameLayers where seen.insert(ObjectIdentifier(l)).inserted { out.append(l) }
+        for case let l as CAMetalLayer in metalLayer.sublayers ?? []
+            where seen.insert(ObjectIdentifier(l)).inserted {
+            out.append(l)
+        }
+        if let p = promotedGameLayer, seen.insert(ObjectIdentifier(p)).inserted { out.append(p) }
+        return out
+    }
+
     @objc dynamic var streamCaptureActive = false {
-        didSet { updateStreamLayers() }
+        didSet {
+            updateStreamLayers()
+            updateGameLayerPromotion()
+            refreshSkipScanoutDraw()
+        }
+    }
+
+    var inFullScreenTransition = false {
+        didSet {
+            if oldValue != inFullScreenTransition { updateGameLayerPromotion() }
+        }
     }
 
     private func updateStreamLayers() {
+        let current = allGameLayers
         if streamCaptureActive {
-            for (layer, policy) in streamLayerPolicies where layer.superlayer !== metalLayer {
+            let liveSet = Set(current.map(ObjectIdentifier.init))
+            for (layer, policy) in streamLayerPolicies where !liveSet.contains(ObjectIdentifier(layer)) {
                 layer.framebufferOnly = policy
                 streamLayerPolicies.removeValue(forKey: layer)
             }
-            for case let game as CAMetalLayer in metalLayer.sublayers ?? [] {
+            for game in current {
                 if streamLayerPolicies[game] == nil { streamLayerPolicies[game] = game.framebufferOnly }
                 game.framebufferOnly = false
             }
@@ -112,7 +281,7 @@ final class VMView: NSView {
 
     /// DXMT can set its own framebuffer policy after a layer was attached during capture.
     @objc func streamLayerChanged(_ layer: CAMetalLayer, framebufferOnly requested: NSNumber?) {
-        guard layer.superlayer === metalLayer else { return }
+        guard allGameLayers.contains(where: { $0 === layer }) else { return }
         if let requested {
             if streamCaptureActive { streamLayerPolicies[layer] = requested.boolValue }
             layer.framebufferOnly = streamCaptureActive ? false : requested.boolValue
@@ -121,8 +290,9 @@ final class VMView: NSView {
     }
 
     var streamCursor: (CGImage, CGRect)? {
-        guard !cursorLayer.isHidden, let glyph = guestCursorGlyph else { return nil }
-        return (glyph.image, cursorLayer.frame)
+        guard cursorTracking, guestCursorVisible, !cursorSuppressed,
+              let glyph = guestCursorGlyph, !lastCursorFrame.isEmpty else { return nil }
+        return (glyph.image, lastCursorFrame)
     }
     static let cursorLayerName = "steamac.cursor-overlay"
     private struct CursorGlyph {
@@ -136,16 +306,18 @@ final class VMView: NSView {
     private var guestCursorPosition: (x: Int, y: Int)?
     private var guestCursorWindow: (width: Int, height: Int)?
     private var guestCursorGlyph: CursorGlyph?
+    private var cursorImageGeneration: UInt64 = 0
+    private var cursorSuppressed = false
+    private var lastCursorFrame: CGRect = .zero
     /// X cursor bitmaps are small; cap guest input before multiplying dimensions.
     private static let maxCursorDimension = 256
     /// Re-applied by wmtr on attach, first present and release through gameLayersVisible's KVC setter.
     var onCursorTrackingChange: ((Bool) -> Void)?
     private(set) var cursorTracking = false
     var cursorOverlayVisible: Bool { !cursorLayer.isHidden }
-    /// Evaluated only when cursor presentation changes, not on pointer movement or each present.
     var cursorOverlayDiagnostic: String {
         guard let glyph = guestCursorGlyph, let window = guestCursorWindow else {
-            return "tracking=\(cursorTracking) image=none frame-pt=\(cursorLayer.frame)"
+            return "tracking=\(cursorTracking) image=none frame-pt=\(lastCursorFrame)"
         }
         let pixels = Self.cursorFrame(position: .zero,
                                       window: CGSize(width: window.width, height: window.height),
@@ -155,7 +327,13 @@ final class VMView: NSView {
                                       parent: .zero, flipped: true)
         return "tracking=\(cursorTracking) image=\(glyph.image.width)x\(glyph.image.height)"
             + " hotspot=\(glyph.xhot),\(glyph.yhot) window=\(window.width)x\(window.height)"
-            + " size-game-px=\(pixels.size) frame-pt=\(cursorLayer.frame)"
+            + " size-game-px=\(pixels.size) frame-pt=\(lastCursorFrame) metal-cursor=\(promotedGameLayer != nil)"
+    }
+
+    func setCursorSuppressed(_ suppressed: Bool) {
+        guard cursorSuppressed != suppressed else { return }
+        cursorSuppressed = suppressed
+        updateCursorLayer()
     }
 
     func guestCursorVisibility(_ visible: Bool) {
@@ -175,6 +353,9 @@ final class VMView: NSView {
                                       CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedFirst.rawValue)),
                                   provider: provider, decode: nil, shouldInterpolate: false,
                                   intent: .defaultIntent) else { return }
+        cursorImageGeneration &+= 1
+        WmtrHostBridge.setCursorImage(bgra, width: width, height: height, bytesPerRow: width * 4,
+                                      generation: cursorImageGeneration)
         guestCursorGlyph = CursorGlyph(image: image, xhot: max(0, min(xhot, width - 1)),
                                        yhot: max(0, min(yhot, height - 1)))
         updateCursorLayer()
@@ -193,39 +374,48 @@ final class VMView: NSView {
     init(frame: NSRect, renderer: Renderer, contentPixelSize: CGSize) {
         self.renderer = renderer
         self.contentPixelSize = contentPixelSize
+        self.scanoutView = ScanoutLayerView(frame: NSRect(origin: .zero, size: frame.size))
         super.init(frame: frame)
         let initialScale = NSScreen.main?.backingScaleFactor ?? 2
-        metalLayer.device = renderer.device
-        metalLayer.pixelFormat = Renderer.layerFormat
-        metalLayer.framebufferOnly = true
-        metalLayer.isOpaque = true
-        metalLayer.colorspace = CGColorSpace(name: CGColorSpace.sRGB)
-        metalLayer.contentsScale = initialScale
-        metalLayer.maximumDrawableCount = 3
-        metalLayer.displaySyncEnabled = true
-        metalLayer.allowsNextDrawableTimeout = true
-        metalLayer.backgroundColor = NSColor.black.cgColor
+        let ml = scanoutView.metalLayer
+        ml.device = renderer.device
+        ml.pixelFormat = Renderer.layerFormat
+        ml.framebufferOnly = true
+        ml.isOpaque = true
+        ml.colorspace = CGColorSpace(name: CGColorSpace.sRGB)
+        ml.contentsScale = initialScale
+        ml.maximumDrawableCount = 3
+        ml.displaySyncEnabled = true
+        ml.allowsNextDrawableTimeout = true
+        ml.backgroundColor = NSColor.black.cgColor
+        if frame.size.width > 0 && frame.size.height > 0 {
+            ml.drawableSize = CGSize(width: (frame.size.width * initialScale).rounded(),
+                                     height: (frame.size.height * initialScale).rounded())
+        }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         cursorLayer.isOpaque = false
         cursorLayer.backgroundColor = NSColor.clear.cgColor
         cursorLayer.name = Self.cursorLayerName
-        cursorLayer.zPosition = 1000   // above the remoted game CAMetalLayers, whatever their order
+        cursorLayer.zPosition = 1000   // above the remoted game CAMetalLayers when unpromoted
         cursorLayer.isHidden = true
         cursorLayer.contentsGravity = .resize
         cursorLayer.magnificationFilter = .nearest
         cursorLayer.minificationFilter = .nearest
         cursorLayer.contentsScale = initialScale
-        metalLayer.addSublayer(cursorLayer)
+        ml.addSublayer(cursorLayer)
         CATransaction.commit()
         wantsLayer = true
         layerContentsRedrawPolicy = .never
+        layer?.backgroundColor = nil
+        layer?.contents = nil
+        addSubview(scanoutView, positioned: .below, relativeTo: nil)
         renderer.onFirstOnScreen = { [weak self] in
             guard let self, MetalHUD.loaded else { return }
             self.hudAttached = true
-            // "default" first, so that "off" is a change.
             self.metalLayer.developerHUDProperties = ["mode": "default"]
-            Self.applyHUD(self.metalHUD, gameVisible: self.gameLayersVisible, main: self.metalLayer, mainAttached: true)
+            Self.applyHUD(self.metalHUD, gameVisible: self.gameLayersVisible, main: self.metalLayer,
+                          gameLayers: self.allGameLayers, mainAttached: true)
         }
     }
 
@@ -234,6 +424,22 @@ final class VMView: NSView {
     deinit {
         displayDiagnosticTimer?.invalidate()
         NotificationCenter.default.removeObserver(self)
+    }
+
+    func updateDisplayDiagnosticTimer() {
+        displayDiagnosticTimer?.invalidate()
+        displayDiagnosticTimer = nil
+        guard window != nil, PerfStats.shared != nil else { return }
+        let timer = Timer(timeInterval: PerfStats.period, repeats: true) { [weak self] _ in
+            guard PerfStats.shared != nil else {
+                self?.displayDiagnosticTimer?.invalidate()
+                self?.displayDiagnosticTimer = nil
+                return
+            }
+            self?.logDisplayConfiguration(reason: "perf sample")
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        displayDiagnosticTimer = timer
     }
 
     override func viewDidMoveToWindow() {
@@ -250,18 +456,12 @@ final class VMView: NSView {
         updateDrawableSize()
         logDisplayConfiguration(reason: "window attached")
         updateFramePacing()
-        // DXMT's game layer bypasses Renderer. Sample its actual policy, not the main
-        // scanout layer's policy, so a report can distinguish unsynced presents from
-        // a mismatched host mode. This does not drive rendering or change its cadence.
-        let timer = Timer(timeInterval: PerfStats.period, repeats: true) { [weak self] _ in
-            guard PerfStats.shared != nil else { return }
-            self?.logDisplayConfiguration(reason: "perf sample")
-        }
-        RunLoop.main.add(timer, forMode: .common)
-        displayDiagnosticTimer = timer
+        updateGameLayerPromotion()
+        updateDisplayDiagnosticTimer()
     }
 
     @objc private func displayConfigurationChanged(_ notification: Notification) {
+        syncBackingMetricsToHost()
         logDisplayConfiguration(reason: notification.name.rawValue)
         updateFramePacing()
     }
@@ -271,8 +471,7 @@ final class VMView: NSView {
     private var framePacingLogged = false
 
     /// Recomputed when the window changes screens or a screen's mode changes: whole refreshes
-    /// of this screen per guest frame. A variable-refresh screen reports its fastest refresh, so a
-    /// frame there is shown when it arrives once that minimum has passed.
+    /// of this screen per guest frame.
     private func updateFramePacing() {
         guard guestRefreshRate > 0, let screen = window?.screen else { return }
         let d = Renderer.minimumFrameDuration(guestRefresh: guestRefreshRate,
@@ -289,8 +488,6 @@ final class VMView: NSView {
             : "display pacing: guest frames shown at the next refresh (guest \(guestRefreshRate) Hz, host refresh \(range))")
     }
 
-    /// Mode refresh can be zero on variable-refresh screens: retain the AppKit interval
-    /// range and granularity rather than substituting an assumed 60/120 Hz clock.
     private func logDisplayConfiguration(reason: String) {
         guard let window, let screen = window.screen,
               let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else { return }
@@ -304,32 +501,57 @@ final class VMView: NSView {
                 + " hidden=\(layer.isHidden) sync=\(layer.displaySyncEnabled)"
                 + " drawables=\(layer.maximumDrawableCount) timeout=\(layer.allowsNextDrawableTimeout)"
         }
-        let games = (metalLayer.sublayers ?? []).compactMap { $0 as? CAMetalLayer }
+        let games = allGameLayers
         log("display pacing: \(reason); host \"\(screen.localizedName)\" id=\(id) builtin=\(CGDisplayIsBuiltin(id) != 0)"
             + " mode=\(hostMode) max-fps=\(screen.maximumFramesPerSecond)"
             + " refresh-ms min/max/granularity="
             + String(format: "%.3f/%.3f/%.3f", screen.minimumRefreshInterval * 1000,
                      screen.maximumRefreshInterval * 1000, screen.displayUpdateGranularity * 1000)
             + " backing-scale=\(window.backingScaleFactor) fullscreen=\(window.styleMask.contains(.fullScreen))"
+            + " promoted=\(promotedGameLayer != nil) scanout-hidden=\(scanoutView.isHidden)"
             + " guest-layer={\(policy(metalLayer))} game-visible=\(gameLayersVisible)"
             + " game-layers=[\(games.map { policy($0) }.joined(separator: "; "))]"
             + "; scanout perf shown is estimated, not DXMT game presentation timing")
     }
 
-    override func makeBackingLayer() -> CALayer { metalLayer }
     override var isOpaque: Bool { true }
     override var acceptsFirstResponder: Bool { true }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
+    override func layout() {
+        super.layout()
+        scanoutView.frame = bounds
+        gameHostView?.frame = bounds
+        syncBackingMetricsToHost()
+        updateDrawableSize()
+    }
+
     override func viewDidChangeBackingProperties() {
         super.viewDidChangeBackingProperties()
+        syncBackingMetricsToHost()
         updateDrawableSize()
         logDisplayConfiguration(reason: "backing properties changed")
     }
 
     override func setFrameSize(_ newSize: NSSize) {
         super.setFrameSize(newSize)
+        scanoutView.frame = bounds
+        gameHostView?.frame = bounds
+        syncBackingMetricsToHost()
         updateDrawableSize()
+    }
+
+    func syncBackingMetricsToHost() {
+        guard bounds.width > 0, bounds.height > 0 else { return }
+        let backing = convertToBacking(bounds.size)
+        let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
+        WmtrHostBridge.setViewBacking(
+            widthPx: UInt32(max(1, Int(backing.width.rounded()))),
+            heightPx: UInt32(max(1, Int(backing.height.rounded()))),
+            scale: Float(scale),
+            viewW: Float(bounds.width),
+            viewH: Float(bounds.height)
+        )
     }
 
     // Mouse events go to the controller (window.acceptsMouseMovedEvents delivers mouseMoved here).
@@ -362,22 +584,144 @@ final class VMView: NSView {
         CATransaction.setDisableActions(true)
         metalLayer.contentsScale = scale
         cursorLayer.contentsScale = scale
-        for case let game as CAMetalLayer in metalLayer.sublayers ?? [] {
-            Self.alignGameLayer(game, scale: scale, bounds: metalLayer.bounds)
+        for game in allGameLayers {
+            if game === promotedGameLayer {
+                if game.contentsScale != scale { game.contentsScale = scale }
+            } else {
+                Self.alignGameLayer(game, scale: scale, bounds: metalLayer.bounds)
+            }
         }
         CATransaction.commit()
-        let size = CGSize(width: (bounds.width * scale).rounded(), height: (bounds.height * scale).rounded())
+        let backing = convertToBacking(bounds.size)
+        let size = CGSize(width: backing.width.rounded(), height: backing.height.rounded())
         if size != metalLayer.drawableSize && size.width > 0 && size.height > 0 {
             metalLayer.drawableSize = size
             redraw()
         }
+        updateCursorLayer()
     }
 
     /// The topmost remoted game layer (DXMT): it would cover the guest's cursor.
     var activeGameLayer: CAMetalLayer? {
-        (metalLayer.sublayers ?? [])
-            .compactMap { $0 as? CAMetalLayer }
-            .last { !$0.isHidden }
+        promotedGameLayer ?? allGameLayers.last { !$0.isHidden }
+    }
+
+    /// Attach a remoted DXMT game layer (called on main thread by `wmtr_present_create_view`).
+    @objc func attachGameLayer(_ layer: CAMetalLayer) {
+        if !attachedGameLayers.contains(where: { $0 === layer }) {
+            attachedGameLayers.append(layer)
+        }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer.contentsGravity = .resizeAspect
+        layer.isOpaque = true
+        if (layer.backgroundColor?.alpha ?? 0) < 1 { layer.backgroundColor = NSColor.black.cgColor }
+        Self.alignGameLayer(layer, scale: metalLayer.contentsScale, bounds: metalLayer.bounds)
+        layer.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
+        layer.isHidden = !gameLayersVisible
+        if layer.superlayer !== metalLayer && promotedGameLayer !== layer {
+            metalLayer.addSublayer(layer)
+        }
+        CATransaction.commit()
+        syncTrackingAndPolicies()
+    }
+
+    /// Detach a single remoted DXMT game layer (called on main thread by `wmtr_present_release_view`).
+    @objc func removeGameLayer(_ layer: CAMetalLayer) {
+        attachedGameLayers.removeAll { $0 === layer }
+        if let savedPolicy = streamLayerPolicies.removeValue(forKey: layer) {
+            layer.framebufferOnly = savedPolicy
+        }
+        if promotedGameLayer === layer { demoteGameLayer() }
+        if layer.superlayer != nil { layer.removeFromSuperlayer() }
+        syncTrackingAndPolicies()
+    }
+
+    /// Detach all remoted DXMT game layers.
+    @objc func removeGameLayers() {
+        demoteGameLayer()
+        let copy = attachedGameLayers
+        attachedGameLayers.removeAll()
+        for l in copy {
+            if let saved = streamLayerPolicies.removeValue(forKey: l) { l.framebufferOnly = saved }
+            if l.superlayer != nil { l.removeFromSuperlayer() }
+        }
+        syncTrackingAndPolicies()
+    }
+
+    private func syncTrackingAndPolicies() {
+        updateStreamLayers()
+        updateGameLayerPromotion()
+        Self.applyHUD(metalHUD, gameVisible: gameLayersVisible, main: metalLayer,
+                      gameLayers: allGameLayers, mainAttached: hudAttached)
+        let tracking = gameLayersVisible && activeGameLayer != nil
+        if cursorTracking != tracking {
+            cursorTracking = tracking
+            guestCursorVisible = false
+            guestCursorPosition = nil
+            guestCursorGlyph = nil
+            onCursorTrackingChange?(tracking)
+        }
+        refreshSkipScanoutDraw()
+        controller?.refreshHostCursor()
+        updateCursorLayer()
+        onStreamChange?()
+    }
+
+    /// Promote a single fullscreen game CAMetalLayer into a dedicated `GameLayerHostView` (layer-backed)
+    /// and hide `ScanoutLayerView`, eliminating composited layers above/below it for WindowServer D2D.
+    func updateGameLayerPromotion() {
+        let canPromote = gameLayersVisible
+            && attachedGameLayers.count == 1
+            && !streamCaptureActive
+            && !inFullScreenTransition
+            && (window?.styleMask.contains(.fullScreen) == true)
+        if canPromote, let target = attachedGameLayers.first {
+            if promotedGameLayer !== target {
+                if promotedGameLayer != nil { demoteGameLayer() }
+                promote(target)
+            }
+        } else if promotedGameLayer != nil {
+            demoteGameLayer()
+        }
+        refreshSkipScanoutDraw()
+    }
+
+    private func promote(_ layer: CAMetalLayer) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer.removeFromSuperlayer()
+        layer.isHidden = false
+        layer.isOpaque = true
+        layer.backgroundColor = NSColor.black.cgColor
+        let host = GameLayerHostView(frame: bounds, layer: layer)
+        addSubview(host, positioned: .above, relativeTo: scanoutView)
+        scanoutView.isHidden = true
+        cursorLayer.isHidden = true
+        promotedGameLayer = layer
+        gameHostView = host
+        CATransaction.commit()
+        syncBackingMetricsToHost()
+        updateCursorLayer()
+    }
+
+    private func demoteGameLayer() {
+        guard let layer = promotedGameLayer, let host = gameHostView else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        host.removeFromSuperview()
+        gameHostView = nil
+        promotedGameLayer = nil
+        scanoutView.isHidden = false
+        if attachedGameLayers.contains(where: { $0 === layer }) {
+            layer.frame = metalLayer.bounds
+            layer.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
+            layer.isHidden = !gameLayersVisible
+            metalLayer.addSublayer(layer)
+        }
+        CATransaction.commit()
+        updateCursorLayer()
+        if scanoutView.isHidden == false { redraw() }
     }
 
     /// gamescope's GetDesiredSize clamps 36 * floor(H / 720) to 36...256. getTexture
@@ -401,29 +745,64 @@ final class VMView: NSView {
     }
 
     private func updateCursorLayer() {
-        guard cursorTracking, guestCursorVisible,
+        let metalCursorMode = (promotedGameLayer != nil)
+        guard cursorTracking, guestCursorVisible, !cursorSuppressed,
               let position = guestCursorPosition,
               let window = guestCursorWindow, window.width > 0, window.height > 0,
               let glyph = guestCursorGlyph,
               let game = activeGameLayer,
               game.drawableSize.width > 0, game.drawableSize.height > 0 else {
-            guard !cursorLayer.isHidden || cursorLayer.contents != nil else { return }
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            cursorLayer.isHidden = true
-            cursorLayer.contents = nil
-            CATransaction.commit()
-            controller?.refreshHostCursor()
-            onStreamChange?()
+            lastCursorFrame = .zero
+            WmtrHostBridge.setCursorState(visible: false, suppressed: cursorSuppressed,
+                                          normX: 0, normY: 0, normW: 0, normH: 0)
+            if !cursorLayer.isHidden || cursorLayer.contents != nil {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                cursorLayer.isHidden = true
+                cursorLayer.contents = nil
+                CATransaction.commit()
+                controller?.refreshHostCursor()
+                onStreamChange?()
+            }
             return
         }
-        // wmtr uses resizeAspect; map the window-relative hotspot through the actual drawable.
-        let shown = game.convert(Renderer.fit(content: game.drawableSize, in: game.bounds), to: metalLayer)
+
+        let targetBounds = metalCursorMode ? bounds : metalLayer.bounds
+        let shown: CGRect = metalCursorMode
+            ? Renderer.fit(content: game.drawableSize, in: bounds)
+            : game.convert(Renderer.fit(content: game.drawableSize, in: game.bounds), to: metalLayer)
+        let flipped = metalCursorMode ? false : metalLayer.isGeometryFlipped
         let frame = Self.cursorFrame(position: CGPoint(x: position.x, y: position.y),
                                      window: CGSize(width: window.width, height: window.height),
                                      image: CGSize(width: glyph.image.width, height: glyph.image.height),
                                      hotspot: CGPoint(x: glyph.xhot, y: glyph.yhot), shown: shown,
-                                     parent: metalLayer.bounds, flipped: metalLayer.isGeometryFlipped)
+                                     parent: targetBounds, flipped: flipped)
+        lastCursorFrame = frame
+
+        if targetBounds.width > 0, targetBounds.height > 0 {
+            let nx = Float(frame.minX / targetBounds.width)
+            let ny = flipped
+                ? Float(frame.minY / targetBounds.height)
+                : Float((targetBounds.height - frame.maxY) / targetBounds.height)
+            let nw = Float(frame.width / targetBounds.width)
+            let nh = Float(frame.height / targetBounds.height)
+            WmtrHostBridge.setCursorState(visible: metalCursorMode, suppressed: cursorSuppressed,
+                                          normX: nx, normY: ny, normW: nw, normH: nh)
+        }
+
+        if metalCursorMode {
+            if !cursorLayer.isHidden {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                cursorLayer.isHidden = true
+                cursorLayer.contents = nil
+                CATransaction.commit()
+            }
+            controller?.refreshHostCursor()
+            onStreamChange?()
+            return
+        }
+
         guard cursorLayer.isHidden || cursorLayer.superlayer !== metalLayer
                 || cursorLayer.frame != frame || (cursorLayer.contents as AnyObject?) !== glyph.image else { return }
         let wasHidden = cursorLayer.isHidden
@@ -440,28 +819,28 @@ final class VMView: NSView {
 
     /// `stamp`: the guest flush of a new frame (perf stats), empty for a plain redraw.
     func redraw(stamp: PerfStats.FrameStamp = .init()) {
-        renderer.draw(to: metalLayer, stamp: stamp)
-        updateCursorLayer()
+        if !shouldSkipScanoutDraw {
+            renderer.draw(to: metalLayer, stamp: stamp)
+        }
+        if Thread.isMainThread { updateCursorLayer() }
     }
 
-    /// Layers that other code adds on top of the guest picture (the remoted game's own CAMetalLayer,
-    /// wmtr with WMTR_PRESENT=overlay) are shown only while a game has the guest's focus, so the Steam
-    /// UI or the desktop stays visible when the game is in the background. Read by the presenter (KVC)
-    /// for layers added later.
     @objc dynamic var gameLayersVisible = false {
         didSet {
-            Self.applyGameLayers(visible: gameLayersVisible, in: metalLayer)
+            Self.applyGameLayers(visible: gameLayersVisible, layers: allGameLayers, parent: metalLayer)
+            updateGameLayerPromotion()
             updateStreamLayers()
-            Self.applyHUD(metalHUD, gameVisible: gameLayersVisible, main: metalLayer, mainAttached: hudAttached)
+            Self.applyHUD(metalHUD, gameVisible: gameLayersVisible, main: metalLayer,
+                          gameLayers: allGameLayers, mainAttached: hudAttached)
             let tracking = gameLayersVisible && activeGameLayer != nil
             if cursorTracking != tracking {
                 cursorTracking = tracking
-                // Never flash cached state when another game takes over.
                 guestCursorVisible = false
                 guestCursorPosition = nil
                 guestCursorGlyph = nil
                 onCursorTrackingChange?(tracking)
             }
+            refreshSkipScanoutDraw()
             controller?.refreshHostCursor()
             updateCursorLayer()
             if oldValue != gameLayersVisible { onStreamChange?() }
@@ -474,9 +853,14 @@ final class VMView: NSView {
     }
 
     static func applyGameLayers(visible: Bool, in parent: CALayer) {
+        let layers = (parent.sublayers ?? []).compactMap { $0 as? CAMetalLayer }
+        applyGameLayers(visible: visible, layers: layers, parent: parent)
+    }
+
+    private static func applyGameLayers(visible: Bool, layers: [CAMetalLayer], parent: CALayer) {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        for case let layer as CAMetalLayer in parent.sublayers ?? [] {
+        for layer in layers {
             layer.isHidden = !visible
             if visible {
                 if layer.isOpaque && layer.opacity == 1 && (layer.backgroundColor?.alpha ?? 0) < 1 {
@@ -488,26 +872,28 @@ final class VMView: NSView {
         CATransaction.commit()
     }
 
-    /// Metal Performance HUD shown (WindowController). libMTLHud attaches to a layer once a
-    /// drawable has reached the screen, starts shown (MTL_HUD_ENABLED) and then acts only on
-    /// changes of developerHUDProperties["mode"]; the setting applies from then on. Read by the
-    /// presenter (KVC) for game layers added later.
     @objc dynamic var metalHUD = false {
-        didSet { Self.applyHUD(metalHUD, gameVisible: gameLayersVisible, main: metalLayer, mainAttached: hudAttached) }
+        didSet {
+            Self.applyHUD(metalHUD, gameVisible: gameLayersVisible, main: metalLayer,
+                          gameLayers: allGameLayers, mainAttached: hudAttached)
+        }
     }
     private var hudAttached = false
 
-    /// One HUD at a time: on the game layer (the lean path's remoted CAMetalLayer) while it is shown,
-    /// else on the guest picture. Game layers get "default" before the wanted mode, so that "off" is a
-    /// change for a HUD that attached showing; a game layer is visible here only after it presented.
-    /// Nothing without libMTLHud injected at boot (MetalHUD).
     static func applyHUD(_ on: Bool, gameVisible: Bool, main: CAMetalLayer, mainAttached: Bool,
                          injected: Bool = MetalHUD.loaded) {
-        guard injected else { return }
         let game = (main.sublayers ?? []).compactMap { $0 as? CAMetalLayer }
-        let onGame = on && gameVisible && !game.isEmpty
+        applyHUD(on, gameVisible: gameVisible, main: main, gameLayers: game,
+                 mainAttached: mainAttached, injected: injected)
+    }
+
+    static func applyHUD(_ on: Bool, gameVisible: Bool, main: CAMetalLayer,
+                         gameLayers: [CAMetalLayer], mainAttached: Bool,
+                         injected: Bool = MetalHUD.loaded) {
+        guard injected else { return }
+        let onGame = on && gameVisible && !gameLayers.isEmpty
         if mainAttached { main.developerHUDProperties = ["mode": on && !onGame ? "default" : "off"] }
-        for layer in game {
+        for layer in gameLayers {
             layer.developerHUDProperties = ["mode": "default"]
             if !onGame { layer.developerHUDProperties = ["mode": "off"] }
         }
@@ -532,7 +918,5 @@ final class VMView: NSView {
 
 /// Host-side pointer input setup for the VM process.
 enum PointerInput {
-    /// Deliver every mouse move as it comes instead of coalescing moves into one per display frame:
-    /// up to a refresh of latency taken off pointer motion (the guest gets relative input either way).
     static func configure() { NSEvent.isMouseCoalescingEnabled = false }
 }

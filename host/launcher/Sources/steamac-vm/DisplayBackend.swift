@@ -1,5 +1,6 @@
 import CKrun
 import Foundation
+import Metal
 import os
 
 /// One CPU frame buffer handed to libkrun's GPU thread (filled by rutabaga transfer_read).
@@ -12,6 +13,9 @@ final class FrameBuffer {
     let height: Int
     let stride: Int
     let format: UInt32
+    let metalBuffer: MTLBuffer?
+    private var gpuLock = os_unfair_lock()
+    private var gpuUser: MTLCommandBuffer?
 
     init(width: Int, height: Int, format: UInt32) {
         self.width = width
@@ -19,11 +23,59 @@ final class FrameBuffer {
         self.stride = width * 4
         self.format = format
         self.size = stride * height
-        ptr = UnsafeMutableRawPointer.allocate(byteCount: max(size, 1), alignment: 16384)
-        ptr.initializeMemory(as: UInt8.self, repeating: 0, count: max(size, 1))
+        let allocBytes = max(size, 16384)
+        if let dev = DisplayBackend.metalDevice,
+           let buf = dev.makeBuffer(length: allocBytes, options: .storageModeShared) {
+            self.metalBuffer = buf
+            self.ptr = buf.contents()
+        } else {
+            self.metalBuffer = nil
+            let p = UnsafeMutableRawPointer.allocate(byteCount: max(size, 1), alignment: 16384)
+            p.initializeMemory(as: UInt8.self, repeating: 0, count: max(size, 1))
+            self.ptr = p
+        }
     }
 
-    deinit { ptr.deallocate() }
+    deinit {
+        if metalBuffer == nil {
+            ptr.deallocate()
+        }
+    }
+
+    func markGPUUse(_ cb: MTLCommandBuffer) {
+        os_unfair_lock_lock(&gpuLock)
+        gpuUser = cb
+        os_unfair_lock_unlock(&gpuLock)
+    }
+
+    var isGPUBusy: Bool {
+        os_unfair_lock_lock(&gpuLock)
+        let cb = gpuUser
+        if let cb, cb.status == .completed { gpuUser = nil }
+        os_unfair_lock_unlock(&gpuLock)
+        return cb.map { $0.status != .completed } ?? false
+    }
+
+    func waitForGPU() {
+        os_unfair_lock_lock(&gpuLock)
+        let cb = gpuUser
+        os_unfair_lock_unlock(&gpuLock)
+        cb?.waitUntilCompleted()
+    }
+
+    func makeLinearTexture(device: MTLDevice, pixelFormat: MTLPixelFormat,
+                           swizzle: MTLTextureSwizzleChannels) -> MTLTexture? {
+        guard width > 0, height > 0,
+              let buf = metalBuffer, buf.device === device else { return nil }
+        let align = device.minimumLinearTextureAlignment(for: pixelFormat)
+        guard align > 0, stride % align == 0 else { return nil }
+        let td = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: pixelFormat, width: width,
+                                                          height: height, mipmapped: false)
+        td.usage = .shaderRead
+        td.storageMode = .shared
+        td.swizzle = swizzle
+        return buf.makeTexture(descriptor: td, offset: 0, bytesPerRow: stride)
+    }
 }
 
 /// Pixel formats libkrun can hand us (virtio-gpu format numbers; names are byte order in memory).
@@ -91,13 +143,14 @@ final class Scanout {
     private var ready: Int?
     private var displaying: Int?
     private var lastPresented: Int?
+    private var probing: Int?
     private var damage: DamageRect?
     private var fullDamage = true
     private(set) var generation = 0
     private(set) var enabled = false
     private(set) var presented: UInt64 = 0
 
-    static let bufferCount = 3
+    static let bufferCount = 6
 
     init(id: UInt32) { self.id = id }
 
@@ -115,7 +168,7 @@ final class Scanout {
                 return false
             }
             buffers = (0..<Scanout.bufferCount).map { _ in FrameBuffer(width: width, height: height, format: format) }
-            writing = nil; ready = nil; displaying = nil; lastPresented = nil
+            writing = nil; ready = nil; displaying = nil; lastPresented = nil; probing = nil
             damage = nil; fullDamage = true
             generation += 1
             return true
@@ -126,7 +179,7 @@ final class Scanout {
         locked {
             enabled = false
             buffers = []
-            writing = nil; ready = nil; displaying = nil; lastPresented = nil
+            writing = nil; ready = nil; displaying = nil; lastPresented = nil; probing = nil
             damage = nil; fullDamage = true
             generation += 1
         }
@@ -137,13 +190,22 @@ final class Scanout {
     }
 
     func alloc() -> (Int32, UnsafeMutableRawPointer, Int)? {
-        locked {
-            guard !buffers.isEmpty else { return nil }
-            for i in 0..<buffers.count where i != ready && i != displaying && i != lastPresented {
-                writing = i
-                return (Int32(i), buffers[i].ptr, buffers[i].size)
+        while true {
+            var busyFallback: FrameBuffer?
+            let res: (Int32, UnsafeMutableRawPointer, Int)? = locked {
+                guard !buffers.isEmpty else { return nil }
+                for i in 0..<buffers.count where i != ready && i != displaying && i != lastPresented && i != probing {
+                    if !buffers[i].isGPUBusy {
+                        writing = i
+                        return (Int32(i), buffers[i].ptr, buffers[i].size)
+                    }
+                    if busyFallback == nil { busyFallback = buffers[i] }
+                }
+                return nil
             }
-            return nil
+            if let res { return res }
+            guard let busyFallback else { return nil }
+            busyFallback.waitForGPU()
         }
     }
 
@@ -212,11 +274,20 @@ final class Scanout {
     /// it is safe to sample it after the lock is dropped (the 2560 scattered reads must not hold
     /// the lock the GPU present worker takes).
     func probe(sampleIfNewerThan seen: UInt64) -> Probe {
-        let (p, sample) = locked { () -> (Probe, FrameBuffer?) in
+        let (p, sample, gen) = locked { () -> (Probe, FrameBuffer?, Int) in
             let p = Probe(enabled: enabled, hasPicture: lastPresented != nil, presented: presented, dark: nil)
-            return (p, lastPresented.flatMap { presented != seen ? buffers[$0] : nil })
+            if let idx = lastPresented, presented != seen {
+                probing = idx
+                return (p, buffers[idx], generation)
+            }
+            return (p, nil, generation)
         }
         guard let frame = sample else { return p }
+        defer {
+            locked {
+                if generation == gen { probing = nil }
+            }
+        }
         var result = p
         result.dark = Scanout.darkFraction(frame)
         return result
@@ -251,6 +322,7 @@ protocol DisplaySink: AnyObject {
 /// libkrun display backend (KRUN_DISPLAY_FEATURE_BASIC_FRAMEBUFFER), all callbacks arrive on
 /// libkrun's GPU worker thread.
 final class DisplayBackend {
+    static let metalDevice: MTLDevice? = MTLCreateSystemDefaultDevice()
     let scanouts: [Scanout] = (0..<UInt32(KRUN_MAX_DISPLAYS)).map { Scanout(id: $0) }
     weak var sink: DisplaySink?
     var verbose = false

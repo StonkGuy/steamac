@@ -196,6 +196,8 @@ struct ReportContext {
     var controllerDiagnostics: (() -> String)?
     /// After an unexpected VM exit: what happened ("VM process crashed (SIGABRT)").
     var exitSummary: String?
+    /// Pre-sheet Direct-to-Display snapshot captured before presenting the report sheet.
+    var gameModeSnapshot: String? = nil
 }
 
 /// One report folder: ~/Library/Logs/es.fxgam.steamac/reports/<yyyy-MM-dd-HHmmss>-<id>/.
@@ -240,7 +242,7 @@ final class ReportBundle: @unchecked Sendable {
         }
         if choices.launcherLogs {
             let window = NSApp.windows.first { $0.contentView is VMView }
-            b.write("game-mode.txt", GameModeDiagnostics.snapshot(window: window))
+            b.write("game-mode.txt", context.gameModeSnapshot ?? GameModeDiagnostics.snapshot(window: window))
         }
         status(choices.launcherLogs ? String(localized: "Collecting launcher logs…") : String(localized: "Collecting system information…"))
         await Task.detached { b.writeHostFiles() }.value

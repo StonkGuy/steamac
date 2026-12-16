@@ -286,7 +286,12 @@ final class ReportSheet {
             c.window.makeKeyAndOrderFront(nil)
             return c.model
         }
-        let model = ReportModel(context: context)
+        var effectiveContext = context
+        if effectiveContext.gameModeSnapshot == nil {
+            let vmWindow = (parent.contentView is VMView) ? parent : NSApp.windows.first { $0.contentView is VMView }
+            effectiveContext.gameModeSnapshot = GameModeDiagnostics.snapshot(window: vmWindow)
+        }
+        let model = ReportModel(context: effectiveContext)
         let host = NSHostingController(rootView: ReportView(model: model))
         host.sizingOptions = [.preferredContentSize]
         let w = NSWindow(contentViewController: host)
