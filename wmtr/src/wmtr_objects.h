@@ -94,6 +94,10 @@ static void object_drop_finish(struct wmtr_host *h, uint64_t obj, const struct d
       os_unfair_lock_unlock(&h->object_lock);
     }
   }
+  if (out->dropped_last) {
+    patha_forget_obj(obj);
+    fx_drop_cb(obj);
+  }
   if (out->was_layer && out->dropped_last) {
     ready_layer_clear(h, obj);
     display_invalidate_layer(h, obj);
@@ -261,12 +265,14 @@ static int object_field(struct object_walk *w, obj_handle_t *field) {
     return 1;
   }
   if (!e || !e->refs) {
-    if (w->mode == OBJECT_VALIDATE) return object_unknown_ok(w, value);
+    if (w->mode == OBJECT_VALIDATE || w->mode == OBJECT_RESOLVE_AND_VALIDATE)
+      return object_unknown_ok(w, value);
     /* lease what validation let through: UNLEASE releases every non-plain field */
     if (!object_plain_field(w, field)) [(id)value retain];
     return 1;
   }
-  if (w->mode == OBJECT_VALIDATE && w->call == 1 && e->refs == e->pool_refs) {
+  if ((w->mode == OBJECT_VALIDATE || w->mode == OBJECT_RESOLVE_AND_VALIDATE) &&
+      w->call == 1 && e->refs == e->pool_refs) {
     LOG(0, "call 1: release of borrowed object %llx without retain; refusing call\n", (unsigned long long)value);
     return 0;
   }

@@ -86,5 +86,7 @@ void wmtr_vr_note_signal(struct wmtr_vr *vr, uint64_t event, uint64_t value);
 void wmtr_host_set_vr(struct wmtr_host *h, struct wmtr_vr *vr);
 /* the context's VR link (WMTR_VR_FD: the process-wide shared one), or NULL */
 struct wmtr_vr *wmtr_host_vr(struct wmtr_host *h);
+/* Fallback signal path from wmtr_host (call 103 / error recovery) serialized via vr->gate when vr != NULL */
+void wmtr_vr_signal_fallback(struct wmtr_vr *vr, void *ev, uint64_t val);
 
 #endif

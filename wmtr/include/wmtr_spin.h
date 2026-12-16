@@ -12,6 +12,7 @@
 #define WMTR_SPIN_H
 #include <stdint.h>
 #include <stdlib.h>
+#include <errno.h>
 #include <time.h>
 #if defined(__x86_64__) || defined(__i386__)
 #include <pthread.h>
@@ -76,12 +77,16 @@ static void
 wmtr_tsc_calibrate(void) {
   uint64_t t0 = wmtr_now_ns();
   uint64_t c0 = wmtr_cycles();
-  struct timespec ts = {0, 2000000};
-  nanosleep(&ts, NULL);
+  struct timespec ts = {0, 2000000}, rem = {0, 0};
+  while (nanosleep(&ts, &rem) < 0 && errno == EINTR) ts = rem;
   uint64_t t1 = wmtr_now_ns();
   uint64_t c1 = wmtr_cycles();
   uint64_t dt = t1 - t0, dc = c1 - c0;
+#ifdef __SIZEOF_INT128__
   uint64_t hz = (dt >= 500000ull && dc > 0) ? (uint64_t)(((__uint128_t)dc * 1000000000ull) / dt) : 0;
+#else
+  uint64_t hz = (dt >= 500000ull && dc > 0) ? (uint64_t)(((long double)dc * 1000000000.0L) / (long double)dt) : 0;
+#endif
   __atomic_store_n(&wmtr_tsc_hz, hz, __ATOMIC_RELEASE);
 }
 
@@ -90,7 +95,11 @@ wmtr_ns_to_cycles(uint64_t ns) {
   pthread_once(&wmtr_tsc_once, wmtr_tsc_calibrate);
   uint64_t hz = __atomic_load_n(&wmtr_tsc_hz, __ATOMIC_ACQUIRE);
   if (!hz) return 0;
+#ifdef __SIZEOF_INT128__
   return (uint64_t)(((__uint128_t)ns * hz) / 1000000000ull);
+#else
+  return (uint64_t)(((long double)ns * (long double)hz) / 1000000000.0L);
+#endif
 }
 #else
 static inline uint64_t wmtr_cycles(void) { return wmtr_now_ns(); }

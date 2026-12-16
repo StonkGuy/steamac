@@ -30,6 +30,30 @@
 
 static os_unfair_lock fx_lock = OS_UNFAIR_LOCK_INIT;
 static _Atomic uint64_t fx_cfg_gen = 1;
+static _Atomic uint32_t fx_live_contexts = 0;
+static _Atomic uint32_t fx_edr_bits = 0x3f800000u; /* 1.0f */
+
+static void fx_context_attach(void) {
+  atomic_fetch_add_explicit(&fx_live_contexts, 1u, memory_order_relaxed);
+}
+
+static void fx_context_detach(void) {
+  atomic_fetch_sub_explicit(&fx_live_contexts, 1u, memory_order_acq_rel);
+}
+
+static void fx_set_edr_scale(float s) {
+  if (!isfinite(s) || s < 1.0f) s = 1.0f;
+  uint32_t b;
+  memcpy(&b, &s, sizeof b);
+  atomic_store_explicit(&fx_edr_bits, b, memory_order_relaxed);
+}
+
+static float fx_get_edr_scale(void) {
+  uint32_t b = atomic_load_explicit(&fx_edr_bits, memory_order_relaxed);
+  float s = 1.0f;
+  memcpy(&s, &b, sizeof s);
+  return (isfinite(s) && s >= 1.0f) ? s : 1.0f;
+}
 static struct {
   int spatial;
   int frame_interp;
@@ -80,21 +104,31 @@ wmtr_cursor_set_image(const void *bgra_premul, uint32_t width, uint32_t height, 
       cursor_st.w = width;
       cursor_st.h = height;
       cursor_st.bpr = (uint32_t)row_bytes;
-      cursor_st.gen = generation ? generation : (cursor_st.gen + 1);
     }
   }
+  cursor_st.gen = generation ? generation : (cursor_st.gen + 1);
   os_unfair_lock_unlock(&cursor_lock);
 }
 
 __attribute__((visibility("default"))) void
 wmtr_cursor_set_state(int visible, int suppressed, float norm_x, float norm_y, float norm_w, float norm_h) {
   os_unfair_lock_lock(&cursor_lock);
-  cursor_st.visible = visible ? 1 : 0;
-  cursor_st.suppressed = suppressed ? 1 : 0;
-  cursor_st.norm_x = norm_x;
-  cursor_st.norm_y = norm_y;
-  cursor_st.norm_w = norm_w;
-  cursor_st.norm_h = norm_h;
+  if (!isfinite(norm_x) || !isfinite(norm_y) || !isfinite(norm_w) || !isfinite(norm_h) ||
+      norm_w <= 0.0f || norm_h <= 0.0f) {
+    cursor_st.visible = 0;
+    cursor_st.suppressed = suppressed ? 1 : 0;
+    cursor_st.norm_x = 0.0f;
+    cursor_st.norm_y = 0.0f;
+    cursor_st.norm_w = 0.0f;
+    cursor_st.norm_h = 0.0f;
+  } else {
+    cursor_st.visible = visible ? 1 : 0;
+    cursor_st.suppressed = suppressed ? 1 : 0;
+    cursor_st.norm_x = norm_x;
+    cursor_st.norm_y = norm_y;
+    cursor_st.norm_w = norm_w;
+    cursor_st.norm_h = norm_h;
+  }
   os_unfair_lock_unlock(&cursor_lock);
 }
 
@@ -267,7 +301,9 @@ fx_pso_for_locked(struct fx_dev_cache *dc, MTLPixelFormat pf) {
 }
 
 static void
-fx_ensure_dummies_locked(struct fx_dev_cache *dc, id<MTLCommandQueue> q, MTLTextureUsage d_usage, MTLTextureUsage m_usage) {
+fx_ensure_dummies_locked(struct fx_dev_cache *dc, id<MTLCommandQueue> q, MTLTextureUsage d_usage, MTLTextureUsage m_usage,
+                         id<MTLCommandBuffer> *dummy_cb_out) {
+  if (dummy_cb_out) *dummy_cb_out = nil;
   if (!dc || !dc->dev) return;
   d_usage |= MTLTextureUsageShaderRead;
   m_usage |= MTLTextureUsageShaderRead;
@@ -308,7 +344,7 @@ fx_ensure_dummies_locked(struct fx_dev_cache *dc, id<MTLCommandQueue> q, MTLText
      destinationOrigin:MTLOriginMake(0, 0, 0)];
     [be endEncoding];
     [cb commit];
-    [cb waitUntilCompleted];
+    if (dummy_cb_out && cb) *dummy_cb_out = [cb retain];
   }
   [buf release];
   [cq release];
@@ -418,9 +454,10 @@ fx_encode_cursor(id<MTLRenderCommandEncoder> enc, id<MTLDevice> dev, MTLPixelFor
   os_unfair_lock_lock(&fx_lock);
   struct fx_dev_cache *dc = fx_dev_for_locked(dev);
   struct fx_pso_ent *pe = fx_pso_for_locked(dc, pf);
-  int need_upload = (dc && dc->cursor_tex_gen != gen);
+  id<MTLRenderPipelineState> cursor_pso = (pe && pe->cursor_pso) ? [pe->cursor_pso retain] : nil;
+  int need_upload = (dc && cursor_pso && dc->cursor_tex_gen != gen);
   os_unfair_lock_unlock(&fx_lock);
-  if (!pe || !pe->cursor_pso) return;
+  if (!cursor_pso) return;
 
   if (need_upload) {
     os_unfair_lock_lock(&cursor_lock);
@@ -451,26 +488,30 @@ fx_encode_cursor(id<MTLRenderCommandEncoder> enc, id<MTLDevice> dev, MTLPixelFor
   }
 
   os_unfair_lock_lock(&fx_lock);
-  id<MTLTexture> ctex = [dc->cursor_tex retain];
+  id<MTLTexture> ctex = (dc && dc->cursor_tex) ? [dc->cursor_tex retain] : nil;
   os_unfair_lock_unlock(&fx_lock);
-  if (!ctex) return;
+  if (!ctex) { [cursor_pso release]; return; }
 
+  float edr = (pf == MTLPixelFormatRGBA16Float) ? fx_get_edr_scale() : 1.0f;
   struct cursor_draw_params uni = {
       {x0, y0, x1, y1},
       {(float)tex_w, (float)tex_h},
-      1.0f,
+      edr,
       fx_cursor_mode_for_pf(pf)
   };
   MTLViewport vp = {0, 0, (double)tex_w, (double)tex_h, 0.0, 1.0};
   MTLScissorRect full_sc = {0, 0, tex_w, tex_h};
   [enc setViewport:vp];
   [enc setScissorRect:(set_cursor_scissor ? sc : full_sc)];
-  [enc setRenderPipelineState:pe->cursor_pso];
+  [enc setCullMode:MTLCullModeNone];
+  [enc setTriangleFillMode:MTLTriangleFillModeFill];
+  [enc setRenderPipelineState:cursor_pso];
   [enc setVertexBytes:&uni length:sizeof uni atIndex:0];
   [enc setFragmentBytes:&uni length:sizeof uni atIndex:0];
   [enc setFragmentTexture:ctex atIndex:0];
   [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
   [ctex release];
+  [cursor_pso release];
 }
 
 static void
@@ -498,8 +539,9 @@ fx_encode_quad_and_cursor(id<MTLCommandBuffer> cb, id<MTLTexture> src, id<MTLTex
   os_unfair_lock_lock(&fx_lock);
   struct fx_dev_cache *dc = fx_dev_for_locked(dst.device);
   struct fx_pso_ent *pe = fx_pso_for_locked(dc, dst.pixelFormat);
+  id<MTLRenderPipelineState> quad_pso = (pe && pe->quad_pso) ? [pe->quad_pso retain] : nil;
   os_unfair_lock_unlock(&fx_lock);
-  if (!pe || !pe->quad_pso) return;
+  if (!quad_pso) return;
 
   uint32_t sw = (uint32_t)src.width, sh = (uint32_t)src.height;
   uint32_t dw = (uint32_t)dst.width, dh = (uint32_t)dst.height;
@@ -510,7 +552,7 @@ fx_encode_quad_and_cursor(id<MTLCommandBuffer> cb, id<MTLTexture> src, id<MTLTex
     if (ar_d > ar_s + 1e-4) fx = (float)(ar_s / ar_d);
     else if (ar_s > ar_d + 1e-4) fy = (float)(ar_d / ar_s);
   }
-  int letterbox = (fx < 0.999f || fy < 0.999f);
+  int letterbox = (fx < 1.0f || fy < 1.0f);
 
   MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
   rpd.colorAttachments[0].texture = dst;
@@ -518,17 +560,20 @@ fx_encode_quad_and_cursor(id<MTLCommandBuffer> cb, id<MTLTexture> src, id<MTLTex
   rpd.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 1.0);
   rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
   id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
-  if (!enc) return;
+  if (!enc) { [quad_pso release]; return; }
 
   float dstRect[4] = {-fx, -fy, fx, fy};
   MTLViewport vp = {0, 0, (double)dw, (double)dh, 0.0, 1.0};
   MTLScissorRect sc = {0, 0, dw, dh};
   [enc setViewport:vp];
   [enc setScissorRect:sc];
-  [enc setRenderPipelineState:pe->quad_pso];
+  [enc setCullMode:MTLCullModeNone];
+  [enc setTriangleFillMode:MTLTriangleFillModeFill];
+  [enc setRenderPipelineState:quad_pso];
   [enc setVertexBytes:dstRect length:sizeof dstRect atIndex:0];
   [enc setFragmentTexture:src atIndex:0];
   [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+  [quad_pso release];
 
   fx_encode_cursor(enc, dst.device, dst.pixelFormat, dw, dh, drawable_matches_view, 0);
   [enc endEncoding];
@@ -567,7 +612,7 @@ patha_record_drawable(id drawable) {
     if (patha_drawables[i].tex == key) { empty = i; break; }
     if (!patha_drawables[i].tex && empty < 0) empty = i;
   }
-  int slot = empty >= 0 ? empty : (int)(key % 16);
+  int slot = empty >= 0 ? empty : (int)((key >> 4) % 16);
   patha_drawables[slot] = (struct active_drawable_ent){
       key, (uint64_t)(uintptr_t)layer, drawable,
       (uint32_t)tex.width, (uint32_t)tex.height, tex.pixelFormat, 0
@@ -594,7 +639,10 @@ patha_lookup_tex(uint64_t tex_key, CAMetalLayer **layer_out, id *drawable_out) {
 static void
 patha_on_render_enc(id<MTLRenderCommandEncoder> enc, const struct WMTRenderPassInfo *info) {
   if (!enc || !info) return;
-  if (!info->colors[0].texture || info->depth.texture || info->stencil.texture) return;
+  if (!info->colors[0].texture || info->depth.texture || info->stencil.texture || info->visibility_buffer) return;
+  if (info->colors[0].level != 0 || info->colors[0].slice != 0) return;
+  for (int i = 1; i < 8; i++)
+    if (info->colors[i].texture) return;
   id<MTLTexture> t0 = (id<MTLTexture>)(uintptr_t)info->colors[0].texture;
   if (t0.sampleCount > 1) return;
   uint64_t tkey = (uint64_t)info->colors[0].texture;
@@ -608,16 +656,33 @@ patha_on_render_enc(id<MTLRenderCommandEncoder> enc, const struct WMTRenderPassI
     }
   }
   if (is_drv) {
+    if (info->render_target_width && info->render_target_width < w) w = info->render_target_width;
+    if (info->render_target_height && info->render_target_height < h) h = info->render_target_height;
     uint64_t ekey = (uint64_t)(uintptr_t)enc;
     int empty = -1;
     for (int i = 0; i < 32; i++) {
       if (patha_encs[i].enc == ekey) { empty = i; break; }
       if (!patha_encs[i].enc && empty < 0) empty = i;
     }
-    int slot = empty >= 0 ? empty : (int)(ekey % 32);
+    int slot = empty >= 0 ? empty : (int)((ekey >> 4) % 32);
     patha_encs[slot] = (struct active_enc_ent){ekey, tkey, w, h, pf};
   }
   os_unfair_lock_unlock(&cursor_lock);
+}
+
+static int
+patha_peek_enc(uint64_t enc, struct active_enc_ent *out) {
+  int found = 0;
+  os_unfair_lock_lock(&cursor_lock);
+  for (int i = 0; i < 32; i++) {
+    if (patha_encs[i].enc == enc) {
+      *out = patha_encs[i];
+      found = 1;
+      break;
+    }
+  }
+  os_unfair_lock_unlock(&cursor_lock);
+  return found;
 }
 
 static int
@@ -689,6 +754,7 @@ struct fx_layer_state {
   uint32_t out_w, out_h;
   uint32_t fi_w, fi_h;
   int spatial_active, fi_active;
+  int want_sp, want_fi;
   id<MTLTexture> color_slot[3];
   _Atomic int slot_busy[3];
   id<MTLTexture> scaled_slot[3]; /* when spatial_active && fi_active */
@@ -784,49 +850,55 @@ fx_layer_get_locked(CAMetalLayer *layer, int create) {
 static void
 fx_layer_destroy(CAMetalLayer *layer) {
   if (!layer) return;
-  struct fx_layer_state *to_drop[16];
-  uint32_t n_drop = 0;
-  id rel_objs[32];
-  uint32_t n_rel = 0;
-  os_unfair_lock_lock(&fx_lock);
-  for (uint32_t i = 0; i < fx_n_layers; i++) {
-    if (fx_layers[i]->layer == layer) {
-      struct fx_layer_state *fl = fx_layers[i];
-      fx_layers[i] = fx_layers[--fx_n_layers];
-      for (uint32_t j = 0; j < fx_n_pending;) {
-        if (fx_pending[j].fl == fl) {
-          if (n_rel + 3 <= 32) {
-            rel_objs[n_rel++] = fx_pending[j].layer;
-            rel_objs[n_rel++] = fx_pending[j].queue;
-            rel_objs[n_rel++] = fx_pending[j].src_tex;
-          }
-          if (n_drop < 16) to_drop[n_drop++] = fx_pending[j].fl;
-          fx_pending[j] = fx_pending[--fx_n_pending];
-        } else j++;
-      }
+  for (;;) {
+    struct fx_layer_state *to_drop[16];
+    uint32_t n_drop = 0;
+    id rel_objs[32];
+    uint32_t n_rel = 0;
+    int more = 0;
+    os_unfair_lock_lock(&fx_lock);
+    for (uint32_t j = 0; j < fx_n_pending;) {
+      if (fx_pending[j].layer == layer || (fx_pending[j].fl && fx_pending[j].fl->layer == layer)) {
+        if (n_rel + 3 > 32 || n_drop + 1 > 16) { more = 1; break; }
+        rel_objs[n_rel++] = fx_pending[j].layer;
+        rel_objs[n_rel++] = fx_pending[j].queue;
+        rel_objs[n_rel++] = fx_pending[j].src_tex;
+        to_drop[n_drop++] = fx_pending[j].fl;
+        fx_pending[j] = fx_pending[--fx_n_pending];
+      } else j++;
+    }
+    if (!more) {
       for (int j = 0; j < 64; j++) {
-        if (cb_fx_map[j].fl == fl) {
-          if (n_rel + 2 <= 32) {
-            rel_objs[n_rel++] = cb_fx_map[j].layer;
-            rel_objs[n_rel++] = cb_fx_map[j].drawable;
-          }
-          if (n_drop < 16) to_drop[n_drop++] = cb_fx_map[j].fl;
+        if (cb_fx_map[j].cb && (cb_fx_map[j].layer == layer || (cb_fx_map[j].fl && cb_fx_map[j].fl->layer == layer))) {
+          if (n_rel + 2 > 32 || n_drop + 1 > 16) { more = 1; break; }
+          rel_objs[n_rel++] = cb_fx_map[j].layer;
+          rel_objs[n_rel++] = cb_fx_map[j].drawable;
+          to_drop[n_drop++] = cb_fx_map[j].fl;
           memset(&cb_fx_map[j], 0, sizeof cb_fx_map[j]);
         }
       }
-      if (n_drop < 16) to_drop[n_drop++] = fl;
-      break;
     }
+    if (!more) {
+      for (uint32_t i = 0; i < fx_n_layers; i++) {
+        if (fx_layers[i]->layer == layer) {
+          if (n_drop + 1 > 16) { more = 1; break; }
+          to_drop[n_drop++] = fx_layers[i];
+          fx_layers[i] = fx_layers[--fx_n_layers];
+          break;
+        }
+      }
+    }
+    os_unfair_lock_unlock(&fx_lock);
+    for (uint32_t i = 0; i < n_rel; i++) [rel_objs[i] release];
+    for (uint32_t i = 0; i < n_drop; i++) fx_layer_release(to_drop[i]);
+    if (!more && !n_rel && !n_drop) break;
   }
-  os_unfair_lock_unlock(&fx_lock);
-  for (uint32_t i = 0; i < n_rel; i++) [rel_objs[i] release];
-  for (uint32_t i = 0; i < n_drop; i++) fx_layer_release(to_drop[i]);
 }
 
 static void
 fx_cleanup_if_idle(void) {
   os_unfair_lock_lock(&fx_lock);
-  if (fx_n_layers == 0 && fx_n_pending == 0) {
+  if (atomic_load_explicit(&fx_live_contexts, memory_order_acquire) == 0 && fx_n_layers == 0 && fx_n_pending == 0) {
     for (int j = 0; j < 64; j++) {
       if (cb_fx_map[j].cb) {
         [cb_fx_map[j].layer release];
@@ -915,7 +987,7 @@ fx_compute_target_locked(uint32_t gw, uint32_t gh, uint32_t *tw_out, uint32_t *t
   /* Prevent double-upscaling if DXMT's own SpatialScaler already upscaled guest_w/h to target. */
   int can_sp = spatial_cfg && under_cap &&
                NSClassFromString(@"MTLFXSpatialScalerDescriptor") != Nil &&
-               gw >= 64 && gh >= 64 && (gw < tw || gh < th);
+               gw >= 64 && gh >= 64 && tw >= gw && th >= gh && (tw > gw || th > gh);
   int can_fi = fx_cfg.frame_interp && NSClassFromString(@"MTLFXFrameInterpolatorDescriptor") != Nil &&
                gw >= 64 && gh >= 64;
   *tw_out = can_sp ? tw : gw;
@@ -927,21 +999,24 @@ fx_compute_target_locked(uint32_t gw, uint32_t gh, uint32_t *tw_out, uint32_t *t
 static void
 fx_rebuild_layer_locked(struct fx_layer_state *fl, id<MTLDevice> dev, uint32_t gw, uint32_t gh, MTLPixelFormat pf,
                         uint32_t out_w, uint32_t out_h, uint32_t drawable_w, uint32_t drawable_h,
-                        int want_sp, int want_fi) {
-  uint32_t fi_w = want_sp ? out_w : gw;
-  uint32_t fi_h = want_sp ? out_h : gh;
-  int need_interp_tmp = want_fi && (fi_w != drawable_w || fi_h != drawable_h);
+                        MTLTextureUsage drawable_usage, int want_sp, int want_fi, id<MTLCommandBuffer> *dummy_cb_out) {
+  if (dummy_cb_out) *dummy_cb_out = nil;
+  int cur_direct_ok = (fl->fi_active && fl->fi &&
+                       fl->fi_w == drawable_w && fl->fi_h == drawable_h &&
+                       (drawable_usage & [fl->fi outputTextureUsage]) == [fl->fi outputTextureUsage]);
+  int cur_need_tmp = fl->fi_active && !cur_direct_ok;
   int same = fl->dev == dev && fl->guest_w == gw && fl->guest_h == gh && fl->guest_pf == pf &&
              fl->out_w == out_w && fl->out_h == out_h &&
-             fl->spatial_active == want_sp && fl->fi_active == want_fi &&
-             ((need_interp_tmp && fl->interp_tmp != nil) || (!need_interp_tmp && fl->interp_tmp == nil));
-  if (same && fl->color_slot[0]) return;
+             fl->want_sp == want_sp && fl->want_fi == want_fi &&
+             ((cur_need_tmp && fl->interp_tmp != nil) || (!cur_need_tmp && fl->interp_tmp == nil));
+  if (same && (fl->color_slot[0] || (!fl->spatial_active && !fl->fi_active))) return;
 
   fx_layer_release_resources_locked(fl);
   if (fl->dev != dev) { [fl->dev release]; fl->dev = [dev retain]; }
   fl->guest_w = gw; fl->guest_h = gh; fl->guest_pf = pf;
   fl->out_w = out_w; fl->out_h = out_h;
-  fl->fi_w = fi_w; fl->fi_h = fi_h;
+  fl->want_sp = want_sp; fl->want_fi = want_fi;
+  fl->fi_w = gw; fl->fi_h = gh;
   fl->spatial_active = 0; fl->fi_active = 0;
   if (!dev || (!want_sp && !want_fi) || gw < 64 || gh < 64) return;
 
@@ -973,6 +1048,11 @@ fx_rebuild_layer_locked(struct fx_layer_state *fl, id<MTLDevice> dev, uint32_t g
     }
   }
 
+  uint32_t fi_w = fl->spatial_active ? out_w : gw;
+  uint32_t fi_h = fl->spatial_active ? out_h : gh;
+  fl->fi_w = fi_w;
+  fl->fi_h = fi_h;
+
   id fi = nil;
   if (want_fi) {
     Class fiCls = NSClassFromString(@"MTLFXFrameInterpolatorDescriptor");
@@ -998,10 +1078,13 @@ fx_rebuild_layer_locked(struct fx_layer_state *fl, id<MTLDevice> dev, uint32_t g
         fl->fi = fi;
         fl->fi_active = 1;
         struct fx_dev_cache *dc = fx_dev_for_locked(dev);
-        fx_ensure_dummies_locked(dc, nil, [fi depthTextureUsage], [fi motionTextureUsage]);
+        fx_ensure_dummies_locked(dc, nil, [fi depthTextureUsage], [fi motionTextureUsage], dummy_cb_out);
       }
     }
   }
+  int need_interp_tmp = (fl->fi_active && fl->fi) &&
+                        (fi_w != drawable_w || fi_h != drawable_h ||
+                         ((drawable_usage & [fl->fi outputTextureUsage]) != [fl->fi outputTextureUsage]));
 
   if (!fl->spatial_active && !fl->fi_active) return;
 
@@ -1042,7 +1125,7 @@ cb_fx_put_locked(uint64_t cb, CAMetalLayer *layer, id drawable, struct fx_layer_
     if (cb_fx_map[i].cb == cb) { empty = i; break; }
     if (!cb_fx_map[i].cb && empty < 0) empty = i;
   }
-  int slot = empty >= 0 ? empty : (int)(cb % 64);
+  int slot = empty >= 0 ? empty : (int)((cb >> 4) % 64);
   struct fx_layer_state *old_fl = cb_fx_map[slot].cb ? cb_fx_map[slot].fl : NULL;
   id old_layer = cb_fx_map[slot].cb ? cb_fx_map[slot].layer : nil;
   id old_drv = cb_fx_map[slot].cb ? cb_fx_map[slot].drawable : nil;
@@ -1052,6 +1135,17 @@ cb_fx_put_locked(uint64_t cb, CAMetalLayer *layer, id drawable, struct fx_layer_
   [old_layer release];
   [old_drv release];
   fx_layer_release(old_fl);
+}
+
+static int
+cb_fx_peek_locked(uint64_t cb, CAMetalLayer *layer, struct cb_fx_ent *out) {
+  for (int i = 0; i < 64; i++) {
+    if (cb_fx_map[i].cb == cb && (!layer || cb_fx_map[i].layer == layer)) {
+      *out = cb_fx_map[i];
+      return 1;
+    }
+  }
+  return 0;
 }
 
 static int
@@ -1095,6 +1189,32 @@ fx_pop_pending_locked(uint64_t cb, struct fx_pending_real *out) {
     }
   }
   return 0;
+}
+
+static void
+fx_drop_cb(uint64_t cb) {
+  if (!cb) return;
+  struct cb_fx_ent cbe = {0};
+  struct fx_pending_real pr = {0};
+  os_unfair_lock_lock(&fx_lock);
+  int had_cb = cb_fx_take_locked(cb, &cbe);
+  int had_pr = fx_pop_pending_locked(cb, &pr);
+  os_unfair_lock_unlock(&fx_lock);
+  if (had_cb) {
+    if (cbe.fl && cbe.cur_idx < 3)
+      atomic_store_explicit(&cbe.fl->slot_busy[cbe.cur_idx], 0, memory_order_release);
+    [cbe.layer release];
+    [cbe.drawable release];
+    fx_layer_release(cbe.fl);
+  }
+  if (had_pr) {
+    if (pr.fl && pr.cur_idx < 3)
+      atomic_store_explicit(&pr.fl->slot_busy[pr.cur_idx], 0, memory_order_release);
+    [pr.layer release];
+    [pr.queue release];
+    [pr.src_tex release];
+    fx_layer_release(pr.fl);
+  }
 }
 
 #endif /* WMTR_FX_H */
