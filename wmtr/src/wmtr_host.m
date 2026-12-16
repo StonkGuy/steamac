@@ -2318,7 +2318,7 @@ host_call(struct wmtr_host *h, uint16_t call, uint8_t *params, const struct wmtr
           if (half_dur > (1.0 / 30.0)) half_dur = 1.0 / 30.0;
 
           warmup = (fl->frames_since_reset < 2);
-          reset_hist = (fl->frames_since_reset == 0) ? YES : NO;
+          reset_hist = (fl->frames_since_reset == 2) ? YES : NO;
           uint32_t prev_i = fl->prev_idx;
           prev_tex = [(spatial_on ? fl->scaled_slot[prev_i] : fl->color_slot[prev_i]) retain];
           fi_tmp = [fl->interp_tmp retain];
@@ -2347,8 +2347,7 @@ host_call(struct wmtr_host *h, uint16_t call, uint8_t *params, const struct wmtr
           if (call == 48) [cb presentDrawable:d afterMinimumDuration:duration];
           else [cb presentDrawable:d];
         } else {
-          if (reset_hist || !prev_tex) {
-            [prev_tex release];
+          if (!prev_tex) {
             prev_tex = [active_tex retain];
           }
           id<MTLCommandBuffer> dummy_cb = nil;
@@ -2886,6 +2885,58 @@ pending_has_key(struct wmtr_host *h, uint64_t key) {
 }
 
 static int
+vpool_hits_pending(struct wmtr_host *h, uint64_t w0) {
+  struct pool_state *s = h->pools;
+  if (!s || !w0) return 0;
+  int hit = 0;
+  if ((w0 & WMTR_REF_MASK) == WMTR_HANDLE_TAG && (w0 & WMTR_HANDLE_POOL)) {
+    uint32_t pslot = (uint32_t)(w0 >> 32) & 0x7fff;
+    if (pslot >= WMTR_SLOTS) return 0;
+    if (atomic_load_explicit(&h->slot_deferred[pslot], memory_order_acquire) > 0) return 1;
+    pthread_mutex_lock(&s->lock);
+    struct vpool *target = NULL;
+    for (struct vpool *p = s->top[pslot]; p; p = p->parent)
+      if (p->cid == w0) { target = p; break; }
+    if (target) {
+      for (struct vpool *p = s->top[pslot]; p; p = p->parent) {
+        for (uint32_t i = 0; i < p->n; i++) {
+          if (pending_has_key(h, (uint64_t)(uintptr_t)p->objs[i])) { hit = 1; break; }
+        }
+        if (hit || p == target) break;
+      }
+    }
+    pthread_mutex_unlock(&s->lock);
+    return hit;
+  }
+  if (is_vpool(h, w0)) {
+    struct vpool *target = (struct vpool *)(uintptr_t)w0;
+    pthread_mutex_lock(&s->lock);
+    if (atomic_load_explicit(&target->used, memory_order_relaxed)) {
+      uint32_t pslot = target->slot;
+      if (pslot < WMTR_SLOTS && atomic_load_explicit(&h->slot_deferred[pslot], memory_order_acquire) > 0) {
+        hit = 1;
+      } else {
+        struct vpool *p = pslot < WMTR_SLOTS ? s->top[pslot] : target;
+        struct vpool *chk = p;
+        while (chk && chk != target) chk = chk->parent;
+        if (chk) {
+          while (p) {
+            for (uint32_t i = 0; i < p->n; i++) {
+              if (pending_has_key(h, (uint64_t)(uintptr_t)p->objs[i])) { hit = 1; break; }
+            }
+            if (hit || p == target) break;
+            p = p->parent;
+          }
+        }
+      }
+    }
+    pthread_mutex_unlock(&s->lock);
+    return hit;
+  }
+  return 0;
+}
+
+static int
 request_hits_pending(struct wmtr_host *h, const struct wmtr_req_ext *r, const uint8_t *rec, uint32_t len) {
   if (r->h.flags & WMTR_F_CONTROL) return 0;
   uint16_t call = r->h.call;
@@ -2897,6 +2948,7 @@ request_hits_pending(struct wmtr_host *h, const struct wmtr_req_ext *r, const ui
   if (ps >= 8) {
     uint64_t w0 = 0; memcpy(&w0, payload, 8);
     if (pending_has_key(h, w0)) return 1;
+    if (call == 1 && vpool_hits_pending(h, w0)) return 1;
   }
   if (ps >= 16) {
     uint64_t w1 = 0; memcpy(&w1, payload + 8, 8);
@@ -2955,6 +3007,12 @@ present_job_add_key(struct wmtr_host *h, struct present_job *j, uint64_t key) {
     j->n_pkeys++;
   }
   pending_add_key(h, key);
+  if ((key & WMTR_REF_MASK) == WMTR_HANDLE_TAG && !(key & WMTR_HANDLE_POOL)) {
+    uint64_t host_obj = 0;
+    int knil = 0;
+    if (resolve_client_handle(h, key, &host_obj, &knil) && host_obj && host_obj != key)
+      present_job_add_key(h, j, host_obj);
+  }
 }
 
 static void
@@ -3544,7 +3602,7 @@ executor(void *arg) {
         if (hdr.call == 17 || hdr.call == 30 || hdr.call == 31 || hdr.call == 32 ||
             hdr.call == 36 || hdr.call == 37 || hdr.call == 38 || hdr.call == 47 ||
             hdr.call == 48 || hdr.call == 58 || hdr.call == 59 || hdr.call == 102 ||
-            hdr.call == 129 || hdr.call == 133 || hdr.call == 134) {
+            hdr.call == 129 || hdr.call == 133 || hdr.call == 134 || hdr.call == 146) {
           for (uint32_t off = 0; off + 8 <= re->payload_size; off += 8) {
             uint64_t w = 0; memcpy(&w, rpay + off, 8);
             if ((w & WMTR_REF_MASK) == WMTR_HANDLE_TAG || w >= 0x100000ull)
