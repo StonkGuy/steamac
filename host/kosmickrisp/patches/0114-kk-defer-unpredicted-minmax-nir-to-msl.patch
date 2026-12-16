@@ -21,9 +21,9 @@ format version to 3.
  src/kosmickrisp/vulkan/kk_device.h            |   5 +-
  .../vulkan/kk_nir_lower_sampler_minmax.c      |  33 +-
  src/kosmickrisp/vulkan/kk_physical_device.c   |   2 +-
- src/kosmickrisp/vulkan/kk_shader.c            | 825 ++++++++++++++----
+ src/kosmickrisp/vulkan/kk_shader.c            | 829 ++++++++++++++----
  src/kosmickrisp/vulkan/kk_shader.h            |   9 +-
- 6 files changed, 697 insertions(+), 183 deletions(-)
+ 6 files changed, 701 insertions(+), 183 deletions(-)
 
 diff --git a/src/kosmickrisp/vulkan/kk_device.c b/src/kosmickrisp/vulkan/kk_device.c
 index e3b8879..fbd27cc 100644
@@ -749,10 +749,14 @@ index c85489f..273da91 100644
     }
  }
  
-@@ -3172,6 +3306,262 @@ kk_check_graphics_stages(struct kk_device *dev, uint32_t shader_count,
+@@ -3172,6 +3306,266 @@ kk_check_graphics_stages(struct kk_device *dev, uint32_t shader_count,
     return vk_error(dev, VK_ERROR_INVALID_SHADER_NV);
  }
  
++static bool kk_has_gs_main(const struct kk_shader_info *info);
++static bool kk_has_pre_gs(const struct kk_shader_info *info);
++static bool kk_has_gs_count(const struct kk_shader_info *info);
++
 +static const struct kk_pre_msl_stage *
 +kk_find_pre_stage(const struct kk_shader_info *pre_infos,
 +                  const struct kk_pre_msl_stage *pre_stages,
@@ -1012,7 +1016,7 @@ index c85489f..273da91 100644
  static VkResult
  kk_compile_shaders_impl(struct vk_device *device, uint32_t shader_count,
                     struct vk_shader_compile_info *infos,
-@@ -3192,13 +3582,22 @@ kk_compile_shaders_impl(struct vk_device *device, uint32_t shader_count,
+@@ -3192,13 +3586,22 @@ kk_compile_shaders_impl(struct vk_device *device, uint32_t shader_count,
        return checked;
     }
     enum kk_feature_key features = kk_make_feature_key(enabled_features);
@@ -1038,7 +1042,7 @@ index c85489f..273da91 100644
     }
  
     struct kk_shader *shaders[shader_count + 2u];
-@@ -3228,22 +3627,37 @@ kk_compile_shaders_impl(struct vk_device *device, uint32_t shader_count,
+@@ -3228,22 +3631,37 @@ kk_compile_shaders_impl(struct vk_device *device, uint32_t shader_count,
     if (s->vk.stage != MESA_SHADER_COMPUTE)
        kk_gather_program(dev, state, shaders, total_shaders);
  
@@ -1091,7 +1095,7 @@ index c85489f..273da91 100644
        }
     }
  
-@@ -3251,14 +3665,10 @@ kk_compile_shaders_impl(struct vk_device *device, uint32_t shader_count,
+@@ -3251,14 +3669,10 @@ kk_compile_shaders_impl(struct vk_device *device, uint32_t shader_count,
      * minmax first, ordinary sampler layouts need the cheaper plain program. */
     if (result == VK_SUCCESS) {
        kk_create_ds_state(dev, s);
@@ -1107,7 +1111,7 @@ index c85489f..273da91 100644
     }
  
     /* The VS has the pipeline data now, so free the generated shaders. */
-@@ -3355,6 +3765,12 @@ kk_program_serialize(const struct kk_shader *shader, struct blob *blob)
+@@ -3355,6 +3769,12 @@ kk_program_serialize(const struct kk_shader *shader, struct blob *blob)
        kk_msl_serialize(&shader->pre_gs, blob);
  }
  
@@ -1120,7 +1124,7 @@ index c85489f..273da91 100644
  static bool
  kk_shader_serialize(struct vk_device *vk_dev, const struct vk_shader *vk_shader,
                      struct blob *blob)
-@@ -3363,9 +3779,24 @@ kk_shader_serialize(struct vk_device *vk_dev, const struct vk_shader *vk_shader,
+@@ -3363,9 +3783,24 @@ kk_shader_serialize(struct vk_device *vk_dev, const struct vk_shader *vk_shader,
  
     blob_write_bytes(blob, &shader->info, sizeof(shader->info));
     kk_program_serialize(shader, blob);
@@ -1148,7 +1152,7 @@ index c85489f..273da91 100644
  
     return !blob->out_of_memory;
  }
-@@ -3451,17 +3882,42 @@ kk_deserialize_shader(struct vk_device *vk_dev, struct blob_reader *blob,
+@@ -3451,17 +3886,42 @@ kk_deserialize_shader(struct vk_device *vk_dev, struct blob_reader *blob,
        goto fail;
  
     if (info.minmax_sets) {
@@ -1199,7 +1203,7 @@ index c85489f..273da91 100644
     }
  
     /* Without set layouts, predict minmax once any set got a reduction sampler.
-@@ -3469,11 +3925,23 @@ kk_deserialize_shader(struct vk_device *vk_dev, struct blob_reader *blob,
+@@ -3469,11 +3929,23 @@ kk_deserialize_shader(struct vk_device *vk_dev, struct blob_reader *blob,
     if (info.stage == MESA_SHADER_COMPUTE || info.stage == MESA_SHADER_VERTEX) {
        kk_create_ds_state(dev, shader);
        const bool minmax_first =
@@ -1228,7 +1232,7 @@ index c85489f..273da91 100644
     }
  
     if (result != VK_SUCCESS)
-@@ -3511,7 +3979,7 @@ kk_cmd_shader_pipeline(struct kk_cmd_buffer *cmd, struct kk_shader *shader,
+@@ -3511,7 +3983,7 @@ kk_cmd_shader_pipeline(struct kk_cmd_buffer *cmd, struct kk_shader *shader,
  
     /* Which program this draw uses is only meaningful when the pipeline has
      * two: the plain one and the sampler min/max emulating one. */
@@ -1237,7 +1241,7 @@ index c85489f..273da91 100644
        bool minmax = false;
        uint32_t uab_sets = 0u;
        u_foreach_bit(s, shader->info.minmax_sets & BITFIELD_MASK(KK_MAX_SETS)) {
-@@ -3550,7 +4018,15 @@ kk_cmd_shader_pipeline(struct kk_cmd_buffer *cmd, struct kk_shader *shader,
+@@ -3550,7 +4022,15 @@ kk_cmd_shader_pipeline(struct kk_cmd_buffer *cmd, struct kk_shader *shader,
           }
        }
  
@@ -1254,7 +1258,7 @@ index c85489f..273da91 100644
     }
  
     if (unlikely(!p_atomic_read(&program->pipeline_ready))) {
-@@ -3600,7 +4076,8 @@ kk_cmd_shader_pipeline(struct kk_cmd_buffer *cmd, struct kk_shader *shader,
+@@ -3600,7 +4080,8 @@ kk_cmd_shader_pipeline(struct kk_cmd_buffer *cmd, struct kk_shader *shader,
        }
        if (result != VK_SUCCESS) {
           /* The pipeline's other program may still be ready */
