@@ -48,6 +48,47 @@ struct Swapchain
 	}
 };
 
+struct PendingMachSwapchain
+{
+	uint32_t image_count = 0;
+	std::array<IOSurfaceRef, VRL_MAX_IMAGES> surface{};
+	uint64_t seq = 0;
+	PendingMachSwapchain() = default;
+	PendingMachSwapchain(const PendingMachSwapchain &) = delete;
+	PendingMachSwapchain & operator=(const PendingMachSwapchain &) = delete;
+	PendingMachSwapchain(PendingMachSwapchain && o) noexcept : image_count(o.image_count), surface(o.surface), seq(o.seq)
+	{
+		o.image_count = 0;
+		o.surface.fill(nullptr);
+	}
+	PendingMachSwapchain & operator=(PendingMachSwapchain && o) noexcept
+	{
+		if (this != &o)
+		{
+			reset();
+			image_count = o.image_count;
+			surface = o.surface;
+			seq = o.seq;
+			o.image_count = 0;
+			o.surface.fill(nullptr);
+		}
+		return *this;
+	}
+	void reset()
+	{
+		for (auto & s: surface)
+		{
+			if (s)
+			{
+				CFRelease(s);
+				s = nullptr;
+			}
+		}
+		image_count = 0;
+	}
+	~PendingMachSwapchain() { reset(); }
+};
+
 struct ImportedEvent
 {
 	id<MTLSharedEvent> ev = nil;
@@ -55,6 +96,7 @@ struct ImportedEvent
 };
 
 constexpr size_t kMaxSwapchains = 4;
+constexpr size_t kMaxPendingMach = 32;
 constexpr size_t kMaxImportedEvents = 64;
 } // namespace
 
@@ -74,6 +116,7 @@ struct VrLinkServer::impl
 	std::atomic<uint64_t> frames{0};
 	uint64_t seq = 0;
 	std::unordered_map<uint32_t, std::unique_ptr<Swapchain>> chains;
+	std::unordered_map<uint32_t, PendingMachSwapchain> pending_mach;
 	std::unordered_map<uint32_t, ImportedEvent> events;
 
 	void import_event(uint32_t event_id, mach_port_t sp)
@@ -112,8 +155,43 @@ struct VrLinkServer::impl
 		return it->second.ev;
 	}
 
+	bool take_pending_mach(uint32_t sc_id, Swapchain * sc)
+	{
+		auto it = pending_mach.find(sc_id);
+		if (it == pending_mach.end())
+			return false;
+		PendingMachSwapchain pm = std::move(it->second);
+		pending_mach.erase(it);
+		uint32_t cnt = std::min<uint32_t>(pm.image_count, sc->desc.image_count);
+		for (uint32_t i = 0; i < VRL_MAX_IMAGES; i++)
+		{
+			IOSurfaceRef s = pm.surface[i];
+			pm.surface[i] = nullptr;
+			if (!s)
+				continue;
+			if (i < cnt)
+			{
+				if (!vrl_surface_ok(sc->desc, IOSurfaceGetWidth(s), IOSurfaceGetHeight(s),
+				                    IOSurfaceGetBytesPerElement(s)))
+				{
+					fprintf(stderr, "vrhost: swapchain %u image %u does not match its description\n", sc_id, i);
+					CFRelease(s);
+					s = nullptr;
+				}
+				sc->surface[i] = s;
+			}
+			else
+			{
+				CFRelease(s);
+			}
+		}
+		return true;
+	}
+
 	bool drain_mach(uint32_t want_sc_id, Swapchain * sc)
 	{
+		if (want_sc_id && sc && take_pending_mach(want_sc_id, sc))
+			return true;
 		union
 		{
 			vrl_mach_swapchain_rcv sc;
@@ -128,41 +206,73 @@ struct VrLinkServer::impl
 		int tries = want_sc_id ? 16 : 8;
 		while (tries-- > 0)
 		{
-			memset(&m, 0, sizeof m.raw.header);
+			memset(&m, 0, sizeof m);
 			mach_msg_timeout_t to = (want_sc_id && !found_sc) ? 2000 : 0;
 			kern_return_t kr = mach_msg(&m.raw.header, MACH_RCV_MSG | MACH_RCV_TIMEOUT, 0, sizeof m, port, to, MACH_PORT_NULL);
 			if (kr != KERN_SUCCESS)
 				return found_sc;
+			const bool is_complex = (m.raw.header.msgh_bits & MACH_MSGH_BITS_COMPLEX) != 0;
+			if (!is_complex)
+				continue;
 			if (m.raw.header.msgh_id == VRL_MACH_EVENT_ID)
 			{
+				if (m.raw.header.msgh_size < sizeof(vrl_mach_event) || m.ev.msg.body.msgh_descriptor_count != 1)
+					continue;
 				import_event(m.ev.msg.event_id, m.ev.msg.port.name);
 				continue;
 			}
-			bool match = want_sc_id && sc && m.raw.header.msgh_id == VRL_MACH_SWAPCHAIN_ID &&
-			             m.sc.msg.swapchain_id == want_sc_id;
-			if (m.sc.msg.header.msgh_id == VRL_MACH_SWAPCHAIN_ID)
+			if (m.raw.header.msgh_id == VRL_MACH_SWAPCHAIN_ID)
 			{
-				for (uint32_t i = 0; i < VRL_MAX_IMAGES; i++)
+				if (m.raw.header.msgh_size < sizeof(vrl_mach_swapchain))
+					continue;
+				uint32_t dcount = m.sc.msg.body.msgh_descriptor_count;
+				if (dcount > VRL_MAX_IMAGES)
+					dcount = VRL_MAX_IMAGES;
+				uint32_t img_count = std::min<uint32_t>(m.sc.msg.image_count, dcount);
+				bool match = want_sc_id && sc && m.sc.msg.swapchain_id == want_sc_id;
+				PendingMachSwapchain pm;
+				pm.image_count = img_count;
+				pm.seq = ++seq;
+				for (uint32_t i = 0; i < dcount; i++)
 				{
 					mach_port_t sp = m.sc.msg.ports[i].name;
 					if (sp == MACH_PORT_NULL)
 						continue;
-					if (match && i < m.sc.msg.image_count && i < sc->desc.image_count)
+					if (i < img_count && (!match || i < sc->desc.image_count))
 					{
 						IOSurfaceRef s = IOSurfaceLookupFromMachPort(sp);
-						if (s && !vrl_surface_ok(sc->desc, IOSurfaceGetWidth(s), IOSurfaceGetHeight(s),
-						                        IOSurfaceGetBytesPerElement(s)))
+						if (match)
 						{
-							fprintf(stderr, "vrhost: swapchain %u image %u does not match its description\n", want_sc_id, i);
-							CFRelease(s);
-							s = nullptr;
+							if (s && !vrl_surface_ok(sc->desc, IOSurfaceGetWidth(s), IOSurfaceGetHeight(s),
+							                         IOSurfaceGetBytesPerElement(s)))
+							{
+								fprintf(stderr, "vrhost: swapchain %u image %u does not match its description\n", want_sc_id, i);
+								CFRelease(s);
+								s = nullptr;
+							}
+							sc->surface[i] = s;
 						}
-						sc->surface[i] = s;
+						else
+						{
+							pm.surface[i] = s;
+						}
 					}
 					mach_port_deallocate(mach_task_self(), sp);
 				}
 				if (match)
 					return true;
+				if (m.sc.msg.swapchain_id != 0 && img_count > 0)
+				{
+					if (pending_mach.size() >= kMaxPendingMach && !pending_mach.contains(m.sc.msg.swapchain_id))
+					{
+						auto oldest = pending_mach.begin();
+						for (auto it = pending_mach.begin(); it != pending_mach.end(); ++it)
+							if (it->second.seq < oldest->second.seq)
+								oldest = it;
+						pending_mach.erase(oldest);
+					}
+					pending_mach[m.sc.msg.swapchain_id] = std::move(pm);
+				}
 			}
 		}
 		return found_sc;
@@ -563,7 +673,10 @@ void CompositorBridge::submit_async(const LinkFrame & f, std::function<void(bool
 		if (ok)
 			sup = encoder.encode_frame(out, f_copy, params->data());
 		int64_t t2 = now_ns();
-		timing = {t1 - t0, gpu_ns, t2 - t1};
+		{
+			std::lock_guard tl(timing_mutex);
+			timing = {t1 - t0, gpu_ns, t2 - t1};
+		}
 		for (auto b: out)
 			if (b)
 				CVPixelBufferRelease(b);
@@ -583,17 +696,20 @@ void CompositorBridge::operator()(const LinkFrame & f)
 	bool ok = out[0] && (sbs || out[1]) && compositor.compose(f.eye, f.fov, eye_x, out, params);
 	int64_t t1 = now_ns();
 	if (ok)
-	{
-		if (sbs)
-			encoder.encode(0, out[0], f, params[0]);
-		else
-			for (int e = 0; e < 2; e++)
-				encoder.encode(e, out[e], f, params[e]);
-	}
+		encoder.encode_frame(out, f, params);
 	int64_t t2 = now_ns();
-	timing = {t1 - t0, compositor.last_gpu_ns(), t2 - t1};
+	{
+		std::lock_guard tl(timing_mutex);
+		timing = {t1 - t0, compositor.last_gpu_ns(), t2 - t1};
+	}
 	for (auto b: out)
 		if (b)
 			CVPixelBufferRelease(b);
+}
+
+CompositorBridge::Timing CompositorBridge::last_timing() const
+{
+	std::lock_guard tl(timing_mutex);
+	return timing;
 }
 } // namespace vrhost

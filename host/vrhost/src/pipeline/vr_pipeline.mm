@@ -105,7 +105,7 @@ void SessionEncoderSink::encode(int eye, CVPixelBufferRef buffer, const LinkFram
 			CVPixelBufferRelease(building.buf[eye]);
 		building.buf[eye] = CVPixelBufferRetain(buffer);
 		building.params[eye] = p;
-		if (eye == 1 and building.buf[0])
+		if ((sbs and eye == 0) or (eye == 1 and building.buf[0]))
 		{
 			building.frame = lf;
 			for (auto & e: building.frame.eye)

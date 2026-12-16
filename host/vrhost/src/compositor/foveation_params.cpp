@@ -197,6 +197,7 @@ std::vector<uint32_t> vd_foveation_boundaries(bool flip, uint32_t offset, uint32
 	}
 	// every output pixel reads at least one source pixel (magnified regions repeat a pixel)
 	if (size > 0)
+	{
 		for (uint32_t k = 0; k < out_dim; ++k)
 			if (b[k] == b[k + 1])
 			{
@@ -215,6 +216,25 @@ std::vector<uint32_t> vd_foveation_boundaries(bool flip, uint32_t offset, uint32
 						b[k]--;
 				}
 			}
+		for (uint32_t k = out_dim; k-- > 0;)
+			if (b[k] == b[k + 1])
+			{
+				if (flip)
+				{
+					if (b[k + 1] > offset)
+						b[k + 1]--;
+					else if (b[k] < offset + size)
+						b[k]++;
+				}
+				else
+				{
+					if (b[k] > offset)
+						b[k]--;
+					else if (b[k + 1] < offset + size)
+						b[k + 1]++;
+				}
+			}
+	}
 	for (uint32_t k = 0; k <= out_dim; ++k)
 		b[k] = std::clamp(b[k], offset, offset + size);
 	return b;

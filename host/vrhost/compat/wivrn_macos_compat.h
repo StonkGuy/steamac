@@ -68,9 +68,9 @@ static inline int sendmmsg(int fd, struct mmsghdr * msgvec, unsigned int vlen, i
 	static sendmsg_x_fn fn = reinterpret_cast<sendmsg_x_fn>(::dlsym(RTLD_DEFAULT, "sendmsg_x"));
 	static std::atomic<bool> use_x{fn != nullptr};
 
+	unsigned int sent_total = 0;
 	if (use_x.load(std::memory_order_relaxed) && vlen > 1)
 	{
-		unsigned int sent_total = 0;
 		while (sent_total < vlen)
 		{
 			wivrn_msghdr_x batch[64];
@@ -117,7 +117,7 @@ static inline int sendmmsg(int fd, struct mmsghdr * msgvec, unsigned int vlen, i
 			return int(sent_total);
 	}
 
-	unsigned int i = 0;
+	unsigned int i = sent_total;
 	for (; i < vlen; ++i)
 	{
 		ssize_t r;

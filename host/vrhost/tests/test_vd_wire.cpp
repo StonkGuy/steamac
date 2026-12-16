@@ -211,7 +211,7 @@ static void stream_wrapper()
 			size_t done = 0;
 			for (size_t len: {1, 17, 5, 40, 33})
 			{
-				done += e.update(std::span(plain.data() + pos, len), piecewise.data() + done);
+				done += e.update(std::span(plain.data() + pos, len), std::span(piecewise).subspan(done));
 				pos += len;
 			}
 			CHECK(pos == 96 and done == 96 and std::equal(wire.begin(), wire.begin() + 96, piecewise.begin()));

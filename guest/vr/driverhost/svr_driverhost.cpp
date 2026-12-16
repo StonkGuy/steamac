@@ -182,7 +182,22 @@ class Host : public IVRDriverContext,
   std::vector<std::unique_ptr<Device>> devices;
   Device *by_slot[SVR_TRK_MAX] = {};
   std::unordered_map<uint32_t, Device *> by_id_map;
-  uint32_t next_object_id = 3;
+  bool used_ids[64] = {true, true, true};
+
+  int alloc_object_id(int preferred_slot) {
+    int preferred = (preferred_slot >= 0) ? 3 + preferred_slot : -1;
+    if (preferred >= 3 && preferred < 64 && !used_ids[preferred]) {
+      used_ids[preferred] = true;
+      return preferred;
+    }
+    for (int id = 3; id < 64; id++) {
+      if (!used_ids[id]) {
+        used_ids[id] = true;
+        return id;
+      }
+    }
+    return -1;
+  }
   bool has_unactivated = false;
   std::vector<std::string> driver_names, driver_dirs;
   std::string current_driver;  // the driver being initialised / logging
@@ -243,7 +258,13 @@ class Host : public IVRDriverContext,
       logf("%s: device %s refused: tracked-device table full", current_driver.c_str(), serial);
       return false;
     }
-    d->object_id = next_object_id++;
+    int obj_id = alloc_object_id(d->slot);
+    if (obj_id < 0) {
+      logf("%s: device %s refused: no free OpenVR device index", current_driver.c_str(), serial);
+      table.release(d->slot);
+      return false;
+    }
+    d->object_id = (uint32_t)obj_id;
     by_slot[d->slot] = d.get();
     by_id_map[d->object_id] = d.get();
     has_unactivated = true;
@@ -280,23 +301,33 @@ class Host : public IVRDriverContext,
     if (!out || !count) return;
     svr_trk_mirror mir{};
     bool live = false;
+    int id_slot[64];
+    bool have_any_trk = count > 3;
+    for (int &s : id_slot) s = -1;
+    if (have_any_trk) {
+      std::lock_guard<std::mutex> g(m);
+      for (int id = 3; id < 64; id++) {
+        auto it = by_id_map.find((uint32_t)id);
+        if (it != by_id_map.end() && it->second->slot >= 0 && it->second->slot < SVR_TRK_MAX)
+          id_slot[id] = it->second->slot;
+      }
+    }
     svr_pose trk_pose[SVR_TRK_MAX];
     bool trk_conn[SVR_TRK_MAX]{};
-    uint32_t trk_count = count > 3 ? (count - 3 < SVR_TRK_MAX ? count - 3 : SVR_TRK_MAX) : 0;
     {
       std::lock_guard<std::mutex> g(view_m);
       int64_t now = now_ns();
       live = view.mirror_live(table, now, &mir);
-      if (trk_count) {
+      if (have_any_trk) {
         view.refresh(table, now);
-        for (uint32_t k = 0; k < trk_count; k++) {
+        for (uint32_t k = 0; k < SVR_TRK_MAX; k++) {
           trk_pose[k] = view.dev[k].d.pose;
           trk_conn[k] = view.dev[k].connected;
         }
       }
     }
     const TrackedDevicePose_t idle = to_openvr(svr_pose{}, false, 0);
-    uint32_t limit = count < 3 + SVR_TRK_MAX ? count : 3 + SVR_TRK_MAX;
+    uint32_t limit = count < 64 ? count : 64;
     for (uint32_t i = 0; i < limit; i++) {
       if (i < 3) {
         static const int map[3] = {SVR_DEV_HEAD, SVR_DEV_LEFT_GRIP, SVR_DEV_RIGHT_GRIP};
@@ -304,8 +335,9 @@ class Host : public IVRDriverContext,
         bool conn = live && (i == 0 || (p.flags & SVR_POSE_VALID));
         out[i] = conn ? to_openvr(p, true, predict) : idle;
       } else {
-        uint32_t k = i - 3;
-        out[i] = trk_conn[k] ? to_openvr(trk_pose[k], true, predict) : idle;
+        int slot = id_slot[i];
+        if (slot < 0 && i - 3 < SVR_TRK_MAX) slot = (int)(i - 3);
+        out[i] = (slot >= 0 && slot < SVR_TRK_MAX && trk_conn[slot]) ? to_openvr(trk_pose[slot], true, predict) : idle;
       }
     }
     for (uint32_t i = limit; i < count; i++) out[i] = idle;
@@ -634,6 +666,9 @@ class Host : public IVRDriverContext,
         table.release(d->slot);
         d->slot = -1;
         d->published = false;
+        by_id_map.erase(d->object_id);
+        if (d->object_id >= 3 && d->object_id < 64) used_ids[d->object_id] = false;
+        d->object_id = 0;
         continue;
       }
       d->activated = true;

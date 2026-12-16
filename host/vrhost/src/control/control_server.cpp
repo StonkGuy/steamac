@@ -180,17 +180,26 @@ ControlServer::ControlServer(std::string path_, SessionControl & c, Hooks h) :
 	a.sun_family = AF_UNIX;
 	if (path.size() >= sizeof a.sun_path)
 		throw std::runtime_error("control socket path too long: " + path);
-	strcpy(a.sun_path, path.c_str());
 	fd = socket(AF_UNIX, SOCK_STREAM, 0);
 	if (fd < 0)
 		throw std::runtime_error(std::string("control socket: ") + strerror(errno));
-	unlink(path.c_str()); // a stale socket of an earlier host (one host per user at a time)
+	std::string tmp_path = path + ".tmp." + std::to_string(getpid());
+	bool use_tmp = tmp_path.size() < sizeof a.sun_path;
+	const std::string & bind_path = use_tmp ? tmp_path : path;
+	strcpy(a.sun_path, bind_path.c_str());
+	unlink(bind_path.c_str()); // a stale socket of an earlier host (one host per user at a time)
 	int rc = bind(fd, (sockaddr *)&a, sizeof a);
 	if (rc == 0)
-		chmod(path.c_str(), 0600);
-	if (rc != 0 or listen(fd, 4) != 0)
+		rc = chmod(bind_path.c_str(), 0600);
+	if (rc == 0)
+		rc = listen(fd, 4);
+	if (rc == 0 && use_tmp)
+		rc = rename(tmp_path.c_str(), path.c_str());
+	if (rc != 0)
 	{
 		int e = errno;
+		if (use_tmp)
+			unlink(tmp_path.c_str());
 		close(fd);
 		throw std::runtime_error("control socket " + path + ": " + strerror(e));
 	}
@@ -264,6 +273,7 @@ void ControlServer::loop()
 			too_long = true;
 		}
 		std::string rep = (too_long ? "{\"v\":" + std::to_string(protocol_version) + ",\"error\":\"request too long\"}" : handle(req)) + "\n";
+		deadline = now_ns() + 2'000'000'000;
 		size_t sent = 0;
 		while (not quit and sent < rep.size() and now_ns() < deadline)
 		{

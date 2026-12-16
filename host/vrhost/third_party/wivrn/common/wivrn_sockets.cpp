@@ -36,6 +36,21 @@
 #include <unistd.h>
 
 thread_local crypto::encrypt_context wivrn::UDP::encrypter{EVP_aes_128_ctr()};
+
+namespace
+{
+void ensure_udp_encrypter_key(crypto::encrypt_context & enc, std::array<uint8_t, 16> & key)
+{
+	static thread_local std::array<uint8_t, 16> cached_key{};
+	static thread_local bool has_cached_key = false;
+	if (not has_cached_key or cached_key != key)
+	{
+		enc.set_key(key);
+		cached_key = key;
+		has_cached_key = true;
+	}
+}
+} // namespace
 std::atomic<uint64_t> wivrn::UDP::iv_counter;
 
 const char * wivrn::invalid_packet::what() const noexcept
@@ -371,14 +386,7 @@ size_t wivrn::UDP::send_raw(serialization_packet && packet)
 
 		iovecs.emplace_back(&counter, sizeof(uint64_t));
 
-		static thread_local std::array<uint8_t, 16> cached_key{};
-		static thread_local bool has_cached_key = false;
-		if (not has_cached_key or cached_key != key)
-		{
-			encrypter.set_key(key);
-			cached_key = key;
-			has_cached_key = true;
-		}
+		ensure_udp_encrypter_key(encrypter, key);
 		encrypter.set_iv(full_iv);
 		encrypter.encrypt_in_place(data);
 	}
@@ -425,14 +433,7 @@ size_t wivrn::UDP::send_many_raw(std::span<serialization_packet> packets)
 
 			iovecs.emplace_back(&iv_counters.back(), sizeof(uint64_t));
 
-			static thread_local std::array<uint8_t, 16> cached_key{};
-			static thread_local bool has_cached_key = false;
-			if (not has_cached_key or cached_key != key)
-			{
-				encrypter.set_key(key);
-				cached_key = key;
-				has_cached_key = true;
-			}
+			ensure_udp_encrypter_key(encrypter, key);
 			encrypter.set_iv(full_iv);
 			encrypter.encrypt_in_place(data);
 		}

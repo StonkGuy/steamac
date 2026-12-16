@@ -57,12 +57,14 @@ std::vector<uint8_t> CbcStream::update(std::span<const uint8_t> in)
 	return out;
 }
 
-size_t CbcStream::update(std::span<const uint8_t> in, uint8_t * out)
+size_t CbcStream::update(std::span<const uint8_t> in, std::span<uint8_t> out)
 {
 	if (in.empty())
 		return 0;
+	if (out.size() < in.size())
+		throw std::runtime_error("vd: AES output buffer too small");
 	size_t n = 0;
-	if (CCCryptorUpdate(static_cast<CCCryptorRef>(ctx), in.data(), in.size(), out, in.size() + 16, &n) != kCCSuccess)
+	if (CCCryptorUpdate(static_cast<CCCryptorRef>(ctx), in.data(), in.size(), out.data(), out.size(), &n) != kCCSuccess)
 		throw std::runtime_error("vd: AES update failed");
 	return n;
 }

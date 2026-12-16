@@ -202,9 +202,11 @@ void Resampler::process(std::span<const int16_t> in, std::vector<int16_t> & out)
 					}
 					int16_t * local_dst = dst;
 					size_t k = 0;
-					for (; k + 4 <= cap and p + 3.0 * step < limit; k += 4)
+					for (; k + 4 <= cap; k += 4)
 					{
 						double p0 = p, p1 = p0 + step, p2 = p1 + step, p3 = p2 + step;
+						if (!(p3 < limit))
+							break;
 						p = p3 + step;
 						auto interp_stereo = [&](double pt) -> int32x2_t {
 							double id = std::floor(pt);

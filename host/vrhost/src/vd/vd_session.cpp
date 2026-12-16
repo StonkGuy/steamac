@@ -334,6 +334,7 @@ struct VdSession::impl
 	std::atomic<bool> reset_encoders{false};
 	std::atomic<uint64_t> format_gen{0};
 	uint64_t encoded_frames = 0; // under encode_mutex
+	uint64_t encoder_gen = 0; // under encode_mutex
 	std::array<std::unique_ptr<VtEncoder>, 2> encoders;
 	EyeWorker eye_worker;
 	std::atomic<bool> idr_pending{true};
@@ -489,6 +490,9 @@ struct VdSession::impl
 		});
 		stats.frames_dropped += dropped;
 		send_queue.push_back(Outgoing{.chan = std::move(v), .fmt = f});
+		reset_encoders.store(true, std::memory_order_release);
+		idr_pending.store(true, std::memory_order_release);
+		format_gen.fetch_add(1, std::memory_order_release);
 		send_cv.notify_all();
 	}
 	// false = the headset is behind: the frames waiting (and this one, unless it is an IDR that restarts the stream)
@@ -498,10 +502,22 @@ struct VdSession::impl
 		std::lock_guard lock(send_mutex);
 		if (o.gen != format_gen.load(std::memory_order_acquire))
 			return true; // encoded for a superseded format: discard cleanly
-		if (send_queue.size() >= send_queue_max)
+		size_t video_queued = 0;
+		for (const auto & item: send_queue)
+			if (not item.fmt)
+				++video_queued;
+		if (video_queued >= send_queue_max)
 		{
-			stats.frames_dropped += send_queue.size();
-			send_queue.clear();
+			size_t dropped = 0;
+			std::erase_if(send_queue, [&](const Outgoing & item) {
+				if (not item.fmt)
+				{
+					++dropped;
+					return true;
+				}
+				return false;
+			});
+			stats.frames_dropped += dropped;
 			if (not o.idr)
 			{
 				stats.frames_dropped++;
@@ -759,8 +775,6 @@ struct VdSession::impl
 		if (now_connected and not was)
 		{
 			stats.sessions++;
-			reset_encoders = true; // a new headset may want another codec/size/rate (submit() rebuilds them)
-			idr_pending = true;
 			queue_video_format(v, make_video_format(*h));
 			log("vd: headset connected: " + h->name + " " + std::to_string(h->eye_width) + "x" + std::to_string(h->eye_height) +
 			    " @ " + std::to_string(int(h->preferred_refresh_rate)) + " Hz, render divisor " + std::to_string(divisor.load()));
@@ -1035,16 +1049,24 @@ struct VdSession::impl
 			log(buf);
 		}
 		// the encoders' frame rate and bitrate follow the render divisor (spacewarp) too: new encoders + key frame
-		if (format_changed or old_divisor != d or old_bitrate != h.bitrate_bps)
-		{
-			format_gen.fetch_add(1, std::memory_order_release);
-			reset_encoders = true;
-			idr_pending = true;
-		}
+		bool sent_fmt = false;
 		if (is_connected)
 		{
 			if (format_changed and v)
+			{
 				queue_video_format(v, make_video_format(h));
+				sent_fmt = true;
+			}
+		}
+		if (not sent_fmt and (format_changed or old_divisor != d or old_bitrate != h.bitrate_bps))
+		{
+			std::lock_guard lock(send_mutex);
+			reset_encoders.store(true, std::memory_order_release);
+			idr_pending.store(true, std::memory_order_release);
+			format_gen.fetch_add(1, std::memory_order_release);
+		}
+		if (is_connected)
+		{
 			if (listener and old_refresh != h.preferred_refresh_rate)
 				listener->on_refresh_rate(h.preferred_refresh_rate);
 		}
@@ -1074,7 +1096,6 @@ struct VdSession::impl
 			h = info;
 			v = ch[video];
 		}
-		idr_pending = true;
 		if (h and v and is_connected)
 			queue_video_format(v, make_video_format(*h));
 	}
@@ -1371,15 +1392,7 @@ std::optional<TrackedPose> VdSession::pose_at(Device d, ns t)
 
 void VdSession::submit(const Frame & f)
 {
-	auto h = headset();
-	std::shared_ptr<Channel> v;
-	bool annexb_out;
-	{
-		std::lock_guard lock(p->m);
-		v = p->ch[video];
-		annexb_out = p->annexb_out;
-	}
-	if (not p->is_connected or not h or not v)
+	if (not p->is_connected)
 		return;
 	// The headset is a whole frame behind (one frame waiting behind the one being sent): skip this frame BEFORE
 	// encoding it. The encoder never sees it, so the stream stays decodable without a key frame; dropping encoded
@@ -1398,12 +1411,25 @@ void VdSession::submit(const Frame & f)
 	}
 	std::lock_guard lock(p->encode_mutex);
 	uint64_t gen = p->format_gen.load(std::memory_order_acquire);
-	if (p->reset_encoders.exchange(false))
+	bool force_idr = false;
+	if (p->encoder_gen != gen or p->reset_encoders.exchange(false))
 	{
 		p->encoders = {};
 		p->last_submit = 0;
 		p->encoded_frames = 0;
+		p->encoder_gen = gen;
+		force_idr = true;
 	}
+	auto h = headset();
+	std::shared_ptr<Channel> v;
+	bool annexb_out;
+	{
+		std::lock_guard mlock(p->m);
+		v = p->ch[video];
+		annexb_out = p->annexb_out;
+	}
+	if (not p->is_connected or not h or not v)
+		return;
 	const bool sbs = p->cfg.sbs;
 	uint32_t d = p->divisor;
 	int streams = sbs ? 1 : 2;
@@ -1434,7 +1460,7 @@ void VdSession::submit(const Frame & f)
 				CVPixelBufferRelease(b);
 		return;
 	}
-	bool idr = p->idr_pending.exchange(false);
+	bool idr = force_idr or p->idr_pending.exchange(false);
 	std::array<EncodedFrame, 2> out;
 	ns period = ns(1e9 / p->refresh.load());
 	int64_t pts = int64_t(p->encoded_frames++) * int64_t(d * period);

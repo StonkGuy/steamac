@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <string>
 #include <thread>
@@ -76,7 +77,8 @@ public:
 	virtual bool encode_frame(CVPixelBufferRef buf[2], const LinkFrame & frame, const FoveationParams params[2])
 	{
 		encode(0, buf[0], frame, params[0]);
-		encode(1, buf[1], frame, params[1]);
+		if (!is_sbs())
+			encode(1, buf[1], frame, params[1]);
 		return false;
 	}
 };
@@ -96,13 +98,14 @@ public:
 	{
 		int64_t compose_ns, compose_gpu_ns, encode_ns;
 	};
-	Timing last_timing() const { return timing; }
+	Timing last_timing() const;
 	// each eye's x offset from the head centre in head space (WiVRn foveation eye_x): -/+ half the eye distance
 	static void eye_offsets(const LinkFrame & frame, float eye_x[2]);
 
 private:
 	EyeCompositor compositor;
 	EyeEncoderSink & encoder;
+	mutable std::mutex timing_mutex;
 	Timing timing{};
 };
 } // namespace vrhost

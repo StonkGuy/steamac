@@ -18,7 +18,7 @@ new file mode 100644
 index 0000000..e25c9da
 --- /dev/null
 +++ b/vrclient_x64/dxmt-copy-ring.h
-@@ -0,0 +1,577 @@
+@@ -0,0 +1,569 @@
 +/*
 + * Per-eye K=4 copy ring for DXMT VR texture export (steamac).
 + * Copies/resolves the game's render target into a ring of staging D3D11 textures each paired
@@ -166,27 +166,19 @@ index 0000000..e25c9da
 +
 +static inline void dxmt_wait_fence_bounded( ID3D11Fence *fence, UINT64 val, unsigned ms )
 +{
-+#ifdef _WIN32
-+    HANDLE ev;
-+    if (dxmt_fence_done( fence, val )) return;
-+    ev = CreateEventA( NULL, FALSE, FALSE, NULL );
-+    if (ev)
-+    {
-+        if (SUCCEEDED(fence->lpVtbl->SetEventOnCompletion( fence, val, ev )))
-+            WaitForSingleObject( ev, (DWORD)ms );
-+        CloseHandle( ev );
-+    }
-+#else
 +    unsigned waited = 0;
 +    while (!dxmt_fence_done( fence, val ) && waited < ms)
 +    {
++#ifdef _WIN32
++        Sleep( 1 );
++#else
 +        struct timespec ts;
 +        ts.tv_sec = 0;
 +        ts.tv_nsec = 1000000L;
 +        nanosleep( &ts, NULL );
++#endif
 +        waited++;
 +    }
-+#endif
 +}
 +
 +static inline void dxmt_release_slot( struct dxmt_copy_slot *s )

@@ -74,10 +74,18 @@ static inline half3 eval_pixel(texture2d<half, access::sample> source,
                                int2 src_min, int2 src_max, float sharpness) {
 	uint xmin = min(b0, b1), xmax = max(b0, b1);
 	uint ymin = min(b2, b3), ymax = max(b2, b3);
+	if (xmin == xmax) {
+		uint x = clamp(xmin, uint(src_min.x), uint(src_max.x));
+		xmin = x;
+		xmax = x + 1u;
+	}
+	if (ymin == ymax) {
+		uint y = clamp(ymin, uint(src_min.y), uint(src_max.y));
+		ymin = y;
+		ymax = y + 1u;
+	}
 	uint dx = xmax - xmin;
 	uint dy = ymax - ymin;
-	if (dx == 0u || dy == 0u)
-		return half3(0.0h);
 	if (!kSharpen && kInputIsSrgb && dx == 1u && dy == 1u)
 		return source_raw.read(uint2(xmin, ymin)).rgb;
 
@@ -339,6 +347,9 @@ struct EyeCompositor::impl
 	} key[2]{};
 	bool key_valid[2]{};
 	FoveationParams params[2];
+	std::vector<uint32_t> cached_bx[2], cached_by[2];
+	uint64_t key_gen[2]{};
+	uint64_t bounds_gen[kBoundsRing][2]{};
 	std::atomic<int64_t> gpu_ns{0};
 	CompositorOptions opt;
 
@@ -857,44 +868,29 @@ void EyeCompositor::compose_async(const EyeSource src_in[2], const EyeFov fov[2]
 			impl::Key k{fov[e], eye_x[e], es.x, es.y, es.w, es.h, es.flip_y};
 			if (!p->key_valid[e] || !(p->key[e] == k))
 			{
-				std::vector<uint32_t> bx, by;
 				if (p->opt.vd_foveation)
 				{
 					p->params[e] = {};
-					bx = vd_foveation_boundaries(false, es.x, es.w, p->out_w);
-					by = vd_foveation_boundaries(es.flip_y, es.y, es.h, p->out_h);
+					p->cached_bx[e] = vd_foveation_boundaries(false, es.x, es.w, p->out_w);
+					p->cached_by[e] = vd_foveation_boundaries(es.flip_y, es.y, es.h, p->out_h);
 				}
 				else
 				{
 					p->params[e] = compute_foveation(fov[e], eye_x[e], es.w, es.h, p->out_w, p->out_h);
-					bx = foveation_boundaries(p->params[e].x, false, es.x, es.w, p->out_w);
-					by = foveation_boundaries(p->params[e].y, es.flip_y, es.y, es.h, p->out_h);
+					p->cached_bx[e] = foveation_boundaries(p->params[e].x, false, es.x, es.w, p->out_w);
+					p->cached_by[e] = foveation_boundaries(p->params[e].y, es.flip_y, es.y, es.h, p->out_h);
 				}
 				p->key[e] = k;
 				p->key_valid[e] = true;
-				if (not bx.empty())
-					memcpy(p->bounds[ring_slot][e][0].contents, bx.data(), bx.size() * 4);
-				if (not by.empty())
-					memcpy(p->bounds[ring_slot][e][1].contents, by.data(), by.size() * 4);
+				p->key_gen[e]++;
 			}
-			else
+			if (p->bounds_gen[ring_slot][e] != p->key_gen[e])
 			{
-				// Populate the current ring slot when key hits.
-				std::vector<uint32_t> bx, by;
-				if (p->opt.vd_foveation)
-				{
-					bx = vd_foveation_boundaries(false, es.x, es.w, p->out_w);
-					by = vd_foveation_boundaries(es.flip_y, es.y, es.h, p->out_h);
-				}
-				else
-				{
-					bx = foveation_boundaries(p->params[e].x, false, es.x, es.w, p->out_w);
-					by = foveation_boundaries(p->params[e].y, es.flip_y, es.y, es.h, p->out_h);
-				}
-				if (not bx.empty())
-					memcpy(p->bounds[ring_slot][e][0].contents, bx.data(), bx.size() * 4);
-				if (not by.empty())
-					memcpy(p->bounds[ring_slot][e][1].contents, by.data(), by.size() * 4);
+				if (not p->cached_bx[e].empty())
+					memcpy(p->bounds[ring_slot][e][0].contents, p->cached_bx[e].data(), p->cached_bx[e].size() * 4);
+				if (not p->cached_by[e].empty())
+					memcpy(p->bounds[ring_slot][e][1].contents, p->cached_by[e].data(), p->cached_by[e].size() * 4);
+				p->bounds_gen[ring_slot][e] = p->key_gen[e];
 			}
 			params[e] = p->params[e];
 
@@ -937,7 +933,7 @@ void EyeCompositor::compose_async(const EyeSource src_in[2], const EyeFov fov[2]
 
 		struct SharedCompletion
 		{
-			impl * owner;
+			impl * owner = nullptr;
 			CVPixelBufferRef out[2]{};
 			CVMetalTextureRef planes[2][2]{};
 			CVMetalTextureCacheRef tex_cache = nullptr;
@@ -946,29 +942,42 @@ void EyeCompositor::compose_async(const EyeSource src_in[2], const EyeFov fov[2]
 			std::atomic<bool> ok{true};
 			std::atomic<int64_t> gpu_ns{0};
 
-			~SharedCompletion()
+			void release_resources()
 			{
 				bool flush = false;
 				for (auto & ep: planes)
-					for (auto t: ep)
+					for (auto & t: ep)
 						if (t)
 						{
 							CFRelease(t);
+							t = nullptr;
 							flush = true;
 						}
 				if (flush && tex_cache)
 					CVMetalTextureCacheFlush(tex_cache, 0);
-				for (auto b: out)
+				if (tex_cache)
+				{
+					CFRelease(tex_cache);
+					tex_cache = nullptr;
+				}
+				for (auto & b: out)
 					if (b)
+					{
 						CVPixelBufferRelease(b);
+						b = nullptr;
+					}
+				done = {};
+				owner = nullptr;
 			}
+
+			~SharedCompletion() { release_resources(); }
 		};
 		auto sc = std::make_shared<SharedCompletion>();
 		sc->owner = p.get();
 		sc->out[0] = keep_out[0];
 		sc->out[1] = keep_out[1];
 		memcpy(sc->planes, planes, sizeof planes);
-		sc->tex_cache = p->cache;
+		sc->tex_cache = p->cache ? (CVMetalTextureCacheRef)CFRetain(p->cache) : nullptr;
 		sc->done = std::move(done);
 		sc->remaining.store(split_cbs ? 2 : 1, std::memory_order_relaxed);
 
@@ -978,8 +987,10 @@ void EyeCompositor::compose_async(const EyeSource src_in[2], const EyeFov fov[2]
 			id<MTLCommandBuffer> cb1 = [p->queue commandBuffer];
 			if (!cb0 || !cb1)
 			{
-				if (sc->done)
-					sc->done(false, 0);
+				auto d = std::move(sc->done);
+				sc->release_resources();
+				if (d)
+					d(false, 0);
 				return;
 			}
 			if (wait_ev && fence.wait_value)
@@ -998,6 +1009,7 @@ void EyeCompositor::compose_async(const EyeSource src_in[2], const EyeFov fov[2]
 			{
 				p->inc_inflight();
 				[cb addCompletedHandler:^(id<MTLCommandBuffer> completed) {
+					impl * owner = sc->owner;
 					bool c_ok = (completed.status == MTLCommandBufferStatusCompleted);
 					if (!c_ok)
 						sc->ok.store(false, std::memory_order_relaxed);
@@ -1008,11 +1020,14 @@ void EyeCompositor::compose_async(const EyeSource src_in[2], const EyeFov fov[2]
 					if (last)
 					{
 						int64_t tot = sc->gpu_ns.load(std::memory_order_relaxed);
-						sc->owner->gpu_ns.store(tot, std::memory_order_relaxed);
-						if (sc->done)
-							sc->done(sc->ok.load(std::memory_order_relaxed), tot);
+						owner->gpu_ns.store(tot, std::memory_order_relaxed);
+						auto d = std::move(sc->done);
+						bool all_ok = sc->ok.load(std::memory_order_relaxed);
+						sc->release_resources();
+						if (d)
+							d(all_ok, tot);
 					}
-					sc->owner->dec_inflight();
+					owner->dec_inflight();
 				}];
 				[cb commit];
 			}
@@ -1022,8 +1037,10 @@ void EyeCompositor::compose_async(const EyeSource src_in[2], const EyeFov fov[2]
 			id<MTLCommandBuffer> cb = [p->queue commandBuffer];
 			if (!cb)
 			{
-				if (sc->done)
-					sc->done(false, 0);
+				auto d = std::move(sc->done);
+				sc->release_resources();
+				if (d)
+					d(false, 0);
 				return;
 			}
 			if (wait_ev && fence.wait_value)
@@ -1039,12 +1056,15 @@ void EyeCompositor::compose_async(const EyeSource src_in[2], const EyeFov fov[2]
 			p->used.store(used, std::memory_order_relaxed);
 			p->inc_inflight();
 			[cb addCompletedHandler:^(id<MTLCommandBuffer> completed) {
+				impl * owner = sc->owner;
 				bool c_ok = (completed.status == MTLCommandBufferStatusCompleted);
 				int64_t dt = int64_t((completed.GPUEndTime - completed.GPUStartTime) * 1e9);
-				sc->owner->gpu_ns.store(dt, std::memory_order_relaxed);
-				if (sc->done)
-					sc->done(c_ok, dt);
-				sc->owner->dec_inflight();
+				owner->gpu_ns.store(dt, std::memory_order_relaxed);
+				auto d = std::move(sc->done);
+				sc->release_resources();
+				if (d)
+					d(c_ok, dt);
+				owner->dec_inflight();
 			}];
 			[cb commit];
 		}

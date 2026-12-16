@@ -203,7 +203,8 @@ int TrackerTable::claim(const svr_trk_device &desc, bool present) {
         if (!strncmp(d.serial, desc.serial, sizeof d.serial)) {
           slot = i;
         } else {
-          __atomic_store_n(&d.state, expected, __ATOMIC_RELEASE);
+          uint32_t cur_claimed = SVR_TRK_CLAIMED;
+          __atomic_compare_exchange_n(&d.state, &cur_claimed, expected, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
         }
       }
     }

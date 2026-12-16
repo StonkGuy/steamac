@@ -138,10 +138,10 @@ bool Channel::send_messages(std::span<const Parts> messages)
 		size_t varint = put_varint(head, uint32_t(len));
 		size_t pad_len = chunk_size(len, varint) - varint - len;
 		take_padding(pad, pad_len);
-		done += enc->update(std::span<const uint8_t>(head, varint), wire.data() + done);
+		done += enc->update(std::span<const uint8_t>(head, varint), std::span(wire).subspan(done));
 		for (auto & p: m)
-			done += enc->update(p, wire.data() + done);
-		done += enc->update(std::span<const uint8_t>(pad, pad_len), wire.data() + done);
+			done += enc->update(p, std::span(wire).subspan(done));
+		done += enc->update(std::span<const uint8_t>(pad, pad_len), std::span(wire).subspan(done));
 	}
 	if (done != need)
 		throw std::logic_error("vd: chunk not block aligned");
@@ -161,17 +161,29 @@ bool Channel::recv_raw(uint8_t * out, size_t n, int timeout_ms, int64_t deadline
 		{
 			int64_t rem_ns = deadline_ns ? (deadline_ns - now_ns()) : int64_t(timeout_ms) * 1'000'000;
 			if (rem_ns <= 0)
+			{
+				if (got > 0)
+					dead = true;
 				return false;
+			}
 			poll_ms = int(std::min<int64_t>(std::max<int64_t>(1, (rem_ns + 999'999) / 1'000'000), timeout_ms));
 		}
 		pollfd p{sock, POLLIN, 0};
 		int r = poll(&p, 1, poll_ms);
 		if (r < 0 and errno != EINTR)
+		{
+			if (got > 0)
+				dead = true;
 			return false;
+		}
 		if (r <= 0)
 		{
 			if (timeout_ms > 0 and (not deadline_ns or now_ns() >= deadline_ns))
+			{
+				if (got > 0)
+					dead = true;
 				return false;
+			}
 			continue;
 		}
 		ssize_t k = recv(sock, out + got, n - got, 0);
@@ -227,10 +239,11 @@ bool Channel::next_chunk(int timeout_ms, int64_t deadline_ns)
 		rx_buf.resize(more);
 		if (not recv_raw(rx_buf.data(), more, timeout_ms, deadline_ns))
 		{
+			dead = true;
 			plain.resize(off);
 			return false;
 		}
-		dec->update(rx_buf, plain.data() + off + (16 - used));
+		dec->update(rx_buf, std::span(plain).subspan(off + (16 - used)));
 	}
 	plain.resize(off + *len);
 	return true;

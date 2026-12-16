@@ -78,7 +78,9 @@ struct params
 	uint32_t frame;
 	uint32_t bit_block;
 	uint32_t bits;
+	uint32_t pad = 0;
 };
+static_assert(sizeof(params) == 48);
 
 struct TestPattern::impl
 {

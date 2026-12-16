@@ -1461,6 +1461,12 @@ void WivrnSession::start(SessionListener * l)
 void WivrnSession::stop()
 {
 	p->quit = true;
+	{
+		std::shared_lock sockets(p->sockets_mutex);
+		std::lock_guard lock(p->cnx_mutex);
+		if (p->control && p->control->get_fd() >= 0)
+			::shutdown(p->control->get_fd(), SHUT_RDWR);
+	}
 	p->eye_worker.stop();
 	p->video_sender.stop();
 	if (p->accept_thread.joinable())
