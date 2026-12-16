@@ -363,6 +363,27 @@ int main()
 		REQUIRE(exact.size() == 1024);
 		CHECK(not has(ask(sock, exact), "\"error\"") and (mc.apps == std::vector<uint64_t>{438100}));
 	}
+	// Bug #16: UTF-8 sanitization + slowloris shutdown responsiveness
+	{
+		CHECK(ControlServer::json_string("ok\xff\xfe" "\xce\xb1") == "\"ok\\ufffd\\ufffd\xce\xb1\"");
+		std::string slow_sock = dir + "/slow.sock";
+		WivrnSession ws({.port = 0, .advertise = false, .known_keys_file = dir + "/known_keys_slow"});
+		WivrnControl wc(ws);
+		auto ctl = std::make_unique<ControlServer>(slow_sock, wc, ControlServer::Hooks{});
+		int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+		sockaddr_un a{};
+		a.sun_family = AF_UNIX;
+		snprintf(a.sun_path, sizeof a.sun_path, "%s", slow_sock.c_str());
+		REQUIRE(connect(fd, (sockaddr *)&a, sizeof a) == 0);
+		// Send partial request without newline so loop waits on poll
+		REQUIRE(send(fd, "stat", 4, 0) == 4);
+		std::this_thread::sleep_for(std::chrono::milliseconds(20));
+		int64_t t0 = int64_t(clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
+		ctl.reset(); // ~ControlServer must break out of client poll quickly (< 500 ms)
+		int64_t dt_ms = (int64_t(clock_gettime_nsec_np(CLOCK_UPTIME_RAW)) - t0) / 1'000'000;
+		CHECK(dt_ms < 500);
+		close(fd);
+	}
 	std::filesystem::remove_all(dir);
 	return test_result("control");
 }

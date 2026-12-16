@@ -91,7 +91,7 @@ std::string escape(const std::string & v)
 std::string unescape(std::string v)
 {
 	for (auto [from, to]: {std::pair{"&lt;", "<"}, {"&gt;", ">"}, {"&amp;", "&"}})
-		for (size_t p; (p = v.find(from)) != std::string::npos;)
+		for (size_t p = 0; (p = v.find(from, p)) != std::string::npos; p += strlen(to))
 			v.replace(p, strlen(from), to);
 	return v;
 }

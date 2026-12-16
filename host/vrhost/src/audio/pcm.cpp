@@ -52,7 +52,7 @@ void remix(const int16_t * in, uint32_t in_ch, int16_t * out, uint32_t out_ch, s
 		memmove(out, in, frames * in_ch * sizeof(int16_t));
 		return;
 	}
-	if (out_ch == 0)
+	if (in_ch == 0 or out_ch == 0)
 		return;
 
 #if defined(__aarch64__) || defined(_M_ARM64)
@@ -201,7 +201,29 @@ void Resampler::process(std::span<const int16_t> in, std::vector<int16_t> & out)
 						cap = size_t(out_end - dst) / 2;
 					}
 					int16_t * local_dst = dst;
-					for (size_t k = 0; k < cap and p < limit; ++k)
+					size_t k = 0;
+					for (; k + 4 <= cap and p + 3.0 * step < limit; k += 4)
+					{
+						double p0 = p, p1 = p0 + step, p2 = p1 + step, p3 = p2 + step;
+						p = p3 + step;
+						auto interp_stereo = [&](double pt) -> int32x2_t {
+							double id = std::floor(pt);
+							ptrdiff_t idx = ptrdiff_t(id);
+							int16x4_t ab16 = vld1_s16(in_ptr + idx * 2);
+							int32x4_t ab32 = vmovl_s16(ab16);
+							float64x2_t va = vcvtq_f64_s64(vmovl_s32(vget_low_s32(ab32)));
+							float64x2_t vb = vcvtq_f64_s64(vmovl_high_s32(ab32));
+							float64x2_t vy = vfmaq_n_f64(va, vsubq_f64(vb, va), pt - id);
+							vy = vmaxq_f64(vminq_f64(vy, vmax), vmin);
+							return vmovn_s64(vcvtaq_s64_f64(vy));
+						};
+						int32x4_t lo32 = vcombine_s32(interp_stereo(p0), interp_stereo(p1));
+						int32x4_t hi32 = vcombine_s32(interp_stereo(p2), interp_stereo(p3));
+						int16x8_t q16 = vcombine_s16(vmovn_s32(lo32), vmovn_s32(hi32));
+						vst1q_s16(local_dst, q16);
+						local_dst += 8;
+					}
+					for (; k < cap and p < limit; ++k)
 					{
 						double id = std::floor(p);
 						ptrdiff_t i = ptrdiff_t(id);
@@ -318,14 +340,16 @@ static void store(uint64_t & v, uint64_t x)
 
 size_t ring_available(const vra_ring & r)
 {
-	return size_t(load(r.write, std::memory_order_acquire) - load(r.read, std::memory_order_acquire));
+	uint64_t diff = load(r.write, std::memory_order_acquire) - load(r.read, std::memory_order_acquire);
+	return size_t(std::min<uint64_t>(diff, r.capacity));
 }
 
 size_t ring_read(vra_ring & r, const int16_t * data, int16_t * dst, size_t max_frames)
 {
 	uint64_t rd = load(r.read, std::memory_order_relaxed);
-	size_t n = std::min<size_t>(max_frames, load(r.write, std::memory_order_acquire) - rd);
 	const uint32_t cap = r.capacity, ch = r.channels;
+	size_t avail = size_t(std::min<uint64_t>(load(r.write, std::memory_order_acquire) - rd, cap));
+	size_t n = std::min(max_frames, avail);
 	size_t done = 0;
 	while (done < n)
 	{
@@ -341,7 +365,8 @@ size_t ring_read(vra_ring & r, const int16_t * data, int16_t * dst, size_t max_f
 size_t ring_skip(vra_ring & r, size_t frames)
 {
 	uint64_t rd = load(r.read, std::memory_order_relaxed);
-	size_t n = std::min<size_t>(frames, load(r.write, std::memory_order_acquire) - rd);
+	size_t avail = size_t(std::min<uint64_t>(load(r.write, std::memory_order_acquire) - rd, r.capacity));
+	size_t n = std::min(frames, avail);
 	store(r.read, rd + n);
 	return n;
 }
@@ -350,7 +375,8 @@ size_t ring_write(vra_ring & r, int16_t * data, const int16_t * src, size_t fram
 {
 	uint64_t wr = load(r.write, std::memory_order_relaxed);
 	const uint32_t cap = r.capacity, ch = r.channels;
-	size_t free_frames = cap - size_t(wr - load(r.read, std::memory_order_acquire));
+	uint64_t used = wr - load(r.read, std::memory_order_acquire);
+	size_t free_frames = used >= cap ? 0 : size_t(cap - used);
 	size_t n = std::min(frames, free_frames);
 	size_t done = 0;
 	while (done < n)

@@ -531,5 +531,82 @@ int main()
 	std::filesystem::remove_all(dir);
 	test_batched_audio(true);
 	test_batched_audio(false);
+	// Single-VT SBS mode (stream_count == 1, 2W x H)
+	{
+		char sbs_dir[] = "/tmp/vrhost-vd-sbs.XXXXXX";
+		REQUIRE(mkdtemp(sbs_dir) != nullptr);
+		AesKey disc = AesKey::random();
+		Listener sl;
+		VdSession sbs_session({
+		        .control_port = 0,
+		        .data_port = 0,
+		        .video_port = 0,
+		        .audio_port = 0,
+		        .discovery_port = 0,
+		        .discovery_key = disc,
+		        .encrypt_local = true,
+		        .sbs = true,
+		        .fast_encode = true,
+		        .accounts_file = std::string(sbs_dir) + "/vd_accounts",
+		        .pairing = true,
+		        .addresses = {"127.0.0.1"},
+		});
+		sbs_session.start(&sl);
+		CHECK(sbs_session.prefers_sbs());
+		auto sp = sbs_session.ports();
+		std::atomic<bool> sbs_stop{false};
+		std::thread sbs_prod([&] {
+			TestPattern pattern;
+			CVPixelBufferRef pb = nullptr;
+			uint32_t bw = 0;
+			while (not sbs_stop)
+			{
+				auto info = sbs_session.headset();
+				if (not sbs_session.connected() or not info)
+				{
+					std::this_thread::sleep_for(std::chrono::milliseconds(5));
+					continue;
+				}
+				if (bw != info->eye_width)
+				{
+					if (pb)
+						CVPixelBufferRelease(pb);
+					pb = make_nv12(info->eye_width * 2, info->eye_height);
+					bw = info->eye_width;
+				}
+				FrameTiming t = sbs_session.next_frame_timing();
+				Frame f;
+				f.frame_id = t.frame_id;
+				f.display_time = t.predicted_display;
+				sbs_session.views_at(t.predicted_display, f.pose, f.fov);
+				pattern.render(pb, f.pose[0], f.fov[0], f.frame_id);
+				f.eye[0].pixel_buffer = pb;
+				f.eye[0].surface = CVPixelBufferGetIOSurface(pb);
+				sbs_session.submit(f);
+			}
+			if (pb)
+				CVPixelBufferRelease(pb);
+		});
+		FakeVdOptions fo;
+		fo.control_port = sp.control;
+		fo.data_port = sp.data;
+		fo.video_port = sp.video;
+		fo.audio_port = sp.audio;
+		fo.discovery_port = sp.discovery;
+		fo.discovery_key = disc;
+		fo.user_settings = R"({"VRFramerate":90,"VRGraphicsQuality":0})";
+		fo.mobile_settings = R"({"HmdType":1000,"UseAnnexB":true,"Features":262144})";
+		fo.frames = 4;
+		fo.annexb = true;
+		fo.audio = false;
+		auto sr = run_fake_vd_client(fo);
+		CHECK(sr.error.empty() and sr.framing_errors == 0 and sr.decoded[0] >= 3);
+		CHECK(not sr.formats.empty() and sr.formats[0].stream_count == 1 and
+		      sr.formats[0].frame_size.width == 1152 * 2);
+		sbs_stop = true;
+		sbs_prod.join();
+		sbs_session.stop();
+		std::filesystem::remove_all(sbs_dir);
+	}
 	return test_result("vd_loopback");
 }

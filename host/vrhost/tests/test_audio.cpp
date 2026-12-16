@@ -120,7 +120,7 @@ struct RecordingListener final : SessionListener
 	void on_microphone(std::span<const int16_t>, ns) override { microphone_packets++; }
 };
 
-struct RecordingSession final : VrSession
+struct RecordingSession : VrSession
 {
 	bool is_connected = true;
 	std::vector<std::vector<int16_t>> packets;
@@ -697,5 +697,43 @@ int main()
 	test_remix_bitexact();
 	test_resampler_bitexact();
 	test_bridge_zero_allocs();
+	// Bug #15 guards: ring underflow with wr-rd > cap, remix in_ch==0, out-of-range rate, timestamped quanta
+	{
+		vra_region r{};
+		vra_region_init(&r);
+		r.play.write = r.play.capacity + 500;
+		r.play.read = 0;
+		CHECK(pcm::ring_available(r.play) == r.play.capacity);
+		CHECK(pcm::ring_write(r.play, r.play_data, r.play_data, 10) == 0);
+		int16_t dummy[8]{};
+		pcm::remix(dummy, 0, dummy, 2, 4);
+
+		struct StampSession : RecordingSession
+		{
+			std::vector<ns> stamps;
+			void send_audio(std::span<const int16_t> pcm, ns ts) override
+			{
+				stamps.push_back(ts);
+				RecordingSession::send_audio(pcm);
+			}
+		} ss;
+		ss.is_connected = true;
+		AudioBridge bridge(&r, ss, nullptr, false);
+		HeadsetInfo hi{};
+		hi.speaker = AudioFormat{2, 48000};
+		bridge.on_connected(hi);
+		r.play.write = 0;
+		r.play.read = 0;
+		r.play.rate = 10; // out of range [8000, 192000]: discarded
+		auto blk = tone(440, 48000, 2, 240);
+		pcm::ring_write(r.play, r.play_data, blk.data(), 240);
+		bridge.pump_speaker();
+		CHECK(ss.stamps.empty());
+		r.play.rate = 48000;
+		pcm::ring_write(r.play, r.play_data, blk.data(), 240);
+		pcm::ring_write(r.play, r.play_data, blk.data(), 240);
+		bridge.pump_speaker();
+		CHECK(ss.stamps.size() == 2 and ss.stamps[1] > ss.stamps[0]);
+	}
 	return test_result("audio");
 }

@@ -19,6 +19,7 @@
 #include <stdexcept>
 #include <string_view>
 #include <sys/socket.h>
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -102,18 +103,72 @@ __attribute__((format(printf, 2, 3))) void append_fmt(std::string & out, const c
 std::string ControlServer::json_string(const std::string & s)
 {
 	std::string out = "\"";
-	for (unsigned char c: s)
+	for (size_t i = 0; i < s.size();)
 	{
+		unsigned char c = static_cast<unsigned char>(s[i]);
 		if (c == '"' or c == '\\')
-			out += '\\', out += char(c);
-		else if (c < 0x20)
+		{
+			out += '\\';
+			out += char(c);
+			++i;
+		}
+		else if (c < 0x20 or c == 0x7f)
 		{
 			char b[8];
 			snprintf(b, sizeof b, "\\u%04x", c);
 			out += b;
+			++i;
+		}
+		else if (c < 0x80)
+		{
+			out += char(c);
+			++i;
 		}
 		else
-			out += char(c);
+		{
+			auto is_cont = [](unsigned char b) { return (b & 0xc0) == 0x80; };
+			size_t seq_len = 0;
+			uint32_t cp = 0;
+			if ((c & 0xe0) == 0xc0 and i + 1 < s.size() and is_cont(static_cast<unsigned char>(s[i + 1])))
+			{
+				seq_len = 2;
+				cp = ((c & 0x1f) << 6) | (static_cast<unsigned char>(s[i + 1]) & 0x3f);
+				if (cp < 0x80)
+					seq_len = 0;
+			}
+			else if ((c & 0xf0) == 0xe0 and i + 2 < s.size() and
+			         is_cont(static_cast<unsigned char>(s[i + 1])) and
+			         is_cont(static_cast<unsigned char>(s[i + 2])))
+			{
+				seq_len = 3;
+				cp = ((c & 0x0f) << 12) | ((static_cast<unsigned char>(s[i + 1]) & 0x3f) << 6) |
+				     (static_cast<unsigned char>(s[i + 2]) & 0x3f);
+				if (cp < 0x800 or (cp >= 0xd800 and cp <= 0xdfff))
+					seq_len = 0;
+			}
+			else if ((c & 0xf8) == 0xf0 and i + 3 < s.size() and
+			         is_cont(static_cast<unsigned char>(s[i + 1])) and
+			         is_cont(static_cast<unsigned char>(s[i + 2])) and
+			         is_cont(static_cast<unsigned char>(s[i + 3])))
+			{
+				seq_len = 4;
+				cp = ((c & 0x07) << 18) | ((static_cast<unsigned char>(s[i + 1]) & 0x3f) << 12) |
+				     ((static_cast<unsigned char>(s[i + 2]) & 0x3f) << 6) |
+				     (static_cast<unsigned char>(s[i + 3]) & 0x3f);
+				if (cp < 0x10000 or cp > 0x10ffff)
+					seq_len = 0;
+			}
+			if (seq_len > 0)
+			{
+				out.append(s, i, seq_len);
+				i += seq_len;
+			}
+			else
+			{
+				out += "\\ufffd";
+				++i;
+			}
+		}
 	}
 	return out + "\"";
 }
@@ -130,9 +185,9 @@ ControlServer::ControlServer(std::string path_, SessionControl & c, Hooks h) :
 	if (fd < 0)
 		throw std::runtime_error(std::string("control socket: ") + strerror(errno));
 	unlink(path.c_str()); // a stale socket of an earlier host (one host per user at a time)
-	mode_t old = umask(0077);
 	int rc = bind(fd, (sockaddr *)&a, sizeof a);
-	umask(old);
+	if (rc == 0)
+		chmod(path.c_str(), 0600);
 	if (rc != 0 or listen(fd, 4) != 0)
 	{
 		int e = errno;
@@ -166,23 +221,36 @@ void ControlServer::loop()
 		setsockopt(c, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
 		int one = 1;
 		setsockopt(c, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
+		fcntl(c, F_SETFL, fcntl(c, F_GETFL, 0) | O_NONBLOCK);
+		ns deadline = now_ns() + 2'000'000'000;
 		std::string req;
 		char buf[256];
 		bool too_long = false;
-		while (req.find('\n') == std::string::npos)
+		while (not quit and req.find('\n') == std::string::npos and now_ns() < deadline)
 		{
 			if (req.size() > max_request_bytes)
 			{
 				too_long = true;
 				break;
 			}
+			pollfd cp{c, POLLIN, 0};
+			int pr = poll(&cp, 1, 100);
+			if (pr < 0 and errno == EINTR)
+				continue;
+			if (pr <= 0)
+				continue;
 			size_t want = std::min(sizeof buf, max_request_bytes + 1 - req.size());
-			ssize_t n = recv(c, buf, want, 0);
-			if (n < 0 and errno == EINTR)
+			ssize_t n = recv(c, buf, want, MSG_DONTWAIT);
+			if (n < 0 and (errno == EINTR or errno == EAGAIN or errno == EWOULDBLOCK))
 				continue;
 			if (n <= 0)
 				break;
 			req.append(buf, size_t(n));
+		}
+		if (quit)
+		{
+			close(c);
+			break;
 		}
 		if (auto nl = req.find('\n'); nl != std::string::npos)
 		{
@@ -197,10 +265,16 @@ void ControlServer::loop()
 		}
 		std::string rep = (too_long ? "{\"v\":" + std::to_string(protocol_version) + ",\"error\":\"request too long\"}" : handle(req)) + "\n";
 		size_t sent = 0;
-		while (sent < rep.size())
+		while (not quit and sent < rep.size() and now_ns() < deadline)
 		{
-			ssize_t n = send(c, rep.data() + sent, rep.size() - sent, 0);
-			if (n < 0 and errno == EINTR)
+			pollfd cp{c, POLLOUT, 0};
+			int pr = poll(&cp, 1, 100);
+			if (pr < 0 and errno == EINTR)
+				continue;
+			if (pr <= 0)
+				continue;
+			ssize_t n = send(c, rep.data() + sent, rep.size() - sent, MSG_DONTWAIT);
+			if (n < 0 and (errno == EINTR or errno == EAGAIN or errno == EWOULDBLOCK))
 				continue;
 			if (n <= 0)
 				break;

@@ -96,19 +96,22 @@ class deserialization_error : public std::runtime_error
 	static std::string hexdump(std::span<uint8_t> raw_data)
 	{
 		std::string s;
-		char buf[10];
+		char buf[24];
+		size_t limit = std::min<size_t>(raw_data.size(), 256);
 
-		for (int i = 0; i < raw_data.size(); i += 16)
+		for (size_t i = 0; i < limit; i += 16)
 		{
-			sprintf(buf, "%04x ", i);
+			snprintf(buf, sizeof buf, "%04zx ", i);
 			s += buf;
-			for (int j = i; j < std::min<int>(raw_data.size(), i + 16); j++)
+			for (size_t j = i; j < std::min<size_t>(limit, i + 16); j++)
 			{
-				sprintf(buf, "%02x ", (int)raw_data[j]);
+				snprintf(buf, sizeof buf, "%02x ", (int)raw_data[j]);
 				s += buf;
 			}
 			s += "\n";
 		}
+		if (raw_data.size() > limit)
+			s += "... (" + std::to_string(raw_data.size()) + " bytes total)\n";
 
 		return s;
 	}

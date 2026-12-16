@@ -30,6 +30,7 @@
 #include <cinttypes>
 #include <cmath>
 #include <condition_variable>
+#include <deque>
 #include <cstdio>
 #include <ctime>
 #include <exception>
@@ -437,6 +438,102 @@ struct WivrnSession::impl
 	std::array<IdrState, 2> idr;
 	EncoderConfig::Codec codec = EncoderConfig::Codec::hevc;
 	std::array<ns, 2> last_idr_ns{}; // keyframe_interval_s (under eye_mutex)
+	std::atomic<XrDuration> last_m2p_ns{40'000'000};
+
+	struct SendJob
+	{
+		int eye = 0;
+		bool idr = false;
+		th::video_stream_data_shard shard{};
+		std::vector<uint8_t> bits;
+		th::video_stream_data_shard::timing_info_t timing{};
+	};
+	struct VideoSender
+	{
+		WivrnSession::impl * owner = nullptr;
+		std::mutex mutex;
+		std::condition_variable cv;
+		std::deque<SendJob> queue;
+		bool running = false;
+		std::thread thread;
+		static constexpr size_t max_queue = 4;
+
+		void start(WivrnSession::impl * o)
+		{
+			std::lock_guard l(mutex);
+			if (running)
+				return;
+			owner = o;
+			running = true;
+			thread = std::thread([this] { loop(); });
+		}
+		void stop()
+		{
+			{
+				std::lock_guard l(mutex);
+				if (not running)
+					return;
+				running = false;
+				queue.clear();
+			}
+			cv.notify_all();
+			if (thread.joinable())
+				thread.join();
+		}
+		void clear()
+		{
+			std::lock_guard l(mutex);
+			queue.clear();
+		}
+		void enqueue(SendJob job)
+		{
+			{
+				std::lock_guard l(mutex);
+				if (not running)
+					return;
+				if (queue.size() >= max_queue)
+				{
+					owner->idr[queue.front().eye].request();
+					queue.pop_front();
+				}
+				queue.push_back(std::move(job));
+			}
+			cv.notify_one();
+		}
+		void loop()
+		{
+			set_encode_thread_qos();
+			for (;;)
+			{
+				SendJob job;
+				{
+					std::unique_lock l(mutex);
+					cv.wait(l, [&] { return not running or not queue.empty(); });
+					if (not running and queue.empty())
+						return;
+					job = std::move(queue.front());
+					queue.pop_front();
+				}
+				std::shared_lock sockets(owner->sockets_mutex);
+				control_socket * ctl;
+				stream_socket * strm;
+				{
+					std::lock_guard lock(owner->cnx_mutex);
+					ctl = owner->control.get();
+					strm = owner->stream.get();
+				}
+				if (not ctl)
+					continue;
+				bool on_control = not strm or owner->cfg.tcp_only;
+				owner->stats.bytes_sent += send_video_shards(ctl, on_control ? nullptr : strm, job.shard, job.bits,
+				                                             job.timing, [this] { return owner->clock.to_headset(now_ns()); });
+				if (job.eye == 0)
+					owner->stats.frames_sent++;
+				if (job.idr)
+					owner->stats.idr_sent++;
+			}
+		}
+	} video_sender;
 
 	// pacing: WiVRn's pacer, fed by the headset's feedback packets
 	wivrn::pacer pacer{1'000'000'000 / 72};
@@ -810,14 +907,19 @@ void WivrnSession::impl::handshake(control_socket & ctl, stream_socket & strm, f
 
 void WivrnSession::impl::on_headset_info(const fh::headset_info_packet & hi)
 {
+	constexpr uint32_t max_eye_dim = 16384;
+	uint32_t nom_w = std::min<uint32_t>(hi.render_eye_width, max_eye_dim);
+	uint32_t nom_h = std::min<uint32_t>(hi.render_eye_height, max_eye_dim);
+	uint32_t strm_w = std::min<uint32_t>(hi.stream_eye_width, max_eye_dim);
+	uint32_t strm_h = std::min<uint32_t>(hi.stream_eye_height, max_eye_dim);
 	HeadsetInfo h;
-	h.nominal_render_width = hi.render_eye_width;
-	h.nominal_render_height = hi.render_eye_height;
+	h.nominal_render_width = nom_w;
+	h.nominal_render_height = nom_h;
 	auto scaled = [&](uint32_t v) { return std::clamp(uint32_t(std::lround(v * cfg.render_scale)) & ~1u, 256u, 8192u); };
-	h.render_eye_width = cfg.render_scale == 1 or not hi.render_eye_width ? hi.render_eye_width : scaled(hi.render_eye_width);
-	h.render_eye_height = cfg.render_scale == 1 or not hi.render_eye_height ? hi.render_eye_height : scaled(hi.render_eye_height);
-	h.eye_width = (cfg.width ? cfg.width : hi.stream_eye_width) & ~1u;
-	h.eye_height = (cfg.height ? cfg.height : hi.stream_eye_height) & ~1u;
+	h.render_eye_width = cfg.render_scale == 1 or not nom_w ? nom_w : scaled(nom_w);
+	h.render_eye_height = cfg.render_scale == 1 or not nom_h ? nom_h : scaled(nom_h);
+	h.eye_width = (cfg.width ? cfg.width : strm_w) & ~1u;
+	h.eye_height = (cfg.height ? cfg.height : strm_h) & ~1u;
 	for (float r: hi.available_refresh_rates)
 		if (valid_refresh_rate(r))
 			h.refresh_rates.push_back(r);
@@ -878,7 +980,9 @@ void WivrnSession::impl::on_headset_info(const fh::headset_info_packet & hi)
 			        .height = h.eye_height,
 			        .fps = h.preferred_refresh_rate,
 			        .bitrate_bps = cfg.bitrate_bps / 2,
-			        .prioritize_speed = cfg.prioritize_speed,
+			        .low_latency_rc = not cfg.fast_encode,
+			        .prioritize_speed = cfg.prioritize_speed or cfg.fast_encode,
+			        .max_frame_delay = cfg.fast_encode ? 1 : -1,
 			});
 			default_foveation[i].x = {uint16_t(h.eye_width)};
 			default_foveation[i].y = {uint16_t(h.eye_height)};
@@ -901,16 +1005,19 @@ void WivrnSession::impl::on_headset_info(const fh::headset_info_packet & hi)
 
 	// Ask for head and controller poses predicted around the expected motion-to-photon time
 	// (WiVRn's tracking_control::resolve pattern: 3 ms steps for head/hands).
-	th::tracking_control tc{};
-	const XrDuration latency = 40'000'000;
-	for (auto dev: {wivrn::device_id::HEAD, wivrn::device_id::LEFT_GRIP, wivrn::device_id::LEFT_AIM,
-	                wivrn::device_id::RIGHT_GRIP, wivrn::device_id::RIGHT_AIM})
-	{
-		for (XrDuration t = 0; t <= latency; t += (dev == wivrn::device_id::HEAD ? 3'000'000 : 10'000'000))
-			tc.pattern.push_back({.device = dev, .prediction_ns = t});
-	}
-	tc.motions_to_photons = latency;
-	control->send(std::move(tc));
+	auto build_tc = [](XrDuration latency) {
+		th::tracking_control tc{};
+		for (auto dev: {wivrn::device_id::HEAD, wivrn::device_id::LEFT_GRIP, wivrn::device_id::LEFT_AIM,
+		                wivrn::device_id::RIGHT_GRIP, wivrn::device_id::RIGHT_AIM})
+		{
+			for (XrDuration t = 0; t <= latency; t += (dev == wivrn::device_id::HEAD ? 3'000'000 : 10'000'000))
+				tc.pattern.push_back({.device = dev, .prediction_ns = t});
+		}
+		tc.motions_to_photons = latency;
+		return tc;
+	};
+	last_m2p_ns.store(40'000'000, std::memory_order_relaxed);
+	control->send(build_tc(40'000'000));
 
 	// Audio as WiVRn's audio_pipewire resume(): the streams the headset offered, in its own formats (the bridge
 	// converts), and whether it should send its microphone.
@@ -960,6 +1067,26 @@ void WivrnSession::impl::handle(fh::packets && packet)
 		        {
 			        stats.tracking++;
 			        ns t = clock.from_headset(pkt.timestamp);
+			        auto clean_pose = [](Pose p, bool & quat_ok) {
+				        auto & q = p.orientation;
+				        float n2 = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
+				        quat_ok = std::isfinite(n2) and n2 > 1e-24f;
+				        if (quat_ok)
+				        {
+					        float inv = 1.0f / std::sqrt(n2);
+					        for (auto & c: q) c *= inv;
+				        }
+				        else
+					        q = {0, 0, 0, 1};
+				        for (auto & c: p.position)
+					        if (not std::isfinite(c)) { p.position = {0, 0, 0}; break; }
+				        return p;
+			        };
+			        auto clean_vec3 = [](std::array<float, 3> v) -> std::array<float, 3> {
+				        if (std::isfinite(v[0]) and std::isfinite(v[1]) and std::isfinite(v[2]))
+					        return v;
+				        return {0, 0, 0};
+			        };
 			        std::vector<TrackedPose> poses;
 			        for (auto & dp: pkt.device_poses)
 			        {
@@ -967,14 +1094,17 @@ void WivrnSession::impl::handle(fh::packets && packet)
 				        Device d = to_device(dp.device, ok);
 				        if (not ok)
 					        continue;
+				        bool q_ok = false;
+				        Pose p = clean_pose(from_xr(dp.pose), q_ok);
+				        bool pos_fin = std::isfinite(dp.pose.position.x) and std::isfinite(dp.pose.position.y) and std::isfinite(dp.pose.position.z);
 				        TrackedPose tp{
 				                .device = d,
 				                .time = t,
-				                .pose = from_xr(dp.pose),
-				                .linear_velocity = {dp.linear_velocity.x, dp.linear_velocity.y, dp.linear_velocity.z},
-				                .angular_velocity = {dp.angular_velocity.x, dp.angular_velocity.y, dp.angular_velocity.z},
-				                .orientation_valid = bool(dp.flags & wivrn::from_headset::orientation_valid),
-				                .position_valid = bool(dp.flags & wivrn::from_headset::position_valid),
+				                .pose = p,
+				                .linear_velocity = clean_vec3({dp.linear_velocity.x, dp.linear_velocity.y, dp.linear_velocity.z}),
+				                .angular_velocity = clean_vec3({dp.angular_velocity.x, dp.angular_velocity.y, dp.angular_velocity.z}),
+				                .orientation_valid = bool(dp.flags & wivrn::from_headset::orientation_valid) and q_ok,
+				                .position_valid = bool(dp.flags & wivrn::from_headset::position_valid) and pos_fin,
 				        };
 				        if (tp.orientation_valid)
 					        history[size_t(d)].add(tp);
@@ -984,8 +1114,14 @@ void WivrnSession::impl::handle(fh::packets && packet)
 				        std::lock_guard lock(view_mutex);
 				        for (int i = 0; i < 2; ++i)
 				        {
-					        view_pose[i] = from_xr(pkt.views[i].pose);
-					        view_fov[i] = from_xr(pkt.views[i].fov);
+					        bool q_ok = false;
+					        Pose vp = clean_pose(from_xr(pkt.views[i].pose), q_ok);
+					        if (q_ok)
+						        view_pose[i] = vp;
+					        Fov vf = from_xr(pkt.views[i].fov);
+					        if (std::isfinite(vf.left) and std::isfinite(vf.right) and std::isfinite(vf.down) and std::isfinite(vf.up) and
+					            vf.left < vf.right and vf.down < vf.up)
+						        view_fov[i] = vf;
 				        }
 			        }
 			        if (listener and not poses.empty())
@@ -1041,9 +1177,13 @@ void WivrnSession::impl::handle(fh::packets && packet)
 		        {
 			        stats.mic_packets++;
 			        if (listener and pkt.payload.size() >= 2)
-				        listener->on_microphone(
-				                std::span(reinterpret_cast<const int16_t *>(pkt.payload.data()), pkt.payload.size() / 2),
-				                clock.from_headset(pkt.timestamp));
+			        {
+				        thread_local std::vector<int16_t> mic_buf;
+				        size_t samples = pkt.payload.size() / sizeof(int16_t);
+				        mic_buf.resize(samples);
+				        memcpy(mic_buf.data(), pkt.payload.data(), samples * sizeof(int16_t));
+				        listener->on_microphone(mic_buf, clock.from_headset(pkt.timestamp));
+			        }
 		        }
 		        else if constexpr (std::is_same_v<T, fh::battery>)
 		        {
@@ -1101,6 +1241,7 @@ void WivrnSession::impl::run_connection(wivrn::TCP && tcp)
 		listener->on_connected(*info);
 
 	auto next_sync = std::chrono::steady_clock::now();
+	auto next_m2p = next_sync + 1s;
 	while (not quit)
 	{
 		auto now = std::chrono::steady_clock::now();
@@ -1112,6 +1253,29 @@ void WivrnSession::impl::run_connection(wivrn::TCP && tcp)
 				stream->send(std::move(q));
 			else
 				control->send(std::move(q));
+		}
+		if (now >= next_m2p)
+		{
+			next_m2p = now + 1s;
+			int64_t dec = stats.last_feedback_decode_ns.load(std::memory_order_relaxed);
+			if (dec > 0)
+			{
+				int64_t enc = stats.last_encode_ns.load(std::memory_order_relaxed);
+				int64_t period = int64_t(1e9 / std::max(refresh.load(), 1.0f));
+				XrDuration m2p = std::clamp<XrDuration>(enc + dec + period, 20'000'000, 120'000'000);
+				XrDuration prev = last_m2p_ns.load(std::memory_order_relaxed);
+				if (std::abs(m2p - prev) >= 5'000'000)
+				{
+					last_m2p_ns.store(m2p, std::memory_order_relaxed);
+					th::tracking_control tc{};
+					for (auto dev: {wivrn::device_id::HEAD, wivrn::device_id::LEFT_GRIP, wivrn::device_id::LEFT_AIM,
+					                wivrn::device_id::RIGHT_GRIP, wivrn::device_id::RIGHT_AIM})
+						for (XrDuration t = 0; t <= m2p; t += (dev == wivrn::device_id::HEAD ? 3'000'000 : 10'000'000))
+							tc.pattern.push_back({.device = dev, .prediction_ns = t});
+					tc.motions_to_photons = m2p;
+					control->send(std::move(tc));
+				}
+			}
 		}
 		pollfd fds[2] = {{.fd = control->get_fd(), .events = POLLIN}, {.fd = stream ? stream->get_fd() : -1, .events = POLLIN}};
 		int r = ::poll(fds, 2, 5);
@@ -1138,6 +1302,7 @@ void WivrnSession::impl::run_connection(wivrn::TCP && tcp)
 
 void WivrnSession::impl::accept_loop()
 {
+	set_encode_thread_qos();
 	while (not quit)
 	{
 		pollfd pfd{.fd = tcp_listener->get_fd(), .events = POLLIN};
@@ -1160,6 +1325,7 @@ void WivrnSession::impl::accept_loop()
 			log(std::string("connection ended: ") + e.what());
 		}
 		bool was = is_connected.exchange(false);
+		video_sender.clear();
 		{
 			std::unique_lock sockets(sockets_mutex); // waits for a video send still using them
 			std::lock_guard lock(cnx_mutex);
@@ -1211,7 +1377,10 @@ void WivrnSession::impl::send_frame_eye(int eye, const Frame & f, uint64_t wire,
 		if (out.idr)
 			last_idr_ns[eye] = now;
 		if (out.annexb.empty())
+		{
+			idr[eye].request();
 			return; // dropped by the encoder
+		}
 
 		auto & vi = shard.view_info.emplace();
 		vi.display_time = clock.to_headset(f.display_time);
@@ -1219,10 +1388,8 @@ void WivrnSession::impl::send_frame_eye(int eye, const Frame & f, uint64_t wire,
 		{
 			vi.pose[i] = to_xr(f.pose[i]);
 			vi.fov[i] = to_xr(f.fov[i]);
-			// The compositor's foveation (WiVRn foveation_parameter), or identity: one 1:1 band covering the whole axis
-			// (stream_defoveator::defoveated_size = W x H).
-			vi.foveation[i].x = f.foveation[i].x.empty() ? default_foveation[eye].x : f.foveation[i].x;
-			vi.foveation[i].y = f.foveation[i].y.empty() ? default_foveation[eye].y : f.foveation[i].y;
+			vi.foveation[i].x = f.foveation[i].x.empty() ? default_foveation[i].x : f.foveation[i].x;
+			vi.foveation[i].y = f.foveation[i].y.empty() ? default_foveation[i].y : f.foveation[i].y;
 		}
 		vi.alpha = false;
 	}
@@ -1234,29 +1401,7 @@ void WivrnSession::impl::send_frame_eye(int eye, const Frame & f, uint64_t wire,
 	        .send_begin = clock.to_headset(now_ns()),
 	        .send_end = 0,
 	};
-
-	// Only the pointers under cnx_mutex; the send itself under sockets_mutex (shared), see there.
-	std::shared_lock sockets(sockets_mutex);
-	control_socket * ctl;
-	stream_socket * strm;
-	{
-		std::lock_guard lock(cnx_mutex);
-		ctl = control.get();
-		strm = stream.get();
-	}
-	if (not ctl)
-		return; // disconnected while encoding
-	// All of a frame on one channel, as WiVRn's server does (its `control` SendData is only for the H.264 Vulkan
-	// parameter sets): the client drops shards older than its current frame, so an IDR on TCP that arrives after
-	// the next P frames on UDP was thrown away and the decoder fed P frames with no reference (live run with a
-	// d3d11bench --vr frame stream: "Drop shard for old frame 1 (current 4)", then avcodec_send_packet failed
-	// and the client closed the session). A lost IDR is re-requested by the feedback path (idr[]).
-	bool on_control = not strm or cfg.tcp_only;
-	stats.bytes_sent += send_video_shards(ctl, on_control ? nullptr : strm, shard, out.annexb, timing,
-	                                      [this] { return clock.to_headset(now_ns()); });
-	stats.frames_sent++;
-	if (out.idr)
-		stats.idr_sent++;
+	video_sender.enqueue(SendJob{eye, out.idr, std::move(shard), std::move(out.annexb), timing});
 }
 
 // ---- public ----
@@ -1309,6 +1454,7 @@ void WivrnSession::start(SessionListener * l)
 	}
 	p->quit = false;
 	p->eye_worker.start();
+	p->video_sender.start(p.get());
 	p->accept_thread = std::thread([this] { p->accept_loop(); });
 }
 
@@ -1316,6 +1462,7 @@ void WivrnSession::stop()
 {
 	p->quit = true;
 	p->eye_worker.stop();
+	p->video_sender.stop();
 	if (p->accept_thread.joinable())
 		p->accept_thread.join();
 	p->publisher.reset();
@@ -1486,8 +1633,12 @@ void WivrnSession::submit(const Frame & f)
 	uint64_t wire = p->wire_index.assign(f.frame_id);
 	std::array<CVPixelBufferRef, 2> buf{};
 	for (int eye = 0; eye < 2; ++eye)
-		if (f.eye[eye].surface and CVPixelBufferCreateWithIOSurface(nullptr, f.eye[eye].surface, nullptr, &buf[eye]) != kCVReturnSuccess)
+	{
+		if (f.eye[eye].pixel_buffer)
+			buf[eye] = CVPixelBufferRetain(f.eye[eye].pixel_buffer);
+		else if (f.eye[eye].surface and CVPixelBufferCreateWithIOSurface(nullptr, f.eye[eye].surface, nullptr, &buf[eye]) != kCVReturnSuccess)
 			buf[eye] = nullptr;
+	}
 	// Both eyes are encoded concurrently (two VideoToolbox sessions); the media engine serialises them partly, but
 	// the second eye no longer waits for the first eye's send. Each eye's error has its own slot (both eyes can fail
 	// at once, e.g. both encoders' watchdogs); the first is returned and rethrown after both complete.
@@ -1519,10 +1670,15 @@ bool WivrnSession::test_delay_encoder_outputs(int frames, uint32_t ms)
 
 void WivrnSession::haptics(Device d, float duration_s, float frequency, float amplitude)
 {
-	// docs/vr-interfaces.md 5.3: NaN/negative -> 0, duration at most 5 s, amplitude 0..1; frequency 0 = the
-	// runtime's default (OpenXR XR_FREQUENCY_UNSPECIFIED), duration 0 = the shortest pulse (XR_MIN_HAPTIC_DURATION).
 	auto clean = [](float v, float hi) { return std::isfinite(v) ? std::clamp(v, 0.f, hi) : 0.f; };
-	std::lock_guard lock(p->cnx_mutex);
+	std::shared_lock sockets(p->sockets_mutex);
+	control_socket * ctl;
+	stream_socket * strm;
+	{
+		std::lock_guard lock(p->cnx_mutex);
+		ctl = p->control.get();
+		strm = p->stream.get();
+	}
 	th::haptics h{
 	        .id = from_device(d),
 	        .duration = std::chrono::nanoseconds(int64_t(double(clean(duration_s, 5.f)) * 1e9)),
@@ -1532,14 +1688,13 @@ void WivrnSession::haptics(Device d, float duration_s, float frequency, float am
 	p->stats.haptics++;
 	try
 	{
-		if (p->stream)
-			p->stream->send(std::move(h));
-		else if (p->control)
-			p->control->send(std::move(h));
+		if (strm)
+			strm->send(std::move(h));
+		else if (ctl)
+			ctl->send(std::move(h));
 	}
 	catch (...)
 	{
-		// called from the link / audio threads: a headset that just left is the receive loop's to handle
 	}
 }
 
@@ -1550,22 +1705,34 @@ void WivrnSession::request_idr()
 }
 void WivrnSession::send_audio(std::span<const int16_t> pcm)
 {
+	send_audio(pcm, 0);
+}
+
+void WivrnSession::send_audio(std::span<const int16_t> pcm, ns timestamp_ns)
+{
 	if (pcm.empty() or not p->is_connected)
 		return;
-	std::lock_guard lock(p->cnx_mutex);
-	if (not p->control)
+	std::shared_lock sockets(p->sockets_mutex);
+	control_socket * ctl;
+	{
+		std::lock_guard lock(p->cnx_mutex);
+		ctl = p->control.get();
+	}
+	if (not ctl)
 		return;
-	// Like WiVRn's speaker_process: one packet per quantum on the control channel, stamped with the send time.
+	thread_local std::vector<uint8_t> scratch;
+	scratch.resize(pcm.size_bytes());
+	memcpy(scratch.data(), pcm.data(), pcm.size_bytes());
 	try
 	{
-		p->control->send(wivrn::audio_data{
-		        .timestamp = p->clock.to_headset(now_ns()),
-		        .payload = std::span(reinterpret_cast<uint8_t *>(const_cast<int16_t *>(pcm.data())), pcm.size_bytes()),
+		ctl->send(wivrn::audio_data{
+		        .timestamp = p->clock.to_headset(timestamp_ns ? timestamp_ns : now_ns()),
+		        .payload = scratch,
 		});
 	}
 	catch (...)
 	{
-		return; // the audio thread's send: a headset that just left is the receive loop's to handle
+		return;
 	}
 	p->stats.audio_packets++;
 }

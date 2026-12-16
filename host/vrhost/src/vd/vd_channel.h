@@ -50,6 +50,7 @@ private:
 	std::mutex send_mutex;
 	std::unique_ptr<CbcStream> enc, dec;
 	std::vector<uint8_t> plain; // decrypted, not yet consumed
+	std::vector<uint8_t> rx_buf;
 	size_t plain_pos = 0;
 	std::atomic<bool> dead{false};
 	std::atomic<uint64_t> sent{0};
@@ -62,8 +63,8 @@ private:
 	bool write_all(iovec * v, size_t count, size_t total);
 	void take_padding(uint8_t * out, size_t n);
 
-	bool recv_raw(uint8_t * out, size_t n, int timeout_ms);
-	bool next_chunk(int timeout_ms);
+	bool recv_raw(uint8_t * out, size_t n, int timeout_ms, int64_t deadline_ns = 0);
+	bool next_chunk(int timeout_ms, int64_t deadline_ns = 0);
 };
 
 struct FrameMetadata;

@@ -308,7 +308,12 @@ struct VdSession::impl
 	std::atomic<bool> quit{false};
 	std::thread accept_thread;
 	std::mutex threads_mutex;
-	std::vector<std::thread> readers;
+	struct Task
+	{
+		std::atomic<bool> done{false};
+		std::thread th;
+	};
+	std::vector<std::unique_ptr<Task>> readers;
 
 	mutable std::mutex m; // channels, settings, headset state
 	SessionControl::AppRequest app_request; // under m
@@ -327,6 +332,7 @@ struct VdSession::impl
 	// and the accept/control threads must not wait behind it (they request a rebuild with reset_encoders)
 	std::mutex encode_mutex;
 	std::atomic<bool> reset_encoders{false};
+	std::atomic<uint64_t> format_gen{0};
 	uint64_t encoded_frames = 0; // under encode_mutex
 	std::array<std::unique_ptr<VtEncoder>, 2> encoders;
 	EyeWorker eye_worker;
@@ -421,9 +427,11 @@ struct VdSession::impl
 	struct Outgoing
 	{
 		std::shared_ptr<Channel> chan;
-		FrameMetadata md;
+		std::optional<VideoFormat> fmt;
+		FrameMetadata md{};
 		std::array<std::vector<uint8_t>, 2> bits; // eye 0 in the frame message, eye 1 as slice 1
-		bool idr;
+		bool idr = false;
+		uint64_t gen = 0;
 	};
 	std::mutex send_mutex;
 	std::condition_variable send_cv;
@@ -434,6 +442,7 @@ struct VdSession::impl
 	static constexpr size_t send_queue_max = 2; // frames waiting for the network before older ones are dropped
 	void sender_loop()
 	{
+		set_encode_thread_qos();
 		std::unique_lock lock(send_mutex);
 		while (true)
 		{
@@ -444,7 +453,11 @@ struct VdSession::impl
 			send_queue.pop_front();
 			sending = true;
 			lock.unlock();
-			if (size_t n = send_video_frame(*o.chan, o.md, o.bits[0], o.bits[1]))
+			if (o.fmt)
+			{
+				o.chan->send(video_format_message(*o.fmt));
+			}
+			else if (size_t n = send_video_frame(*o.chan, o.md, o.bits[0], o.bits[1]))
 			{
 				stats.frames_sent++;
 				if (o.idr)
@@ -461,11 +474,30 @@ struct VdSession::impl
 		std::lock_guard lock(send_mutex);
 		return not send_queue.empty();
 	}
+	void queue_video_format(std::shared_ptr<Channel> v, const VideoFormat & f)
+	{
+		std::lock_guard lock(send_mutex);
+		// Drop stale queued video frames before sending the new VideoFormat header.
+		size_t dropped = 0;
+		std::erase_if(send_queue, [&](const Outgoing & item) {
+			if (not item.fmt)
+			{
+				++dropped;
+				return true;
+			}
+			return false;
+		});
+		stats.frames_dropped += dropped;
+		send_queue.push_back(Outgoing{.chan = std::move(v), .fmt = f});
+		send_cv.notify_all();
+	}
 	// false = the headset is behind: the frames waiting (and this one, unless it is an IDR that restarts the stream)
 	// were dropped; the caller then asks for an IDR so the next frame decodes without them.
 	bool queue_frame(Outgoing o)
 	{
 		std::lock_guard lock(send_mutex);
+		if (o.gen != format_gen.load(std::memory_order_acquire))
+			return true; // encoded for a superseded format: discard cleanly
 		if (send_queue.size() >= send_queue_max)
 		{
 			stats.frames_dropped += send_queue.size();
@@ -484,6 +516,7 @@ struct VdSession::impl
 	std::mutex haptic_mutex;
 	std::array<float, 2> haptic_amp{};
 	std::array<ns, 2> haptic_until{};
+	std::mutex input_mutex;
 	std::array<std::array<float, svr::count>, 2> last_input{};
 	std::atomic<bool> mic_on{false};
 
@@ -520,7 +553,19 @@ struct VdSession::impl
 	void spawn(std::function<void()> f)
 	{
 		std::lock_guard lock(threads_mutex);
-		readers.emplace_back(std::move(f));
+		std::erase_if(readers, [](std::unique_ptr<Task> & t) {
+			if (not t->done.load(std::memory_order_acquire))
+				return false;
+			if (t->th.joinable())
+				t->th.join();
+			return true;
+		});
+		auto t = std::make_unique<Task>();
+		t->th = std::thread([tp = t.get(), fn = std::move(f)]() mutable {
+			fn();
+			tp->done.store(true, std::memory_order_release);
+		});
+		readers.push_back(std::move(t));
 	}
 
 	// --- discovery ---------------------------------------------------------------------------------------------
@@ -716,7 +761,7 @@ struct VdSession::impl
 			stats.sessions++;
 			reset_encoders = true; // a new headset may want another codec/size/rate (submit() rebuilds them)
 			idr_pending = true;
-			send_video_format(*v, *h);
+			queue_video_format(v, make_video_format(*h));
 			log("vd: headset connected: " + h->name + " " + std::to_string(h->eye_width) + "x" + std::to_string(h->eye_height) +
 			    " @ " + std::to_string(int(h->preferred_refresh_rate)) + " Hz, render divisor " + std::to_string(divisor.load()));
 			if (listener)
@@ -730,6 +775,10 @@ struct VdSession::impl
 				std::lock_guard lock(index_mutex);
 				have_latest = false;
 				view_index = {};
+			}
+			{
+				std::lock_guard il(input_mutex);
+				last_input = {};
 			}
 			if (listener)
 				listener->on_disconnected();
@@ -936,7 +985,7 @@ struct VdSession::impl
 			if (rate == 0)
 				rate = quest_family(hmd) ? 72 : 90;
 			h.preferred_refresh_rate = std::ranges::contains(h.refresh_rates, float(rate)) ? float(rate) : 72;
-			ipd = float(mobile.number(key_ipd).value_or(default_ipd_m));
+			ipd = std::clamp(float(mobile.number(key_ipd).value_or(default_ipd_m)), 0.04f, 0.09f);
 			fov = {from_fov_json(mobile.raw(key_fov_left)).value_or(default_fov[0]),
 			       from_fov_json(mobile.raw(key_fov_right)).value_or(default_fov[1])};
 			h.fov = fov;
@@ -956,7 +1005,8 @@ struct VdSession::impl
 			if (auto bw = mobile.number(key_measured_bandwidth); bw and *bw > 0)
 				bitrate = std::min(bitrate, uint32_t(std::min(*bw, double(max_bitrate_bps))));
 			if (not ssw_headset)
-				bitrate /= 2; // VD-FACT(bitrate): the official producer halves the target while SSW is off
+				bitrate /= 2;
+			bitrate = std::max<uint32_t>(bitrate, 1'000'000u); // VD-FACT(bitrate): the official producer halves the target while SSW is off
 			h.bitrate_bps = bitrate;
 			annexb_out = mobile.boolean(key_annexb).value_or(true);
 			bool ssw = cfg.spacewarp == VdConfig::Spacewarp::on or (cfg.spacewarp == VdConfig::Spacewarp::headset and ssw_headset);
@@ -987,13 +1037,14 @@ struct VdSession::impl
 		// the encoders' frame rate and bitrate follow the render divisor (spacewarp) too: new encoders + key frame
 		if (format_changed or old_divisor != d or old_bitrate != h.bitrate_bps)
 		{
+			format_gen.fetch_add(1, std::memory_order_release);
 			reset_encoders = true;
 			idr_pending = true;
 		}
 		if (is_connected)
 		{
 			if (format_changed and v)
-				send_video_format(*v, h);
+				queue_video_format(v, make_video_format(h));
 			if (listener and old_refresh != h.preferred_refresh_rate)
 				listener->on_refresh_rate(h.preferred_refresh_rate);
 		}
@@ -1002,16 +1053,16 @@ struct VdSession::impl
 		update_connection();
 	}
 
-	void send_video_format(Channel & v, const HeadsetInfo & h)
+	VideoFormat make_video_format(const HeadsetInfo & h) const
 	{
 		VideoFormat f;
 		f.source = Source::vr;
 		f.codec = h.codecs.front() == Codec::hevc ? VideoCodec::hevc : VideoCodec::h264;
 		f.frame_rate = int32_t(h.preferred_refresh_rate); // VD-FACT(ssw-cadence): the display rate
-		f.frame_size = {int32_t(h.eye_width), int32_t(h.eye_height)};
-		f.stream_count = 2;
+		f.frame_size = {int32_t(cfg.sbs ? h.eye_width * 2 : h.eye_width), int32_t(h.eye_height)};
+		f.stream_count = cfg.sbs ? 1 : 2;
 		f.bounds = {0, 0, int32_t(h.nominal_render_width), int32_t(h.nominal_render_height)};
-		v.send(video_format_message(f));
+		return f;
 	}
 
 	void resend_video_format()
@@ -1025,7 +1076,7 @@ struct VdSession::impl
 		}
 		idr_pending = true;
 		if (h and v and is_connected)
-			send_video_format(*v, *h);
+			queue_video_format(v, make_video_format(*h));
 	}
 
 	// Headset -> host on the video channel is only TCP ACKs; reading tells us when it closes.
@@ -1157,6 +1208,7 @@ struct VdSession::impl
 			v[svr::b_touch] = bit(c.touches, r ? touch_b : touch_y);
 			v[r ? svr::system_click : svr::menu_click] = bit(c.buttons, r ? button_back : button_enter);
 			v[svr::thumbrest_touch] = bit(c.touches, r ? touch_right_thumbrest : touch_left_thumbrest);
+			std::lock_guard il(input_mutex);
 			for (int i = 0; i < svr::count; ++i)
 			{
 				uint32_t id;
@@ -1243,13 +1295,14 @@ void VdSession::stop()
 	}
 	if (p->sender.joinable())
 		p->sender.join();
-	std::vector<std::thread> readers;
+	std::vector<std::unique_ptr<impl::Task>> readers;
 	{
 		std::lock_guard lock(p->threads_mutex);
 		readers = std::move(p->readers);
 	}
 	for (auto & t: readers)
-		t.join();
+		if (t->th.joinable())
+			t->th.join();
 	for (int & fd: p->listen_fd)
 		if (fd >= 0)
 			close(std::exchange(fd, -1));
@@ -1344,27 +1397,37 @@ void VdSession::submit(const Frame & f)
 		return;
 	}
 	std::lock_guard lock(p->encode_mutex);
+	uint64_t gen = p->format_gen.load(std::memory_order_acquire);
 	if (p->reset_encoders.exchange(false))
 	{
 		p->encoders = {};
 		p->last_submit = 0;
 		p->encoded_frames = 0;
 	}
+	const bool sbs = p->cfg.sbs;
 	uint32_t d = p->divisor;
-	for (auto & e: p->encoders)
-		if (not e)
-			e = std::make_unique<VtEncoder>(EncoderConfig{
+	int streams = sbs ? 1 : 2;
+	for (int e = 0; e < streams; ++e)
+		if (not p->encoders[e])
+			p->encoders[e] = std::make_unique<VtEncoder>(EncoderConfig{
 			        .codec = h->codecs.front() == Codec::hevc ? EncoderConfig::Codec::hevc : EncoderConfig::Codec::h264,
-			        .width = h->eye_width,
+			        .width = sbs ? h->eye_width * 2 : h->eye_width,
 			        .height = h->eye_height,
 			        .fps = h->preferred_refresh_rate / d,
-			        .bitrate_bps = h->bitrate_bps / 2,
+			        .bitrate_bps = sbs ? h->bitrate_bps : h->bitrate_bps / 2,
+			        .low_latency_rc = not p->cfg.fast_encode,
+			        .prioritize_speed = p->cfg.fast_encode,
+			        .max_frame_delay = p->cfg.fast_encode ? 1 : -1,
 			});
 	std::array<CVPixelBufferRef, 2> buf{};
-	for (int e = 0; e < 2; ++e)
-		if (not f.eye[e].surface or CVPixelBufferCreateWithIOSurface(nullptr, f.eye[e].surface, nullptr, &buf[e]) != kCVReturnSuccess)
+	for (int e = 0; e < streams; ++e)
+	{
+		if (f.eye[e].pixel_buffer)
+			buf[e] = CVPixelBufferRetain(f.eye[e].pixel_buffer);
+		else if (not f.eye[e].surface or CVPixelBufferCreateWithIOSurface(nullptr, f.eye[e].surface, nullptr, &buf[e]) != kCVReturnSuccess)
 			buf[e] = nullptr;
-	if (not buf[0] or not buf[1])
+	}
+	if (not buf[0] or (not sbs and not buf[1]))
 	{
 		for (auto b: buf)
 			if (b)
@@ -1373,35 +1436,53 @@ void VdSession::submit(const Frame & f)
 	}
 	bool idr = p->idr_pending.exchange(false);
 	std::array<EncodedFrame, 2> out;
-	// Encoder timestamps on the nominal cadence, not the display time: frames skipped for a slow link must not look
-	// like elapsed time to the rate control, which then spent the bits of the skipped frames on the next one (VRChat
-	// run: 80% skipped, ~1.6 MB frames, latency 1 s+; skipping fed itself).
 	ns period = ns(1e9 / p->refresh.load());
 	int64_t pts = int64_t(p->encoded_frames++) * int64_t(d * period);
-	// An encode error (or the watchdog's EncodeStalled) of either eye is passed on after both are done; both eyes then
-	// restart on an IDR together (a stalled encoder starts a new stream).
 	const auto fmt = annexb_out ? VtEncoder::BitstreamFormat::annexb : VtEncoder::BitstreamFormat::length_prefixed_4b;
-	std::exception_ptr err = p->eye_worker.run_parallel(
-	        [&] { out[1] = p->encoders[1]->encode(buf[1], pts, idr, fmt); },
-	        [&] { out[0] = p->encoders[0]->encode(buf[0], pts, idr, fmt); });
+	std::exception_ptr err;
+	if (sbs)
+	{
+		try
+		{
+			out[0] = p->encoders[0]->encode(buf[0], pts, idr, fmt);
+		}
+		catch (...)
+		{
+			err = std::current_exception();
+		}
+	}
+	else
+	{
+		err = p->eye_worker.run_parallel(
+		        [&] { out[1] = p->encoders[1]->encode(buf[1], pts, idr, fmt); },
+		        [&] { out[0] = p->encoders[0]->encode(buf[0], pts, idr, fmt); });
+	}
 	for (auto b: buf)
-		CVPixelBufferRelease(b);
+		if (b)
+			CVPixelBufferRelease(b);
 	if (err)
 	{
 		p->idr_pending = true;
 		std::rethrow_exception(err);
 	}
+	if (out[0].annexb.empty() or (not sbs and out[1].annexb.empty()))
+	{
+		p->idr_pending = true;
+		return;
+	}
 
 	ns now = now_ns();
-	FrameMetadata md;
-	md.timestamp_us = now / 1000; // VD-FACT(clock): host microseconds, pairs the frame with its slice
+	FrameMetadata md{};
+	md.timestamp_us = now / 1000;
 	md.frame_index = p->rendered_index(f.frame_id, f.display_time, ns(d * period), &f.pose[0].orientation);
 	md.source = Source::vr;
-	md.is_sync_frame = out[0].idr and out[1].idr;
+	md.is_sync_frame = out[0].idr and (sbs or out[1].idr);
 	md.frame_time_ms = float(d * period / 1e6);
 	md.game_time_ms = p->last_submit ? float((now - p->last_submit) / 1e6) : md.frame_time_ms;
 	p->last_submit = now;
-	int64_t encode_ns = std::max(out[0].encode_end - out[0].encode_begin, out[1].encode_end - out[1].encode_begin);
+	int64_t encode_ns = out[0].encode_end - out[0].encode_begin;
+	if (not sbs)
+		encode_ns = std::max(encode_ns, out[1].encode_end - out[1].encode_begin);
 	md.encode_time_ms = float(encode_ns / 1e6);
 	md.pose.has_valid_pose = md.pose.left_rendered = md.pose.right_rendered = 1;
 	for (int e = 0; e < 2; ++e)
@@ -1419,13 +1500,13 @@ void VdSession::submit(const Frame & f)
 	md.render_width = int32_t(h->nominal_render_width);
 	md.render_height = int32_t(h->nominal_render_height);
 
-	// VD-FACT(eye-delivery, annexb-default): eye 0 in the frame message, eye 1 as slice 1, same timestamp.
 	std::array<std::vector<uint8_t>, 2> bits;
-	for (int e = 0; e < 2; ++e)
-		bits[e] = std::move(out[e].annexb);
+	bits[0] = std::move(out[0].annexb);
+	if (not sbs)
+		bits[1] = std::move(out[1].annexb);
 	md.data_size = int32_t(bits[0].size());
 	p->stats.last_encode_ns = encode_ns;
-	if (not p->queue_frame({std::move(v), md, std::move(bits), md.is_sync_frame != 0}))
+	if (not p->queue_frame({std::move(v), std::nullopt, md, std::move(bits), md.is_sync_frame != 0, gen}))
 	{
 		p->idr_pending = true; // the headset fell behind: restart the stream with a key frame
 		if (now - p->last_drop_log > 1'000'000'000)
@@ -1437,15 +1518,23 @@ void VdSession::submit(const Frame & f)
 	}
 }
 
+bool VdSession::prefers_sbs() const
+{
+	return p->cfg.sbs;
+}
+
 void VdSession::haptics(Device d, float duration_s, float frequency, float amplitude)
 {
+	(void)frequency;
 	int hand = d == Device::left_grip or d == Device::left_aim ? 0 : d == Device::right_grip or d == Device::right_aim ? 1 : -1;
 	if (hand < 0)
 		return;
+	auto clean = [](float v, float hi) { return std::isfinite(v) ? std::clamp(v, 0.f, hi) : 0.f; };
+	float amp = clean(amplitude, 1.f);
+	float dur = clean(duration_s, 5.f);
 	std::lock_guard lock(p->haptic_mutex);
-	p->haptic_amp[hand] = std::clamp(amplitude, 0.f, 1.f);
-	// rides the next frame's metadata: hold at least one frame even for very short pulses
-	ns hold = std::max(ns(duration_s * 1e9), ns(2e9 / p->refresh.load()));
+	p->haptic_amp[hand] = amp;
+	ns hold = std::max(ns(double(dur) * 1e9), ns(2e9 / p->refresh.load()));
 	p->haptic_until[hand] = now_ns() + hold;
 	p->stats.haptics++;
 }
@@ -1453,6 +1542,11 @@ void VdSession::haptics(Device d, float duration_s, float frequency, float ampli
 void VdSession::request_idr()
 {
 	p->idr_pending = true;
+}
+
+void VdSession::send_audio(std::span<const int16_t> pcm, ns)
+{
+	send_audio(pcm);
 }
 
 void VdSession::send_audio(std::span<const int16_t> pcm)

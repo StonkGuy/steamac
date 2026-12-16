@@ -307,10 +307,17 @@ wivrn::deserialization_packet wivrn::UDP::receive_raw()
 		};
 	}
 
-	int received = recvmmsg(fd, mmsgs.data(), num_messages, MSG_DONTWAIT, nullptr);
+	int received;
+	do
+		received = recvmmsg(fd, mmsgs.data(), num_messages, MSG_DONTWAIT, nullptr);
+	while (received < 0 and errno == EINTR);
 
 	if (received < 0)
+	{
+		if (errno == EAGAIN or errno == EWOULDBLOCK)
+			return {};
 		throw std::system_error{errno, std::generic_category()};
+	}
 	if (received == 0)
 		throw socket_shutdown();
 
@@ -364,14 +371,26 @@ size_t wivrn::UDP::send_raw(serialization_packet && packet)
 
 		iovecs.emplace_back(&counter, sizeof(uint64_t));
 
-		encrypter.set_key_and_iv(key, full_iv);
+		static thread_local std::array<uint8_t, 16> cached_key{};
+		static thread_local bool has_cached_key = false;
+		if (not has_cached_key or cached_key != key)
+		{
+			encrypter.set_key(key);
+			cached_key = key;
+			has_cached_key = true;
+		}
+		encrypter.set_iv(full_iv);
 		encrypter.encrypt_in_place(data);
 	}
 
 	for (const auto & span: data)
 		iovecs.emplace_back(span.data(), span.size());
 
-	if (ssize_t sent = ::writev(fd, iovecs.data(), iovecs.size()); sent >= 0)
+	ssize_t sent;
+	do
+		sent = ::writev(fd, iovecs.data(), iovecs.size());
+	while (sent < 0 and errno == EINTR);
+	if (sent >= 0)
 		return sent;
 	throw std::system_error{errno, std::generic_category()};
 }
@@ -406,7 +425,15 @@ size_t wivrn::UDP::send_many_raw(std::span<serialization_packet> packets)
 
 			iovecs.emplace_back(&iv_counters.back(), sizeof(uint64_t));
 
-			encrypter.set_key_and_iv(key, full_iv);
+			static thread_local std::array<uint8_t, 16> cached_key{};
+			static thread_local bool has_cached_key = false;
+			if (not has_cached_key or cached_key != key)
+			{
+				encrypter.set_key(key);
+				cached_key = key;
+				has_cached_key = true;
+			}
+			encrypter.set_iv(full_iv);
 			encrypter.encrypt_in_place(data);
 		}
 
@@ -429,7 +456,11 @@ size_t wivrn::UDP::send_many_raw(std::span<serialization_packet> packets)
 	}
 
 	// sendmmsg may not send all messages, just consider them as lost for UDP
-	if (sendmmsg(fd, mmsgs.data(), mmsgs.size(), 0) < 0)
+	int msent;
+	do
+		msent = sendmmsg(fd, mmsgs.data(), mmsgs.size(), 0);
+	while (msent < 0 and errno == EINTR);
+	if (msent < 0)
 		throw std::system_error{errno, std::generic_category()};
 	return sent;
 }
@@ -446,7 +477,8 @@ wivrn::deserialization_packet wivrn::TCP::receive_raw()
 	}
 	else
 	{
-		uint32_t payload_size = *reinterpret_cast<uint32_t *>(data.data());
+		uint32_t payload_size;
+		memcpy(&payload_size, data.data(), sizeof payload_size);
 		if (payload_size > max_payload)
 			throw std::runtime_error("Invalid packet: size " + std::to_string(payload_size));
 		expected_size = payload_size + sizeof(uint32_t) - data.size_bytes();
@@ -465,10 +497,17 @@ wivrn::deserialization_packet wivrn::TCP::receive_raw()
 
 	if (capacity_left > 0)
 	{
-		ssize_t received_size = recv(fd, &*data.end(), capacity_left, MSG_DONTWAIT);
+		ssize_t received_size;
+		do
+			received_size = recv(fd, &*data.end(), capacity_left, MSG_DONTWAIT);
+		while (received_size < 0 and errno == EINTR);
 
 		if (received_size < 0)
+		{
+			if (errno == EAGAIN or errno == EWOULDBLOCK)
+				return {};
 			throw std::system_error{errno, std::generic_category()};
+		}
 
 		if (received_size == 0)
 			throw socket_shutdown{};
@@ -486,7 +525,8 @@ wivrn::deserialization_packet wivrn::TCP::receive_raw()
 	if (data.size_bytes() < sizeof(uint32_t))
 		return {};
 
-	uint32_t payload_size = *reinterpret_cast<uint32_t *>(data.data());
+	uint32_t payload_size;
+	memcpy(&payload_size, data.data(), sizeof payload_size);
 	if (payload_size == 0)
 		throw std::runtime_error("Invalid packet: 0 size");
 
@@ -503,7 +543,8 @@ wivrn::deserialization_packet wivrn::TCP::receive_pending()
 	if (data.size_bytes() < sizeof(uint32_t))
 		return {};
 
-	uint32_t payload_size = *reinterpret_cast<uint32_t *>(data.data());
+	uint32_t payload_size;
+	memcpy(&payload_size, data.data(), sizeof payload_size);
 	if (payload_size == 0)
 		throw std::runtime_error("Invalid packet: 0 size");
 
@@ -550,7 +591,10 @@ size_t wivrn::TCP::send_raw(serialization_packet && packet)
 
 	while (true)
 	{
-		ssize_t sent = ::sendmsg(fd, &hdr, MSG_NOSIGNAL);
+		ssize_t sent;
+		do
+			sent = ::sendmsg(fd, &hdr, MSG_NOSIGNAL);
+		while (sent < 0 and errno == EINTR);
 
 		if (sent == 0)
 			throw socket_shutdown{};
