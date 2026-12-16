@@ -286,7 +286,20 @@ if not host_rust:
 # The guest Rust version and the builder's busybox-static come from the build containers. Without
 # Docker (the app assembled on another machine than the one that built the guest images) they are
 # read from the record scripts/guest-toolchain.sh wrote there; it must name the same pinned images.
-if shutil.which('docker'):
+def docker_available():
+    if not shutil.which('docker'):
+        return False
+    try:
+        return subprocess.run(
+            ['docker', 'info'],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+        ).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+if docker_available():
     guest = None
     guest_rust = run('docker', 'run', '--rm', '--platform', 'linux/arm64',
                      config['RUST_IMAGE'], 'rustc', '--version').split()[1]
