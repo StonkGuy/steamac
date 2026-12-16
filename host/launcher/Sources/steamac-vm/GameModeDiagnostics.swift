@@ -207,8 +207,9 @@ enum GameModeDiagnostics {
         let coveringChild = (window.childWindows ?? []).contains { $0.isVisible && $0 !== sheetExclusion }
         let view = window.contentView as? VMView
         let sublayers = view?.metalLayer.sublayers ?? []
-        let cursor = sublayers.first { $0.name == VMView.cursorLayerName }
         let promotedSubs = view?.promotedGameLayer?.sublayers ?? []
+        let cursor = sublayers.first { $0.name == VMView.cursorLayerName }
+            ?? promotedSubs.first { $0.name == VMView.cursorLayerName }
         let unexpected = (sublayers.filter {
             !$0.isHidden && !($0 is CAMetalLayer) && $0.name != VMView.cursorLayerName
         }.count) + (promotedSubs.filter {

@@ -246,7 +246,12 @@ enum SettingsSelfTest {
         /// SwiftUI menu pickers (SwiftUIPopupButton, an NSButton with a menu).
         func popups(in view: NSView?) -> [NSButton] {
             guard let view else { return [] }
-            if let b = view as? NSButton, "\(type(of: b))".contains("Popup") { return [b] }
+            if let b = view as? NSButton,
+               b is NSPopUpButton
+                   || "\(type(of: b))".localizedCaseInsensitiveContains("popup")
+                   || b.accessibilityRole() == .popUpButton {
+                return [b]
+            }
             return view.subviews.flatMap { popups(in: $0) }
         }
 
@@ -450,27 +455,48 @@ enum SettingsSelfTest {
             let largerPresetTitles = LauncherSettings.sizePresets.map { p in
                 String(localized: "\(String(p.width)) × \(String(p.height)) (\(p.label)) — larger than this screen")
             }
+            func isWindowSizeTitle(_ t: String) -> Bool {
+                presetTitles.contains(t) || largerPresetTitles.contains(t) || t == fitTitle || t == customTitle
+            }
             sw.show(tab: .display)
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
-                guard let popup = popups(in: sw.window.contentView)
-                    .first(where: { presetTitles.contains($0.title) || largerPresetTitles.contains($0.title)
-                        || $0.title == fitTitle || $0.title == customTitle }) else {
+                sw.window.contentView?.layoutSubtreeIfNeeded()
+                sw.window.layoutIfNeeded()
+                let popup = popups(in: sw.window.contentView).first(where: { isWindowSizeTitle($0.title) })
+                var axPopup: AXUIElement?
+                var axSelected = ""
+                if popup == nil {
+                    walkAX(in: sw.window) { el in
+                        guard axPopup == nil, axString(el, kAXRoleAttribute) == kAXPopUpButtonRole else { return }
+                        let t = axString(el, kAXValueAttribute) ?? axString(el, kAXTitleAttribute) ?? ""
+                        if isWindowSizeTitle(t) {
+                            axPopup = el
+                            axSelected = t
+                        }
+                    }
+                }
+                guard popup != nil || axPopup != nil else {
                     failures.append("display-presets: no window size popup")
                     return done()
                 }
-                let selected = popup.title
+                let selected = popup?.title ?? axSelected
                 let tabShot = sw.snapshot()
-                func itemTitles() -> [String] { popup.menu?.items.map { $0.isSeparatorItem ? "----" : $0.title } ?? [] }
+                func menuTitles(_ menu: NSMenu?) -> [String] {
+                    menu?.items.map { $0.isSeparatorItem ? "----" : $0.title } ?? []
+                }
                 // SwiftUI fills the picker's menu only when it opens. Read the items the moment
                 // tracking begins, then close it. While another app is frontmost (the Mac in use)
                 // an open can fail — tracking never starts, or ends at once when the other app
                 // takes activation — so re-activate and retry a few times.
                 var titles: [String] = []
+                var trackedMenu: NSMenu?
                 var attempts = 0
                 let nc = NotificationCenter.default
                 let began = nc.addObserver(forName: NSMenu.didBeginTrackingNotification, object: nil, queue: nil) { n in
-                    guard let menu = n.object as? NSMenu, menu === popup.menu else { return }
-                    titles = itemTitles()
+                    guard let menu = n.object as? NSMenu else { return }
+                    if let popup, menu !== popup.menu { return }
+                    trackedMenu = menu
+                    titles = menuTitles(menu)
                     DispatchQueue.main.async { menu.cancelTracking() }
                 }
                 DispatchQueue.main.async {
@@ -480,11 +506,19 @@ enum SettingsSelfTest {
                         sw.window.makeKeyAndOrderFront(nil)
                         // Safety net: never leave the menu open if the notification was missed.
                         let timer = Timer(timeInterval: 1, repeats: false) { _ in
-                            if titles.isEmpty { titles = itemTitles() }
-                            popup.menu?.cancelTracking()
+                            if titles.isEmpty { titles = menuTitles(popup?.menu ?? trackedMenu) }
+                            (popup?.menu ?? trackedMenu)?.cancelTracking()
                         }
                         RunLoop.main.add(timer, forMode: .common)
-                        popup.performClick(nil)   // returns when the menu closes (or at once if it did not open)
+                        if let popup {
+                            popup.performClick(nil)   // returns when the menu closes (or at once if it did not open)
+                        } else if let axPopup {
+                            _ = AXUIElementPerformAction(axPopup, kAXPressAction as CFString)
+                            let deadline = Date().addingTimeInterval(0.8)
+                            while titles.isEmpty && Date() < deadline {
+                                RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+                            }
+                        }
                         timer.invalidate()
                         if titles.isEmpty {
                             log("selftest-settings: window size popup did not open (attempt \(attempts), app active: \(NSApp.isActive))")

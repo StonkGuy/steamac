@@ -776,6 +776,12 @@ final class VMView: NSView {
         guard let layer = promotedGameLayer, let host = gameHostView else { return }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
+        if cursorLayer.superlayer === layer {
+            cursorLayer.isHidden = true
+            cursorLayer.contents = nil
+            cursorLayer.removeFromSuperlayer()
+            metalLayer.addSublayer(cursorLayer)
+        }
         host.removeFromSuperview()
         host.layer = nil
         host.wantsLayer = false
@@ -829,12 +835,20 @@ final class VMView: NSView {
             lastMetalCursorVisible = false
             _ = WmtrHostBridge.setCursorState(visible: false, suppressed: cursorSuppressed,
                                               normX: 0, normY: 0, normW: 0, normH: 0)
-            if !cursorLayer.isHidden || cursorLayer.contents != nil {
+            let onPromoted = promotedGameLayer != nil && cursorLayer.superlayer === promotedGameLayer
+            let wasShownOrFilled = !cursorLayer.isHidden || cursorLayer.contents != nil
+            if wasShownOrFilled || onPromoted {
                 CATransaction.begin()
                 CATransaction.setDisableActions(true)
                 cursorLayer.isHidden = true
                 cursorLayer.contents = nil
+                if onPromoted {
+                    cursorLayer.removeFromSuperlayer()
+                    metalLayer.addSublayer(cursorLayer)
+                }
                 CATransaction.commit()
+            }
+            if wasShownOrFilled {
                 controller?.refreshHostCursor()
                 onStreamChange?()
             } else if hadMetalCursor {
@@ -843,39 +857,58 @@ final class VMView: NSView {
             return
         }
 
-        let targetBounds = metalCursorMode ? bounds : metalLayer.bounds
+        let targetParent: CALayer = promotedGameLayer ?? metalLayer
         let contentSize = CGSize(width: window.width, height: window.height)
-        let shown: CGRect = metalCursorMode
-            ? Renderer.fit(content: contentSize, in: bounds)
-            : game.convert(Renderer.fit(content: contentSize, in: game.bounds), to: metalLayer)
-        let flipped = metalCursorMode ? false : metalLayer.isGeometryFlipped
-        let frame = Self.cursorFrame(position: CGPoint(x: position.x, y: position.y),
+        func softwareCursorGeometry() -> (parentBounds: CGRect, shown: CGRect, flipped: Bool) {
+            let parentBounds = targetParent.bounds
+            let shown = promotedGameLayer.map { Renderer.fit(content: contentSize, in: $0.bounds) }
+                ?? game.convert(Renderer.fit(content: contentSize, in: game.bounds), to: metalLayer)
+            return (parentBounds, shown, targetParent.isGeometryFlipped)
+        }
+        let initialGeometry: (parentBounds: CGRect, shown: CGRect, flipped: Bool) = metalCursorMode
+            ? (bounds, Renderer.fit(content: contentSize, in: bounds), false)
+            : softwareCursorGeometry()
+        var frame = Self.cursorFrame(position: CGPoint(x: position.x, y: position.y),
                                      window: contentSize,
                                      image: CGSize(width: glyph.image.width, height: glyph.image.height),
-                                     hotspot: CGPoint(x: glyph.xhot, y: glyph.yhot), shown: shown,
-                                     parent: targetBounds, flipped: flipped)
+                                     hotspot: CGPoint(x: glyph.xhot, y: glyph.yhot), shown: initialGeometry.shown,
+                                     parent: initialGeometry.parentBounds, flipped: initialGeometry.flipped)
         lastCursorFrame = frame
 
-        if targetBounds.width > 0, targetBounds.height > 0 {
-            let nx = Float(frame.minX / targetBounds.width)
-            let ny = flipped
-                ? Float(frame.minY / targetBounds.height)
-                : Float((targetBounds.height - frame.maxY) / targetBounds.height)
-            let nw = Float(frame.width / targetBounds.width)
-            let nh = Float(frame.height / targetBounds.height)
+        if initialGeometry.parentBounds.width > 0, initialGeometry.parentBounds.height > 0 {
+            let nx = Float(frame.minX / initialGeometry.parentBounds.width)
+            let ny = initialGeometry.flipped
+                ? Float(frame.minY / initialGeometry.parentBounds.height)
+                : Float((initialGeometry.parentBounds.height - frame.maxY) / initialGeometry.parentBounds.height)
+            let nw = Float(frame.width / initialGeometry.parentBounds.width)
+            let nh = Float(frame.height / initialGeometry.parentBounds.height)
             let sent = WmtrHostBridge.setCursorState(visible: metalCursorMode, suppressed: cursorSuppressed,
                                                      normX: nx, normY: ny, normW: nw, normH: nh)
-            if metalCursorMode && !sent { metalCursorMode = false }
+            if metalCursorMode && !sent {
+                metalCursorMode = false
+                let fallback = softwareCursorGeometry()
+                frame = Self.cursorFrame(position: CGPoint(x: position.x, y: position.y),
+                                         window: contentSize,
+                                         image: CGSize(width: glyph.image.width, height: glyph.image.height),
+                                         hotspot: CGPoint(x: glyph.xhot, y: glyph.yhot), shown: fallback.shown,
+                                         parent: fallback.parentBounds, flipped: fallback.flipped)
+                lastCursorFrame = frame
+            }
         }
 
         if metalCursorMode {
             let wasCursorVisible = !cursorLayer.isHidden
             let transition = !lastMetalCursorVisible || wasCursorVisible
-            if !cursorLayer.isHidden {
+            let onPromoted = promotedGameLayer != nil && cursorLayer.superlayer === promotedGameLayer
+            if !cursorLayer.isHidden || onPromoted {
                 CATransaction.begin()
                 CATransaction.setDisableActions(true)
                 cursorLayer.isHidden = true
                 cursorLayer.contents = nil
+                if onPromoted {
+                    cursorLayer.removeFromSuperlayer()
+                    metalLayer.addSublayer(cursorLayer)
+                }
                 CATransaction.commit()
             }
             lastMetalCursorVisible = true
@@ -885,12 +918,15 @@ final class VMView: NSView {
         }
         lastMetalCursorVisible = false
 
-        guard cursorLayer.isHidden || cursorLayer.superlayer !== metalLayer
+        guard cursorLayer.isHidden || cursorLayer.superlayer !== targetParent
                 || cursorLayer.frame != frame || (cursorLayer.contents as AnyObject?) !== glyph.image else { return }
         let wasHidden = cursorLayer.isHidden
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        if cursorLayer.superlayer !== metalLayer { metalLayer.addSublayer(cursorLayer) }
+        if cursorLayer.superlayer !== targetParent {
+            cursorLayer.removeFromSuperlayer()
+            targetParent.addSublayer(cursorLayer)
+        }
         cursorLayer.frame = frame
         cursorLayer.contents = glyph.image
         cursorLayer.isHidden = false

@@ -36,6 +36,7 @@ final class Renderer {
     }
     private var slots: [FrameSlot] = []
     private var linearCache: [ObjectIdentifier: MTLTexture] = [:]
+    private var pinnedBuffer: FrameBuffer?
     /// Slot the draw path samples: the one `upload` wrote most recently.
     private var currentSlot = 0
     /// Monotonic per-draw counter stamped into the slot a command buffer samples.
@@ -177,6 +178,17 @@ final class Renderer {
         nearest = device.makeSamplerState(descriptor: sd)!
     }
 
+    deinit {
+        pinnedBuffer?.unpin()
+    }
+
+    private func setPinnedBufferLocked(_ b: FrameBuffer?) {
+        guard pinnedBuffer !== b else { return }
+        pinnedBuffer?.unpin()
+        b?.pin()
+        pinnedBuffer = b
+    }
+
     /// Texture pixel format + swizzle presenting the frame bytes as RGB.
     static func textureLayout(for format: UInt32) -> (MTLPixelFormat, MTLTextureSwizzleChannels) {
         switch Int32(format) {
@@ -218,10 +230,9 @@ final class Renderer {
             if slots.isEmpty || textureGeneration != frame.generation
                 || slots[0].texture.width != b.width || slots[0].texture.height != b.height
                 || slots[0].backingBuffer == nil {
-                for s in slots { s.backingBuffer?.unpin() }
+                setPinnedBufferLocked(b)
                 slots = (0..<Renderer.slotCount).map { _ in
-                    b.pin()
-                    return FrameSlot(texture: linearTex, backingBuffer: b)
+                    FrameSlot(texture: linearTex, backingBuffer: b)
                 }
                 currentSlot = 0
                 textureGeneration = frame.generation
@@ -244,10 +255,9 @@ final class Renderer {
                 currentSlot = chosen
             }
             if slots[chosen].backingBuffer !== b {
-                slots[chosen].backingBuffer?.unpin()
-                b.pin()
                 slots[chosen].backingBuffer = b
             }
+            setPinnedBufferLocked(b)
             slots[chosen].texture = linearTex
             slots[chosen].user = nil
             stateLock.unlock()
@@ -259,7 +269,7 @@ final class Renderer {
         if curTex == nil || textureGeneration != frame.generation
             || curTex!.width != b.width || curTex!.height != b.height
             || slots[0].backingBuffer != nil {
-            for s in slots { s.backingBuffer?.unpin() }
+            setPinnedBufferLocked(nil)
             let td = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: pf, width: b.width, height: b.height, mipmapped: false)
             td.usage = .shaderRead
             td.storageMode = .shared
@@ -335,7 +345,7 @@ final class Renderer {
 
     func dropTexture() {
         stateLock.withLock {
-            for s in slots { s.backingBuffer?.unpin() }
+            setPinnedBufferLocked(nil)
             slots = []
             linearCache.removeAll()
             currentSlot = 0
@@ -515,7 +525,7 @@ final class Renderer {
         }
 
         stateLock.lock()
-        let capture = !layer.framebufferOnly ? _captureNextDraw : nil
+        let capture = !drawable.texture.isFramebufferOnly ? _captureNextDraw : nil
         if capture != nil { _captureNextDraw = nil }
         encodeLocked(into: drawable.texture, commandBuffer: cb)
         let activeIdx = slots.indices.contains(currentSlot) ? currentSlot : -1

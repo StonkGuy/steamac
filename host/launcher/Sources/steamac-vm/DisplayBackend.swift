@@ -205,20 +205,31 @@ final class Scanout {
     func alloc() -> (Int32, UnsafeMutableRawPointer, Int)? {
         while true {
             var busyFallback: FrameBuffer?
+            var sawPinned = false
             let res: (Int32, UnsafeMutableRawPointer, Int)? = locked {
                 guard !buffers.isEmpty else { return nil }
                 for i in 0..<buffers.count where i != ready && i != displaying && i != lastPresented {
-                    if !buffers[i].isPinned && !buffers[i].isGPUBusy {
+                    let b = buffers[i]
+                    let pinned = b.isPinned
+                    if !pinned && !b.isGPUBusy {
                         writing = i
-                        return (Int32(i), buffers[i].ptr, buffers[i].size)
+                        return (Int32(i), b.ptr, b.size)
                     }
-                    if busyFallback == nil { busyFallback = buffers[i] }
+                    if pinned {
+                        sawPinned = true
+                    } else if busyFallback == nil {
+                        busyFallback = b
+                    }
                 }
                 return nil
             }
             if let res { return res }
-            guard let busyFallback else { return nil }
-            busyFallback.waitForGPU()
+            if let busyFallback {
+                busyFallback.waitForGPU()
+                continue
+            }
+            guard sawPinned else { return nil }
+            usleep(200)
         }
     }
 
