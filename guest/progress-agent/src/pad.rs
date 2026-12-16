@@ -576,7 +576,7 @@ pub fn run() -> i32 {
     loop {
         for cmd in port.read_with(decode_pad_stream) {
             match cmd {
-                Command::Create(spec)) => {
+                Command::Create(spec) => {
                     pad = None;
                     rumble = Rumble::default();
                     match Device::create(&uinput, &spec) {
@@ -587,7 +587,7 @@ pub fn run() -> i32 {
                         Err(e) => eprintln!("fx-pad: cannot create \"{}\" on {uinput}: {e}", spec.name),
                     }
                 }
-                Command::HidCreate(spec)) => {
+                Command::HidCreate(spec) => {
                     pad = None;
                     rumble = Rumble::default();
                     match uhid::Device::create(&uhid_path, &spec) {
@@ -601,34 +601,34 @@ pub fn run() -> i32 {
                         Err(e) => eprintln!("fx-pad: cannot create HID \"{}\" on {uhid_path}: {e}", spec.name),
                     }
                 }
-                Command::Remove) => {
+                Command::Remove => {
                     if pad.take().is_some() {
                         eprintln!("fx-pad: removed the pad");
                     }
                     rumble = Rumble::default();
                 }
-                Command::Frame(events)) => {
+                Command::Frame(events) => {
                     if let Some(Pad::Uinput(d)) = &pad {
                         if let Err(e) = d.write_frame(&events) {
                             eprintln!("fx-pad: write: {e}");
                         }
                     }
                 }
-                Command::HidInput(report)) => {
+                Command::HidInput(report) => {
                     if let Some(Pad::Hid(d)) = &pad {
                         if let Err(e) = d.write(&uhid::encode_input(&report)) {
                             eprintln!("fx-pad: HID input: {e}");
                         }
                     }
                 }
-                Command::HidGetReply { id, err, data }) => {
+                Command::HidGetReply { id, err, data } => {
                     if let Some(Pad::Hid(d)) = &pad {
                         if let Err(e) = d.write(&uhid::encode_get_reply(id, err, &data)) {
                             eprintln!("fx-pad: HID get reply {id}: {e}");
                         }
                     }
                 }
-                Command::HidSetReply { id, err }) => {
+                Command::HidSetReply { id, err } => {
                     if let Some(Pad::Hid(d)) = &pad {
                         if let Err(e) = d.write(&uhid::encode_set_reply(id, err)) {
                             eprintln!("fx-pad: HID set reply {id}: {e}");

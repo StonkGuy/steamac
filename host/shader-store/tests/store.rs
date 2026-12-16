@@ -901,7 +901,7 @@ fn backpressure_caps_queued_bytes_without_blocking_clear() {
     locked_rx.recv().unwrap();
 
     let chunk = value(1 << 20, 9);
-    for i in 0..80u32 {
+    for i in 0..100u32 {
         s.put("ns", &i.to_le_bytes(), &chunk).unwrap();
     }
     assert!(s.queued_bytes() <= steamac_shader_store::store::MAX_QUEUED_BYTES + chunk.len());
@@ -1014,7 +1014,8 @@ mod ffi {
             {
                 let ext = super::index(dir.path());
                 ext.execute_batch(
-                    "CREATE TRIGGER ffi_fail_upd BEFORE UPDATE ON entries BEGIN SELECT RAISE(ABORT, 'fail'); END;
+                    "UPDATE entries SET last_used = 0;
+                     CREATE TRIGGER ffi_fail_upd BEFORE UPDATE ON entries BEGIN SELECT RAISE(ABORT, 'fail'); END;
                      CREATE TRIGGER ffi_fail_del BEFORE DELETE ON entries BEGIN SELECT RAISE(ABORT, 'fail'); END;",
                 )
                 .unwrap();
