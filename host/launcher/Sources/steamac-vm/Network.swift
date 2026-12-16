@@ -46,9 +46,10 @@ final class Gvproxy {
         exec 3<&0
         "$@" </dev/null >/dev/null 2>&1 3<&- &
         p=$!
-        trap 'kill $p 2>/dev/null; wait $p; exit 0' TERM INT HUP
         # (async lists get stdin from /dev/null, so the lifeline is read via fd 3)
         ( while read -r _ <&3; do :; done; kill $p 2>/dev/null ) &
+        lp=$!
+        trap 'kill $lp 2>/dev/null; kill $p 2>/dev/null; wait $p; exit 0' TERM INT HUP
         wait $p
         """
         var pipeFDs: [Int32] = [-1, -1]
@@ -115,6 +116,7 @@ final class Gvproxy {
             if dirFD >= 0 { close(dirFD) }
             if kq >= 0 { close(kq) }
         }
+        var kqRegistered = false
         if kq >= 0 {
             _ = fcntl(kq, F_SETFD, FD_CLOEXEC)
             var changes: [kevent] = [
@@ -128,11 +130,14 @@ final class Gvproxy {
                                       fflags: UInt32(NOTE_WRITE | NOTE_EXTEND | NOTE_ATTRIB),
                                       data: 0, udata: nil))
             }
-            var regCount = changes.count
+            let regCount = changes.count
             while regCount > 0 {
                 let r = kevent(kq, &changes, Int32(regCount), nil, 0, nil)
-                if r == 0 || (r < 0 && errno != EINTR) { break }
-                regCount = changes.count
+                if r == 0 {
+                    kqRegistered = true
+                    break
+                }
+                if r < 0 && errno != EINTR { break }
             }
         }
 
@@ -149,7 +154,7 @@ final class Gvproxy {
             }
             let now = DispatchTime.now().uptimeNanoseconds
             guard deadlineNs > now else { throw OptionError("gvproxy did not create \(vfkitSocket)") }
-            if kq >= 0 && dirFD >= 0 {
+            if kqRegistered && dirFD >= 0 {
                 let remNs = deadlineNs - now
                 var ts = timespec(tv_sec: Int(remNs / 1_000_000_000), tv_nsec: Int(remNs % 1_000_000_000))
                 var ev = kevent()
@@ -413,6 +418,14 @@ enum UnixSocketHTTP {
             let err = errno
             if err == EISCONN { return }
             if err == EINTR { continue }
+            if err == EAGAIN || err == EWOULDBLOCK {
+                let now = DispatchTime.now().uptimeNanoseconds
+                guard deadlineNs > now else {
+                    throw Error(description: "connect \(socketPath): timed out")
+                }
+                usleep(2_000)
+                continue
+            }
             guard err == EINPROGRESS || err == EALREADY else {
                 throw Error(description: "connect \(socketPath): \(String(cString: strerror(err))) (errno \(err))")
             }
@@ -610,7 +623,8 @@ enum UnixSocketHTTP {
                 guard chunkSize <= limit - decoded.count else {
                     throw Error(description: "HTTP response exceeded \(limit) bytes")
                 }
-                let needed = chunkSize + 2
+                let (needed, overflow) = chunkSize.addingReportingOverflow(2)
+                guard !overflow else { throw Error(description: "HTTP chunk size overflow") }
                 while bodyBuffer.count < needed {
                     if !(try readMore(fd: fd, scratch: scratch, scratchCapacity: scratchCapacity,
                                       into: &bodyBuffer, totalWireBytes: &totalWireBytes, maxTotalBytes: maxTotal,

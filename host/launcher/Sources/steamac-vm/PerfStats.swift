@@ -320,7 +320,8 @@ final class PerfStats {
                     pushByte(UInt8(ascii: "-"))
                     scaled = -scaled
                 }
-                let millis = UInt64(scaled)
+                let clamped = min(scaled, Double(UInt64.max))
+                let millis = UInt64(clamped)
                 let whole = millis / 1000
                 let frac = millis % 1000
                 pushUInt64(whole)

@@ -114,6 +114,9 @@ final class PadPort {
     private var pending: [UInt8] = []
     private var pendingHead = 0
     private var pendingCount: Int { pending.count - pendingHead }
+    private var frameLengths: [Int] = []
+    private var frameLengthsHead = 0
+    private var headFrameStarted = false
     /// One newest input per report ID: a state report must not replace a lizard key-up or
     /// wireless Disconnect. Ordered commands promote these reports before appending a barrier.
     private var latest: [UInt8: [UInt8]] = [:]
@@ -173,17 +176,46 @@ final class PadPort {
     }
 
     /// Zero-alloc variant for preformatted ASCII lines without a trailing newline.
+    private func clearPendingLocked() {
+        pending.removeAll(keepingCapacity: true)
+        pendingHead = 0
+        frameLengths.removeAll(keepingCapacity: true)
+        frameLengthsHead = 0
+        headFrameStarted = false
+    }
+
+    private func dropTrailingCompleteFramesLocked(incomingTotal total: Int) -> Bool {
+        guard total <= PadPort.maxPending else { return false }
+        if headFrameStarted && frameLengthsHead < frameLengths.count {
+            let headRem = frameLengths[frameLengthsHead]
+            guard headRem + total <= PadPort.maxPending else { return false }
+            let keepEnd = pendingHead + headRem
+            if pending.count > keepEnd {
+                pending.removeLast(pending.count - keepEnd)
+            }
+            frameLengths = [headRem]
+            frameLengthsHead = 0
+            if pendingHead > 0 && pending.count + total > pending.capacity {
+                compactPending()
+            }
+            return true
+        }
+        clearPendingLocked()
+        return true
+    }
+
+    /// @discardableResult
     @discardableResult
     func sendLineBytes(_ line: UnsafeBufferPointer<UInt8>) -> Bool {
         let total = line.count + 1
+        guard total <= PadPort.maxPending else { return false }
         os_unfair_lock_lock(&lock)
         defer { os_unfair_lock_unlock(&lock) }
         // A remove/create or feature reply is a barrier: older input belongs before it,
         // never after the next device has been created on the same port.
         promoteLatest()
         if pendingCount == 0 && latest.isEmpty {
-            pending.removeAll(keepingCapacity: true)
-            pendingHead = 0
+            clearPendingLocked()
             var nl: UInt8 = 10
             let written: Int = withUnsafeMutablePointer(to: &nl) { nlPtr in
                 var iovs = (
@@ -205,29 +237,30 @@ final class PadPort {
                 return true
             }
             if written > 0 {
-                if total > PadPort.maxPending { return false }
                 let rem = total - written
                 pending.reserveCapacity(rem)
                 if written < line.count {
                     pending.append(contentsOf: line[written..<line.count])
                 }
                 pending.append(10)
+                frameLengths.append(rem)
+                headFrameStarted = true
                 armWritable(true)
                 return true
             }
         }
         if pendingCount + total > PadPort.maxPending {
-            pending.removeAll(keepingCapacity: true)
-            pendingHead = 0
-            if total > PadPort.maxPending { return false }
-            // A dropped partial line would merge with the next one: a newline ends it.
-            if !_binaryCapable { pending.append(UInt8(ascii: "\n")) }
+            guard dropTrailingCompleteFramesLocked(incomingTotal: total) else {
+                flushLocked()
+                return false
+            }
         } else if pendingHead > 0 && pending.count + total > pending.capacity {
             compactPending()
         }
         pending.reserveCapacity(pending.count + total)
         pending.append(contentsOf: line)
-        pending.append(UInt8(ascii: "\n"))
+        pending.append(10)
+        frameLengths.append(total)
         flushLocked()
         return true
     }
@@ -237,12 +270,12 @@ final class PadPort {
     func sendRawBytes(_ frame: UnsafeBufferPointer<UInt8>) -> Bool {
         let total = frame.count
         guard total > 0 else { return true }
+        guard total <= PadPort.maxPending else { return false }
         os_unfair_lock_lock(&lock)
         defer { os_unfair_lock_unlock(&lock) }
         promoteLatest()
         if pendingCount == 0 && latest.isEmpty {
-            pending.removeAll(keepingCapacity: true)
-            pendingHead = 0
+            clearPendingLocked()
             var off = 0
             while off < total {
                 let n = Darwin.write(writeFd, frame.baseAddress! + off, total - off)
@@ -254,22 +287,24 @@ final class PadPort {
                 armWritable(false)
                 return true
             }
-            if total - off <= PadPort.maxPending {
-                pending.append(contentsOf: frame[off..<total])
-                armWritable(true)
-                return true
-            }
-            return false
+            let rem = total - off
+            pending.append(contentsOf: frame[off..<total])
+            frameLengths.append(rem)
+            headFrameStarted = off > 0
+            armWritable(true)
+            return true
         }
         if pendingCount + total > PadPort.maxPending {
-            pending.removeAll(keepingCapacity: true)
-            pendingHead = 0
-            if total > PadPort.maxPending { return false }
+            guard dropTrailingCompleteFramesLocked(incomingTotal: total) else {
+                flushLocked()
+                return false
+            }
         } else if pendingHead > 0 && pending.count + total > pending.capacity {
             compactPending()
         }
         pending.reserveCapacity(pending.count + total)
         pending.append(contentsOf: frame)
+        frameLengths.append(total)
         flushLocked()
         return true
     }
@@ -292,7 +327,7 @@ final class PadPort {
     /// negotiated (`caps bin`), else formats `hid-input <hex>\n`.
     @discardableResult
     func sendLatestHIDReport(_ report: UnsafeBufferPointer<UInt8>, reportID: UInt8) -> Bool {
-        guard !report.isEmpty, report.count <= Int(UInt16.max) else { return false }
+        guard !report.isEmpty, report.count <= 4096 else { return false }
         os_unfair_lock_lock(&lock)
         defer { os_unfair_lock_unlock(&lock) }
         let lineLength = _binaryCapable ? (3 + report.count) : (PadPort.hidInputPrefix.count + report.count * 2 + 1)
@@ -331,9 +366,12 @@ final class PadPort {
             latestBytes += lineLength - previousSize
             return true
         }
-        pending.removeAll(keepingCapacity: true)
-        pendingHead = 0
+        clearPendingLocked()
+        let start = pending.count
         writeInto(&pending)
+        if pending.count > start {
+            frameLengths.append(pending.count - start)
+        }
         flushLocked()
         return true
     }
@@ -385,10 +423,16 @@ final class PadPort {
 
     private func compactPendingIfNeeded() {
         if pendingHead >= pending.count {
-            pending.removeAll(keepingCapacity: true)
-            pendingHead = 0
+            clearPendingLocked()
         } else if pendingHead >= PadPort.compactionThreshold && pendingHead * 2 >= pending.count {
             compactPending()
+        }
+        if frameLengthsHead >= frameLengths.count {
+            frameLengths.removeAll(keepingCapacity: true)
+            frameLengthsHead = 0
+        } else if frameLengthsHead >= 64 && frameLengthsHead * 2 >= frameLengths.count {
+            frameLengths.removeFirst(frameLengthsHead)
+            frameLengthsHead = 0
         }
     }
 
@@ -402,6 +446,19 @@ final class PadPort {
                 }
                 if n > 0 {
                     pendingHead += n
+                    var rem = n
+                    while rem > 0 && frameLengthsHead < frameLengths.count {
+                        let headLen = frameLengths[frameLengthsHead]
+                        if rem >= headLen {
+                            rem -= headLen
+                            frameLengthsHead += 1
+                            headFrameStarted = false
+                        } else {
+                            frameLengths[frameLengthsHead] = headLen - rem
+                            rem = 0
+                            headFrameStarted = true
+                        }
+                    }
                     compactPendingIfNeeded()
                 } else if n < 0 && errno == EINTR {
                     continue
@@ -428,7 +485,10 @@ final class PadPort {
         pending.reserveCapacity(pending.count + latestBytes)
         for id in latestOrder {
             if var buf = latest.removeValue(forKey: id) {
-                pending.append(contentsOf: buf)
+                if !buf.isEmpty {
+                    pending.append(contentsOf: buf)
+                    frameLengths.append(buf.count)
+                }
                 buf.removeAll(keepingCapacity: true)
                 if latestPool.count < 16 { latestPool.append(buf) }
             }

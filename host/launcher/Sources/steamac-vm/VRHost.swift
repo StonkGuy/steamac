@@ -458,7 +458,7 @@ final class VRRelay {
         busy = true
         let path = socketPath
         let apps = appsPending.map(Self.appsRequest)
-        Task.detached {
+        Task.detached { [weak self] in
             // accepted: the host answers with its status (an adapter without an app list answers an error: give up)
             let appsAccepted = apps.map { VRControl.request($0, path: path) != nil }
             let reply = VRControl.request("status", path: path).flatMap { try? JSONDecoder().decode(Reply.self, from: $0) }

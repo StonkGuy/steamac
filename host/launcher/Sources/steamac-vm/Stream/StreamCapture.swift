@@ -437,9 +437,6 @@ final class StreamCapture {
         let parent = view.metalLayer.bounds
         let canvas = bounds
         var pictures: [(MTLTexture, CGRect, Bool)] = []
-        if let texture = renderer.texture {
-            pictures.append((texture, Renderer.fit(content: CGSize(width: texture.width, height: texture.height), in: canvas), false))
-        }
         func mapped(_ rect: CGRect) -> CGRect {
             guard parent.width > 0, parent.height > 0 else { return canvas }
             let y = view.metalLayer.isGeometryFlipped ? rect.minY - parent.minY : parent.maxY - rect.maxY
@@ -477,11 +474,15 @@ final class StreamCapture {
         dirty = false
         lastTime = now
         nextTime = max(nextTime + interval, now)
-        renderer.submitCapture { cb in
+        renderer.submitCapture { cb, texture in
+            var framePictures = pictures
+            if let texture {
+                framePictures.insert((texture, Renderer.fit(content: CGSize(width: texture.width, height: texture.height), in: canvas), false), at: 0)
+            }
             let buffer = allocated.buffer
             switch allocated {
             case .bgra(_, let image, let target):
-                guard encode(target: target, cb: cb, pictures: pictures) else { dirty = true; return }
+                guard encode(target: target, cb: cb, pictures: framePictures) else { dirty = true; return false }
                 cb.addCompletedHandler { [weak self, image, retainedGame, retainedGameImage] command in
                     _ = image; _ = retainedGame; _ = retainedGameImage
                     guard command.status == .completed else { return }
@@ -493,10 +494,11 @@ final class StreamCapture {
                         if current { deliver(buffer, pts) }
                     }
                 }
+                return true
             case .nv12(_, let imageY, let yTex, let imageUV, let uvTex, let staging, let cfg):
-                guard encode(target: staging, cb: cb, pictures: pictures),
+                guard encode(target: staging, cb: cb, pictures: framePictures),
                       encodeNV12(source: staging, yTarget: yTex, uvTarget: uvTex, cb: cb,
-                                 fullRange: cfg.fullRange, colorspace: cfg.colorspace) else { dirty = true; return }
+                                 fullRange: cfg.fullRange, colorspace: cfg.colorspace) else { dirty = true; return false }
                 cb.addCompletedHandler { [weak self, imageY, imageUV, retainedGame, retainedGameImage] command in
                     _ = imageY; _ = imageUV; _ = retainedGame; _ = retainedGameImage
                     guard command.status == .completed else { return }
@@ -508,6 +510,7 @@ final class StreamCapture {
                         if current { deliver(buffer, pts) }
                     }
                 }
+                return true
             }
         }
     }

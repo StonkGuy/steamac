@@ -246,9 +246,11 @@ final class StreamVideoStream {
                     index += sentCount
                     continue
                 }
-                let err = errno
-                if err == EBADF || err == ENOTSOCK {
-                    throw StreamError("Video socket unavailable: \(String(cString: strerror(err)))")
+                if sentCount < 0 {
+                    let err = errno
+                    if err == EBADF || err == ENOTSOCK {
+                        throw StreamError("Video socket unavailable: \(String(cString: strerror(err)))")
+                    }
                 }
                 // Fall through to individual POLLOUT-aware sendUDP for EAGAIN/ENOBUFS/ENOSYS/other.
                 break
@@ -384,12 +386,15 @@ final class StreamVideoStream {
                 let paceBurst = totalBytes + 8 > 65_536
                 // Spread a large IDR across at most half a frame instead of overflowing a Wi-Fi queue.
                 let bytesPerSecond = max(Double(config.bitrateKbps) * 125 * 2, 1_000_000)
-                let maxDelay = 0.5 / Double(config.fps)
+                let maxDelay = 0.5 / Double(max(config.fps, 1))
+                let excessBytes = max(Double(totalBytes - 65_536), 1.0)
+                let burstSpan = min(excessBytes / bytesPerSecond, maxDelay)
                 try packetizer.packetize(slices: slices, totalBytes: totalBytes, keyFrame: encoded.keyFrame,
                                          config: config, frameIndex: indexForFrame, timestamp: timestamp) { block, range in
                     guard isRunning else { return }
-                    if paceBurst, sentBytes >= 65_536 {
-                        let target = min(Double(sentBytes) / bytesPerSecond, maxDelay)
+                    if paceBurst, sentBytes > 65_536 {
+                        let frac = min(max(Double(sentBytes - 65_536) / excessBytes, 0), 1)
+                        let target = frac * burstSpan
                         let elapsed = Double(DispatchTime.now().uptimeNanoseconds - started) / 1_000_000_000
                         if target > elapsed { usleep(useconds_t((target - elapsed) * 1_000_000)) }
                     }
@@ -721,15 +726,17 @@ private final class StreamVideoEncoder {
             }
             guard let bytes, lengthAtOffset >= total else { throw StreamError("Truncated NAL block") }
             let pointer = UnsafeRawPointer(bytes).assumingMemoryBound(to: UInt8.self)
-            var offset = 0
-            while offset < total {
-                guard offset + Int(lengthBytes) <= total else { throw StreamError("Truncated NAL length") }
-                var size = 0
-                for i in 0..<Int(lengthBytes) { size = size << 8 | Int(pointer[offset + i]) }
-                offset += Int(lengthBytes)
-                guard size > 0, size <= total - offset else { throw StreamError("Truncated NAL unit") }
-                result.append(contentsOf: startCode); result.append(pointer.advanced(by: offset), count: size)
-                offset += size
+            try withExtendedLifetime(contiguous) {
+                var offset = 0
+                while offset < total {
+                    guard offset + Int(lengthBytes) <= total else { throw StreamError("Truncated NAL length") }
+                    var size = 0
+                    for i in 0..<Int(lengthBytes) { size = size << 8 | Int(pointer[offset + i]) }
+                    offset += Int(lengthBytes)
+                    guard size > 0, size <= total - offset else { throw StreamError("Truncated NAL unit") }
+                    result.append(contentsOf: startCode); result.append(pointer.advanced(by: offset), count: size)
+                    offset += size
+                }
             }
         }
         return Frame(bytes: result, keyFrame: keyFrame, time: CMSampleBufferGetPresentationTimeStamp(sample))

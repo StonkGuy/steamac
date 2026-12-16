@@ -101,8 +101,8 @@ final class InputDevice {
         if shouldWake { wakeSignaled = true }
         push(krun_input_event(type: e0.0, code: e0.1, value: UInt32(bitPattern: e0.2)))
         push(krun_input_event(type: EV.SYN, code: SYN.REPORT, value: 0))
-        os_unfair_lock_unlock(&lock)
         if shouldWake { signalWake() }
+        os_unfair_lock_unlock(&lock)
     }
 
     func send(_ e0: (UInt16, UInt16, Int32), _ e1: (UInt16, UInt16, Int32)) {
@@ -116,8 +116,8 @@ final class InputDevice {
         push(krun_input_event(type: e0.0, code: e0.1, value: UInt32(bitPattern: e0.2)))
         push(krun_input_event(type: e1.0, code: e1.1, value: UInt32(bitPattern: e1.2)))
         push(krun_input_event(type: EV.SYN, code: SYN.REPORT, value: 0))
-        os_unfair_lock_unlock(&lock)
         if shouldWake { signalWake() }
+        os_unfair_lock_unlock(&lock)
     }
 
     func send(_ events: [(UInt16, UInt16, Int32)]) {
@@ -134,8 +134,8 @@ final class InputDevice {
             push(krun_input_event(type: type, code: code, value: UInt32(bitPattern: value)))
         }
         push(krun_input_event(type: EV.SYN, code: SYN.REPORT, value: 0))
-        os_unfair_lock_unlock(&lock)
         if shouldWake { signalWake() }
+        os_unfair_lock_unlock(&lock)
     }
 
     /// Free `need` slots in a single pass by dropping the oldest whole SYN groups that hold no
@@ -185,26 +185,26 @@ final class InputDevice {
         head = 0
         count = 0
         wakeSignaled = false
-        os_unfair_lock_unlock(&lock)
         drainPipe()
+        os_unfair_lock_unlock(&lock)
     }
 
     fileprivate func nextEvent(_ out: UnsafeMutablePointer<krun_input_event>) -> Int32 {
         os_unfair_lock_lock(&lock)
         guard count > 0 else {
-            let shouldDrain = wakeSignaled
             wakeSignaled = false
+            drainPipe()
             os_unfair_lock_unlock(&lock)
-            if shouldDrain { drainPipe() }
             return 0
         }
         out.pointee = queue[head]
         head = (head &+ 1) & InputDevice.mask
         count -= 1
-        let shouldDrain = count == 0 && wakeSignaled
-        if shouldDrain { wakeSignaled = false }
+        if count == 0 && wakeSignaled {
+            wakeSignaled = false
+            drainPipe()
+        }
         os_unfair_lock_unlock(&lock)
-        if shouldDrain { drainPipe() }
         return 1
     }
 

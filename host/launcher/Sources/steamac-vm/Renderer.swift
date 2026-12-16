@@ -21,6 +21,8 @@ final class Renderer {
     /// One frame texture shared by three ring slots, so an upload need not wait for the previous
     /// frame's command buffer to stop sampling before it can overwrite texels.
     private let stateLock = NSLock()
+    private let drawLock = NSLock()
+    private let drawQueue = DispatchQueue(label: "steamac.renderer.draw", qos: .userInteractive)
     private let pacingQueue = DispatchQueue(label: "steamac.renderer.pacing", qos: .userInteractive)
     private struct FrameSlot {
         var texture: MTLTexture
@@ -30,7 +32,7 @@ final class Renderer {
         var user: MTLCommandBuffer?
         /// Commit order of `user`, to pick the oldest slot when all of them are still in flight.
         var seq = 0
-        var busy: Bool { user.map { $0.status != .completed } ?? false }
+        var busy: Bool { user.map { $0.status.rawValue < MTLCommandBufferStatus.completed.rawValue } ?? false }
     }
     private var slots: [FrameSlot] = []
     private var linearCache: [ObjectIdentifier: MTLTexture] = [:]
@@ -126,6 +128,7 @@ final class Renderer {
         let sel = NSSelectorFromString("supportsDevice:")
         typealias SupportsFn = @convention(c) (AnyObject, Selector, MTLDevice) -> ObjCBool
         guard let meta = object_getClass(cls),
+              class_respondsToSelector(meta, sel),
               let imp = class_getMethodImplementation(meta, sel) else { return false }
         return unsafeBitCast(imp, to: SupportsFn.self)(cls, sel, dev).boolValue
     }()
@@ -215,7 +218,11 @@ final class Renderer {
             if slots.isEmpty || textureGeneration != frame.generation
                 || slots[0].texture.width != b.width || slots[0].texture.height != b.height
                 || slots[0].backingBuffer == nil {
-                slots = (0..<Renderer.slotCount).map { _ in FrameSlot(texture: linearTex, backingBuffer: b) }
+                for s in slots { s.backingBuffer?.unpin() }
+                slots = (0..<Renderer.slotCount).map { _ in
+                    b.pin()
+                    return FrameSlot(texture: linearTex, backingBuffer: b)
+                }
                 currentSlot = 0
                 textureGeneration = frame.generation
             }
@@ -230,10 +237,18 @@ final class Renderer {
                     cbWait?.waitUntilCompleted()
                     stateLock.lock()
                 }
+                guard slots.indices.contains(chosen), textureGeneration == frame.generation else {
+                    stateLock.unlock()
+                    return
+                }
                 currentSlot = chosen
             }
+            if slots[chosen].backingBuffer !== b {
+                slots[chosen].backingBuffer?.unpin()
+                b.pin()
+                slots[chosen].backingBuffer = b
+            }
             slots[chosen].texture = linearTex
-            slots[chosen].backingBuffer = b
             slots[chosen].user = nil
             stateLock.unlock()
             return
@@ -244,6 +259,7 @@ final class Renderer {
         if curTex == nil || textureGeneration != frame.generation
             || curTex!.width != b.width || curTex!.height != b.height
             || slots[0].backingBuffer != nil {
+            for s in slots { s.backingBuffer?.unpin() }
             let td = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: pf, width: b.width, height: b.height, mipmapped: false)
             td.usage = .shaderRead
             td.storageMode = .shared
@@ -269,6 +285,10 @@ final class Renderer {
                 cbWait?.waitUntilCompleted()
                 stateLock.lock()
             }
+            guard slots.indices.contains(chosen), textureGeneration == frame.generation else {
+                stateLock.unlock()
+                return
+            }
             full = true
             currentSlot = chosen
         }
@@ -291,22 +311,31 @@ final class Renderer {
 
     /// Use the window queue so the next upload waits for every reader of the shared scanout: the
     /// capture samples `texture` (the current slot), which stays in use until `cb` completes.
-    func submitCapture(_ encode: (MTLCommandBuffer) -> Void) {
+    func submitCapture(_ encode: (MTLCommandBuffer, MTLTexture?) -> Bool) {
         guard let cb = queue.makeCommandBuffer() else { return }
-        encode(cb)
-        cb.commit()
         stateLock.withLock {
-            if slots.indices.contains(currentSlot) {
-                slots[currentSlot].user = cb
-                slots[currentSlot].backingBuffer?.markGPUUse(cb)
+            let idx = slots.indices.contains(currentSlot) ? currentSlot : -1
+            let tex = idx >= 0 ? slots[idx].texture : nil
+            guard encode(cb, tex) else { return }
+            if idx >= 0 {
+                slots[idx].user = cb
+                slots[idx].backingBuffer?.markGPUUse(cb)
                 useSeq += 1
-                slots[currentSlot].seq = useSeq
+                slots[idx].seq = useSeq
             }
+            cb.commit()
+        }
+    }
+
+    func enqueueDraw(to layer: CAMetalLayer, stamp: PerfStats.FrameStamp = .init()) {
+        drawQueue.async { [weak self] in
+            self?.draw(to: layer, stamp: stamp)
         }
     }
 
     func dropTexture() {
         stateLock.withLock {
+            for s in slots { s.backingBuffer?.unpin() }
             slots = []
             linearCache.removeAll()
             currentSlot = 0
@@ -414,6 +443,9 @@ final class Renderer {
 
     /// `stamp.flushedAt` > 0 marks a new guest frame for the perf stats (on-screen time, latency, export).
     func draw(to layer: CAMetalLayer, stamp: PerfStats.FrameStamp = .init()) {
+        drawLock.lock()
+        defer { drawLock.unlock() }
+
         let minDur = minimumFrameDuration
         let paced = minDur > 0
 
@@ -431,7 +463,9 @@ final class Renderer {
                         guard let self else { return }
                         let pendingDraw = self.stateLock.withLock { () -> (layer: CAMetalLayer, stamp: PerfStats.FrameStamp)? in
                             self.deferredDrawTimerArmed = false
-                            return self.deferredDraw
+                            let d = self.deferredDraw
+                            self.deferredDraw = nil
+                            return d
                         }
                         if let d = pendingDraw { self.draw(to: d.layer, stamp: d.stamp) }
                     }
@@ -441,16 +475,25 @@ final class Renderer {
             queuedPresents = 0
         }
         deferredDraw = nil
+        var reservedPacing = false
+        if paced {
+            queuedPresents += 1
+            lastQueuedPresent = CACurrentMediaTime()
+            reservedPacing = true
+        }
         let wantFirstOnScreen = (_onFirstOnScreen != nil)
-        let capture = !layer.framebufferOnly ? _captureNextDraw : nil
-        if capture != nil { _captureNextDraw = nil }
         stateLock.unlock()
 
         let perf = stamp.flushedAt > 0 ? PerfStats.shared : nil
         let t0 = perf != nil ? CACurrentMediaTime() : 0
         guard layer.drawableSize.width >= 1, layer.drawableSize.height >= 1,
               let drawable = layer.nextDrawable(),
-              let cb = queue.makeCommandBuffer() else { return }
+              let cb = queue.makeCommandBuffer() else {
+            if reservedPacing {
+                stateLock.withLock { self.queuedPresents = max(0, self.queuedPresents - 1) }
+            }
+            return
+        }
         if wantFirstOnScreen {
             drawable.addPresentedHandler { [weak self] d in
                 guard d.presentedTime > 0 else { return }   // dropped, or the window is not on screen yet
@@ -472,6 +515,8 @@ final class Renderer {
         }
 
         stateLock.lock()
+        let capture = !layer.framebufferOnly ? _captureNextDraw : nil
+        if capture != nil { _captureNextDraw = nil }
         encodeLocked(into: drawable.texture, commandBuffer: cb)
         let activeIdx = slots.indices.contains(currentSlot) ? currentSlot : -1
         if activeIdx >= 0 {
@@ -480,12 +525,6 @@ final class Renderer {
             useSeq += 1
             slots[activeIdx].seq = useSeq
         }
-        if paced {
-            queuedPresents += 1
-            lastQueuedPresent = CACurrentMediaTime()
-        }
-        stateLock.unlock()
-
         if let capture {
             let t = drawable.texture
             let w = t.width, h = t.height
@@ -506,7 +545,9 @@ final class Renderer {
                 self.pacingQueue.async {
                     let pendingDraw = self.stateLock.withLock { () -> (layer: CAMetalLayer, stamp: PerfStats.FrameStamp)? in
                         self.queuedPresents = max(0, self.queuedPresents - 1)
-                        return self.deferredDraw
+                        let d = self.deferredDraw
+                        self.deferredDraw = nil
+                        return d
                     }
                     if let d = pendingDraw { self.draw(to: d.layer, stamp: d.stamp) }
                 }
@@ -516,6 +557,7 @@ final class Renderer {
             cb.present(drawable)
         }
         cb.commit()
+        stateLock.unlock()
     }
 
     /// Render exactly like `draw(to:)` into an offscreen BGRA texture and read it back

@@ -162,6 +162,9 @@ enum GameModeDiagnostics {
             if input.promotedGameLayer && !input.promotedDelegateMatches {
                 appendReason("promoted-game-layer-delegate-mismatch")
             }
+            if input.promotedGameLayer && !input.scanoutViewHidden {
+                appendReason("promoted-game-layer-scanout-visible")
+            }
         } else {
             target = .scanout
             if !input.gameLayersVisible && !input.visibleGameLayers.isEmpty {
@@ -205,9 +208,12 @@ enum GameModeDiagnostics {
         let view = window.contentView as? VMView
         let sublayers = view?.metalLayer.sublayers ?? []
         let cursor = sublayers.first { $0.name == VMView.cursorLayerName }
-        let unexpected = sublayers.filter {
+        let promotedSubs = view?.promotedGameLayer?.sublayers ?? []
+        let unexpected = (sublayers.filter {
             !$0.isHidden && !($0 is CAMetalLayer) && $0.name != VMView.cursorLayerName
-        }.count
+        }.count) + (promotedSubs.filter {
+            !$0.isHidden && $0.name != VMView.cursorLayerName
+        }.count)
         let visibleGames = (view?.allGameLayers ?? [])
             .filter { !$0.isHidden }
             .map(layerInfo)
@@ -295,7 +301,6 @@ enum GameModeDiagnostics {
         }
     }
 
-    @MainActor
     static func selfCheck() -> [String] {
         let missing = metadata([:])
         let declared = metadata(["LSSupportsGameMode": true, "GCSupportsGameMode": false,

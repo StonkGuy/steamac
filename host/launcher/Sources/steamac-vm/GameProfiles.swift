@@ -55,7 +55,7 @@ struct GameProfile: Codable, Equatable {
         dxmtMaxFps = Self.sanitizedDXMTMaxFps(try c.decodeIfPresent(Int.self, forKey: .dxmtMaxFps))
     }
 
-    private static let word = try! NSRegularExpression(pattern: "^(VKD3D|DXVK|PROTON|WINE|MESA|RADV|VK|DXMT|MTL|STEAMAC)_[A-Z0-9_]*=[A-Za-z0-9_.,:;+/=-]*$")
+    private static let word = try! NSRegularExpression(pattern: "^(?:(?:VKD3D|DXVK|PROTON|WINE|MESA|RADV|VK|DXMT|MTL|STEAMAC|FEX|WMTR|EAC|MVK|SDL|MANGOHUD|STEAM_COMPAT|ENABLE|DISABLE)_[A-Z0-9_]*|MANGOHUD|WINEDLLOVERRIDES|WINEDEBUG|WINEESYNC|WINEFSYNC|WINENTSYNC)=[A-Za-z0-9_.,:;+/=-]*$")
     static func validWord(_ text: String) -> Bool {
         guard !text.contains("%command%") else { return false }
         let range = NSRange(text.startIndex..<text.endIndex, in: text)
@@ -65,7 +65,7 @@ struct GameProfile: Codable, Equatable {
         text.split(separator: " ", omittingEmptySubsequences: true).joined(separator: " ")
     }
     static func validEnv(_ text: String) -> Bool {
-        text.count <= 256 && collapsedEnv(text) == text
+        text.count <= 1024 && collapsedEnv(text) == text
             && text.split(separator: " ").allSatisfy { validWord(String($0)) }
     }
     /// Matches the service's allowlist, last assignment wins; reports never include rejected words.
@@ -78,7 +78,7 @@ struct GameProfile: Codable, Equatable {
         var result = ""
         for key in values.keys.sorted() {
             let next = result.isEmpty ? values[key]! : result + " " + values[key]!
-            if next.count <= 256 { result = next }
+            if next.count <= 1024 { result = next }
         }
         return result
     }
@@ -96,10 +96,10 @@ struct GameProfile: Codable, Equatable {
     static func selfCheck() -> [String] {
         var failures: [String] = []
         if sanitizedEnv("DXVK_A=1 PROTON_B=2 DXVK_A=3 BAD=secret WINE_X=$(id)") != "DXVK_A=3 PROTON_B=2" { failures.append("profiles: env canonicalization") }
-        for value in ["PATH=/tmp", "LD_PRELOAD=/tmp/evil.so", "DXVK_A=%command%", "DXVK_A=$(id)", "DXVK_A=1\nWINE_B=2", String(repeating: "A", count: 257)] {
+        for value in ["PATH=/tmp", "LD_PRELOAD=/tmp/evil.so", "DXVK_A=%command%", "DXVK_A=$(id)", "DXVK_A=1\nWINE_B=2", "DXVK_A=" + String(repeating: "A", count: 1020)] {
             if validEnv(value) { failures.append("profiles: accepted invalid env") }
         }
-        if !validEnv("VKD3D_CONFIG=dxr;dxr11 MTL_HUD_ENABLED=1 DXMT_CONFIG=d3d11.preferredMaxFrameRate=120 PROTON_EAC_RUNTIME=/path/to/eac")
+        if !validEnv("VKD3D_CONFIG=dxr;dxr11 MTL_HUD_ENABLED=1 DXMT_CONFIG=d3d11.preferredMaxFrameRate=120 PROTON_EAC_RUNTIME=/path/to/eac FEX_TSO=0 MANGOHUD=1 WINEDLLOVERRIDES=d3d11=n")
             || !validEnv("") { failures.append("profiles: valid env rejected") }
         if sanitizedGfx("bogus") != nil || sanitizedGfx("dxmt") != "dxmt" || sanitizedGfx("vulkan") != "vulkan" {
             failures.append("profiles: sanitizedGfx mismatch")

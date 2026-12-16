@@ -300,6 +300,17 @@ private final class StreamAudioCodec {
         borrowedDescription = nil
         guard status == noErr || (status == 1 && packets > 0) else { throw StreamError("audio Opus conversion: \(status)") }
         guard packets == (compressed ? UInt32(frames) : 1) else { throw StreamError("audio Opus returned \(packets) packets") }
+        if !compressed && packet.mDataByteSize > 0 {
+            let pktBytes = Int(packet.mDataByteSize)
+            let bufBytes = Int(list.mBuffers.mDataByteSize)
+            guard pktBytes <= bufBytes else { throw StreamError("audio Opus packet exceeds buffer") }
+            if packet.mStartOffset > 0 {
+                let startOff = Int(packet.mStartOffset)
+                guard startOff + pktBytes <= bufBytes else { throw StreamError("audio Opus packet offset exceeds buffer") }
+                memmove(destination, destination.advanced(by: startOff), pktBytes)
+            }
+            return pktBytes
+        }
         return Int(list.mBuffers.mDataByteSize)
     }
 

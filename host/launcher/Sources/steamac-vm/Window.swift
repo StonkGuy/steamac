@@ -227,7 +227,6 @@ final class WindowController: NSObject, NSWindowDelegate {
         subscriptions.append(settings.$upscaleLowerResolutions.dropFirst().removeDuplicates().receive(on: DispatchQueue.main).sink { [weak self] _ in
             self?.refreshLowerResolution()
         })
-        syncFXConfig()
         subscriptions.append(settings.$frameInterpolation.dropFirst().removeDuplicates().receive(on: DispatchQueue.main).sink { [weak self] _ in
             self?.syncFXConfig()
         })
@@ -741,7 +740,7 @@ final class WindowController: NSObject, NSWindowDelegate {
     /// GPU-idle indicator, the notice card, the progress pill, the "Game paused" / "SteamOS is sleeping" cards and
     /// the "Resuming…" chip on top, at 2x.
     func captureWindow(_ done: @escaping (_ drawable: CGImage?, _ composite: CGImage?) -> Void) {
-        if view.promotedGameLayer != nil {
+        if view.promotedGameLayer != nil || view.shouldSkipScanoutDraw {
             let img = windowServerImage()
             done(img, img)
             return

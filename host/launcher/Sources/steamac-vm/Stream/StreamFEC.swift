@@ -172,6 +172,9 @@ final class StreamVideoPacketizer {
                         sliceOffset = 0
                     }
                 }
+                if remaining > 0 {
+                    dst.advanced(by: dstOffset).initialize(repeating: 0, count: remaining)
+                }
             }
             for blockIndex in 0..<blockCount {
                 let count = dataCount / blockCount + (blockIndex < dataCount % blockCount ? 1 : 0)

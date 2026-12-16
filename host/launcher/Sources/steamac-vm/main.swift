@@ -32,7 +32,7 @@ MetalHUD.configure(isChild: Supervisor.isChild, headless: options.headless, requ
                    driver: options.vulkanDriver)
 
 if options.selftestMetalCache { MetalCompilerCache.selfTest() }
-if options.selftestGameLayers { GameLayerSelfTest.run() }
+if options.selftestGameLayers { MainActor.assumeIsolated { GameLayerSelfTest.run() } }
 if options.selftestL10n { L10nSelfTest.run() }
 if options.selftestGraphicsPath { GraphicsPathSelfTest.run(options) }
 if options.selftestVR { VRSelfTest.run(options) }
@@ -68,7 +68,6 @@ if options.selftestProvision { ProvisionSelfTest.run(options) }
 if options.selftestRemotePlay { RemotePlaySelfTest.run() }
 if options.selftestStream { StreamSelfTest.run() }
 if options.selftestPointer { PointerSelfTest.run() }
-if options.selftestGameLayers { GameLayerSelfTest.run() }
 if options.createDisk != nil { CreateDiskCLI.run(options, settings: settings) }
 if let disk = options.growDisk {
     do {

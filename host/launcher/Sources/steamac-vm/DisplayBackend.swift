@@ -14,8 +14,9 @@ final class FrameBuffer {
     let stride: Int
     let format: UInt32
     let metalBuffer: MTLBuffer?
-    private var gpuLock = os_unfair_lock()
-    private var gpuUser: MTLCommandBuffer?
+    private let gpuLock = OSAllocatedUnfairLock()
+    private var gpuUsers: [MTLCommandBuffer] = []
+    private var pinCount = 0
 
     init(width: Int, height: Int, format: UInt32) {
         self.width = width
@@ -42,25 +43,40 @@ final class FrameBuffer {
         }
     }
 
+    func pin() {
+        gpuLock.withLock { pinCount += 1 }
+    }
+
+    func unpin() {
+        gpuLock.withLock { pinCount = max(0, pinCount - 1) }
+    }
+
+    var isPinned: Bool {
+        gpuLock.withLock { pinCount > 0 }
+    }
+
     func markGPUUse(_ cb: MTLCommandBuffer) {
-        os_unfair_lock_lock(&gpuLock)
-        gpuUser = cb
-        os_unfair_lock_unlock(&gpuLock)
+        gpuLock.withLock {
+            gpuUsers.removeAll { $0.status.rawValue >= MTLCommandBufferStatus.completed.rawValue }
+            gpuUsers.append(cb)
+        }
     }
 
     var isGPUBusy: Bool {
-        os_unfair_lock_lock(&gpuLock)
-        let cb = gpuUser
-        if let cb, cb.status == .completed { gpuUser = nil }
-        os_unfair_lock_unlock(&gpuLock)
-        return cb.map { $0.status != .completed } ?? false
+        gpuLock.withLock {
+            gpuUsers.removeAll { $0.status.rawValue >= MTLCommandBufferStatus.completed.rawValue }
+            return !gpuUsers.isEmpty
+        }
     }
 
     func waitForGPU() {
-        os_unfair_lock_lock(&gpuLock)
-        let cb = gpuUser
-        os_unfair_lock_unlock(&gpuLock)
-        cb?.waitUntilCompleted()
+        let cbs = gpuLock.withLock {
+            gpuUsers.filter { $0.status.rawValue < MTLCommandBufferStatus.completed.rawValue }
+        }
+        for cb in cbs { cb.waitUntilCompleted() }
+        gpuLock.withLock {
+            gpuUsers.removeAll { $0.status.rawValue >= MTLCommandBufferStatus.completed.rawValue }
+        }
     }
 
     func makeLinearTexture(device: MTLDevice, pixelFormat: MTLPixelFormat,
@@ -137,13 +153,12 @@ struct TakenFrame {
 /// that is ready (= last presented) or the one the consumer is uploading.
 final class Scanout {
     let id: UInt32
-    private var lock = os_unfair_lock()
+    private let lock = OSAllocatedUnfairLock()
     private var buffers: [FrameBuffer] = []
     private var writing: Int?
     private var ready: Int?
     private var displaying: Int?
     private var lastPresented: Int?
-    private var probing: Int?
     private var damage: DamageRect?
     private var fullDamage = true
     private(set) var generation = 0
@@ -155,9 +170,7 @@ final class Scanout {
     init(id: UInt32) { self.id = id }
 
     private func locked<T>(_ body: () -> T) -> T {
-        os_unfair_lock_lock(&lock)
-        defer { os_unfair_lock_unlock(&lock) }
-        return body()
+        lock.withLock(body)
     }
 
     /// Returns true if geometry/format changed (new generation).
@@ -168,7 +181,7 @@ final class Scanout {
                 return false
             }
             buffers = (0..<Scanout.bufferCount).map { _ in FrameBuffer(width: width, height: height, format: format) }
-            writing = nil; ready = nil; displaying = nil; lastPresented = nil; probing = nil
+            writing = nil; ready = nil; displaying = nil; lastPresented = nil
             damage = nil; fullDamage = true
             generation += 1
             return true
@@ -179,7 +192,7 @@ final class Scanout {
         locked {
             enabled = false
             buffers = []
-            writing = nil; ready = nil; displaying = nil; lastPresented = nil; probing = nil
+            writing = nil; ready = nil; displaying = nil; lastPresented = nil
             damage = nil; fullDamage = true
             generation += 1
         }
@@ -194,8 +207,8 @@ final class Scanout {
             var busyFallback: FrameBuffer?
             let res: (Int32, UnsafeMutableRawPointer, Int)? = locked {
                 guard !buffers.isEmpty else { return nil }
-                for i in 0..<buffers.count where i != ready && i != displaying && i != lastPresented && i != probing {
-                    if !buffers[i].isGPUBusy {
+                for i in 0..<buffers.count where i != ready && i != displaying && i != lastPresented {
+                    if !buffers[i].isPinned && !buffers[i].isGPUBusy {
                         writing = i
                         return (Int32(i), buffers[i].ptr, buffers[i].size)
                     }
@@ -274,20 +287,17 @@ final class Scanout {
     /// it is safe to sample it after the lock is dropped (the 2560 scattered reads must not hold
     /// the lock the GPU present worker takes).
     func probe(sampleIfNewerThan seen: UInt64) -> Probe {
-        let (p, sample, gen) = locked { () -> (Probe, FrameBuffer?, Int) in
+        let (p, sample) = locked { () -> (Probe, FrameBuffer?) in
             let p = Probe(enabled: enabled, hasPicture: lastPresented != nil, presented: presented, dark: nil)
             if let idx = lastPresented, presented != seen {
-                probing = idx
-                return (p, buffers[idx], generation)
+                let buf = buffers[idx]
+                buf.pin()
+                return (p, buf)
             }
-            return (p, nil, generation)
+            return (p, nil)
         }
         guard let frame = sample else { return p }
-        defer {
-            locked {
-                if generation == gen { probing = nil }
-            }
-        }
+        defer { frame.unpin() }
         var result = p
         result.dark = Scanout.darkFraction(frame)
         return result
