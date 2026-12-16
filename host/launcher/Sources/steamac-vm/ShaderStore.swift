@@ -12,7 +12,7 @@ import Foundation
 /// ~/Library/Caches/<defaults domain>/shader-store, so a separate STEAMAC_DEFAULTS_DOMAIN gets a
 /// separate store as well as separate settings.
 enum ShaderStore {
-    struct Stats {
+    struct Stats: Sendable {
         var entries: UInt64 = 0
         var bytes: UInt64 = 0
         var budget: UInt64 = 0
@@ -21,6 +21,51 @@ enum ShaderStore {
         var puts: UInt64 = 0
         var evicted: UInt64 = 0
         var corrupt: UInt64 = 0
+    }
+
+    /// Explicit byte layout matching `host/shader-store/include/steamac_shader_store.h`
+    /// without assuming Swift struct field ordering.
+    enum CABI {
+        static let statsSize = 64
+        static let appUsageStride = 24
+        static let nsUsageStride = 88
+        static let nsNameMax = 65
+
+        static func decodeStats(from ptr: UnsafeRawPointer) -> Stats {
+            Stats(
+                entries: ptr.load(fromByteOffset: 0, as: UInt64.self),
+                bytes: ptr.load(fromByteOffset: 8, as: UInt64.self),
+                budget: ptr.load(fromByteOffset: 16, as: UInt64.self),
+                hits: ptr.load(fromByteOffset: 24, as: UInt64.self),
+                misses: ptr.load(fromByteOffset: 32, as: UInt64.self),
+                puts: ptr.load(fromByteOffset: 40, as: UInt64.self),
+                evicted: ptr.load(fromByteOffset: 48, as: UInt64.self),
+                corrupt: ptr.load(fromByteOffset: 56, as: UInt64.self)
+            )
+        }
+
+        static func decodeAppUsage(from ptr: UnsafeRawPointer) -> (app: Int, usage: Usage) {
+            (
+                Int(ptr.load(fromByteOffset: 0, as: UInt32.self)),
+                Usage(
+                    entries: ptr.load(fromByteOffset: 8, as: UInt64.self),
+                    bytes: ptr.load(fromByteOffset: 16, as: UInt64.self)
+                )
+            )
+        }
+
+        static func decodeNamespaceUsage(from ptr: UnsafeRawPointer) -> (namespace: String, usage: Usage) {
+            let nameBytes = UnsafeRawBufferPointer(start: ptr, count: nsNameMax)
+            let end = nameBytes.firstIndex(of: 0) ?? nsNameMax
+            let ns = String(decoding: nameBytes.prefix(end), as: UTF8.self)
+            return (
+                ns,
+                Usage(
+                    entries: ptr.load(fromByteOffset: 72, as: UInt64.self),
+                    bytes: ptr.load(fromByteOffset: 80, as: UInt64.self)
+                )
+            )
+        }
     }
 
     /// Settings > Shaders "Shader cache size" choices, GB
@@ -99,13 +144,15 @@ enum ShaderStore {
             return
         }
         guard let handle = dlopen(path, RTLD_NOW | RTLD_GLOBAL) else {
-            log("shader store: cannot load \(path): \(String(cString: dlerror()))")
+            let err = dlerror().map { String(cString: $0) } ?? "unknown error"
+            log("shader store: cannot load \(path): \(err)")
             return
         }
         let dir = defaultDirectory(domain: LauncherSettings.domain)
         let budget = UInt64(max(1, settings.shaderCacheGiB)) << 30
         guard let open = lookup(handle, "steamac_store_open", OpenFn.self),
               dir.withCString({ open($0, budget) }) == 0 else {
+            dlclose(handle)
             log("shader store: cannot open \(dir); the Vulkan drivers keep their own caches")
             return
         }
@@ -166,20 +213,16 @@ enum ShaderStore {
     /// By the game that used them last (0: Steam, gamescope and other use outside a game), largest first
     static func usageByApp() -> [(app: Int, usage: Usage)] {
         guard let fn = currentSymbols()?.usageByApp else { return [] }
-        // struct steamac_store_app_usage { uint32_t app; uint64_t entries, bytes; }: 24 bytes
-        return fetchRows(initialCapacity: defaultAppCapacity, stride: 24, fetch: { fn($0, $1) }) { p in
-            (Int(p.load(as: UInt32.self)), Usage(entries: p.load(fromByteOffset: 8, as: UInt64.self),
-                                                 bytes: p.load(fromByteOffset: 16, as: UInt64.self)))
+        return fetchRows(initialCapacity: defaultAppCapacity, stride: CABI.appUsageStride, fetch: { fn($0, $1) }) { p in
+            CABI.decodeAppUsage(from: p)
         }
     }
 
     /// By namespace (graphics path and format), largest first
     static func usageByNamespace() -> [(namespace: String, usage: Usage)] {
         guard let fn = currentSymbols()?.usageByNamespace else { return [] }
-        // struct steamac_store_namespace_usage { char ns[65]; uint64_t entries, bytes; }: 88 bytes
-        return fetchRows(initialCapacity: defaultNamespaceCapacity, stride: 88, fetch: { fn($0, $1) }) { p in
-            (String(cString: p.assumingMemoryBound(to: CChar.self)),
-             Usage(entries: p.load(fromByteOffset: 72, as: UInt64.self), bytes: p.load(fromByteOffset: 80, as: UInt64.self)))
+        return fetchRows(initialCapacity: defaultNamespaceCapacity, stride: CABI.nsUsageStride, fetch: { fn($0, $1) }) { p in
+            CABI.decodeNamespaceUsage(from: p)
         }
     }
 
@@ -190,9 +233,13 @@ enum ShaderStore {
         fetch: (UnsafeMutableRawPointer?, Int) -> Int64,
         _ decode: (UnsafeRawPointer) -> T
     ) -> [T] {
+        guard stride > 0 else { return [] }
         var capacity = max(1, initialCapacity)
         for attempt in 0..<4 {
-            let buffer = UnsafeMutableRawPointer.allocate(byteCount: capacity * stride, alignment: 8)
+            let (byteCount, overflow) = capacity.multipliedReportingOverflow(by: stride)
+            guard !overflow, byteCount > 0 else { return [] }
+            let buffer = UnsafeMutableRawPointer.allocate(byteCount: byteCount, alignment: 8)
+            buffer.initializeMemory(as: UInt8.self, repeating: 0, count: byteCount)
             let total = Int(fetch(buffer, capacity))
             if total <= 0 {
                 buffer.deallocate()
@@ -211,10 +258,17 @@ enum ShaderStore {
     }
 
     static func stats() -> Stats {
-        var s = Stats()
-        guard let fn = currentSymbols()?.stats else { return s }
-        _ = withUnsafeMutableBytes(of: &s) { fn($0.baseAddress!) }
-        return s
+        guard let fn = currentSymbols()?.stats else { return Stats() }
+        let buf = UnsafeMutableRawPointer.allocate(byteCount: CABI.statsSize, alignment: 8)
+        defer { buf.deallocate() }
+        buf.initializeMemory(as: UInt8.self, repeating: 0, count: CABI.statsSize)
+        _ = fn(buf)
+        return CABI.decodeStats(from: UnsafeRawPointer(buf))
+    }
+
+    /// Commits pending writes quietly (used after UI budget updates without logging session summary).
+    static func flushQuiet() {
+        _ = currentSymbols()?.flush?()
     }
 
     /// Commits what is queued (the guest shuts down; the VM process ends with _exit, which skips
@@ -244,7 +298,7 @@ enum ShaderStore {
                 usageByNamespace: { ShaderStore.usageByNamespace() },
                 clear: { ShaderStore.clear() },
                 clearApp: { ShaderStore.clear(app: $0) },
-                setBudget: { ShaderStore.setBudget(gib: $0); ShaderStore.flush() }
+                setBudget: { ShaderStore.setBudget(gib: $0); ShaderStore.flushQuiet() }
             )
         }
 
@@ -275,7 +329,7 @@ enum ShaderStore {
             let backend = self.backend
             queue.async { [weak self] in
                 let snapshot = (backend.stats(), backend.usageByApp(), backend.usageByNamespace())
-                DispatchQueue.main.async {
+                Task { @MainActor [weak self] in
                     guard let self else { return }
                     self.refreshInFlight = false
                     if gen == self.generation {
@@ -318,7 +372,7 @@ enum ShaderStore {
             queue.async { [weak self] in
                 work(backend)
                 let snapshot = (backend.stats(), backend.usageByApp(), backend.usageByNamespace())
-                DispatchQueue.main.async {
+                Task { @MainActor [weak self] in
                     guard let self else { return }
                     if gen == self.generation {
                         self.isMutating = false

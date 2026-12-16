@@ -1,4 +1,6 @@
+From 909841a7469f57b16de7ec716213d96a05ccf9e5 Mon Sep 17 00:00:00 2001
 From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 20:32:58 +0100
 Subject: [PATCH] venus: track pipeline dep seqnos and bound relax
 
 Worker threads creating pipelines or reading pipeline cache data outside
@@ -10,24 +12,36 @@ Track wraparound-safe per-object primary-ring completion seqnos via
 struct vn_primary_ring_sync (with atomic_bool synced fast-path and
 uint32_t seqno) on vn_shader_module, vn_pipeline_layout,
 vn_render_pass, vn_descriptor_set_layout, vn_pipeline, and
-sync_mutex-guarded vn_pipeline_cache (updated on vkMergePipelineCaches).
-Wait via vn_primary_ring_sync_wait() only on the specific dependencies
-referenced by each pipeline creation or cache retrieval call.
+sync_mutex-guarded vn_pipeline_cache (updated on vkMergePipelineCaches
+and async primary-ring pipeline creations). Wait via
+vn_primary_ring_sync_wait() only on the specific dependencies referenced
+by each pipeline creation or cache retrieval call.
 
 Also fix vn_ring_ge_seqno() to load ring->shared.tail atomically with
 memory_order_relaxed instead of unsynchronized reads of ring->cur,
 lower VN_RELAX_REASON_RING_SEQNO busy_wait_order from 8 to 4 (15
-yields) with a shift cap of 3 (1.28 ms max sleep), and drive
+yields) with a shift cap of 3 (1.28 ms max sleep), cap
+VN_RELAX_REASON_TLS_RING_SEQNO at shift 4 (2.56 ms max sleep), and drive
 vn_watchdog warn (3.5 s) and abort (895 s) intervals from wall-clock
 os_time_get_nano().
-
-Co-Authored-By: Gemini <noreply@google.com>
 ---
+ src/virtio/vulkan/vn_common.c         |  66 +++--
+ src/virtio/vulkan/vn_common.h         |  33 ++-
+ src/virtio/vulkan/vn_descriptor_set.c |  23 +-
+ src/virtio/vulkan/vn_descriptor_set.h |   1 +
+ src/virtio/vulkan/vn_pipeline.c       | 353 +++++++++++++++++++++++---
+ src/virtio/vulkan/vn_pipeline.h       |   7 +
+ src/virtio/vulkan/vn_render_pass.c    |  25 +-
+ src/virtio/vulkan/vn_render_pass.h    |   1 +
+ src/virtio/vulkan/vn_ring.c           |  15 +-
+ src/virtio/vulkan/vn_ring.h           |  26 ++
+ 10 files changed, 449 insertions(+), 101 deletions(-)
+
 diff --git a/src/virtio/vulkan/vn_common.c b/src/virtio/vulkan/vn_common.c
-index 79be314..ec49753 100644
+index 79be3148f75..fea6a680eec 100644
 --- a/src/virtio/vulkan/vn_common.c
 +++ b/src/virtio/vulkan/vn_common.c
-@@ -181,45 +181,24 @@ vn_relax_reason_string(enum vn_relax_reason reason)
+@@ -181,45 +181,30 @@ vn_relax_reason_string(enum vn_relax_reason reason)
  static struct vn_relax_profile
  vn_relax_get_profile(enum vn_relax_reason reason)
  {
@@ -57,6 +71,12 @@ index 79be314..ec49753 100644
 +         .max_shift = 3,
        };
     case VN_RELAX_REASON_TLS_RING_SEQNO:
++      /* yield 15 times then sleep up to 2.56 ms (160 us << 4) per iter */
++      return (struct vn_relax_profile){
++         .base_sleep_us = 160,
++         .busy_wait_order = 4,
++         .max_shift = 4,
++      };
     case VN_RELAX_REASON_RING_SPACE:
     case VN_RELAX_REASON_SEMAPHORE:
     case VN_RELAX_REASON_QUERY:
@@ -78,7 +98,7 @@ index 79be314..ec49753 100644
        };
     }
  
-@@ -247,27 +226,33 @@ vn_relax(struct vn_relax_state *state)
+@@ -247,27 +232,33 @@ vn_relax(struct vn_relax_state *state)
  {
     const uint32_t base_sleep_us = state->profile.base_sleep_us;
     const uint32_t busy_wait_order = state->profile.busy_wait_order;
@@ -119,7 +139,7 @@ index 79be314..ec49753 100644
           abort();
        }
  
-@@ -277,18 +262,21 @@ vn_relax(struct vn_relax_state *state)
+@@ -277,18 +268,21 @@ vn_relax(struct vn_relax_state *state)
           vn_ring_unset_status_bits(ring, VK_RING_STATUS_ALIVE_BIT_MESA);
  
        if (vn_watchdog_timeout(watchdog) && !VN_DEBUG(NO_ABORT)) {
@@ -145,7 +165,7 @@ index 79be314..ec49753 100644
  }
  
 diff --git a/src/virtio/vulkan/vn_common.h b/src/virtio/vulkan/vn_common.h
-index 86235f6..1eac1a3 100644
+index 86235f6ae13..1eac1a31ac1 100644
 --- a/src/virtio/vulkan/vn_common.h
 +++ b/src/virtio/vulkan/vn_common.h
 @@ -62,6 +62,8 @@
@@ -223,7 +243,7 @@ index 86235f6..1eac1a3 100644
     assert(first_warn_time - safety_margin >= VN_WATCHDOG_REPORT_PERIOD_US);
  #endif
 diff --git a/src/virtio/vulkan/vn_descriptor_set.c b/src/virtio/vulkan/vn_descriptor_set.c
-index 7d0877a..e27c0a8 100644
+index 7d0877a5688..e27c0a833f4 100644
 --- a/src/virtio/vulkan/vn_descriptor_set.c
 +++ b/src/virtio/vulkan/vn_descriptor_set.c
 @@ -17,6 +17,7 @@
@@ -281,7 +301,7 @@ index 7d0877a..e27c0a8 100644
  
     return VK_SUCCESS;
 diff --git a/src/virtio/vulkan/vn_descriptor_set.h b/src/virtio/vulkan/vn_descriptor_set.h
-index d692473..857f18d 100644
+index d692473ac16..857f18d75a1 100644
 --- a/src/virtio/vulkan/vn_descriptor_set.h
 +++ b/src/virtio/vulkan/vn_descriptor_set.h
 @@ -22,6 +22,7 @@ struct vn_descriptor_set_layout_binding {
@@ -293,7 +313,7 @@ index d692473..857f18d 100644
     struct vn_refcount refcount;
  
 diff --git a/src/virtio/vulkan/vn_pipeline.c b/src/virtio/vulkan/vn_pipeline.c
-index 2308ce4..9b8561d 100644
+index 2308ce43bb2..80e7d80af2f 100644
 --- a/src/virtio/vulkan/vn_pipeline.c
 +++ b/src/virtio/vulkan/vn_pipeline.c
 @@ -19,6 +19,7 @@
@@ -382,7 +402,7 @@ index 2308ce4..9b8561d 100644
     vn_object_base_fini(&cache->base);
     vk_free(alloc, cache);
  }
-@@ -462,23 +491,32 @@ vn_get_target_ring(struct vn_device *dev)
+@@ -462,23 +491,49 @@ vn_get_target_ring(struct vn_device *dev)
     if (vn_tls_get_async_pipeline_create())
        return dev->primary_ring;
  
@@ -404,6 +424,23 @@ index 2308ce4..9b8561d 100644
 -       */
 -      vn_ring_wait_all(dev->primary_ring);
 +static void
++vn_pipeline_cache_sync_update(struct vn_pipeline_cache *cache,
++                              const struct vn_ring_submit_command *submit)
++{
++   if (!cache || !submit->ring_seqno_valid)
++      return;
++
++   simple_mtx_lock(&cache->sync_mutex);
++   if (atomic_load_explicit(&cache->sync.synced, memory_order_relaxed) ||
++       (int32_t)(submit->ring_seqno - cache->sync.seqno) >= 0) {
++      cache->sync.seqno = submit->ring_seqno;
++      cache->sync_gen++;
++      atomic_store_explicit(&cache->sync.synced, false, memory_order_release);
++   }
++   simple_mtx_unlock(&cache->sync_mutex);
++}
++
++static void
 +vn_pipeline_cache_sync_wait(struct vn_device *dev,
 +                            struct vn_pipeline_cache *cache)
 +{
@@ -412,7 +449,7 @@ index 2308ce4..9b8561d 100644
 +
 +   simple_mtx_lock(&cache->sync_mutex);
 +   if (likely(atomic_load_explicit(&cache->sync.synced,
-+                                   memory_order_relaxed))) {
++                                   memory_order_acquire))) {
 +      simple_mtx_unlock(&cache->sync_mutex);
 +      return;
     }
@@ -425,12 +462,12 @@ index 2308ce4..9b8561d 100644
 +
 +   simple_mtx_lock(&cache->sync_mutex);
 +   if (cache->sync_gen == gen)
-+      atomic_store_explicit(&cache->sync.synced, true, memory_order_relaxed);
++      atomic_store_explicit(&cache->sync.synced, true, memory_order_release);
 +   simple_mtx_unlock(&cache->sync_mutex);
  }
  
  VKAPI_ATTR VkResult VKAPI_CALL
-@@ -490,6 +528,13 @@ vn_GetPipelineCacheData(VkDevice device,
+@@ -490,6 +545,13 @@ vn_GetPipelineCacheData(VkDevice device,
     struct vn_device *dev = vn_device_from_handle(device);
     struct vn_physical_device *physical_dev = dev->physical_device;
     struct vn_ring *target_ring = vn_get_target_ring(dev);
@@ -444,7 +481,7 @@ index 2308ce4..9b8561d 100644
  
     struct vk_pipeline_cache_header *header = pData;
     VkResult result;
-@@ -534,9 +579,20 @@ vn_MergePipelineCaches(VkDevice device,
+@@ -534,9 +596,20 @@ vn_MergePipelineCaches(VkDevice device,
                         const VkPipelineCache *pSrcCaches)
  {
     struct vn_device *dev = vn_device_from_handle(device);
@@ -468,7 +505,7 @@ index 2308ce4..9b8561d 100644
  
     return VK_SUCCESS;
  }
-@@ -1668,6 +1724,176 @@ vn_pipeline_create_flags2(const void *pnext, VkPipelineCreateFlags flags)
+@@ -1668,6 +1741,176 @@ vn_pipeline_create_flags2(const void *pnext, VkPipelineCreateFlags flags)
     return flags2 ? flags2->flags : flags;
  }
  
@@ -645,7 +682,7 @@ index 2308ce4..9b8561d 100644
  VKAPI_ATTR VkResult VKAPI_CALL
  vn_CreateGraphicsPipelines(VkDevice device,
                             VkPipelineCache pipelineCache,
-@@ -1740,6 +1966,9 @@ vn_CreateGraphicsPipelines(VkDevice device,
+@@ -1740,6 +1983,9 @@ vn_CreateGraphicsPipelines(VkDevice device,
     if (want_sync || target_ring != dev->primary_ring) {
        if (target_ring == dev->primary_ring) {
           VN_TRACE_SCOPE("want sync");
@@ -655,7 +692,7 @@ index 2308ce4..9b8561d 100644
        }
  
        result = vn_call_vkCreateGraphicsPipelines(
-@@ -1748,10 +1977,20 @@ vn_CreateGraphicsPipelines(VkDevice device,
+@@ -1748,15 +1994,28 @@ vn_CreateGraphicsPipelines(VkDevice device,
        if (result != VK_SUCCESS)
           vn_destroy_failed_pipeline_handles(dev, createInfoCount, pPipelines,
                                              alloc);
@@ -676,10 +713,18 @@ index 2308ce4..9b8561d 100644
 +         return vn_error(dev->instance, VK_ERROR_OUT_OF_HOST_MEMORY);
 +      }
 +      vn_pipelines_init_sync(createInfoCount, pPipelines, &ring_submit);
++      vn_pipeline_cache_sync_update(
++         vn_pipeline_cache_from_handle(pipelineCache), &ring_submit);
        result = VK_SUCCESS;
     }
  
-@@ -1804,16 +2043,28 @@ vn_CreateComputePipelines(VkDevice device,
+    vk_free(alloc, fix_tmp);
+    STACK_ARRAY_FINISH(fix_descs);
++
+    return vn_result(dev->instance, result);
+ }
+ 
+@@ -1804,16 +2063,30 @@ vn_CreateComputePipelines(VkDevice device,
     }
  
     if (want_sync || target_ring != dev->primary_ring) {
@@ -708,10 +753,12 @@ index 2308ce4..9b8561d 100644
 +         return vn_error(dev->instance, VK_ERROR_OUT_OF_HOST_MEMORY);
 +      }
 +      vn_pipelines_init_sync(createInfoCount, pPipelines, &ring_submit);
++      vn_pipeline_cache_sync_update(
++         vn_pipeline_cache_from_handle(pipelineCache), &ring_submit);
        result = VK_SUCCESS;
     }
  
-@@ -1893,16 +2144,28 @@ vn_CreateRayTracingPipelinesKHR(
+@@ -1893,16 +2166,30 @@ vn_CreateRayTracingPipelinesKHR(
      * validated the create info here. Nothing needs to be done.
      */
     if (want_sync || target_ring != dev->primary_ring) {
@@ -740,11 +787,13 @@ index 2308ce4..9b8561d 100644
 +         return vn_error(dev->instance, VK_ERROR_OUT_OF_HOST_MEMORY);
 +      }
 +      vn_pipelines_init_sync(createInfoCount, pPipelines, &ring_submit);
++      vn_pipeline_cache_sync_update(
++         vn_pipeline_cache_from_handle(pipelineCache), &ring_submit);
        result = VK_SUCCESS;
     }
  
 diff --git a/src/virtio/vulkan/vn_pipeline.h b/src/virtio/vulkan/vn_pipeline.h
-index 3e4ba69..3b319e6 100644
+index 3e4ba6993ef..3b319e6575b 100644
 --- a/src/virtio/vulkan/vn_pipeline.h
 +++ b/src/virtio/vulkan/vn_pipeline.h
 @@ -15,6 +15,7 @@
@@ -783,7 +832,7 @@ index 3e4ba69..3b319e6 100644
  
     /**
 diff --git a/src/virtio/vulkan/vn_render_pass.c b/src/virtio/vulkan/vn_render_pass.c
-index 0c58308..1923423 100644
+index 0c58308e1fc..1923423f703 100644
 --- a/src/virtio/vulkan/vn_render_pass.c
 +++ b/src/virtio/vulkan/vn_render_pass.c
 @@ -16,6 +16,7 @@
@@ -839,7 +888,7 @@ index 0c58308..1923423 100644
  
     return VK_SUCCESS;
 diff --git a/src/virtio/vulkan/vn_render_pass.h b/src/virtio/vulkan/vn_render_pass.h
-index 582b67c..cf0880b 100644
+index 582b67c950e..cf0880b6b5c 100644
 --- a/src/virtio/vulkan/vn_render_pass.h
 +++ b/src/virtio/vulkan/vn_render_pass.h
 @@ -30,6 +30,7 @@ struct vn_subpass {
@@ -851,7 +900,7 @@ index 582b67c..cf0880b 100644
     VkExtent2D granularity;
  
 diff --git a/src/virtio/vulkan/vn_ring.c b/src/virtio/vulkan/vn_ring.c
-index d53f904..7345971 100644
+index d53f9048ab2..734597178ac 100644
 --- a/src/virtio/vulkan/vn_ring.c
 +++ b/src/virtio/vulkan/vn_ring.c
 @@ -147,16 +147,19 @@ vn_ring_write_buffer(struct vn_ring *ring, const void *data, uint32_t size)
@@ -881,7 +930,7 @@ index d53f904..7345971 100644
  
  static void
 diff --git a/src/virtio/vulkan/vn_ring.h b/src/virtio/vulkan/vn_ring.h
-index 5128fa4..24cb779 100644
+index 5128fa4115f..24cb7798944 100644
 --- a/src/virtio/vulkan/vn_ring.h
 +++ b/src/virtio/vulkan/vn_ring.h
 @@ -138,4 +138,30 @@ vn_ring_roundtrip(struct vn_ring *ring)

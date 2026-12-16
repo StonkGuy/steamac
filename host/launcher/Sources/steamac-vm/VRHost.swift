@@ -70,7 +70,7 @@ enum VRHost {
     /// (VRControl), the total bitrate and, unless the headset's own size is used, the size per eye; the codec
     /// unless automatic; pairing on request; the game for the headset's app list (WiVRn's "Start app").
     static func hostArgs(_ o: Options, controlSocket: String = VRControl.socketPath) -> [String] {
-        var a = ["--control-socket", controlSocket, "--bitrate", String(o.vrBitrateMbps * 1_000_000)]
+        var a = ["--control-socket", controlSocket, "--frames-in-flight", "auto", "--bitrate", String(o.vrBitrateMbps * 1_000_000)]
         if !o.vrEyeSize.isEmpty { a += ["--size", o.vrEyeSize] }
         if o.vrCodec != .automatic { a += ["--codec", o.vrCodec.rawValue] }
         if o.vrPairOnRequest { a.append("--pair-on-request") }
@@ -133,6 +133,7 @@ enum VRHost {
             throw OptionError("socketpair: \(String(cString: strerror(errno)))")
         }
         _ = fcntl(sv[0], F_SETFD, FD_CLOEXEC)
+        _ = fcntl(sv[1], F_SETFD, FD_CLOEXEC)
         // VRL_SOCKET_BUFFER (vrlink.h): per-frame timing/pose packets wait here until the guest calls in
         var space: Int32 = 256 * 1024
         setsockopt(sv[0], SOL_SOCKET, SO_RCVBUF, &space, socklen_t(MemoryLayout<Int32>.size))
@@ -192,7 +193,7 @@ enum VRHost {
         if let how = wait(r.pid, for: timeout) { return "exited on SIGTERM (\(how))" }
         kill(r.pid, SIGKILL)
         var st: Int32 = 0
-        waitpid(r.pid, &st, 0)
+        while waitpid(r.pid, &st, 0) < 0 && errno == EINTR {}
         return "killed"
     }
 
@@ -251,8 +252,8 @@ enum VRSelfTest {
               && Options.vrTrackerArg(vr: false, appID: 2370570) == nil && Options.vrTrackerArg(vr: true, appID: 0) == nil,
               "tracker app maps to steamac.vr_companion=<id> only with VR on")
         var enc = Options()
-        check(VRHost.hostArgs(enc, controlSocket: "/s") == ["--control-socket", "/s", "--bitrate", "50000000",
-                                                            "--pair-on-request", "--app", "438100=VRChat"],
+        check(VRHost.hostArgs(enc, controlSocket: "/s") == ["--control-socket", "/s", "--frames-in-flight", "auto",
+                                                            "--bitrate", "50000000", "--pair-on-request", "--app", "438100=VRChat"],
               "default host arguments: \(VRHost.hostArgs(enc, controlSocket: "/s"))")
         enc.vrBitrateMbps = 80
         enc.vrEyeSize = "1440x1584"
@@ -398,7 +399,7 @@ final class VRRelay {
     nonisolated(unsafe) private(set) static weak var current: VRRelay?
     private static let appsRetry: TimeInterval = 10, appsMaxAsks = 30
 
-    private var timer: Timer?
+    nonisolated(unsafe) private var timer: Timer?
     private var appsAsked = Date.distantPast
     private var appsAsks = 0
     private var appsPending: [Int]?   // guest's answer, not yet accepted by the host
@@ -418,7 +419,24 @@ final class VRRelay {
         }
     }
 
-    deinit { timer?.invalidate() }
+    @MainActor
+    func stop() {
+        timer?.invalidate()
+        timer = nil
+    }
+
+    private struct TimerBox: @unchecked Sendable { let timer: Timer }
+
+    deinit {
+        let t = timer
+        timer = nil
+        if Thread.isMainThread {
+            t?.invalidate()
+        } else if let t {
+            let box = TimerBox(timer: t)
+            DispatchQueue.main.async { box.timer.invalidate() }
+        }
+    }
 
     /// A guest agent line (main thread); true when it was the `vr-apps` answer.
     func guestLine(_ line: String) -> Bool {
@@ -444,7 +462,8 @@ final class VRRelay {
             // accepted: the host answers with its status (an adapter without an app list answers an error: give up)
             let appsAccepted = apps.map { VRControl.request($0, path: path) != nil }
             let reply = VRControl.request("status", path: path).flatMap { try? JSONDecoder().decode(Reply.self, from: $0) }
-            await MainActor.run {
+            await MainActor.run { [weak self] in
+                guard let self else { return }
                 self.busy = false
                 if appsAccepted == true {
                     self.appsDone = true

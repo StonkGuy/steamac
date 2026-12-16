@@ -1,40 +1,65 @@
-From 6de833216b655d8a9602e45d0f0184421eca9170 Mon Sep 17 00:00:00 2001
+From 3f43d5d8292dec93a0e1e38550525f4f7d92078d Mon Sep 17 00:00:00 2001
 From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
-Date: Tue, 15 Dec 2026 23:28:00 +0100
-Subject: [PATCH] Coalesce deferred release markers and batch residency set
- commits
+Date: Wed, 16 Dec 2026 20:40:28 +0100
+Subject: [PATCH] Coalesce deferred release markers and batch residency commits
 
-Track per-queue committed command buffer sequences (_submittedCmdBufSeq),
-in-flight marker coverage (_inFlightMarkerSeq), completed marker sequence
-(_completedMarkerSeq), active commits (_committingCmdBufs), and direct
-external commits (AcquireNextImage / CopyImageToMemory) under
-_releaseMarkerLock so flushMTLResourceReleases() skips creating marker
-command buffers on truly idle queues, while coalescing any concurrent
-batches arriving before GPU completion onto the already in-flight marker
-instead of releasing resources prematurely.
-
-Update _submittedCmdBufSeq around [mtlCmdBuff commit] via
-MVKQueue::commitMTLCommandBuffer() across QueueSubmit, QueuePresent,
-waitIdle, and invalidateMappedMemoryRanges (waiting via _commitCV so a
-marker cannot overtake an active commit), rather than bumping sequence at
-getMTLCommandBuffer() before encoding/commit.
-
-Batch addResidency() commits until useResidencySet() (or
-commitResidencySetIfDirty() right before QueueSubmit, QueuePresent,
-waitIdle, and invalidateMappedMemoryRanges commits), skip
-@synchronized(_residencySet) + [commit] in deferred release batches when
-no entry has removeResidency set, and replace the MVKDevice::~MVKDevice()
-usleep(100) polling loop with _mtlReleaseDoneCV waiting on
-_mtlReleaseBatchesInFlight == 0.
 ---
- MoltenVK/MoltenVK/GPUObjects/MVKDevice.h  |  40 ++++++-
- MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm | 113 +++++++++++--------
- MoltenVK/MoltenVK/GPUObjects/MVKQueue.h   |  33 ++++++
- MoltenVK/MoltenVK/GPUObjects/MVKQueue.mm  | 130 +++++++++++++++++++++-
- 4 files changed, 262 insertions(+), 54 deletions(-)
+ .../MoltenVK/Commands/MVKCommandBuffer.mm     |   2 +-
+ MoltenVK/MoltenVK/Commands/MVKCommandPool.h   |   5 +
+ MoltenVK/MoltenVK/Commands/MVKCommandPool.mm  |   4 +
+ MoltenVK/MoltenVK/GPUObjects/MVKDevice.h      |  40 ++-
+ MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm     | 113 +++++----
+ MoltenVK/MoltenVK/GPUObjects/MVKImage.mm      |  10 +-
+ MoltenVK/MoltenVK/GPUObjects/MVKQueue.h       |  35 +++
+ MoltenVK/MoltenVK/GPUObjects/MVKQueue.mm      | 236 +++++++++++++++++-
+ 8 files changed, 386 insertions(+), 59 deletions(-)
 
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCommandBuffer.mm b/MoltenVK/MoltenVK/Commands/MVKCommandBuffer.mm
+index 5429fb0..ff84a41 100644
+--- a/MoltenVK/MoltenVK/Commands/MVKCommandBuffer.mm
++++ b/MoltenVK/MoltenVK/Commands/MVKCommandBuffer.mm
+@@ -359,7 +359,7 @@
+ 	// a prefilled Metal command buffer that the app did not intend to submit, potentially
+ 	// causing unexpected side effects. But unfortunately there is nothing else we can do.
+ 	if (_prefilledMTLCmdBuffer && _prefilledMTLCmdBuffer.status == MTLCommandBufferStatusNotEnqueued) {
+-		[_prefilledMTLCmdBuffer commit];
++		_commandPool->commitMTLCommandBuffer(_prefilledMTLCmdBuffer, 0);
+ 	}
+ 
+ 	[_prefilledMTLCmdBuffer release];
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCommandPool.h b/MoltenVK/MoltenVK/Commands/MVKCommandPool.h
+index 61e1c54..1bffad4 100644
+--- a/MoltenVK/MoltenVK/Commands/MVKCommandPool.h
++++ b/MoltenVK/MoltenVK/Commands/MVKCommandPool.h
+@@ -84,6 +84,11 @@ public:
+ 	 */
+ 	id<MTLCommandBuffer> getMTLCommandBuffer(MVKCommandUse cmdUse, uint32_t queueIndex);
+ 
++	/**
++	 * Commits a Metal command buffer on the indexed queue within this command pool's queue family.
++	 */
++	void commitMTLCommandBuffer(id<MTLCommandBuffer> mtlCmdBuff, uint32_t queueIndex);
++
+ 	/** Release any held but unused memory back to the system. */
+ 	void trim();
+ 
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCommandPool.mm b/MoltenVK/MoltenVK/Commands/MVKCommandPool.mm
+index 9d32b1b..11e740c 100644
+--- a/MoltenVK/MoltenVK/Commands/MVKCommandPool.mm
++++ b/MoltenVK/MoltenVK/Commands/MVKCommandPool.mm
+@@ -81,6 +81,10 @@
+ 	return _device->getQueue(_queueFamilyIndex, queueIndex)->getMTLCommandBuffer(cmdUse, true);
+ }
+ 
++void MVKCommandPool::commitMTLCommandBuffer(id<MTLCommandBuffer> mtlCmdBuff, uint32_t queueIndex) {
++	_device->getQueue(_queueFamilyIndex, queueIndex)->commitMTLCommandBuffer(mtlCmdBuff);
++}
++
+ // Clear the command type pool member variables.
+ void MVKCommandPool::trim() {
+ #	define MVK_CMD_TYPE_POOL(cmdType)  _cmd ##cmdType ##Pool.clear();
 diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKDevice.h b/MoltenVK/MoltenVK/GPUObjects/MVKDevice.h
-index 87550adb..9fbe8276 100644
+index 87550ad..9fbe827 100644
 --- a/MoltenVK/MoltenVK/GPUObjects/MVKDevice.h
 +++ b/MoltenVK/MoltenVK/GPUObjects/MVKDevice.h
 @@ -29,6 +29,7 @@
@@ -135,7 +160,7 @@ index 87550adb..9fbe8276 100644
  	uint32_t _visibilityBufferCount = 0;
  	int _capturePipeFileDesc = -1;
 diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm b/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm
-index d0d458e7..afa1e979 100644
+index d0d458e..afa1e97 100644
 --- a/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm
 +++ b/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm
 @@ -3885,65 +3885,80 @@ static uint32_t mvkGetEntryProperty(io_registry_entry_t entry, CFStringRef prope
@@ -288,8 +313,50 @@ index d0d458e7..afa1e979 100644
  
  	for (auto& queues : _queuesByQueueFamilyIndex) {
  		mvkDestroyContainerContents(queues);
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKImage.mm b/MoltenVK/MoltenVK/GPUObjects/MVKImage.mm
+index 3ac559a..4883d26 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKImage.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKImage.mm
+@@ -810,7 +810,8 @@ static MTLRegion getMTLRegion(const ImgRgn& imgRgn) {
+ 	// to sync the managed memory from the GPU, so the texture content is accessible to be copied by the CPU.
+ 	if ( !isUnifiedMemoryGPU() && getMTLStorageMode() == MTLStorageModeManaged ) {
+ 		@autoreleasepool {
+-			id<MTLCommandBuffer> mtlCmdBuff = getDevice()->getAnyQueue()->getMTLCommandBuffer(kMVKCommandUseCopyImageToMemory);
++			MVKQueue* mvkQ = getDevice()->getAnyQueue();
++			id<MTLCommandBuffer> mtlCmdBuff = mvkQ->getMTLCommandBuffer(kMVKCommandUseCopyImageToMemory);
+ 			id<MTLBlitCommandEncoder> mtlBlitEnc = [mtlCmdBuff blitCommandEncoder];
+ 
+ 			for (uint32_t imgRgnIdx = 0; imgRgnIdx < pCopyImageToMemoryInfo->regionCount; imgRgnIdx++) {
+@@ -828,7 +829,7 @@ static MTLRegion getMTLRegion(const ImgRgn& imgRgn) {
+ 			}
+ 
+ 			[mtlBlitEnc endEncoding];
+-			[mtlCmdBuff commit];
++			mvkQ->commitMTLCommandBuffer(mtlCmdBuff);
+ 			[mtlCmdBuff waitUntilCompleted];
+ 		}
+ 	}
+@@ -1632,15 +1633,16 @@ static void signalAndUntrack(const MVKSwapchainSignaler& signaler) {
+ 		// Another option would be to use MTLSharedEvent in MVKSemaphore, but that might
+ 		// impose unacceptable performance costs to handle this particular case.
+ 		@autoreleasepool {
++			MVKQueue* mvkQ = _device->getAnyQueue();
+ 			MVKSemaphore* mvkSem = signaler.semaphore;
+ 			id<MTLCommandBuffer> mtlCmdBuff = nil;
+ 			if (mvkSem && mvkSem->isUsingCommandEncoding()) {
+-				mtlCmdBuff = _device->getAnyQueue()->getMTLCommandBuffer(kMVKCommandUseAcquireNextImage);
++				mtlCmdBuff = mvkQ->getMTLCommandBuffer(kMVKCommandUseAcquireNextImage);
+ 				if ( !mtlCmdBuff ) { setConfigurationResult(VK_ERROR_OUT_OF_POOL_MEMORY); }
+ 			}
+ 			signal(signaler.semaphore, signaler.semaphoreSignalToken, mtlCmdBuff);
+ 			signal(signaler.fence);
+-			[mtlCmdBuff commit];
++			if (mtlCmdBuff) { mvkQ->commitMTLCommandBuffer(mtlCmdBuff); }
+ 		}
+ 
+ 		_preSignaler = signaler;
 diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKQueue.h b/MoltenVK/MoltenVK/GPUObjects/MVKQueue.h
-index a69ebb09..78069f30 100644
+index a69ebb0..752ee5f 100644
 --- a/MoltenVK/MoltenVK/GPUObjects/MVKQueue.h
 +++ b/MoltenVK/MoltenVK/GPUObjects/MVKQueue.h
 @@ -25,6 +25,8 @@
@@ -329,7 +396,7 @@ index a69ebb09..78069f30 100644
  	void handleMTLCommandBufferError(id<MTLCommandBuffer> mtlCmdBuff);
 +	void extractSatisfiedReleaseCallbacksLocked(std::vector<std::function<void()>>& ready);
 +	void onReleaseMarkerCompleted(uint64_t markerSeq);
-+	void onExternalCmdBufferCompleted();
++	void retryPendingReleaseMarker(uint32_t attempt);
 +
 +	struct MVKPendingReleaseCallback {
 +		uint64_t targetSeq;
@@ -338,7 +405,7 @@ index a69ebb09..78069f30 100644
  
  	MVKQueueFamily* _queueFamily;
  	std::string _name;
-@@ -152,6 +177,14 @@ protected:
+@@ -152,6 +177,16 @@ protected:
  	std::condition_variable _execQueueConditionVariable;
  	uint32_t _execQueueJobCount = 0;
  	id<MTLCommandQueue> _mtlQueue = nil;
@@ -348,13 +415,15 @@ index a69ebb09..78069f30 100644
 +	uint64_t _inFlightMarkerSeq = 0;
 +	uint64_t _completedMarkerSeq = 0;
 +	uint32_t _committingCmdBufs = 0;
-+	uint32_t _externalCmdBufsInFlight = 0;
++	uint32_t _activeHandlers = 0;
++	bool _pendingMarkerRetry = false;
++	bool _isDestroying = false;
 +	std::vector<MVKPendingReleaseCallback> _pendingReleaseCallbacks;
  	NSString* _mtlCmdBuffLabelBeginCommandBuffer = nil;
  	NSString* _mtlCmdBuffLabelQueueSubmit = nil;
  	NSString* _mtlCmdBuffLabelQueuePresent = nil;
 diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKQueue.mm b/MoltenVK/MoltenVK/GPUObjects/MVKQueue.mm
-index ad93f5f0..34b05039 100644
+index ad93f5f..736cd06 100644
 --- a/MoltenVK/MoltenVK/GPUObjects/MVKQueue.mm
 +++ b/MoltenVK/MoltenVK/GPUObjects/MVKQueue.mm
 @@ -157,7 +157,8 @@
@@ -367,26 +436,11 @@ index ad93f5f0..34b05039 100644
  		[mtlCmdBuff waitUntilCompleted];
  	}
  	return _device->getConfigurationResult();
-@@ -180,12 +181,129 @@
+@@ -180,12 +181,220 @@
  	addPerformanceInterval(getPerformanceStats().queue.retrieveMTLCommandBuffer, startTime);
  	NSString* mtlCmdBuffLabel = getMTLCommandBufferLabel(cmdUse);
  	setMetalObjectLabel(mtlCmdBuff, mtlCmdBuffLabel);
 -	[mtlCmdBuff addCompletedHandler: ^(id<MTLCommandBuffer> mtlCB) { handleMTLCommandBufferError(mtlCB); }];
-+
-+	// External callers outside MVKQueue/MVKDevice (MVKImage acquire/copy) commit directly rather
-+	// than going through commitMTLCommandBuffer(); track their completion via this handler so a
-+	// release marker can never report the queue idle while they are pending or running.
-+	bool trackExternal = (mtlCmdBuff &&
-+		(cmdUse == kMVKCommandUseAcquireNextImage || cmdUse == kMVKCommandUseCopyImageToMemory));
-+	if (trackExternal) {
-+		std::lock_guard<std::mutex> lock(_releaseMarkerLock);
-+		_externalCmdBufsInFlight++;
-+	}
-+
-+	[mtlCmdBuff addCompletedHandler: ^(id<MTLCommandBuffer> mtlCB) {
-+		handleMTLCommandBufferError(mtlCB);
-+		if (trackExternal) { onExternalCmdBufferCompleted(); }
-+	}];
  
  	if ( !mtlCmdBuff ) { reportError(VK_ERROR_OUT_OF_POOL_MEMORY, "%s could not be acquired.", mtlCmdBuffLabel.UTF8String); }
  	return mtlCmdBuff;
@@ -398,19 +452,43 @@ index ad93f5f0..34b05039 100644
 +	{
 +		std::lock_guard<std::mutex> lock(_releaseMarkerLock);
 +		_committingCmdBufs++;
++		_activeHandlers++;
 +	}
++	[mtlCmdBuff addCompletedHandler: ^(id<MTLCommandBuffer> mtlCB) {
++		handleMTLCommandBufferError(mtlCB);
++		std::vector<std::function<void()>> ready;
++		{
++			std::lock_guard<std::mutex> lock(_releaseMarkerLock);
++			if (_activeHandlers > 0) { _activeHandlers--; }
++			if (_activeHandlers == 0 && _committingCmdBufs == 0 &&
++				_submittedCmdBufSeq > _completedMarkerSeq) {
++				_completedMarkerSeq = _submittedCmdBufSeq;
++				if (_inFlightMarkerSeq <= _completedMarkerSeq) { _inFlightMarkerSeq = 0; }
++				extractSatisfiedReleaseCallbacksLocked(ready);
++			}
++			_commitCV.notify_all();
++		}
++		for (auto& cb : ready) { cb(); }
++	}];
 +	[mtlCmdBuff commit];
++	std::vector<std::function<void()>> ready;
 +	{
 +		std::lock_guard<std::mutex> lock(_releaseMarkerLock);
 +		_submittedCmdBufSeq++;
 +		_committingCmdBufs--;
++		if (_activeHandlers == 0 && _committingCmdBufs == 0 &&
++			_submittedCmdBufSeq > _completedMarkerSeq) {
++			_completedMarkerSeq = _submittedCmdBufSeq;
++			if (_inFlightMarkerSeq <= _completedMarkerSeq) { _inFlightMarkerSeq = 0; }
++			extractSatisfiedReleaseCallbacksLocked(ready);
++		}
 +		_commitCV.notify_all();
 +	}
++	for (auto& cb : ready) { cb(); }
 +	release();
 +}
 +
 +void MVKQueue::extractSatisfiedReleaseCallbacksLocked(std::vector<std::function<void()>>& ready) {
-+	if (_externalCmdBufsInFlight != 0) { return; }
 +	size_t writeIdx = 0;
 +	for (size_t i = 0; i < _pendingReleaseCallbacks.size(); i++) {
 +		if (_pendingReleaseCallbacks[i].targetSeq <= _completedMarkerSeq) {
@@ -429,41 +507,115 @@ index ad93f5f0..34b05039 100644
 +	std::vector<std::function<void()>> ready;
 +	{
 +		std::lock_guard<std::mutex> lock(_releaseMarkerLock);
++		if (_activeHandlers > 0) { _activeHandlers--; }
 +		if (markerSeq > _completedMarkerSeq) { _completedMarkerSeq = markerSeq; }
 +		if (_inFlightMarkerSeq <= _completedMarkerSeq) { _inFlightMarkerSeq = 0; }
 +		extractSatisfiedReleaseCallbacksLocked(ready);
++		_commitCV.notify_all();
 +	}
 +	for (auto& cb : ready) { cb(); }
 +}
 +
-+void MVKQueue::onExternalCmdBufferCompleted() {
++void MVKQueue::retryPendingReleaseMarker(uint32_t attempt) {
 +	std::vector<std::function<void()>> ready;
++	id<MTLCommandBuffer> markerCmdBuff = nil;
++	uint64_t markerSeq = 0;
 +	{
-+		std::lock_guard<std::mutex> lock(_releaseMarkerLock);
-+		if (_externalCmdBufsInFlight > 0) { _externalCmdBufsInFlight--; }
-+		extractSatisfiedReleaseCallbacksLocked(ready);
++		std::unique_lock<std::mutex> lock(_releaseMarkerLock);
++		_commitCV.wait(lock, [this]() { return _committingCmdBufs == 0; });
++
++		uint64_t maxTargetSeq = 0;
++		for (const auto& pending : _pendingReleaseCallbacks) {
++			if (pending.targetSeq > maxTargetSeq) { maxTargetSeq = pending.targetSeq; }
++		}
++
++		if (maxTargetSeq <= _completedMarkerSeq) {
++			extractSatisfiedReleaseCallbacksLocked(ready);
++			_pendingMarkerRetry = false;
++			_commitCV.notify_all();
++			lock.unlock();
++			for (auto& cb : ready) { cb(); }
++			return;
++		}
++
++		if (_activeHandlers == 0) {
++			_completedMarkerSeq = _submittedCmdBufSeq;
++			if (_inFlightMarkerSeq <= _completedMarkerSeq) { _inFlightMarkerSeq = 0; }
++			extractSatisfiedReleaseCallbacksLocked(ready);
++			_pendingMarkerRetry = false;
++			_commitCV.notify_all();
++			lock.unlock();
++			for (auto& cb : ready) { cb(); }
++			return;
++		}
++
++		if (maxTargetSeq <= _inFlightMarkerSeq) {
++			_pendingMarkerRetry = false;
++			_commitCV.notify_all();
++			return;
++		}
++
++		if ( !_isDestroying && _mtlQueue ) {
++			@autoreleasepool {
++				markerCmdBuff = [[_mtlQueue commandBufferWithUnretainedReferences] retain];
++			}
++		}
++
++		if (markerCmdBuff) {
++			markerSeq = _submittedCmdBufSeq;
++			_inFlightMarkerSeq = markerSeq;
++			_activeHandlers++;
++			_pendingMarkerRetry = false;
++			_commitCV.notify_all();
++		} else if (_isDestroying || attempt >= 100) {
++			_commitCV.wait(lock, [this]() {
++				return _committingCmdBufs == 0 && _activeHandlers == 0;
++			});
++			_completedMarkerSeq = _submittedCmdBufSeq;
++			if (_inFlightMarkerSeq <= _completedMarkerSeq) { _inFlightMarkerSeq = 0; }
++			extractSatisfiedReleaseCallbacksLocked(ready);
++			_pendingMarkerRetry = false;
++			_commitCV.notify_all();
++			lock.unlock();
++			for (auto& cb : ready) { cb(); }
++			return;
++		} else {
++			lock.unlock();
++			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1000000ULL),
++						   dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
++				retryPendingReleaseMarker(attempt + 1);
++			});
++			return;
++		}
 +	}
-+	for (auto& cb : ready) { cb(); }
++
++	@autoreleasepool {
++		[markerCmdBuff addCompletedHandler: ^(id<MTLCommandBuffer>) {
++			onReleaseMarkerCompleted(markerSeq);
++		}];
++		[markerCmdBuff commit];
++		[markerCmdBuff release];
++	}
 +}
 +
 +bool MVKQueue::submitReleaseMarkerIfActive(std::function<void()> onComplete) {
 +	id<MTLCommandBuffer> markerCmdBuff = nil;
 +	uint64_t markerSeq = 0;
++	bool scheduleRetry = false;
 +	{
 +		std::unique_lock<std::mutex> lock(_releaseMarkerLock);
 +		// Wait for any in-flight [mtlCmdBuff commit] on this queue so a marker cannot overtake
 +		// a command buffer before Metal enqueues it and _submittedCmdBufSeq advances.
 +		_commitCV.wait(lock, [this]() { return _committingCmdBufs == 0; });
 +
-+		if ( !_mtlQueue ) { return false; }
++		if ( _isDestroying || !_mtlQueue ) { return false; }
 +
 +		uint64_t seq = _submittedCmdBufSeq;
-+		bool hasExternal = (_externalCmdBufsInFlight > 0);
-+		if (seq <= _completedMarkerSeq && !hasExternal) { return false; }
++		if (seq <= _completedMarkerSeq) { return false; }
 +
-+		if (seq <= _completedMarkerSeq || seq <= _inFlightMarkerSeq) {
-+			// Either only external CBs are in flight or an uncompleted marker already covers seq.
-+			// Piggyback cleanly without allocating another Metal command buffer.
++		if (seq <= _inFlightMarkerSeq) {
++			// An uncompleted marker already covers seq. Piggyback cleanly without allocating
++			// another Metal command buffer.
 +			_pendingReleaseCallbacks.push_back({seq, std::move(onComplete)});
 +			return true;
 +		}
@@ -472,16 +624,24 @@ index ad93f5f0..34b05039 100644
 +			markerCmdBuff = [[_mtlQueue commandBufferWithUnretainedReferences] retain];
 +		}
 +		if ( !markerCmdBuff ) {
-+			if (hasExternal || _inFlightMarkerSeq > _completedMarkerSeq) {
-+				uint64_t waitSeq = (_inFlightMarkerSeq > _completedMarkerSeq) ? _inFlightMarkerSeq : _completedMarkerSeq;
-+				_pendingReleaseCallbacks.push_back({waitSeq, std::move(onComplete)});
-+				return true;
++			_pendingReleaseCallbacks.push_back({seq, std::move(onComplete)});
++			if ( !_pendingMarkerRetry ) {
++				_pendingMarkerRetry = true;
++				scheduleRetry = true;
 +			}
-+			return false;
++			lock.unlock();
++			if (scheduleRetry) {
++				dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1000000ULL),
++							   dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
++					retryPendingReleaseMarker(0);
++				});
++			}
++			return true;
 +		}
 +
 +		markerSeq = seq;
 +		_inFlightMarkerSeq = markerSeq;
++		_activeHandlers++;
 +		_pendingReleaseCallbacks.push_back({markerSeq, std::move(onComplete)});
 +	}
 +
@@ -498,7 +658,29 @@ index ad93f5f0..34b05039 100644
  NSString* MVKQueue::getMTLCommandBufferLabel(MVKCommandUse cmdUse) {
  #define CASE_GET_LABEL(cu)  \
  	case kMVKCommandUse ##cu:  \
-@@ -557,7 +675,10 @@ static void mvkLogMetalCommandBufferDiagnostics(id<MTLCommandBuffer> cb) {
+@@ -346,6 +555,21 @@ static void mvkLogMetalCommandBufferDiagnostics(id<MTLCommandBuffer> cb) {
+ 
+ MVKQueue::~MVKQueue() {
+ 	destroyExecQueue();
++	std::vector<std::function<void()>> remaining;
++	{
++		std::unique_lock<std::mutex> lock(_releaseMarkerLock);
++		_isDestroying = true;
++		_commitCV.notify_all();
++		_commitCV.wait(lock, [this]() {
++			return _committingCmdBufs == 0 && _activeHandlers == 0 && !_pendingMarkerRetry;
++		});
++		remaining.reserve(_pendingReleaseCallbacks.size());
++		for (auto& pending : _pendingReleaseCallbacks) {
++			remaining.push_back(std::move(pending.onComplete));
++		}
++		_pendingReleaseCallbacks.clear();
++	}
++	for (auto& cb : remaining) { cb(); }
+ 	_submissionCaptureScope->destroy();
+ 
+ 	[_mtlCmdBuffLabelBeginCommandBuffer release];
+@@ -557,7 +781,10 @@ static void mvkLogMetalCommandBufferDiagnostics(id<MTLCommandBuffer> cb) {
  
  	// Retrieve the result before committing MTLCommandBuffer, because finish() will destroy this instance.
  	VkResult rslt = mtlCmdBuff ? getConfigurationResult() : VK_ERROR_OUT_OF_POOL_MEMORY;
@@ -510,7 +692,7 @@ index ad93f5f0..34b05039 100644
  	[mtlCmdBuff release];		// retained
  
  	// If we need to signal completion, but an error occurred and the MTLCommandBuffer
-@@ -747,8 +868,9 @@ static void mvkLogMetalCommandBufferDiagnostics(id<MTLCommandBuffer> cb) {
+@@ -747,8 +974,9 @@ static void mvkLogMetalCommandBufferDiagnostics(id<MTLCommandBuffer> cb) {
  	// Retrieve the result first, because finish() will destroy this instance.
  	VkResult rslt = getConfigurationResult();
  	if (mtlCmdBuff) {
@@ -521,6 +703,3 @@ index ad93f5f0..34b05039 100644
  	} else {
  		finish();
  	}
--- 
-2.54.0 (Apple Git-157)
-

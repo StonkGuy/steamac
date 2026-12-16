@@ -1,0 +1,1297 @@
+From 73915c36df7f2f991416dede3fbd96fef956ce91 Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 20:31:40 +0100
+Subject: [PATCH] kk: fix compile pool races, store TLS leak, cache OOM,
+ minmax, and residency
+
+---
+ src/kosmickrisp/bridge/mtl_residency_set.h    |   4 +-
+ src/kosmickrisp/bridge/mtl_residency_set.m    |  10 +-
+ .../bridge/stubs/mtl_residency_set.c          |   6 +-
+ src/kosmickrisp/vulkan/kk_compile_queue.c     |  14 +-
+ src/kosmickrisp/vulkan/kk_compile_queue.h     |   3 +
+ src/kosmickrisp/vulkan/kk_device.c            |  27 +-
+ src/kosmickrisp/vulkan/kk_shader.c            | 465 +++++++++++-------
+ src/kosmickrisp/vulkan/kk_shader.h            |   9 +-
+ src/kosmickrisp/vulkan/kk_shader_store.c      |  99 +++-
+ src/util/disk_cache.c                         |  12 +-
+ 10 files changed, 424 insertions(+), 225 deletions(-)
+
+diff --git a/src/kosmickrisp/bridge/mtl_residency_set.h b/src/kosmickrisp/bridge/mtl_residency_set.h
+index 6875dae14e2..17b6a7207d7 100644
+--- a/src/kosmickrisp/bridge/mtl_residency_set.h
++++ b/src/kosmickrisp/bridge/mtl_residency_set.h
+@@ -10,9 +10,9 @@
+ #include "mtl_types.h"
+ 
+ mtl_residency_set *mtl_new_residency_set(mtl_device *device);
+-void mtl_residency_set_add_allocation(mtl_residency_set *residency_set,
++bool mtl_residency_set_add_allocation(mtl_residency_set *residency_set,
+                                       mtl_allocation *allocation);
+-void mtl_residency_set_remove_allocation(mtl_residency_set *residency_set,
++bool mtl_residency_set_remove_allocation(mtl_residency_set *residency_set,
+                                          mtl_allocation *allocation);
+ void mtl_residency_set_commit(mtl_residency_set *residency_set);
+ void mtl_residency_set_request_residency(mtl_residency_set *residency_set);
+diff --git a/src/kosmickrisp/bridge/mtl_residency_set.m b/src/kosmickrisp/bridge/mtl_residency_set.m
+index 3a0f8b85955..606e390af29 100644
+--- a/src/kosmickrisp/bridge/mtl_residency_set.m
++++ b/src/kosmickrisp/bridge/mtl_residency_set.m
+@@ -49,7 +49,7 @@
+    }
+ }
+ 
+-void
++bool
+ mtl_residency_set_add_allocation(mtl_residency_set *residency_set,
+                                  mtl_allocation *allocation)
+ {
+@@ -57,12 +57,13 @@
+       id<MTLResidencySet> set = (id<MTLResidencySet>)residency_set;
+       id<MTLAllocation> alloc = (id<MTLAllocation>)allocation;
+       if (mtl_allocation_inherits_buffer_residency(alloc))
+-         return;
++         return false;
+       [set addAllocation:alloc];
++      return true;
+    }
+ }
+ 
+-void
++bool
+ mtl_residency_set_remove_allocation(mtl_residency_set *residency_set,
+                                     mtl_allocation *allocation)
+ {
+@@ -70,8 +71,9 @@
+       id<MTLResidencySet> set = (id<MTLResidencySet>)residency_set;
+       id<MTLAllocation> alloc = (id<MTLAllocation>)allocation;
+       if (mtl_allocation_inherits_buffer_residency(alloc))
+-         return;
++         return false;
+       [set removeAllocation:alloc];
++      return true;
+    }
+ }
+ 
+diff --git a/src/kosmickrisp/bridge/stubs/mtl_residency_set.c b/src/kosmickrisp/bridge/stubs/mtl_residency_set.c
+index 78800ffdba8..b635941c8eb 100644
+--- a/src/kosmickrisp/bridge/stubs/mtl_residency_set.c
++++ b/src/kosmickrisp/bridge/stubs/mtl_residency_set.c
+@@ -12,16 +12,18 @@ mtl_new_residency_set(mtl_device *device)
+    return NULL;
+ }
+ 
+-void
++bool
+ mtl_residency_set_add_allocation(mtl_residency_set *residency_set,
+                                  mtl_allocation *allocation)
+ {
++   return true;
+ }
+ 
+-void
++bool
+ mtl_residency_set_remove_allocation(mtl_residency_set *residency_set,
+                                     mtl_allocation *allocation)
+ {
++   return true;
+ }
+ 
+ void
+diff --git a/src/kosmickrisp/vulkan/kk_compile_queue.c b/src/kosmickrisp/vulkan/kk_compile_queue.c
+index 0beadc27ee9..47ab5249c0f 100644
+--- a/src/kosmickrisp/vulkan/kk_compile_queue.c
++++ b/src/kosmickrisp/vulkan/kk_compile_queue.c
+@@ -256,8 +256,9 @@ source_rank(const struct kk_compile_sched *sched,
+ }
+ 
+ struct kk_compile_item *
+-kk_compile_sched_pick(struct kk_compile_sched *sched, int64_t now,
+-                      struct kk_compile_source **src_out)
++kk_compile_sched_pick_ranked(struct kk_compile_sched *sched, int64_t now,
++                             struct kk_compile_source **src_out,
++                             unsigned *rank_out)
+ {
+    struct kk_compile_source *best_src = NULL;
+    struct kk_compile_item *best = NULL;
+@@ -280,5 +281,14 @@ kk_compile_sched_pick(struct kk_compile_sched *sched, int64_t now,
+       kk_compile_sched_remove(best_src, best);
+    if (src_out != NULL)
+       *src_out = best_src;
++   if (rank_out != NULL)
++      *rank_out = best_rank;
+    return best;
+ }
++
++struct kk_compile_item *
++kk_compile_sched_pick(struct kk_compile_sched *sched, int64_t now,
++                      struct kk_compile_source **src_out)
++{
++   return kk_compile_sched_pick_ranked(sched, now, src_out, NULL);
++}
+diff --git a/src/kosmickrisp/vulkan/kk_compile_queue.h b/src/kosmickrisp/vulkan/kk_compile_queue.h
+index e2294c8e649..6f18688ea10 100644
+--- a/src/kosmickrisp/vulkan/kk_compile_queue.h
++++ b/src/kosmickrisp/vulkan/kk_compile_queue.h
+@@ -123,6 +123,9 @@ void kk_compile_sched_remove(struct kk_compile_source *src,
+ struct kk_compile_item *kk_compile_sched_pick(struct kk_compile_sched *sched,
+                                               int64_t now,
+                                               struct kk_compile_source **src);
++struct kk_compile_item *kk_compile_sched_pick_ranked(
++   struct kk_compile_sched *sched, int64_t now, struct kk_compile_source **src,
++   unsigned *rank_out);
+ 
+ /* Grows the heaps (realloc; the arrays are released with free): tests
+  * replace it to fail allocations */
+diff --git a/src/kosmickrisp/vulkan/kk_device.c b/src/kosmickrisp/vulkan/kk_device.c
+index 84e546df8f9..624fa39142d 100644
+--- a/src/kosmickrisp/vulkan/kk_device.c
++++ b/src/kosmickrisp/vulkan/kk_device.c
+@@ -590,11 +590,13 @@ kk_residency_set_update(struct kk_device *dev, mtl_allocation *allocation,
+                         bool add)
+ {
+    simple_mtx_lock(&dev->residency_set.mutex);
+-   if (add)
+-      mtl_residency_set_add_allocation(dev->residency_set.handle, allocation);
+-   else
+-      mtl_residency_set_remove_allocation(dev->residency_set.handle, allocation);
+-   dev->residency_set.dirty = true;
++   const bool changed =
++      add ? mtl_residency_set_add_allocation(dev->residency_set.handle,
++                                             allocation)
++          : mtl_residency_set_remove_allocation(dev->residency_set.handle,
++                                                allocation);
++   if (changed)
++      __atomic_store_n(&dev->residency_set.dirty, true, __ATOMIC_RELEASE);
+    simple_mtx_unlock(&dev->residency_set.mutex);
+ }
+ 
+@@ -656,14 +658,21 @@ kk_device_remove_texture_from_residency_set(struct kk_device *dev,
+ void
+ kk_device_make_resources_resident(struct kk_device *dev)
+ {
++   if (!__atomic_load_n(&dev->residency_set.dirty, __ATOMIC_ACQUIRE) &&
++       __atomic_load_n(&dev->residency_set.residency_requested,
++                       __ATOMIC_ACQUIRE))
++      return;
++
+    simple_mtx_lock(&dev->residency_set.mutex);
+-   if (dev->residency_set.dirty) {
++   if (__atomic_load_n(&dev->residency_set.dirty, __ATOMIC_RELAXED)) {
+       mtl_residency_set_commit(dev->residency_set.handle);
+-      dev->residency_set.dirty = false;
++      __atomic_store_n(&dev->residency_set.dirty, false, __ATOMIC_RELEASE);
+    }
+-   if (!dev->residency_set.residency_requested) {
++   if (!__atomic_load_n(&dev->residency_set.residency_requested,
++                        __ATOMIC_RELAXED)) {
+       mtl_residency_set_request_residency(dev->residency_set.handle);
+-      dev->residency_set.residency_requested = true;
++      __atomic_store_n(&dev->residency_set.residency_requested, true,
++                       __ATOMIC_RELEASE);
+    }
+    simple_mtx_unlock(&dev->residency_set.mutex);
+ }
+diff --git a/src/kosmickrisp/vulkan/kk_shader.c b/src/kosmickrisp/vulkan/kk_shader.c
+index 2344fccacd4..695d2153140 100644
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -39,6 +39,11 @@
+ #include "vk_pipeline.h"
+ 
+ #include <inttypes.h>
++#ifdef __APPLE__
++#include <pthread/qos.h>
++#endif
++
++#include "util/u_dynarray.h"
+ 
+ static const nir_shader_compiler_options *
+ kk_get_nir_options(struct vk_physical_device *vk_pdev, mesa_shader_stage stage,
+@@ -975,7 +980,7 @@ kk_shader_free(struct kk_device *dev, struct kk_shader *shader,
+    ralloc_free((void *)shader->pre_gs.entrypoint_name);
+    ralloc_free((void *)shader->pre_gs.code);
+ 
+-   struct kk_shader *minmax = p_atomic_read(&shader->minmax);
++   struct kk_shader *minmax = __atomic_load_n(&shader->minmax, __ATOMIC_ACQUIRE);
+    if (minmax)
+       kk_shader_destroy(vk_dev, minmax, &dev->vk.alloc);
+    free(shader->minmax_nir_data);
+@@ -1166,6 +1171,10 @@ kk_compile_msl(struct kk_physical_device *pdev, nir_shader *nir,
+     */
+    ralloc_steal(NULL, (void *)entrypoint_name);
+    data->entrypoint_name = (char *)entrypoint_name;
++   if (data->code != NULL) {
++      _mesa_blake3_compute(data->code, strlen(data->code), data->code_digest);
++      data->has_code_digest = true;
++   }
+ 
+    if (KK_DEBUG(MSL)) {
+       /* The hash command buffer records name it by (kk_cb_record) */
+@@ -1559,16 +1568,17 @@ kk_metal_cache_init(struct kk_metal_cache *c, uint32_t (*hash)(const void *),
+ }
+ 
+ /* Under c->lock */
+-static void
+-kk_metal_cache_drop(struct kk_metal_cache *c, struct kk_metal_cache_entry *e)
++static void *
++kk_metal_cache_drop_locked(struct kk_metal_cache *c,
++                           struct kk_metal_cache_entry *e)
+ {
++   void *object = e->object;
+    _mesa_hash_table_remove_key(c->table, e->key);
+    list_del(&e->lru_link);
+    c->count--;
+-   if (e->object != NULL)
+-      mtl_release(e->object);
+    c->free_key(e->key);
+    free(e);
++   return object;
+ }
+ 
+ static void
+@@ -1576,28 +1586,33 @@ kk_metal_cache_finish(struct kk_metal_cache *c)
+ {
+    if (c->table == NULL)
+       return;
+-   list_for_each_entry_safe(struct kk_metal_cache_entry, e, &c->lru, lru_link)
+-      kk_metal_cache_drop(c, e);
++   list_for_each_entry_safe(struct kk_metal_cache_entry, e, &c->lru, lru_link) {
++      void *obj = kk_metal_cache_drop_locked(c, e);
++      if (obj != NULL)
++         mtl_release(obj);
++   }
+    _mesa_hash_table_destroy(c->table, NULL);
+    c->table = NULL;
+    cnd_destroy(&c->cnd);
+    mtx_destroy(&c->lock);
+ }
+ 
+-/* A reference to the object for key, or NULL when this caller has to compile
+- * it. A caller that gets NULL owns the table's reservation for the key and
+- * publishes with kk_metal_cache_publish(); a caller that gets an object has
+- * had its key freed for it. */
++/* A reference to the object for lookup_key, or NULL when this caller has to
++ * compile it. A caller that gets NULL receives an owned reserved key in
++ * *reserved_key_out (or NULL on OOM) to pass to kk_metal_cache_publish().
++ * Cache hits make no heap allocations. */
+ static void *
+-kk_metal_cache_find(struct kk_metal_cache *c, void *key)
++kk_metal_cache_find(struct kk_metal_cache *c, const void *lookup_key,
++                    void *(*clone_key)(const void *), void **reserved_key_out)
+ {
++   *reserved_key_out = NULL;
+    mtx_lock(&c->lock);
+-   struct hash_entry *entry = _mesa_hash_table_search(c->table, key);
++   struct hash_entry *entry = _mesa_hash_table_search(c->table, lookup_key);
+    /* An entry without an object is another caller's compile in flight */
+    while (entry != NULL &&
+           ((struct kk_metal_cache_entry *)entry->data)->object == NULL) {
+       cnd_wait(&c->cnd, &c->lock);
+-      entry = _mesa_hash_table_search(c->table, key);
++      entry = _mesa_hash_table_search(c->table, lookup_key);
+    }
+    void *object = NULL;
+    if (entry != NULL) {
+@@ -1608,27 +1623,38 @@ kk_metal_cache_find(struct kk_metal_cache *c, void *key)
+    } else {
+       /* Reserve the key: the placeholder keeps anyone else off it. Out of
+        * memory nothing is reserved and the caller compiles on its own. */
+-      struct kk_metal_cache_entry *e = calloc(1, sizeof(*e));
+-      if (e != NULL) {
+-         e->key = key;
++      void *owned_key = clone_key(lookup_key);
++      struct kk_metal_cache_entry *e =
++         owned_key != NULL ? calloc(1, sizeof(*e)) : NULL;
++      if (owned_key != NULL && e != NULL &&
++          _mesa_hash_table_insert(c->table, owned_key, e) != NULL) {
++         e->key = owned_key;
+          list_addtail(&e->lru_link, &c->lru);
+          c->count++;
+-         _mesa_hash_table_insert(c->table, key, e);
++         *reserved_key_out = owned_key;
++      } else {
++         if (owned_key != NULL)
++            c->free_key(owned_key);
++         free(e);
+       }
+    }
+    mtx_unlock(&c->lock);
+-   if (object != NULL)
+-      c->free_key(key);
+    return object;
+ }
+ 
+ /* Takes ownership of the reserved key and one reference to object, or of the
+  * key alone when object is NULL (the compile failed; nobody waits forever on
+  * it, and the next caller tries again). Drops the least recently used entries
+- * past the bound. */
++ * past the bound, releasing Metal objects outside the lock. */
+ static void
+ kk_metal_cache_publish(struct kk_metal_cache *c, void *key, void *object)
+ {
++   if (key == NULL)
++      return;
++
++   void *evict_objs[16];
++   unsigned evict_count = 0;
++
+    mtx_lock(&c->lock);
+    struct hash_entry *entry = _mesa_hash_table_search(c->table, key);
+    struct kk_metal_cache_entry *e = entry != NULL ? entry->data : NULL;
+@@ -1638,22 +1664,30 @@ kk_metal_cache_publish(struct kk_metal_cache *c, void *key, void *object)
+          list_del(&e->lru_link);
+          list_addtail(&e->lru_link, &c->lru);
+       } else {
+-         kk_metal_cache_drop(c, e); /* frees the key */
++         void *drop_obj = kk_metal_cache_drop_locked(c, e);
++         if (drop_obj != NULL)
++            evict_objs[evict_count++] = drop_obj;
+       }
+    } else {
+-      /* Nothing was reserved (kk_metal_cache_find out of memory) */
++      /* Nothing was reserved */
+       c->free_key(key);
+    }
+    list_for_each_entry_safe(struct kk_metal_cache_entry, old, &c->lru,
+                             lru_link) {
+-      if (c->count <= c->max)
++      if (c->count <= c->max || evict_count >= ARRAY_SIZE(evict_objs))
+          break;
+       /* An entry being compiled is published later; its caller holds its key */
+-      if (old->object != NULL)
+-         kk_metal_cache_drop(c, old);
++      if (old->object != NULL) {
++         void *old_obj = kk_metal_cache_drop_locked(c, old);
++         if (old_obj != NULL)
++            evict_objs[evict_count++] = old_obj;
++      }
+    }
+    cnd_broadcast(&c->cnd);
+    mtx_unlock(&c->lock);
++
++   for (unsigned i = 0; i < evict_count; i++)
++      mtl_release(evict_objs[i]);
+ }
+ 
+ /* MSL libraries by the digest of their source. The pipeline keys below name
+@@ -1663,6 +1697,15 @@ struct kk_msl_library_key {
+    blake3_hash source;
+ };
+ 
++static void *
++kk_msl_library_key_clone(const void *probe)
++{
++   struct kk_msl_library_key *key = malloc(sizeof(*key));
++   if (key != NULL)
++      memcpy(key, probe, sizeof(*key));
++   return key;
++}
++
+ static uint32_t
+ kk_msl_library_key_hash(const void *key)
+ {
+@@ -1701,21 +1744,37 @@ kk_metal_render_key_free(void *_key)
+    free(key);
+ }
+ 
+-static struct kk_metal_render_key *
+-kk_metal_render_key_create(struct kk_shader *vs,
+-                           const struct msl_compile_data *vs_data,
+-                           const struct msl_compile_data *fs_data,
+-                           const blake3_hash vs_source,
+-                           const blake3_hash fs_source)
++static void *
++kk_metal_render_key_clone(const void *probe)
+ {
++   const struct kk_metal_render_key *src = probe;
+    struct kk_metal_render_key *key = calloc(1, sizeof(*key));
+    if (key == NULL)
+       return NULL;
+ 
++   *key = *src;
++   key->vs_entrypoint = strdup(src->vs_entrypoint);
++   key->fs_entrypoint = strdup(src->fs_entrypoint);
++   if (key->vs_entrypoint == NULL || key->fs_entrypoint == NULL) {
++      kk_metal_render_key_free(key);
++      return NULL;
++   }
++   return key;
++}
++
++static void
++kk_metal_render_key_init_lookup(struct kk_metal_render_key *key,
++                                struct kk_shader *vs,
++                                const struct msl_compile_data *vs_data,
++                                const struct msl_compile_data *fs_data,
++                                const blake3_hash vs_source,
++                                const blake3_hash fs_source)
++{
++   memset(key, 0, sizeof(*key));
+    memcpy(key->vs_source, vs_source, sizeof(key->vs_source));
+    memcpy(key->fs_source, fs_source, sizeof(key->fs_source));
+-   key->vs_entrypoint = strdup(vs_data->entrypoint_name);
+-   key->fs_entrypoint = strdup(fs_data->entrypoint_name);
++   key->vs_entrypoint = (char *)vs_data->entrypoint_name;
++   key->fs_entrypoint = (char *)fs_data->entrypoint_name;
+    /* What kk_compile_graphics_pipeline puts on the Metal descriptor */
+    key->topology = vs->info.vs.topology;
+    memcpy(key->rt_formats, vs->info.vs.rt_formats, sizeof(key->rt_formats));
+@@ -1723,12 +1782,6 @@ kk_metal_render_key_create(struct kk_shader *vs,
+       vs->info.vs.has_ms ? vs->info.vs.sample_count : 1u;
+    key->max_amplification =
+       vs->info.vs.view_mask ? util_bitcount(vs->info.vs.view_mask) : 0u;
+-
+-   if (key->vs_entrypoint == NULL || key->fs_entrypoint == NULL) {
+-      kk_metal_render_key_free(key);
+-      return NULL;
+-   }
+-   return key;
+ }
+ 
+ static uint32_t
+@@ -1773,17 +1826,17 @@ kk_metal_compute_key_free(void *_key)
+    free(key);
+ }
+ 
+-static struct kk_metal_compute_key *
+-kk_metal_compute_key_create(const blake3_hash source, const char *entrypoint,
+-                            uint32_t max_total_threads)
++static void *
++kk_metal_compute_key_clone(const void *probe)
+ {
++   const struct kk_metal_compute_key *src = probe;
+    struct kk_metal_compute_key *key = calloc(1, sizeof(*key));
+    if (key == NULL)
+       return NULL;
+ 
+-   memcpy(key->source, source, sizeof(key->source));
+-   key->entrypoint = strdup(entrypoint);
+-   key->max_total_threads = max_total_threads;
++   memcpy(key->source, src->source, sizeof(key->source));
++   key->entrypoint = strdup(src->entrypoint);
++   key->max_total_threads = src->max_total_threads;
+    if (key->entrypoint == NULL) {
+       kk_metal_compute_key_free(key);
+       return NULL;
+@@ -1853,26 +1906,29 @@ kk_metal_caches_finish(struct kk_device *dev)
+  * Returns a reference the caller releases, like mtl_new_library does, and the
+  * source's digest, which names the library in the pipeline keys. */
+ static mtl_library *
+-kk_get_msl_library(struct kk_device *device, const char *source,
++kk_get_msl_library(struct kk_device *device, const struct msl_compile_data *data,
+                    blake3_hash source_digest)
+ {
+-   _mesa_blake3_compute(source, strlen(source), source_digest);
++   if (data->has_code_digest)
++      memcpy(source_digest, data->code_digest, sizeof(blake3_hash));
++   else
++      _mesa_blake3_compute(data->code, strlen(data->code), source_digest);
+ 
+-   struct kk_msl_library_key *key = malloc(sizeof(*key));
+-   if (key == NULL)
+-      return NULL;
+-   memcpy(key->source, source_digest, sizeof(key->source));
++   struct kk_msl_library_key lookup;
++   memcpy(lookup.source, source_digest, sizeof(lookup.source));
+ 
+-   mtl_library *library = kk_metal_cache_find(&device->msl_libraries, key);
++   void *reserved_key = NULL;
++   mtl_library *library =
++      kk_metal_cache_find(&device->msl_libraries, &lookup,
++                          kk_msl_library_key_clone, &reserved_key);
+    if (library != NULL)
+       return library;
+ 
+    struct kk_physical_device *pdev = kk_device_physical(device);
+-   library = mtl_new_library(device->mtl_compiler_handle, source,
++   library = mtl_new_library(device->mtl_compiler_handle, data->code,
+                              pdev->info.msl_version, MTL_MATH_MODE_FAST,
+                              MTL_MATH_FLOATING_POINT_FUNCTIONS_FAST);
+-   /* Takes the key, which this caller no longer owns */
+-   kk_metal_cache_publish(&device->msl_libraries, key, library);
++   kk_metal_cache_publish(&device->msl_libraries, reserved_key, library);
+    return library;
+ }
+ 
+@@ -1883,29 +1939,30 @@ kk_compile_compute_pipeline(struct kk_device *device, mtl_compiler *compiler,
+                             mtl_compute_pipeline_state **pipe)
+ {
+    blake3_hash source;
+-   mtl_library *library = kk_get_msl_library(device, data->code, source);
++   mtl_library *library = kk_get_msl_library(device, data, source);
+    if (library == NULL)
+       return VK_ERROR_INVALID_SHADER_NV;
+ 
+-   struct kk_metal_compute_key *key = kk_metal_compute_key_create(
+-      source, data->entrypoint_name, local_size_threads);
+-   if (key == NULL) {
+-      mtl_release(library);
+-      return VK_ERROR_OUT_OF_HOST_MEMORY;
+-   }
++   struct kk_metal_compute_key lookup = {
++      .entrypoint = data->entrypoint_name,
++      .max_total_threads = local_size_threads,
++   };
++   memcpy(lookup.source, source, sizeof(lookup.source));
+ 
+    /* A compute pipeline with the same kernel and threadgroup size is the same
+     * Metal pipeline (kk_metal_caches_init) */
++   void *reserved_key = NULL;
+    mtl_compute_pipeline_state *pipeline =
+-      kk_metal_cache_find(&device->metal_compute_pipelines, key);
++      kk_metal_cache_find(&device->metal_compute_pipelines, &lookup,
++                          kk_metal_compute_key_clone, &reserved_key);
+    if (pipeline == NULL) {
+       mtl_function_descriptor *function =
+          mtl_new_library_function_descriptor(library, data->entrypoint_name);
+       pipeline = mtl_new_compute_pipeline_state(compiler, function,
+                                                 local_size_threads);
+       mtl_release(function);
+-      /* Takes the key, which this caller no longer owns */
+-      kk_metal_cache_publish(&device->metal_compute_pipelines, key, pipeline);
++      kk_metal_cache_publish(&device->metal_compute_pipelines, reserved_key,
++                             pipeline);
+       if (pipeline == NULL) {
+          mtl_release(library);
+          return VK_ERROR_INVALID_SHADER_NV;
+@@ -2033,6 +2090,8 @@ kk_msl_copy(struct msl_compile_data *dst, const struct msl_compile_data *src)
+ {
+    dst->code = ralloc_strdup(NULL, src->code);
+    dst->entrypoint_name = ralloc_strdup(NULL, src->entrypoint_name);
++   memcpy(dst->code_digest, src->code_digest, sizeof(dst->code_digest));
++   dst->has_code_digest = src->has_code_digest;
+ }
+ 
+ /* Gathers pipeline metadata and stage linking into stage_infos[0] without
+@@ -2209,13 +2268,13 @@ kk_compile_graphics_pipeline(struct kk_device *device, mtl_compiler *compiler,
+    const struct msl_compile_data *vs_data = &vs->msl_data[vs_stage];
+    blake3_hash vs_source, fs_source;
+    mtl_library *vertex_library =
+-      kk_get_msl_library(device, vs_data->code, vs_source);
++      kk_get_msl_library(device, vs_data, vs_source);
+    if (vertex_library == NULL)
+       return VK_ERROR_INVALID_SHADER_NV;
+ 
+    const struct msl_compile_data *fs_data = &vs->msl_data[MESA_SHADER_FRAGMENT];
+    mtl_library *fragment_library =
+-      kk_get_msl_library(device, fs_data->code, fs_source);
++      kk_get_msl_library(device, fs_data, fs_source);
+    if (fragment_library == NULL) {
+       mtl_release(vertex_library);
+       return VK_ERROR_INVALID_SHADER_NV;
+@@ -2223,16 +2282,14 @@ kk_compile_graphics_pipeline(struct kk_device *device, mtl_compiler *compiler,
+ 
+    /* A render pipeline built from the same two programs and state is the same
+     * Metal pipeline (kk_metal_caches_init) */
+-   struct kk_metal_render_key *key = kk_metal_render_key_create(
+-      vs, vs_data, fs_data, vs_source, fs_source);
+-   if (key == NULL) {
+-      mtl_release(fragment_library);
+-      mtl_release(vertex_library);
+-      return VK_ERROR_OUT_OF_HOST_MEMORY;
+-   }
++   struct kk_metal_render_key lookup;
++   kk_metal_render_key_init_lookup(&lookup, vs, vs_data, fs_data, vs_source,
++                                   fs_source);
+ 
++   void *reserved_key = NULL;
+    mtl_render_pipeline_state *render =
+-      kk_metal_cache_find(&device->metal_render_pipelines, key);
++      kk_metal_cache_find(&device->metal_render_pipelines, &lookup,
++                          kk_metal_render_key_clone, &reserved_key);
+    if (render == NULL) {
+       mtl_function_descriptor *vertex_function =
+          mtl_new_library_function_descriptor(vertex_library,
+@@ -2280,7 +2337,8 @@ kk_compile_graphics_pipeline(struct kk_device *device, mtl_compiler *compiler,
+       mtl_release(vertex_function);
+ 
+       /* Takes the key, which this caller no longer owns */
+-      kk_metal_cache_publish(&device->metal_render_pipelines, key, render);
++      kk_metal_cache_publish(&device->metal_render_pipelines, reserved_key,
++                             render);
+       if (render == NULL) {
+          /* Names the program for the bridge's failure line (STEAMAC-BN/BP) */
+          mesa_loge("kk: render pipeline failed: %s entry %s MSL %08x, fragment "
+@@ -2836,7 +2894,6 @@ kk_compile_finished_locked(struct kk_device *dev, struct kk_shader *s,
+    if (!was_queued || s->compile_item.needed_ns != 0 ||
+        kk_compile_source_on_screen(&kk_pool.sched, &dev->compile_source, end_ns))
+       p_atomic_inc(&kk_process_compiles_done_on_screen);
+-   cnd_broadcast(&kk_pool.done);
+ 
+    if (KK_DEBUG(COMPILES)) {
+       const struct kk_compile_item *item = &s->compile_item;
+@@ -2855,12 +2912,15 @@ static int
+ kk_compile_worker(void *data)
+ {
+    (void)data;
++   unsigned current_qos_rank = UINT_MAX;
+    mtx_lock(&kk_pool.mtx);
+    for (;;) {
+       struct kk_compile_source *src = NULL;
+       struct kk_compile_item *item;
+-      while ((item = kk_compile_sched_pick(&kk_pool.sched, os_time_get_nano(),
+-                                           &src)) == NULL &&
++      unsigned rank = 2;
++      while ((item = kk_compile_sched_pick_ranked(&kk_pool.sched,
++                                                  os_time_get_nano(), &src,
++                                                  &rank)) == NULL &&
+              !kk_pool.shutdown)
+          cnd_wait(&kk_pool.work, &kk_pool.mtx);
+       if (item == NULL)
+@@ -2869,10 +2929,23 @@ kk_compile_worker(void *data)
+       struct kk_shader *s = container_of(item, struct kk_shader, compile_item);
+       struct kk_device *dev =
+          container_of(src, struct kk_device, compile_source);
+-      s->compile_running = true;
++      p_atomic_set(&s->compile_running, true);
+       dev->compile_running++;
+       mtx_unlock(&kk_pool.mtx);
+ 
++#ifdef __APPLE__
++      if (rank != current_qos_rank) {
++         const qos_class_t cls = rank == 0 ? QOS_CLASS_USER_INTERACTIVE
++                               : rank == 1 ? QOS_CLASS_USER_INITIATED
++                                           : QOS_CLASS_UTILITY;
++         pthread_set_qos_class_self_np(cls, 0);
++         current_qos_rank = rank;
++      }
++#else
++      (void)rank;
++      (void)current_qos_rank;
++#endif
++
+       /* All workers share the device's compiler: Metal compiles concurrently
+        * on one MTL4Compiler as well as on several. */
+       const int64_t start = os_time_get_nano();
+@@ -2881,7 +2954,8 @@ kk_compile_worker(void *data)
+ 
+       mtx_lock(&kk_pool.mtx);
+       kk_compile_finished_locked(dev, s, result, true, start, "a worker");
+-      if (s->compile_orphaned) {
++      p_atomic_set(&s->compile_running, false);
++      if (s->compile_orphaned && s->compile_waiters == 0) {
+          /* Destroyed while it was queued or compiling (kk_shader_destroy) */
+          mtx_unlock(&kk_pool.mtx);
+          kk_shader_free(dev, s, &dev->vk.alloc);
+@@ -3008,26 +3082,29 @@ kk_compile_pool_init(struct kk_device *dev)
+ void
+ kk_compile_pool_finish(struct kk_device *dev)
+ {
++   struct util_dynarray orphans;
++   util_dynarray_init(&orphans, NULL);
++
+    mtx_lock(&kk_pool.mtx);
+-   /* Nothing may compile into the device's tables once it goes: its queued
+-    * programs are dropped (destroyed ones freed; the others would compile at a
+-    * first use, which cannot come any more) and its running compiles waited
+-    * for. */
++   /* Nothing may compile into the device's tables once it goes: unlink the
++    * source and drain its queued programs before dropping kk_pool.mtx so
++    * waking workers cannot pick remaining shaders from this dying device. */
+    struct kk_compile_item *item;
+    while ((item = kk_compile_source_pop(&dev->compile_source)) != NULL) {
+       struct kk_shader *s = container_of(item, struct kk_shader, compile_item);
+-      s->compile_queued = false;
++      p_atomic_set(&s->compile_queued, false);
++      s->compile_result = VK_ERROR_UNKNOWN;
++      s->compile_done = true;
+       kk_compile_counted_dropped(dev);
+-      if (s->compile_orphaned) {
+-         mtx_unlock(&kk_pool.mtx);
+-         kk_shader_free(dev, s, &dev->vk.alloc);
+-         mtx_lock(&kk_pool.mtx);
+-      }
++      if (s->compile_orphaned && s->compile_waiters == 0)
++         util_dynarray_append(&orphans, s);
+    }
+-   while (dev->compile_running != 0)
+-      cnd_wait(&kk_pool.done, &kk_pool.mtx);
+    kk_compile_source_remove(&dev->compile_source);
+    kk_compile_source_finish(&dev->compile_source);
++   cnd_broadcast(&kk_pool.done);
++
++   while (dev->compile_running != 0)
++      cnd_wait(&kk_pool.done, &kk_pool.mtx);
+ 
+    /* The last device stops the workers: the driver may be unloaded next */
+    const bool join = --kk_pool.devices == 0 && kk_pool.thread_count != 0;
+@@ -3041,6 +3118,10 @@ kk_compile_pool_finish(struct kk_device *dev)
+    }
+    mtx_unlock(&kk_pool.mtx);
+ 
++   util_dynarray_foreach(&orphans, struct kk_shader *, sp)
++      kk_shader_free(dev, *sp, &dev->vk.alloc);
++   util_dynarray_fini(&orphans);
++
+    if (join) {
+       for (uint32_t i = 0; i < thread_count; i++)
+          thrd_join(threads[i], NULL);
+@@ -3059,18 +3140,21 @@ kk_compile_device_submitted(struct kk_device *dev)
+    p_atomic_set(&dev->compile_source.last_submit_ns, os_time_get_nano());
+ }
+ 
+-/* Whether a program is queued or compiling. If it is and orphan is set, the
+- * thread that compiles it frees it (kk_shader_destroy). */
++/* Whether a program is queued, compiling, or still referenced by waiting threads.
++ * If so and orphan is set, the last worker/waiter out frees it (kk_shader_destroy). */
+ static bool
+ kk_compile_orphan(struct kk_shader *s, bool orphan)
+ {
+    mtx_lock(&kk_pool.mtx);
+-   const bool compiling =
+-      (s->compile_queued || s->compile_running) && !s->compile_done;
+-   if (compiling && orphan)
++   const bool busy =
++      ((p_atomic_read(&s->compile_queued) ||
++        p_atomic_read(&s->compile_running)) &&
++       !s->compile_done) ||
++      s->compile_waiters > 0;
++   if (busy && orphan)
+       s->compile_orphaned = true;
+    mtx_unlock(&kk_pool.mtx);
+-   return compiling;
++   return busy;
+ }
+ 
+ void
+@@ -3078,11 +3162,11 @@ kk_compile_enqueue(struct kk_device *dev, struct kk_shader *s)
+ {
+    const uint32_t bytes = kk_program_msl_bytes(s);
+    mtx_lock(&kk_pool.mtx);
+-   if (kk_pool.thread_count != 0 && !s->compile_queued &&
+-       !s->compile_running && !s->compile_done &&
++   if (kk_pool.thread_count != 0 && !p_atomic_read(&s->compile_queued) &&
++       !p_atomic_read(&s->compile_running) && !s->compile_done &&
+        kk_compile_sched_queue(&kk_pool.sched, &dev->compile_source,
+                               &s->compile_item, bytes, os_time_get_nano())) {
+-      s->compile_queued = true;
++      p_atomic_set(&s->compile_queued, true);
+       kk_compile_counted_queued(dev);
+       cnd_signal(&kk_pool.work);
+    }
+@@ -3098,27 +3182,31 @@ kk_compile_wait_budget(struct kk_device *dev, struct kk_shader *s,
+ 
+    const uint32_t bytes = kk_program_msl_bytes(s);
+    mtx_lock(&kk_pool.mtx);
++   s->compile_waiters++;
+    const int64_t start = os_time_get_nano();
+-   if (!s->compile_running && !s->compile_done) {
++   if (!p_atomic_read(&s->compile_running) && !s->compile_done &&
++       !s->compile_orphaned) {
+       /* A frame needs it now, unlike programs that were only created */
+       if (kk_pool.thread_count != 0 &&
+           kk_compile_sched_urgent(&kk_pool.sched, &dev->compile_source,
+                                   &s->compile_item, bytes, start)) {
+-         if (!s->compile_queued) {
+-            s->compile_queued = true;
++         if (!p_atomic_read(&s->compile_queued)) {
++            p_atomic_set(&s->compile_queued, true);
+             kk_compile_counted_queued(dev);
+          }
+          cnd_signal(&kk_pool.work);
+       }
+       if (!s->compile_item.queued) {
+          /* No worker will take it (no memory to queue it): compile it here */
++         s->compile_waiters--;
+          mtx_unlock(&kk_pool.mtx);
+          return kk_compile_wait(dev, s);
+       }
+    }
+ 
+    const int64_t deadline = start + MAX2(*budget_ns, 0);
+-   for (int64_t now = start; !s->compile_done && now < deadline;
++   for (int64_t now = start;
++        !s->compile_done && !s->compile_orphaned && now < deadline;
+         now = os_time_get_nano()) {
+       struct timespec until;
+       timespec_get(&until, TIME_UTC);
+@@ -3129,8 +3217,17 @@ kk_compile_wait_budget(struct kk_device *dev, struct kk_shader *s,
+    }
+    *budget_ns = MAX2(*budget_ns - (os_time_get_nano() - start), 0);
+ 
+-   const VkResult result = s->compile_done ? s->compile_result : VK_NOT_READY;
++   const bool orphaned = s->compile_orphaned;
++   const VkResult result =
++      orphaned ? VK_ERROR_UNKNOWN
++               : (s->compile_done ? s->compile_result : VK_NOT_READY);
++   s->compile_waiters--;
++   const bool free_orphan =
++      orphaned && !s->compile_item.queued &&
++      !p_atomic_read(&s->compile_running) && s->compile_waiters == 0;
+    mtx_unlock(&kk_pool.mtx);
++   if (free_orphan)
++      kk_shader_free(dev, s, &dev->vk.alloc);
+    return result;
+ }
+ 
+@@ -3141,53 +3238,55 @@ kk_compile_wait(struct kk_device *dev, struct kk_shader *s)
+       return VK_SUCCESS;
+ 
+    mtx_lock(&kk_pool.mtx);
+-   if (s->compile_item.queued) {
+-      /* First use of a program that is still queued: a title's whole
+-       * pipeline set can be queued ahead of it, and the thread waiting here
+-       * (a bind or draw on the ring thread, under virglrenderer's submission
+-       * lock that every guest context shares) would wait for all of it -
+-       * Dragon's Dogma 2's desktop froze for minutes after its compile screen.
+-       * Take it off the queue and compile it now. */
+-      kk_compile_sched_remove(&dev->compile_source, &s->compile_item);
+-      s->compile_running = true;
+-      mtx_unlock(&kk_pool.mtx);
++   s->compile_waiters++;
++   bool compiled_inline = false;
++   while (!s->compile_done && !s->compile_orphaned) {
++      if (s->compile_item.queued || !p_atomic_read(&s->compile_running)) {
++         /* First use of a program that is queued or never queued: take it off
++          * the queue (if queued) and compile it right here. */
++         const bool was_queued = s->compile_item.queued;
++         if (was_queued)
++            kk_compile_sched_remove(&dev->compile_source, &s->compile_item);
++         p_atomic_set(&s->compile_running, true);
++         dev->compile_running++;
++         compiled_inline = true;
++         mtx_unlock(&kk_pool.mtx);
+ 
+-      const int64_t start = os_time_get_nano();
+-      const VkResult result =
+-         kk_compile_program(dev, s, dev->mtl_compiler_handle);
++         const int64_t start = os_time_get_nano();
++         const VkResult result =
++            kk_compile_program(dev, s, dev->mtl_compiler_handle);
+ 
+-      mtx_lock(&kk_pool.mtx);
+-      kk_compile_finished_locked(dev, s, result, true, start,
+-                                 "the thread that needed it");
+-      const bool orphaned = s->compile_orphaned;
+-      mtx_unlock(&kk_pool.mtx);
+-      /* Destroyed while this thread compiled it (kk_shader_destroy): the
+-       * thread that compiles a program frees it, as the worker does */
+-      if (orphaned)
+-         kk_shader_free(dev, s, &dev->vk.alloc);
+-      return result;
+-   }
+-   while (!s->compile_done && s->compile_running)
++         mtx_lock(&kk_pool.mtx);
++         kk_compile_finished_locked(
++            dev, s, result, was_queued, start, "the thread that needed it");
++         p_atomic_set(&s->compile_running, false);
++         break;
++      }
+       cnd_wait(&kk_pool.done, &kk_pool.mtx);
+-   if (s->compile_done) {
+-      const VkResult result = s->compile_result;
+-      mtx_unlock(&kk_pool.mtx);
+-      return result;
+    }
+ 
+-   /* Never queued: claim it before unlocking so another first use waits and
+-    * destruction knows that this thread still owns the program's handles. */
+-   s->compile_running = true;
+-   mtx_unlock(&kk_pool.mtx);
+-   const int64_t start = os_time_get_nano();
+-   const VkResult result = kk_compile_program(dev, s, dev->mtl_compiler_handle);
+-   mtx_lock(&kk_pool.mtx);
+-   kk_compile_finished_locked(dev, s, result, false, start,
+-                              "the thread that needed it");
+    const bool orphaned = s->compile_orphaned;
+-   mtx_unlock(&kk_pool.mtx);
+-   if (orphaned)
++   const VkResult result = orphaned ? VK_ERROR_UNKNOWN : s->compile_result;
++   s->compile_waiters--;
++   const bool free_orphan =
++      orphaned && !s->compile_item.queued &&
++      !p_atomic_read(&s->compile_running) && s->compile_waiters == 0;
++   if (free_orphan) {
++      mtx_unlock(&kk_pool.mtx);
+       kk_shader_free(dev, s, &dev->vk.alloc);
++      if (compiled_inline) {
++         mtx_lock(&kk_pool.mtx);
++         dev->compile_running--;
++         cnd_broadcast(&kk_pool.done);
++         mtx_unlock(&kk_pool.mtx);
++      }
++      return result;
++   }
++   if (compiled_inline) {
++      dev->compile_running--;
++      cnd_broadcast(&kk_pool.done);
++   }
++   mtx_unlock(&kk_pool.mtx);
+    return result;
+ }
+ 
+@@ -3517,7 +3616,8 @@ static struct kk_shader *
+ kk_shader_ensure_minmax(struct kk_device *dev, struct kk_shader *shader,
+                         VkResult *result_out)
+ {
+-   struct kk_shader *minmax = p_atomic_read(&shader->minmax);
++   struct kk_shader *minmax =
++      __atomic_load_n(&shader->minmax, __ATOMIC_ACQUIRE);
+    if (likely(minmax != NULL)) {
+       if (result_out)
+          *result_out = VK_SUCCESS;
+@@ -3525,7 +3625,8 @@ kk_shader_ensure_minmax(struct kk_device *dev, struct kk_shader *shader,
+    }
+ 
+    mtx_lock(&dev->minmax_mtx);
+-   while ((minmax = p_atomic_read(&shader->minmax)) == NULL &&
++   while ((minmax = __atomic_load_n(&shader->minmax, __ATOMIC_ACQUIRE)) ==
++             NULL &&
+           shader->minmax_building)
+       cnd_wait(&dev->minmax_cnd, &dev->minmax_mtx);
+ 
+@@ -3557,7 +3658,7 @@ kk_shader_ensure_minmax(struct kk_device *dev, struct kk_shader *shader,
+    shader->minmax_building = false;
+    shader->minmax_build_result = build_res;
+    if (minmax != NULL)
+-      p_atomic_set(&shader->minmax, minmax);
++      __atomic_store_n(&shader->minmax, minmax, __ATOMIC_RELEASE);
+    cnd_broadcast(&dev->minmax_cnd);
+    mtx_unlock(&dev->minmax_mtx);
+ 
+@@ -3652,7 +3753,7 @@ kk_compile_shaders_impl(struct vk_device *device, uint32_t shader_count,
+             /* The VS or CS has the program now */
+             for (uint32_t i = 1; i < minmax_total; i++)
+                kk_shader_destroy(&dev->vk, minmax_shaders[i], &dev->vk.alloc);
+-            p_atomic_set(&s->minmax, minmax_shaders[0]);
++            __atomic_store_n(&s->minmax, minmax_shaders[0], __ATOMIC_RELEASE);
+          }
+       } else {
+          /* Unpredicted minmax: run only pre-MSL NIR lowering now and defer
+@@ -3672,7 +3773,9 @@ kk_compile_shaders_impl(struct vk_device *device, uint32_t shader_count,
+       if (minmax_first && KK_DEBUG(MINMAX))
+          mesa_logi("kk: min/max emulating program of a pipeline compiled at "
+                    "creation (a set has a reduction sampler)");
+-      kk_compile_enqueue(dev, minmax_first ? p_atomic_read(&s->minmax) : s);
++      struct kk_shader *queued =
++         minmax_first ? __atomic_load_n(&s->minmax, __ATOMIC_ACQUIRE) : s;
++      kk_compile_enqueue(dev, queued);
+    }
+ 
+    /* The VS has the pipeline data now, so free the generated shaders. */
+@@ -3792,12 +3895,13 @@ kk_shader_serialize(struct vk_device *vk_dev, const struct vk_shader *vk_shader,
+          blob_write_bytes(blob, shader->minmax_nir_data,
+                           shader->minmax_nir_size);
+       } else {
+-         struct kk_shader *minmax = p_atomic_read(&shader->minmax);
++         struct kk_shader *minmax =
++            __atomic_load_n(&shader->minmax, __ATOMIC_ACQUIRE);
+          if (minmax != NULL) {
+             blob_write_uint8(blob, KK_MINMAX_SERIAL_MSL);
+             kk_program_serialize(minmax, blob);
+          } else {
+-            blob_write_uint8(blob, KK_MINMAX_SERIAL_NONE);
++            return false;
+          }
+       }
+    }
+@@ -3824,6 +3928,12 @@ kk_msl_deserialize(struct blob_reader *blob, struct msl_compile_data *data)
+    if (blob->overrun)
+       return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
+ 
++   if (data->code != NULL && code_length > 0) {
++      _mesa_blake3_compute(data->code, strnlen(data->code, code_length),
++                           data->code_digest);
++      data->has_code_digest = true;
++   }
++
+    return VK_SUCCESS;
+ }
+ 
+@@ -3900,7 +4010,7 @@ kk_deserialize_shader(struct vk_device *vk_dev, struct blob_reader *blob,
+          }
+          minmax->info = info;
+          minmax->info.minmax_sets = 0u;
+-         p_atomic_set(&shader->minmax, minmax);
++         __atomic_store_n(&shader->minmax, minmax, __ATOMIC_RELEASE);
+          result = kk_program_deserialize(blob, minmax);
+          if (result != VK_SUCCESS)
+             goto fail;
+@@ -3918,33 +4028,27 @@ kk_deserialize_shader(struct vk_device *vk_dev, struct blob_reader *blob,
+          }
+          memcpy(shader->minmax_nir_data, nir_bytes, nir_size);
+          shader->minmax_nir_size = nir_size;
++      } else if (kind == KK_MINMAX_SERIAL_NONE) {
++         shader->info.minmax_sets = 0u;
+       } else {
+          result = VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
+          goto fail;
+       }
+    }
+ 
+-   /* Without set layouts, predict minmax once any set got a reduction sampler.
+-    * The other program is never queued and compiles at its first use. */
++   /* Only pre-compile minmax at deserialization when MSL is already present;
++    * deferred NIR-to-MSL stays off the Venus ring thread until a draw needs it. */
+    if (info.stage == MESA_SHADER_COMPUTE || info.stage == MESA_SHADER_VERTEX) {
+       kk_create_ds_state(dev, shader);
+-      const bool minmax_first =
+-         info.minmax_sets != 0 && p_atomic_read(&dev->reduction_sampler_sets);
+-      struct kk_shader *queued = shader;
+-      if (minmax_first) {
+-         VkResult minmax_res = VK_SUCCESS;
+-         struct kk_shader *minmax =
+-            kk_shader_ensure_minmax(dev, shader, &minmax_res);
+-         if (minmax == NULL) {
+-            result = minmax_res != VK_SUCCESS ? minmax_res
+-                                              : VK_ERROR_OUT_OF_HOST_MEMORY;
+-            goto fail;
+-         }
+-         if (KK_DEBUG(MINMAX))
+-            mesa_logi("kk: min/max emulating program of a pipeline compiled at "
+-                      "creation (a set has a reduction sampler)");
+-         queued = minmax;
+-      }
++      struct kk_shader *minmax =
++         __atomic_load_n(&shader->minmax, __ATOMIC_ACQUIRE);
++      const bool minmax_first = minmax != NULL &&
++                                shader->info.minmax_sets != 0 &&
++                                p_atomic_read(&dev->reduction_sampler_sets);
++      struct kk_shader *queued = minmax_first ? minmax : shader;
++      if (minmax_first && KK_DEBUG(MINMAX))
++         mesa_logi("kk: min/max emulating program of a pipeline compiled at "
++                   "creation (a set has a reduction sampler)");
+       kk_compile_enqueue(dev, queued);
+    }
+ 
+@@ -4042,7 +4146,7 @@ kk_cmd_shader_pipeline(struct kk_cmd_buffer *cmd, struct kk_shader *shader,
+        * (Metal validation asserts on that). */
+       /* A queued creation compile may still be running: waiting for it is
+        * not a lazy compile of the other program (and must not be logged as one). */
+-      if (KK_DEBUG(MINMAX) && !program->compile_queued)
++      if (KK_DEBUG(MINMAX) && !p_atomic_read(&program->compile_queued))
+          mesa_logi("kk: %s program of a pipeline compiled on first use",
+                    program != shader ? "min/max emulating" : "plain");
+       VkResult result;
+@@ -4067,7 +4171,7 @@ kk_cmd_shader_pipeline(struct kk_cmd_buffer *cmd, struct kk_shader *shader,
+       } else {
+          /* What the wait is for: compiling it here (queued or never queued) or
+           * a worker that has it */
+-         const bool worker = program->compile_running;
++         const bool worker = p_atomic_read(&program->compile_running);
+          const int64_t start = os_time_get_nano();
+          result = kk_compile_wait(dev, program);
+          const double ms = (os_time_get_nano() - start) / 1e6;
+@@ -4079,9 +4183,14 @@ kk_cmd_shader_pipeline(struct kk_cmd_buffer *cmd, struct kk_shader *shader,
+                       cmd->one_time_submit ? "" : ", reusable command buffer");
+       }
+       if (result != VK_SUCCESS) {
++         if (result == VK_ERROR_UNKNOWN) {
++            vk_command_buffer_set_error(&cmd->vk, result);
++            return NULL;
++         }
+          /* The pipeline's other program may still be ready */
+          struct kk_shader *other =
+-            program == shader ? p_atomic_read(&shader->minmax) : shader;
++            program == shader ? __atomic_load_n(&shader->minmax, __ATOMIC_ACQUIRE)
++                              : shader;
+          if (other == NULL || !p_atomic_read(&other->pipeline_ready)) {
+             vk_command_buffer_set_error(&cmd->vk, result);
+             return NULL;
+diff --git a/src/kosmickrisp/vulkan/kk_shader.h b/src/kosmickrisp/vulkan/kk_shader.h
+index eac875f0742..3a5189abadc 100644
+--- a/src/kosmickrisp/vulkan/kk_shader.h
++++ b/src/kosmickrisp/vulkan/kk_shader.h
+@@ -17,6 +17,8 @@
+ 
+ #include "poly/nir/poly_nir.h"
+ 
++#include "util/mesa-blake3.h"
++
+ #include "vk_pipeline_cache.h"
+ 
+ #include "vk_shader.h"
+@@ -152,6 +154,8 @@ struct kk_pipeline_handles {
+ struct msl_compile_data {
+    char *code;
+    char *entrypoint_name;
++   blake3_hash code_digest;
++   bool has_code_digest;
+ };
+ 
+ struct kk_shader {
+@@ -193,9 +197,10 @@ struct kk_shader {
+    bool compile_running;
+    bool compile_done;
+    VkResult compile_result;
+-   /* Destroyed while queued or compiling: the worker that compiles it frees
+-    * it afterwards */
++   /* Destroyed while queued or compiling: the last user/worker out frees it */
+    bool compile_orphaned;
++   /* Threads currently inside kk_compile_wait / kk_compile_wait_budget */
++   uint32_t compile_waiters;
+ };
+ 
+ VK_DEFINE_NONDISP_HANDLE_CASTS(kk_shader, vk.base, VkShaderEXT,
+diff --git a/src/kosmickrisp/vulkan/kk_shader_store.c b/src/kosmickrisp/vulkan/kk_shader_store.c
+index 3bf17ab5c62..0c284f2e91a 100644
+--- a/src/kosmickrisp/vulkan/kk_shader_store.c
++++ b/src/kosmickrisp/vulkan/kk_shader_store.c
+@@ -6,6 +6,8 @@
+ #include "kk_shader_store.h"
+ 
+ #include <dlfcn.h>
++#include <pthread.h>
++#include <stdlib.h>
+ #include <string.h>
+ 
+ #include "c11/threads.h"
+@@ -43,22 +45,59 @@ kk_shader_store_available(void)
+ }
+ 
+ /* A value too large for Mesa's buffer is fetched twice (its size, then into a buffer of that
+- * size): the first fetch is kept for the second, on the thread that asked */
+-static _Thread_local struct {
++ * size): the first fetch is kept for the second in per-thread storage freed on thread exit. */
++struct kk_store_pending {
+    uint8_t key[64];
+    size_t key_len;
+    uint8_t *value;
+    size_t len;
+-} pending;
++};
++
++static pthread_key_t pending_key;
++static once_flag pending_key_once = ONCE_FLAG_INIT;
++static bool pending_key_ready;
++
++static void
++pending_drop_entry(struct kk_store_pending *p)
++{
++   if (!p)
++      return;
++   if (p->value)
++      store.free(p->value, p->len);
++   p->value = NULL;
++   p->len = 0;
++   p->key_len = 0;
++}
+ 
+ static void
+-pending_drop(void)
++pending_dtor(void *ptr)
++{
++   struct kk_store_pending *p = ptr;
++   pending_drop_entry(p);
++   free(p);
++}
++
++static void
++pending_key_create(void)
++{
++   pending_key_ready = pthread_key_create(&pending_key, pending_dtor) == 0;
++}
++
++static struct kk_store_pending *
++pending_get(bool create)
+ {
+-   if (pending.value)
+-      store.free(pending.value, pending.len);
+-   pending.value = NULL;
+-   pending.len = 0;
+-   pending.key_len = 0;
++   call_once(&pending_key_once, pending_key_create);
++   if (!pending_key_ready)
++      return NULL;
++   struct kk_store_pending *p = pthread_getspecific(pending_key);
++   if (!p && create) {
++      p = calloc(1, sizeof(*p));
++      if (p && pthread_setspecific(pending_key, p) != 0) {
++         free(p);
++         return NULL;
++      }
++   }
++   return p;
+ }
+ 
+ static signed long
+@@ -66,30 +105,48 @@ msl_get(const void *key, signed long key_size, void *value, signed long value_si
+ {
+    if (key_size <= 0 || value_size < 0)
+       return 0;
++
++   struct kk_store_pending *p = pending_get(false);
++   /* Cancel call (NULL, 0) from disk_cache when retry allocation fails */
++   if (value == NULL && value_size == 0) {
++      pending_drop_entry(p);
++      return 0;
++   }
++
+    uint8_t *v = NULL;
+    size_t len = 0;
+-   if (pending.value && pending.key_len == (size_t)key_size &&
+-       memcmp(pending.key, key, key_size) == 0) {
+-      v = pending.value;
+-      len = pending.len;
+-      pending.value = NULL;
+-      pending_drop();
++   if (p && p->value && p->key_len == (size_t)key_size &&
++       memcmp(p->key, key, key_size) == 0) {
++      v = p->value;
++      len = p->len;
++      p->value = NULL;
++      pending_drop_entry(p);
+    } else {
+-      pending_drop();
++      pending_drop_entry(p);
+       if (store.get(KK_STORE_MSL_NAMESPACE, key, key_size, &v, &len) != 1)
+          return 0;
+    }
+    if (len > (size_t)value_size) {
+-      if ((size_t)key_size <= sizeof(pending.key)) {
+-         memcpy(pending.key, key, key_size);
+-         pending.key_len = key_size;
+-         pending.value = v;
+-         pending.len = len;
++      if ((size_t)key_size <= sizeof(p->key)) {
++         if (!p)
++            p = pending_get(true);
++         if (p) {
++            memcpy(p->key, key, key_size);
++            p->key_len = key_size;
++            p->value = v;
++            p->len = len;
++         } else {
++            store.free(v, len);
++         }
+       } else {
+          store.free(v, len);
+       }
+       return (signed long)len;
+    }
++   if (value == NULL) {
++      store.free(v, len);
++      return 0;
++   }
+    memcpy(value, v, len);
+    store.free(v, len);
+    return (signed long)len;
+diff --git a/src/util/disk_cache.c b/src/util/disk_cache.c
+index 53f04bc17db..5b73b0e4cdf 100644
+--- a/src/util/disk_cache.c
++++ b/src/util/disk_cache.c
+@@ -537,16 +537,18 @@ blob_get_compressed(struct disk_cache *cache, const cache_key key,
+       MESA_TRACE_SCOPE("blob_get");
+       entry_size = cache->blob_get_cb(key, CACHE_KEY_SIZE, entry, max_blob_size);
+       if (entry_size > max_blob_size) {
+-         struct blob_cache_entry *larger = realloc(entry, entry_size);
+-         if (!larger) {
+-            free(entry);
++         free(entry);
++         entry = malloc(entry_size);
++         if (!entry) {
++            cache->blob_get_cb(key, CACHE_KEY_SIZE, NULL, 0);
+             return NULL;
+          }
+-         entry = larger;
+          max_blob_size = entry_size;
+          entry_size = cache->blob_get_cb(key, CACHE_KEY_SIZE, entry, max_blob_size);
+-         if (entry_size > max_blob_size)
++         if (entry_size > max_blob_size) {
++            cache->blob_get_cb(key, CACHE_KEY_SIZE, NULL, 0);
+             entry_size = 0;
++         }
+       }
+    }
+ 

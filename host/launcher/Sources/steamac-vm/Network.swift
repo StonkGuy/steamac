@@ -11,9 +11,9 @@ final class Gvproxy {
     let runDir: String
     let vfkitSocket: String
     let apiSocket: String
-    private var process: Process?
+    private var childPid: pid_t = -1
     /// Write end of the guard's lifeline pipe (closing it also stops gvproxy).
-    private var lifeline: Pipe?
+    private var lifelineWriteFD: Int32 = -1
 
     init(runDir: String) {
         self.runDir = runDir
@@ -51,41 +51,113 @@ final class Gvproxy {
         ( while read -r _ <&3; do :; done; kill $p 2>/dev/null ) &
         wait $p
         """
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/bin/sh")
-        p.arguments = ["-c", guardScript, "gvproxy", binary,
+        var pipeFDs: [Int32] = [-1, -1]
+        guard pipe(&pipeFDs) == 0 else {
+            throw OptionError("pipe: \(String(cString: strerror(errno)))")
+        }
+        _ = fcntl(pipeFDs[0], F_SETFD, FD_CLOEXEC)
+        _ = fcntl(pipeFDs[1], F_SETFD, FD_CLOEXEC)
+
+        var actions: posix_spawn_file_actions_t?
+        posix_spawn_file_actions_init(&actions)
+        defer { posix_spawn_file_actions_destroy(&actions) }
+        posix_spawn_file_actions_adddup2(&actions, pipeFDs[0], 0)
+        posix_spawn_file_actions_addopen(&actions, 1, "/dev/null", O_WRONLY, 0)
+        posix_spawn_file_actions_adddup2(&actions, 1, 2)
+
+        var attr: posix_spawnattr_t?
+        posix_spawnattr_init(&attr)
+        defer { posix_spawnattr_destroy(&attr) }
+        var defaults = sigset_t(), noMask = sigset_t()
+        sigfillset(&defaults); sigemptyset(&noMask)
+        posix_spawnattr_setsigdefault(&attr, &defaults)
+        posix_spawnattr_setsigmask(&attr, &noMask)
+        posix_spawnattr_setpgroup(&attr, 0)
+        posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK))
+
+        let args = ["/bin/sh", "-c", guardScript, "gvproxy", binary,
             "-listen-vfkit", "unixgram://" + vfkitSocket,
             "-listen", "unix://" + apiSocket,
             "-ssh-port", String(sshPort == 0 ? -1 : sshPort),
             "-log-file", runDir + "/gvproxy.log",
             "-pid-file", runDir + "/gvproxy.pid",
         ]
-        let lifeline = Pipe()
-        _ = fcntl(lifeline.fileHandleForWriting.fileDescriptor, F_SETFD, FD_CLOEXEC)
-        p.standardInput = lifeline
-        p.standardOutput = FileHandle.nullDevice
-        p.standardError = FileHandle.nullDevice
-        try p.run()
-        try? lifeline.fileHandleForReading.close()
-        process = p
-        self.lifeline = lifeline
-        // Wait for the vfkit socket (libkrun connects to it when the net device is created).
-        let deadline = Date().addingTimeInterval(10)
-        while !FileManager.default.fileExists(atPath: vfkitSocket) {
-            guard p.isRunning else {
-                // The run dir is removed on exit, so surface gvproxy's own error now.
-                let tail = ((try? String(contentsOfFile: runDir + "/gvproxy.log", encoding: .utf8)) ?? "")
-                    .split(separator: "\n").suffix(3).joined(separator: "\n  ")
-                throw OptionError("gvproxy exited (status \(p.terminationStatus))"
-                    + (sshPort == 0 ? "" : " — is 127.0.0.1:\(sshPort) already in use? (--ssh-port)") + "\n  \(tail)")
-            }
-            guard Date() < deadline else { throw OptionError("gvproxy did not create \(vfkitSocket)") }
-            usleep(20_000)
+        var cArgs = args.map { strdup($0) } + [nil]
+        defer { for p in cArgs { free(p) } }
+
+        var spawnedPid: pid_t = -1
+        let rc = posix_spawn(&spawnedPid, "/bin/sh", &actions, &attr, &cArgs, environ)
+        close(pipeFDs[0])
+        guard rc == 0 else {
+            close(pipeFDs[1])
+            throw OptionError("posix_spawn gvproxy guard: \(String(cString: strerror(rc)))")
+        }
+        childPid = spawnedPid
+        lifelineWriteFD = pipeFDs[1]
+
+        do {
+            try waitForVfkitSocket(pid: spawnedPid, sshPort: sshPort)
+        } catch {
+            stop()
+            throw error
         }
         let pid = (try? String(contentsOfFile: runDir + "/gvproxy.pid", encoding: .utf8))?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? "?"
         log("network: gvproxy \(binary) pid \(pid), guest 192.168.127.2"
             + (sshPort == 0 ? "" : ", ssh -p \(sshPort) <user>@127.0.0.1") + ", API unix://\(apiSocket)")
+    }
+
+    private func waitForVfkitSocket(pid: pid_t, sshPort: Int) throws {
+        let deadlineNs = DispatchTime.now().uptimeNanoseconds &+ 10_000_000_000
+        let kq = kqueue()
+        let dirFD = Darwin.open(runDir, O_EVTONLY | O_CLOEXEC)
+        defer {
+            if dirFD >= 0 { close(dirFD) }
+            if kq >= 0 { close(kq) }
+        }
+        if kq >= 0 {
+            _ = fcntl(kq, F_SETFD, FD_CLOEXEC)
+            var changes: [kevent] = [
+                kevent(ident: UInt(pid), filter: Int16(EVFILT_PROC),
+                       flags: UInt16(EV_ADD | EV_ENABLE | EV_ONESHOT),
+                       fflags: UInt32(NOTE_EXIT), data: 0, udata: nil)
+            ]
+            if dirFD >= 0 {
+                changes.append(kevent(ident: UInt(dirFD), filter: Int16(EVFILT_VNODE),
+                                      flags: UInt16(EV_ADD | EV_ENABLE | EV_CLEAR),
+                                      fflags: UInt32(NOTE_WRITE | NOTE_EXTEND | NOTE_ATTRIB),
+                                      data: 0, udata: nil))
+            }
+            var regCount = changes.count
+            while regCount > 0 {
+                let r = kevent(kq, &changes, Int32(regCount), nil, 0, nil)
+                if r == 0 || (r < 0 && errno != EINTR) { break }
+                regCount = changes.count
+            }
+        }
+
+        while !FileManager.default.fileExists(atPath: vfkitSocket) {
+            var st: Int32 = 0
+            let wr = waitpid(pid, &st, WNOHANG)
+            if wr == pid {
+                childPid = -1
+                let tail = ((try? String(contentsOfFile: runDir + "/gvproxy.log", encoding: .utf8)) ?? "")
+                    .split(separator: "\n").suffix(3).joined(separator: "\n  ")
+                let status = (st & 0x7f) == 0 ? (st >> 8) & 0xff : 128 + (st & 0x7f)
+                throw OptionError("gvproxy exited (status \(status))"
+                    + (sshPort == 0 ? "" : " — is 127.0.0.1:\(sshPort) already in use? (--ssh-port)") + "\n  \(tail)")
+            }
+            let now = DispatchTime.now().uptimeNanoseconds
+            guard deadlineNs > now else { throw OptionError("gvproxy did not create \(vfkitSocket)") }
+            if kq >= 0 && dirFD >= 0 {
+                let remNs = deadlineNs - now
+                var ts = timespec(tv_sec: Int(remNs / 1_000_000_000), tv_nsec: Int(remNs % 1_000_000_000))
+                var ev = kevent()
+                _ = kevent(kq, nil, 0, &ev, 1, &ts)
+            } else {
+                usleep(5_000)
+            }
+        }
     }
 
     /// gvproxy's HTTP control API over `AF_UNIX` (`UnixSocketHTTP`), without spawning subprocesses.
@@ -210,18 +282,22 @@ final class Gvproxy {
 
     /// Stop gvproxy and wait until it is gone (its ssh port is free again afterwards).
     func stop() {
-        guard let p = process else { return }
-        process = nil
+        let pid = childPid
+        childPid = -1
+        let writeFD = lifelineWriteFD
+        lifelineWriteFD = -1
         defer {
-            try? lifeline?.fileHandleForWriting.close()
-            lifeline = nil
+            if writeFD >= 0 { close(writeFD) }
         }
-        guard p.isRunning else { return }
-        kill(p.processIdentifier, SIGTERM)   // guard forwards it to gvproxy and waits for it
-        if !ProcessWait.waitForExit(pid: p.processIdentifier, timeout: 3) && p.isRunning {
-            kill(p.processIdentifier, SIGKILL)
+        guard pid > 0 else { return }
+        var st: Int32 = 0
+        if waitpid(pid, &st, WNOHANG) == pid { return }
+        kill(pid, SIGTERM)   // guard forwards it to gvproxy and waits for it
+        if !ProcessWait.waitForExit(pid: pid, timeout: 3) {
+            kill(-pid, SIGKILL)
+            kill(pid, SIGKILL)
         }
-        p.waitUntilExit()
+        while waitpid(pid, &st, 0) < 0 && errno == EINTR {}
     }
 }
 
@@ -255,19 +331,18 @@ enum UnixSocketHTTP {
 
         var one: Int32 = 1
         _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+        let fl = fcntl(fd, F_GETFL, 0)
+        if fl >= 0 { _ = fcntl(fd, F_SETFL, fl | O_NONBLOCK) }
 
-        let finiteTimeout = timeout.isFinite ? timeout : 3.0
-        let clamped = min(max(0.001, finiteTimeout), 3600.0)
-        let whole = floor(clamped)
-        var sec = Int(whole)
-        var usec = Int32(((clamped - whole) * 1_000_000).rounded())
-        if usec >= 1_000_000 {
-            sec += 1
-            usec -= 1_000_000
+        let clamped: TimeInterval
+        if timeout == .infinity {
+            clamped = 3600.0
+        } else if !timeout.isFinite || timeout < 0.001 {
+            clamped = 0.001
+        } else {
+            clamped = min(timeout, 3600.0)
         }
-        var tv = timeval(tv_sec: sec, tv_usec: usec)
-        _ = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
-        _ = setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        let deadlineNs = DispatchTime.now().uptimeNanoseconds &+ UInt64(clamped * 1_000_000_000)
 
         var addr = sockaddr_un()
         addr.sun_family = sa_family_t(AF_UNIX)
@@ -281,7 +356,7 @@ enum UnixSocketHTTP {
         }
         addr.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
 
-        try connectSocket(fd: fd, addr: &addr, socketPath: socketPath, timeout: clamped)
+        try connectSocket(fd: fd, addr: &addr, socketPath: socketPath, deadlineNs: deadlineNs)
 
         var header = "\(method) \(path) HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n"
         if let body {
@@ -290,40 +365,61 @@ enum UnixSocketHTTP {
         header += "\r\n"
         var wire = Data(header.utf8)
         if let body { wire.append(body) }
-        try writeAll(fd: fd, data: wire)
+        try writeAll(fd: fd, data: wire, deadlineNs: deadlineNs)
 
-        return try readResponse(fd: fd, maxResponseBytes: maxResponseBytes)
+        return try readResponse(fd: fd, method: method, maxResponseBytes: maxResponseBytes, deadlineNs: deadlineNs)
     }
 
-    private static func connectSocket(fd: Int32, addr: inout sockaddr_un, socketPath: String, timeout: TimeInterval) throws {
-        let rc = withUnsafePointer(to: &addr) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
-            }
-        }
-        if rc == 0 { return }
-        let err = errno
-        guard err == EINTR else {
-            throw Error(description: "connect \(socketPath): \(String(cString: strerror(err))) (errno \(err))")
-        }
-
-        // An interrupted connect(2) may continue asynchronously; wait for POLLOUT and inspect SO_ERROR.
-        let deadlineNs = DispatchTime.now().uptimeNanoseconds &+ UInt64(timeout * 1_000_000_000)
+    private static func waitPoll(fd: Int32, events: Int16, deadlineNs: UInt64, context: String) throws -> Int16 {
         while true {
             let now = DispatchTime.now().uptimeNanoseconds
             guard deadlineNs > now else {
-                throw Error(description: "connect \(socketPath): timed out")
+                throw Error(description: "\(context): timed out")
             }
             let remMs = Int32(min(Int64(Int32.max), Int64((deadlineNs - now + 999_999) / 1_000_000)))
-            var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+            var pfd = pollfd(fd: fd, events: events, revents: 0)
             let pr = Darwin.poll(&pfd, 1, remMs)
             if pr < 0 {
                 let perr = errno
                 if perr == EINTR { continue }
-                throw Error(description: "connect \(socketPath): \(String(cString: strerror(perr))) (errno \(perr))")
+                throw Error(description: "\(context): \(String(cString: strerror(perr))) (errno \(perr))")
             }
             if pr == 0 {
-                throw Error(description: "connect \(socketPath): timed out")
+                throw Error(description: "\(context): timed out")
+            }
+            return pfd.revents
+        }
+    }
+
+    private static func isSocketConnected(fd: Int32) -> (connected: Bool, err: Int32) {
+        var peer = sockaddr_un()
+        var peerLen = socklen_t(MemoryLayout<sockaddr_un>.size)
+        let gr = withUnsafeMutablePointer(to: &peer) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.getpeername(fd, $0, &peerLen)
+            }
+        }
+        return gr == 0 ? (true, 0) : (false, errno)
+    }
+
+    private static func connectSocket(fd: Int32, addr: inout sockaddr_un, socketPath: String, deadlineNs: UInt64) throws {
+        while true {
+            let rc = withUnsafePointer(to: &addr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+                }
+            }
+            if rc == 0 { return }
+            let err = errno
+            if err == EISCONN { return }
+            if err == EINTR { continue }
+            guard err == EINPROGRESS || err == EALREADY else {
+                throw Error(description: "connect \(socketPath): \(String(cString: strerror(err))) (errno \(err))")
+            }
+
+            let revents = try waitPoll(fd: fd, events: Int16(POLLOUT), deadlineNs: deadlineNs, context: "connect \(socketPath)")
+            if (revents & Int16(POLLNVAL)) != 0 {
+                throw Error(description: "connect \(socketPath): invalid socket descriptor")
             }
             var soErr: Int32 = 0
             var soLen = socklen_t(MemoryLayout<Int32>.size)
@@ -331,12 +427,20 @@ enum UnixSocketHTTP {
                 let gerr = errno
                 throw Error(description: "connect \(socketPath): \(String(cString: strerror(gerr))) (errno \(gerr))")
             }
-            if soErr == 0 || soErr == EISCONN { return }
-            throw Error(description: "connect \(socketPath): \(String(cString: strerror(soErr))) (errno \(soErr))")
+            if soErr != 0 && soErr != EISCONN {
+                throw Error(description: "connect \(socketPath): \(String(cString: strerror(soErr))) (errno \(soErr))")
+            }
+            if (revents & Int16(POLLERR)) != 0 {
+                throw Error(description: "connect \(socketPath): socket error")
+            }
+            let peer = isSocketConnected(fd: fd)
+            if peer.connected { return }
+            if peer.err == ENOTCONN { continue }
+            throw Error(description: "connect \(socketPath): \(String(cString: strerror(peer.err))) (errno \(peer.err))")
         }
     }
 
-    private static func writeAll(fd: Int32, data: Data) throws {
+    private static func writeAll(fd: Int32, data: Data, deadlineNs: UInt64) throws {
         try data.withUnsafeBytes { raw in
             guard let base = raw.baseAddress else { return }
             var offset = 0
@@ -346,7 +450,8 @@ enum UnixSocketHTTP {
                     let err = errno
                     if err == EINTR { continue }
                     if err == EAGAIN || err == EWOULDBLOCK {
-                        throw Error(description: "send timed out")
+                        _ = try waitPoll(fd: fd, events: Int16(POLLOUT), deadlineNs: deadlineNs, context: "send")
+                        continue
                     }
                     throw Error(description: "send: \(String(cString: strerror(err)))")
                 }
@@ -358,50 +463,79 @@ enum UnixSocketHTTP {
         }
     }
 
-    private static func readMore(fd: Int32, into buffer: inout Data, maxTotalBytes: Int) throws -> Bool {
-        var tmp = [UInt8](repeating: 0, count: 4096)
+    private static func readMore(
+        fd: Int32,
+        scratch: UnsafeMutablePointer<UInt8>,
+        scratchCapacity: Int,
+        into buffer: inout Data,
+        totalWireBytes: inout Int,
+        maxTotalBytes: Int,
+        deadlineNs: UInt64
+    ) throws -> Bool {
         while true {
-            let n = Darwin.recv(fd, &tmp, tmp.count, 0)
+            let n = Darwin.recv(fd, scratch, scratchCapacity, 0)
             if n < 0 {
                 let err = errno
                 if err == EINTR { continue }
                 if err == EAGAIN || err == EWOULDBLOCK {
-                    throw Error(description: "recv timed out")
+                    _ = try waitPoll(fd: fd, events: Int16(POLLIN), deadlineNs: deadlineNs, context: "recv")
+                    continue
                 }
                 throw Error(description: "recv: \(String(cString: strerror(err)))")
             }
             if n == 0 { return false }
-            guard buffer.count + n <= maxTotalBytes else {
+            guard n <= maxTotalBytes - totalWireBytes else {
                 throw Error(description: "HTTP response exceeded \(maxTotalBytes) bytes")
             }
-            buffer.append(tmp, count: n)
+            totalWireBytes += n
+            buffer.append(scratch, count: n)
             return true
         }
     }
 
-    private static func readResponse(fd: Int32, maxResponseBytes: Int) throws -> Response {
+    private static func readResponse(fd: Int32, method: String, maxResponseBytes: Int, deadlineNs: UInt64) throws -> Response {
         let limit = max(0, maxResponseBytes)
-        let maxTotal = limit + 16_384
+        let (addedTotal, overflow) = limit.addingReportingOverflow(16_384)
+        let maxTotal = overflow ? Int.max : addedTotal
+        let scratchCapacity = 16_384
+        let scratch = UnsafeMutablePointer<UInt8>.allocate(capacity: scratchCapacity)
+        defer { scratch.deallocate() }
+
         let crlfcrlf = Data("\r\n\r\n".utf8)
+        let crlf = Data("\r\n".utf8)
         var raw = Data()
-        var headerRange: Range<Data.Index>?
+        var totalWireBytes = 0
+        var status = 0
+        var lines: [String] = []
+
         while true {
-            if let found = raw.range(of: crlfcrlf) {
-                headerRange = found
-                break
+            var headerRange: Range<Data.Index>?
+            while true {
+                if let found = raw.range(of: crlfcrlf) {
+                    headerRange = found
+                    break
+                }
+                if !(try readMore(fd: fd, scratch: scratch, scratchCapacity: scratchCapacity,
+                                  into: &raw, totalWireBytes: &totalWireBytes, maxTotalBytes: maxTotal,
+                                  deadlineNs: deadlineNs)) {
+                    throw Error(description: "truncated HTTP response headers")
+                }
             }
-            if !(try readMore(fd: fd, into: &raw, maxTotalBytes: maxTotal)) {
-                throw Error(description: "truncated HTTP response headers")
+            let headerText = String(decoding: raw[..<headerRange!.lowerBound], as: UTF8.self)
+            lines = headerText.components(separatedBy: "\r\n")
+            guard let statusLine = lines.first else {
+                throw Error(description: "missing HTTP status line")
             }
-        }
-        let headerText = String(decoding: raw[..<headerRange!.lowerBound], as: UTF8.self)
-        let lines = headerText.components(separatedBy: "\r\n")
-        guard let statusLine = lines.first else {
-            throw Error(description: "missing HTTP status line")
-        }
-        let parts = statusLine.split(separator: " ", maxSplits: 2)
-        guard parts.count >= 2, parts[0].hasPrefix("HTTP/"), let status = Int(parts[1]) else {
-            throw Error(description: "invalid HTTP status line: \(statusLine)")
+            let parts = statusLine.split(separator: " ", maxSplits: 2)
+            guard parts.count >= 2, parts[0].hasPrefix("HTTP/"), let parsed = Int(parts[1]) else {
+                throw Error(description: "invalid HTTP status line: \(statusLine)")
+            }
+            raw.removeSubrange(..<headerRange!.upperBound)
+            status = parsed
+            if status >= 100 && status < 200 && status != 101 {
+                continue
+            }
+            break
         }
 
         var contentLength: Int?
@@ -412,16 +546,23 @@ enum UnixSocketHTTP {
             let val = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
             if name == "transfer-encoding", val.lowercased().contains("chunked") {
                 isChunked = true
-            } else if name == "content-length", let len = Int(val), len >= 0 {
+            } else if name == "content-length" {
+                guard let len = Int(val), len >= 0 else {
+                    throw Error(description: "invalid HTTP Content-Length: \(val)")
+                }
+                if let prev = contentLength, prev != len {
+                    throw Error(description: "conflicting HTTP Content-Length headers")
+                }
                 contentLength = len
             }
         }
 
-        var bodyBuffer = Data()
-        bodyBuffer.append(raw[headerRange!.upperBound...])
+        if method.uppercased() == "HEAD" || status == 204 || status == 304 || (status >= 100 && status < 200) {
+            return Response(status: status, body: Data())
+        }
 
+        var bodyBuffer = raw
         if isChunked {
-            let crlf = Data("\r\n".utf8)
             var decoded = Data()
             while true {
                 var lineRange: Range<Data.Index>?
@@ -430,7 +571,9 @@ enum UnixSocketHTTP {
                         lineRange = found
                         break
                     }
-                    if !(try readMore(fd: fd, into: &bodyBuffer, maxTotalBytes: maxTotal)) {
+                    if !(try readMore(fd: fd, scratch: scratch, scratchCapacity: scratchCapacity,
+                                      into: &bodyBuffer, totalWireBytes: &totalWireBytes, maxTotalBytes: maxTotal,
+                                      deadlineNs: deadlineNs)) {
                         throw Error(description: "truncated HTTP chunked header")
                     }
                 }
@@ -441,15 +584,22 @@ enum UnixSocketHTTP {
                 }
                 bodyBuffer.removeSubrange(..<lineRange!.upperBound)
                 if chunkSize == 0 {
-                    // Consume trailing CRLF (or optional trailer headers + CRLF) cleanly.
                     while bodyBuffer.count < 2 {
-                        if !(try readMore(fd: fd, into: &bodyBuffer, maxTotalBytes: maxTotal)) { break }
+                        if !(try readMore(fd: fd, scratch: scratch, scratchCapacity: scratchCapacity,
+                                          into: &bodyBuffer, totalWireBytes: &totalWireBytes, maxTotalBytes: maxTotal,
+                                          deadlineNs: deadlineNs)) {
+                            throw Error(description: "truncated HTTP chunked trailer")
+                        }
                     }
                     if bodyBuffer.starts(with: crlf) {
                         bodyBuffer.removeSubrange(..<bodyBuffer.index(bodyBuffer.startIndex, offsetBy: 2))
-                    } else if !bodyBuffer.isEmpty {
+                    } else {
                         while bodyBuffer.range(of: crlfcrlf) == nil {
-                            if !(try readMore(fd: fd, into: &bodyBuffer, maxTotalBytes: maxTotal)) { break }
+                            if !(try readMore(fd: fd, scratch: scratch, scratchCapacity: scratchCapacity,
+                                              into: &bodyBuffer, totalWireBytes: &totalWireBytes, maxTotalBytes: maxTotal,
+                                              deadlineNs: deadlineNs)) {
+                                throw Error(description: "truncated HTTP chunked trailer")
+                            }
                         }
                         if let trailerEnd = bodyBuffer.range(of: crlfcrlf)?.upperBound {
                             bodyBuffer.removeSubrange(..<trailerEnd)
@@ -462,7 +612,9 @@ enum UnixSocketHTTP {
                 }
                 let needed = chunkSize + 2
                 while bodyBuffer.count < needed {
-                    if !(try readMore(fd: fd, into: &bodyBuffer, maxTotalBytes: maxTotal)) {
+                    if !(try readMore(fd: fd, scratch: scratch, scratchCapacity: scratchCapacity,
+                                      into: &bodyBuffer, totalWireBytes: &totalWireBytes, maxTotalBytes: maxTotal,
+                                      deadlineNs: deadlineNs)) {
                         throw Error(description: "truncated HTTP chunked body")
                     }
                 }
@@ -483,20 +635,21 @@ enum UnixSocketHTTP {
                 throw Error(description: "HTTP Content-Length \(len) exceeded \(limit) bytes")
             }
             while bodyBuffer.count < len {
-                if !(try readMore(fd: fd, into: &bodyBuffer, maxTotalBytes: maxTotal)) {
+                if !(try readMore(fd: fd, scratch: scratch, scratchCapacity: scratchCapacity,
+                                  into: &bodyBuffer, totalWireBytes: &totalWireBytes, maxTotalBytes: maxTotal,
+                                  deadlineNs: deadlineNs)) {
                     throw Error(description: "truncated HTTP body (expected \(len) bytes, got \(bodyBuffer.count))")
                 }
             }
             return Response(status: status, body: Data(bodyBuffer.prefix(len)))
         }
 
-        if status == 204 || status == 304 {
-            return Response(status: status, body: Data())
-        }
         guard bodyBuffer.count <= limit else {
             throw Error(description: "HTTP response exceeded \(limit) bytes")
         }
-        while try readMore(fd: fd, into: &bodyBuffer, maxTotalBytes: maxTotal) {
+        while try readMore(fd: fd, scratch: scratch, scratchCapacity: scratchCapacity,
+                           into: &bodyBuffer, totalWireBytes: &totalWireBytes, maxTotalBytes: maxTotal,
+                           deadlineNs: deadlineNs) {
             if bodyBuffer.count > limit {
                 throw Error(description: "HTTP response exceeded \(limit) bytes")
             }
@@ -512,7 +665,14 @@ enum ProcessWait {
     /// Returns `true` if the process exited (including if already gone / `ESRCH`), `false` on timeout.
     static func waitForExit(pid: pid_t, timeout: TimeInterval) -> Bool {
         guard pid > 0 else { return true }
-        let finiteTimeout = timeout.isFinite ? max(0, timeout) : 0
+        let finiteTimeout: TimeInterval
+        if timeout == .infinity {
+            finiteTimeout = 86_400.0
+        } else if timeout.isFinite {
+            finiteTimeout = max(0, timeout)
+        } else {
+            finiteTimeout = 0
+        }
         let timeoutNs = UInt64(min(finiteTimeout, 86_400.0) * 1_000_000_000)
         let deadlineNs = DispatchTime.now().uptimeNanoseconds &+ timeoutNs
 
@@ -567,27 +727,29 @@ enum ProcessWait {
     static func waitAndReap(pid: pid_t, timeout: TimeInterval) -> Int32? {
         guard pid > 0 else { return nil }
         var st: Int32 = 0
-        let first = waitpid(pid, &st, WNOHANG)
-        if first == pid { return st }
-        if first < 0 && errno != EINTR { return nil }
-
-        guard waitForExit(pid: pid, timeout: timeout) else {
-            return waitpid(pid, &st, WNOHANG) == pid ? st : nil
+        while true {
+            let first = waitpid(pid, &st, WNOHANG)
+            if first == pid { return st }
+            if first == 0 { break }
+            if errno == EINTR { continue }
+            return nil
         }
 
-        // NOTE_EXIT can fire slightly before XNU transitions the task to SZOMB for waitpid(WNOHANG).
-        let reapDeadlineNs = DispatchTime.now().uptimeNanoseconds &+ 200_000_000
+        guard waitForExit(pid: pid, timeout: timeout) else {
+            while true {
+                let r = waitpid(pid, &st, WNOHANG)
+                if r == pid { return st }
+                if r < 0 && errno == EINTR { continue }
+                return nil
+            }
+        }
+
+        // waitForExit returned true for this direct child: waitpid(0) completes without polling.
         while true {
-            let r = waitpid(pid, &st, WNOHANG)
+            let r = waitpid(pid, &st, 0)
             if r == pid { return st }
-            if r < 0 {
-                if errno == EINTR { continue }
-                return nil
-            }
-            if DispatchTime.now().uptimeNanoseconds >= reapDeadlineNs {
-                return nil
-            }
-            usleep(1_000)
+            if r < 0 && errno == EINTR { continue }
+            return nil
         }
     }
 
