@@ -192,6 +192,19 @@ index 84e546df8f9..624fa39142d 100644
     }
     simple_mtx_unlock(&dev->residency_set.mutex);
  }
+diff --git a/src/kosmickrisp/vulkan/kk_device.h b/src/kosmickrisp/vulkan/kk_device.h
+index ddab286..e3d9c1a 100644
+--- a/src/kosmickrisp/vulkan/kk_device.h
++++ b/src/kosmickrisp/vulkan/kk_device.h
+@@ -168,6 +168,8 @@ struct kk_device {
+    /* Being compiled by the pool's workers: the device waits for them when it
+     * is destroyed */
+    uint32_t compile_running;
++   /* Threads inside kk_compile_wait / kk_compile_wait_budget: vkDestroyDevice waits */
++   uint32_t compile_waiters;
+    /* How long the draws of one one-time-submit command buffer may wait in all
+     * for programs still compiling (kk_cmd_shader_pipeline): past it a draw is
+     * not encoded and its program compiles at the head of the queue. 0 waits
 diff --git a/src/kosmickrisp/vulkan/kk_shader.c b/src/kosmickrisp/vulkan/kk_shader.c
 index 2344fccacd4..695d2153140 100644
 --- a/src/kosmickrisp/vulkan/kk_shader.c
@@ -208,7 +221,25 @@ index 2344fccacd4..695d2153140 100644
  
  static const nir_shader_compiler_options *
  kk_get_nir_options(struct vk_physical_device *vk_pdev, mesa_shader_stage stage,
-@@ -975,7 +980,7 @@ kk_shader_free(struct kk_device *dev, struct kk_shader *shader,
+@@ -895,7 +900,8 @@ static const struct vk_shader_ops kk_shader_ops;
+ 
+ static void kk_shader_free(struct kk_device *dev, struct kk_shader *shader,
+                            const VkAllocationCallbacks *pAllocator);
+ static bool kk_compile_orphan(struct kk_shader *s, bool orphan);
++static void kk_compile_wait_idle(struct kk_shader *s);
+ 
+ static void
+ kk_shader_destroy(struct vk_device *vk_dev, struct kk_shader *shader,
+@@ -919,6 +925,8 @@ kk_shader_destroy(struct vk_device *vk_dev, struct kk_shader *shader,
+       return;
+    if (compiling)
+       (void) kk_compile_wait(dev, shader);
++   if (!device_alloc)
++      kk_compile_wait_idle(shader);
+ 
+    kk_shader_free(dev, shader, pAllocator);
+ }
+@@ -975,7 +983,7 @@ kk_shader_free(struct kk_device *dev, struct kk_shader *shader,
     ralloc_free((void *)shader->pre_gs.entrypoint_name);
     ralloc_free((void *)shader->pre_gs.code);
  
@@ -217,7 +248,7 @@ index 2344fccacd4..695d2153140 100644
     if (minmax)
        kk_shader_destroy(vk_dev, minmax, &dev->vk.alloc);
     free(shader->minmax_nir_data);
-@@ -1166,6 +1171,10 @@ kk_compile_msl(struct kk_physical_device *pdev, nir_shader *nir,
+@@ -1166,6 +1174,10 @@ kk_compile_msl(struct kk_physical_device *pdev, nir_shader *nir,
      */
     ralloc_steal(NULL, (void *)entrypoint_name);
     data->entrypoint_name = (char *)entrypoint_name;
@@ -228,7 +259,7 @@ index 2344fccacd4..695d2153140 100644
  
     if (KK_DEBUG(MSL)) {
        /* The hash command buffer records name it by (kk_cb_record) */
-@@ -1559,16 +1568,17 @@ kk_metal_cache_init(struct kk_metal_cache *c, uint32_t (*hash)(const void *),
+@@ -1559,16 +1571,17 @@ kk_metal_cache_init(struct kk_metal_cache *c, uint32_t (*hash)(const void *),
  }
  
  /* Under c->lock */
@@ -250,7 +281,7 @@ index 2344fccacd4..695d2153140 100644
  }
  
  static void
-@@ -1576,28 +1586,33 @@ kk_metal_cache_finish(struct kk_metal_cache *c)
+@@ -1576,28 +1589,33 @@ kk_metal_cache_finish(struct kk_metal_cache *c)
  {
     if (c->table == NULL)
        return;
@@ -293,7 +324,7 @@ index 2344fccacd4..695d2153140 100644
     }
     void *object = NULL;
     if (entry != NULL) {
-@@ -1608,27 +1623,38 @@ kk_metal_cache_find(struct kk_metal_cache *c, void *key)
+@@ -1608,27 +1626,38 @@ kk_metal_cache_find(struct kk_metal_cache *c, void *key)
     } else {
        /* Reserve the key: the placeholder keeps anyone else off it. Out of
         * memory nothing is reserved and the caller compiles on its own. */
@@ -339,7 +370,7 @@ index 2344fccacd4..695d2153140 100644
     mtx_lock(&c->lock);
     struct hash_entry *entry = _mesa_hash_table_search(c->table, key);
     struct kk_metal_cache_entry *e = entry != NULL ? entry->data : NULL;
-@@ -1638,22 +1664,30 @@ kk_metal_cache_publish(struct kk_metal_cache *c, void *key, void *object)
+@@ -1638,22 +1667,30 @@ kk_metal_cache_publish(struct kk_metal_cache *c, void *key, void *object)
           list_del(&e->lru_link);
           list_addtail(&e->lru_link, &c->lru);
        } else {
@@ -375,7 +406,7 @@ index 2344fccacd4..695d2153140 100644
  }
  
  /* MSL libraries by the digest of their source. The pipeline keys below name
-@@ -1663,6 +1697,15 @@ struct kk_msl_library_key {
+@@ -1663,6 +1700,15 @@ struct kk_msl_library_key {
     blake3_hash source;
  };
  
@@ -391,7 +422,7 @@ index 2344fccacd4..695d2153140 100644
  static uint32_t
  kk_msl_library_key_hash(const void *key)
  {
-@@ -1701,21 +1744,37 @@ kk_metal_render_key_free(void *_key)
+@@ -1701,21 +1747,37 @@ kk_metal_render_key_free(void *_key)
     free(key);
  }
  
@@ -437,7 +468,7 @@ index 2344fccacd4..695d2153140 100644
     /* What kk_compile_graphics_pipeline puts on the Metal descriptor */
     key->topology = vs->info.vs.topology;
     memcpy(key->rt_formats, vs->info.vs.rt_formats, sizeof(key->rt_formats));
-@@ -1723,12 +1782,6 @@ kk_metal_render_key_create(struct kk_shader *vs,
+@@ -1723,12 +1785,6 @@ kk_metal_render_key_create(struct kk_shader *vs,
        vs->info.vs.has_ms ? vs->info.vs.sample_count : 1u;
     key->max_amplification =
        vs->info.vs.view_mask ? util_bitcount(vs->info.vs.view_mask) : 0u;
@@ -450,7 +481,7 @@ index 2344fccacd4..695d2153140 100644
  }
  
  static uint32_t
-@@ -1773,17 +1826,17 @@ kk_metal_compute_key_free(void *_key)
+@@ -1773,17 +1829,17 @@ kk_metal_compute_key_free(void *_key)
     free(key);
  }
  
@@ -474,7 +505,7 @@ index 2344fccacd4..695d2153140 100644
     if (key->entrypoint == NULL) {
        kk_metal_compute_key_free(key);
        return NULL;
-@@ -1853,26 +1906,29 @@ kk_metal_caches_finish(struct kk_device *dev)
+@@ -1853,26 +1909,29 @@ kk_metal_caches_finish(struct kk_device *dev)
   * Returns a reference the caller releases, like mtl_new_library does, and the
   * source's digest, which names the library in the pipeline keys. */
  static mtl_library *
@@ -514,7 +545,7 @@ index 2344fccacd4..695d2153140 100644
     return library;
  }
  
-@@ -1883,29 +1939,30 @@ kk_compile_compute_pipeline(struct kk_device *device, mtl_compiler *compiler,
+@@ -1883,29 +1942,30 @@ kk_compile_compute_pipeline(struct kk_device *device, mtl_compiler *compiler,
                              mtl_compute_pipeline_state **pipe)
  {
     blake3_hash source;
@@ -555,7 +586,7 @@ index 2344fccacd4..695d2153140 100644
        if (pipeline == NULL) {
           mtl_release(library);
           return VK_ERROR_INVALID_SHADER_NV;
-@@ -2033,6 +2090,8 @@ kk_msl_copy(struct msl_compile_data *dst, const struct msl_compile_data *src)
+@@ -2033,6 +2093,8 @@ kk_msl_copy(struct msl_compile_data *dst, const struct msl_compile_data *src)
  {
     dst->code = ralloc_strdup(NULL, src->code);
     dst->entrypoint_name = ralloc_strdup(NULL, src->entrypoint_name);
@@ -564,7 +595,7 @@ index 2344fccacd4..695d2153140 100644
  }
  
  /* Gathers pipeline metadata and stage linking into stage_infos[0] without
-@@ -2209,13 +2268,13 @@ kk_compile_graphics_pipeline(struct kk_device *device, mtl_compiler *compiler,
+@@ -2209,13 +2271,13 @@ kk_compile_graphics_pipeline(struct kk_device *device, mtl_compiler *compiler,
     const struct msl_compile_data *vs_data = &vs->msl_data[vs_stage];
     blake3_hash vs_source, fs_source;
     mtl_library *vertex_library =
@@ -580,7 +611,7 @@ index 2344fccacd4..695d2153140 100644
     if (fragment_library == NULL) {
        mtl_release(vertex_library);
        return VK_ERROR_INVALID_SHADER_NV;
-@@ -2223,16 +2282,14 @@ kk_compile_graphics_pipeline(struct kk_device *device, mtl_compiler *compiler,
+@@ -2223,16 +2285,14 @@ kk_compile_graphics_pipeline(struct kk_device *device, mtl_compiler *compiler,
  
     /* A render pipeline built from the same two programs and state is the same
      * Metal pipeline (kk_metal_caches_init) */
@@ -603,7 +634,7 @@ index 2344fccacd4..695d2153140 100644
     if (render == NULL) {
        mtl_function_descriptor *vertex_function =
           mtl_new_library_function_descriptor(vertex_library,
-@@ -2280,7 +2337,8 @@ kk_compile_graphics_pipeline(struct kk_device *device, mtl_compiler *compiler,
+@@ -2280,7 +2340,8 @@ kk_compile_graphics_pipeline(struct kk_device *device, mtl_compiler *compiler,
        mtl_release(vertex_function);
  
        /* Takes the key, which this caller no longer owns */
@@ -613,7 +644,7 @@ index 2344fccacd4..695d2153140 100644
        if (render == NULL) {
           /* Names the program for the bridge's failure line (STEAMAC-BN/BP) */
           mesa_loge("kk: render pipeline failed: %s entry %s MSL %08x, fragment "
-@@ -2836,7 +2894,6 @@ kk_compile_finished_locked(struct kk_device *dev, struct kk_shader *s,
+@@ -2836,7 +2897,6 @@ kk_compile_finished_locked(struct kk_device *dev, struct kk_shader *s,
     if (!was_queued || s->compile_item.needed_ns != 0 ||
         kk_compile_source_on_screen(&kk_pool.sched, &dev->compile_source, end_ns))
        p_atomic_inc(&kk_process_compiles_done_on_screen);
@@ -621,7 +652,7 @@ index 2344fccacd4..695d2153140 100644
  
     if (KK_DEBUG(COMPILES)) {
        const struct kk_compile_item *item = &s->compile_item;
-@@ -2855,12 +2912,15 @@ static int
+@@ -2855,12 +2915,15 @@ static int
  kk_compile_worker(void *data)
  {
     (void)data;
@@ -639,7 +670,7 @@ index 2344fccacd4..695d2153140 100644
               !kk_pool.shutdown)
           cnd_wait(&kk_pool.work, &kk_pool.mtx);
        if (item == NULL)
-@@ -2869,10 +2929,23 @@ kk_compile_worker(void *data)
+@@ -2869,10 +2932,23 @@ kk_compile_worker(void *data)
        struct kk_shader *s = container_of(item, struct kk_shader, compile_item);
        struct kk_device *dev =
           container_of(src, struct kk_device, compile_source);
@@ -664,17 +695,17 @@ index 2344fccacd4..695d2153140 100644
        /* All workers share the device's compiler: Metal compiles concurrently
         * on one MTL4Compiler as well as on several. */
        const int64_t start = os_time_get_nano();
-@@ -2881,7 +2954,8 @@ kk_compile_worker(void *data)
+@@ -2881,7 +2957,8 @@ kk_compile_worker(void *data)
  
        mtx_lock(&kk_pool.mtx);
++      p_atomic_set(&s->compile_running, false);
        kk_compile_finished_locked(dev, s, result, true, start, "a worker");
 -      if (s->compile_orphaned) {
-+      p_atomic_set(&s->compile_running, false);
 +      if (s->compile_orphaned && s->compile_waiters == 0) {
           /* Destroyed while it was queued or compiling (kk_shader_destroy) */
           mtx_unlock(&kk_pool.mtx);
           kk_shader_free(dev, s, &dev->vk.alloc);
-@@ -3008,26 +3082,29 @@ kk_compile_pool_init(struct kk_device *dev)
+@@ -3008,26 +3085,29 @@ kk_compile_pool_init(struct kk_device *dev)
  void
  kk_compile_pool_finish(struct kk_device *dev)
  {
@@ -711,12 +742,12 @@ index 2344fccacd4..695d2153140 100644
     kk_compile_source_finish(&dev->compile_source);
 +   cnd_broadcast(&kk_pool.done);
 +
-+   while (dev->compile_running != 0)
++   while (dev->compile_running != 0 || dev->compile_waiters != 0)
 +      cnd_wait(&kk_pool.done, &kk_pool.mtx);
  
     /* The last device stops the workers: the driver may be unloaded next */
     const bool join = --kk_pool.devices == 0 && kk_pool.thread_count != 0;
-@@ -3041,6 +3118,10 @@ kk_compile_pool_finish(struct kk_device *dev)
+@@ -3041,6 +3121,10 @@ kk_compile_pool_finish(struct kk_device *dev)
     }
     mtx_unlock(&kk_pool.mtx);
  
@@ -727,7 +758,7 @@ index 2344fccacd4..695d2153140 100644
     if (join) {
        for (uint32_t i = 0; i < thread_count; i++)
           thrd_join(threads[i], NULL);
-@@ -3059,18 +3140,21 @@ kk_compile_device_submitted(struct kk_device *dev)
+@@ -3059,18 +3143,34 @@ kk_compile_device_submitted(struct kk_device *dev)
     p_atomic_set(&dev->compile_source.last_submit_ns, os_time_get_nano());
  }
  
@@ -753,9 +784,22 @@ index 2344fccacd4..695d2153140 100644
 -   return compiling;
 +   return busy;
  }
++
++/* Custom external-allocator destroy path: wait until queued/running work and
++ * every other waiter are completely out before freeing with pAllocator. */
++static void
++kk_compile_wait_idle(struct kk_shader *s)
++{
++   mtx_lock(&kk_pool.mtx);
++   while (s->compile_item.queued ||
++          p_atomic_read(&s->compile_running) ||
++          s->compile_waiters != 0)
++      cnd_wait(&kk_pool.done, &kk_pool.mtx);
++   mtx_unlock(&kk_pool.mtx);
++}
  
  void
-@@ -3078,11 +3162,11 @@ kk_compile_enqueue(struct kk_device *dev, struct kk_shader *s)
+@@ -3078,11 +3178,11 @@ kk_compile_enqueue(struct kk_device *dev, struct kk_shader *s)
  {
     const uint32_t bytes = kk_program_msl_bytes(s);
     mtx_lock(&kk_pool.mtx);
@@ -770,11 +814,12 @@ index 2344fccacd4..695d2153140 100644
        kk_compile_counted_queued(dev);
        cnd_signal(&kk_pool.work);
     }
-@@ -3098,27 +3182,31 @@ kk_compile_wait_budget(struct kk_device *dev, struct kk_shader *s,
+@@ -3098,27 +3198,35 @@ kk_compile_wait_budget(struct kk_device *dev, struct kk_shader *s,
  
     const uint32_t bytes = kk_program_msl_bytes(s);
     mtx_lock(&kk_pool.mtx);
 +   s->compile_waiters++;
++   dev->compile_waiters++;
     const int64_t start = os_time_get_nano();
 -   if (!s->compile_running && !s->compile_done) {
 +   if (!p_atomic_read(&s->compile_running) && !s->compile_done &&
@@ -794,6 +839,9 @@ index 2344fccacd4..695d2153140 100644
        if (!s->compile_item.queued) {
           /* No worker will take it (no memory to queue it): compile it here */
 +         s->compile_waiters--;
++         dev->compile_waiters--;
++         if (s->compile_waiters == 0 || dev->compile_waiters == 0)
++            cnd_broadcast(&kk_pool.done);
           mtx_unlock(&kk_pool.mtx);
           return kk_compile_wait(dev, s);
        }
@@ -806,7 +854,7 @@ index 2344fccacd4..695d2153140 100644
          now = os_time_get_nano()) {
        struct timespec until;
        timespec_get(&until, TIME_UTC);
-@@ -3129,8 +3217,17 @@ kk_compile_wait_budget(struct kk_device *dev, struct kk_shader *s,
+@@ -3129,8 +3237,29 @@ kk_compile_wait_budget(struct kk_device *dev, struct kk_shader *s,
     }
     *budget_ns = MAX2(*budget_ns - (os_time_get_nano() - start), 0);
  
@@ -819,13 +867,25 @@ index 2344fccacd4..695d2153140 100644
 +   const bool free_orphan =
 +      orphaned && !s->compile_item.queued &&
 +      !p_atomic_read(&s->compile_running) && s->compile_waiters == 0;
-    mtx_unlock(&kk_pool.mtx);
-+   if (free_orphan)
++   if (free_orphan) {
++      /* Keep dev->compile_waiters > 0 until kk_shader_free(dev, ...) returns. */
++      mtx_unlock(&kk_pool.mtx);
 +      kk_shader_free(dev, s, &dev->vk.alloc);
++      mtx_lock(&kk_pool.mtx);
++      dev->compile_waiters--;
++      if (dev->compile_waiters == 0)
++         cnd_broadcast(&kk_pool.done);
++      mtx_unlock(&kk_pool.mtx);
++      return result;
++   }
++   dev->compile_waiters--;
++   if (s->compile_waiters == 0 || dev->compile_waiters == 0)
++      cnd_broadcast(&kk_pool.done);
+    mtx_unlock(&kk_pool.mtx);
     return result;
  }
  
-@@ -3141,53 +3238,55 @@ kk_compile_wait(struct kk_device *dev, struct kk_shader *s)
+@@ -3141,53 +3270,58 @@ kk_compile_wait(struct kk_device *dev, struct kk_shader *s)
        return VK_SUCCESS;
  
     mtx_lock(&kk_pool.mtx);
@@ -840,6 +900,7 @@ index 2344fccacd4..695d2153140 100644
 -      s->compile_running = true;
 -      mtx_unlock(&kk_pool.mtx);
 +   s->compile_waiters++;
++   dev->compile_waiters++;
 +   bool compiled_inline = false;
 +   while (!s->compile_done && !s->compile_orphaned) {
 +      if (s->compile_item.queued || !p_atomic_read(&s->compile_running)) {
@@ -873,9 +934,9 @@ index 2344fccacd4..695d2153140 100644
 -   }
 -   while (!s->compile_done && s->compile_running)
 +         mtx_lock(&kk_pool.mtx);
++         p_atomic_set(&s->compile_running, false);
 +         kk_compile_finished_locked(
 +            dev, s, result, was_queued, start, "the thread that needed it");
-+         p_atomic_set(&s->compile_running, false);
 +         break;
 +      }
        cnd_wait(&kk_pool.done, &kk_pool.mtx);
@@ -903,25 +964,27 @@ index 2344fccacd4..695d2153140 100644
 +      orphaned && !s->compile_item.queued &&
 +      !p_atomic_read(&s->compile_running) && s->compile_waiters == 0;
 +   if (free_orphan) {
++      /* Keep dev->compile_waiters (and inline dev->compile_running) > 0 across free. */
 +      mtx_unlock(&kk_pool.mtx);
        kk_shader_free(dev, s, &dev->vk.alloc);
-+      if (compiled_inline) {
-+         mtx_lock(&kk_pool.mtx);
++      mtx_lock(&kk_pool.mtx);
++      if (compiled_inline)
 +         dev->compile_running--;
-+         cnd_broadcast(&kk_pool.done);
-+         mtx_unlock(&kk_pool.mtx);
-+      }
++      dev->compile_waiters--;
++      cnd_broadcast(&kk_pool.done);
++      mtx_unlock(&kk_pool.mtx);
 +      return result;
 +   }
-+   if (compiled_inline) {
++   if (compiled_inline)
 +      dev->compile_running--;
++   dev->compile_waiters--;
++   if (compiled_inline || s->compile_waiters == 0 || dev->compile_waiters == 0)
 +      cnd_broadcast(&kk_pool.done);
-+   }
 +   mtx_unlock(&kk_pool.mtx);
     return result;
  }
  
-@@ -3517,7 +3616,8 @@ static struct kk_shader *
+@@ -3517,7 +3651,8 @@ static struct kk_shader *
  kk_shader_ensure_minmax(struct kk_device *dev, struct kk_shader *shader,
                          VkResult *result_out)
  {
@@ -931,7 +994,7 @@ index 2344fccacd4..695d2153140 100644
     if (likely(minmax != NULL)) {
        if (result_out)
           *result_out = VK_SUCCESS;
-@@ -3525,7 +3625,8 @@ kk_shader_ensure_minmax(struct kk_device *dev, struct kk_shader *shader,
+@@ -3525,7 +3660,8 @@ kk_shader_ensure_minmax(struct kk_device *dev, struct kk_shader *shader,
     }
  
     mtx_lock(&dev->minmax_mtx);
@@ -941,7 +1004,7 @@ index 2344fccacd4..695d2153140 100644
            shader->minmax_building)
        cnd_wait(&dev->minmax_cnd, &dev->minmax_mtx);
  
-@@ -3557,7 +3658,7 @@ kk_shader_ensure_minmax(struct kk_device *dev, struct kk_shader *shader,
+@@ -3557,7 +3693,7 @@ kk_shader_ensure_minmax(struct kk_device *dev, struct kk_shader *shader,
     shader->minmax_building = false;
     shader->minmax_build_result = build_res;
     if (minmax != NULL)
@@ -950,7 +1013,7 @@ index 2344fccacd4..695d2153140 100644
     cnd_broadcast(&dev->minmax_cnd);
     mtx_unlock(&dev->minmax_mtx);
  
-@@ -3652,7 +3753,7 @@ kk_compile_shaders_impl(struct vk_device *device, uint32_t shader_count,
+@@ -3652,7 +3788,7 @@ kk_compile_shaders_impl(struct vk_device *device, uint32_t shader_count,
              /* The VS or CS has the program now */
              for (uint32_t i = 1; i < minmax_total; i++)
                 kk_shader_destroy(&dev->vk, minmax_shaders[i], &dev->vk.alloc);
@@ -959,7 +1022,7 @@ index 2344fccacd4..695d2153140 100644
           }
        } else {
           /* Unpredicted minmax: run only pre-MSL NIR lowering now and defer
-@@ -3672,7 +3773,9 @@ kk_compile_shaders_impl(struct vk_device *device, uint32_t shader_count,
+@@ -3672,7 +3808,9 @@ kk_compile_shaders_impl(struct vk_device *device, uint32_t shader_count,
        if (minmax_first && KK_DEBUG(MINMAX))
           mesa_logi("kk: min/max emulating program of a pipeline compiled at "
                     "creation (a set has a reduction sampler)");
@@ -970,7 +1033,7 @@ index 2344fccacd4..695d2153140 100644
     }
  
     /* The VS has the pipeline data now, so free the generated shaders. */
-@@ -3792,12 +3895,13 @@ kk_shader_serialize(struct vk_device *vk_dev, const struct vk_shader *vk_shader,
+@@ -3792,12 +3930,13 @@ kk_shader_serialize(struct vk_device *vk_dev, const struct vk_shader *vk_shader,
           blob_write_bytes(blob, shader->minmax_nir_data,
                            shader->minmax_nir_size);
        } else {
@@ -986,7 +1049,7 @@ index 2344fccacd4..695d2153140 100644
           }
        }
     }
-@@ -3824,6 +3928,12 @@ kk_msl_deserialize(struct blob_reader *blob, struct msl_compile_data *data)
+@@ -3824,6 +3963,12 @@ kk_msl_deserialize(struct blob_reader *blob, struct msl_compile_data *data)
     if (blob->overrun)
        return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
  
@@ -999,7 +1062,7 @@ index 2344fccacd4..695d2153140 100644
     return VK_SUCCESS;
  }
  
-@@ -3900,7 +4010,7 @@ kk_deserialize_shader(struct vk_device *vk_dev, struct blob_reader *blob,
+@@ -3900,7 +4045,7 @@ kk_deserialize_shader(struct vk_device *vk_dev, struct blob_reader *blob,
           }
           minmax->info = info;
           minmax->info.minmax_sets = 0u;
@@ -1008,12 +1071,10 @@ index 2344fccacd4..695d2153140 100644
           result = kk_program_deserialize(blob, minmax);
           if (result != VK_SUCCESS)
              goto fail;
-@@ -3918,33 +4028,27 @@ kk_deserialize_shader(struct vk_device *vk_dev, struct blob_reader *blob,
+@@ -3918,33 +4063,25 @@ kk_deserialize_shader(struct vk_device *vk_dev, struct blob_reader *blob,
           }
           memcpy(shader->minmax_nir_data, nir_bytes, nir_size);
           shader->minmax_nir_size = nir_size;
-+      } else if (kind == KK_MINMAX_SERIAL_NONE) {
-+         shader->info.minmax_sets = 0u;
        } else {
           result = VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
           goto fail;
@@ -1055,7 +1116,7 @@ index 2344fccacd4..695d2153140 100644
        kk_compile_enqueue(dev, queued);
     }
  
-@@ -4042,7 +4146,7 @@ kk_cmd_shader_pipeline(struct kk_cmd_buffer *cmd, struct kk_shader *shader,
+@@ -4042,7 +4179,7 @@ kk_cmd_shader_pipeline(struct kk_cmd_buffer *cmd, struct kk_shader *shader,
         * (Metal validation asserts on that). */
        /* A queued creation compile may still be running: waiting for it is
         * not a lazy compile of the other program (and must not be logged as one). */
@@ -1064,7 +1125,7 @@ index 2344fccacd4..695d2153140 100644
           mesa_logi("kk: %s program of a pipeline compiled on first use",
                     program != shader ? "min/max emulating" : "plain");
        VkResult result;
-@@ -4067,7 +4171,7 @@ kk_cmd_shader_pipeline(struct kk_cmd_buffer *cmd, struct kk_shader *shader,
+@@ -4067,7 +4204,7 @@ kk_cmd_shader_pipeline(struct kk_cmd_buffer *cmd, struct kk_shader *shader,
        } else {
           /* What the wait is for: compiling it here (queued or never queued) or
            * a worker that has it */
@@ -1073,7 +1134,7 @@ index 2344fccacd4..695d2153140 100644
           const int64_t start = os_time_get_nano();
           result = kk_compile_wait(dev, program);
           const double ms = (os_time_get_nano() - start) / 1e6;
-@@ -4079,9 +4183,14 @@ kk_cmd_shader_pipeline(struct kk_cmd_buffer *cmd, struct kk_shader *shader,
+@@ -4079,9 +4216,14 @@ kk_cmd_shader_pipeline(struct kk_cmd_buffer *cmd, struct kk_shader *shader,
                        cmd->one_time_submit ? "" : ", reusable command buffer");
        }
        if (result != VK_SUCCESS) {
@@ -1137,7 +1198,7 @@ index 3bf17ab5c62..0c284f2e91a 100644
  #include <string.h>
  
  #include "c11/threads.h"
-@@ -43,22 +45,59 @@ kk_shader_store_available(void)
+@@ -43,22 +45,66 @@ kk_shader_store_available(void)
  }
  
  /* A value too large for Mesa's buffer is fetched twice (its size, then into a buffer of that
@@ -1180,6 +1241,13 @@ index 3bf17ab5c62..0c284f2e91a 100644
 +static void
 +pending_key_create(void)
 +{
++   /* Pin the dylib before registering a pthread TLS destructor so an unload
++    * cannot leave pending_dtor pointing at unmapped code on thread exit. */
++#if defined(RTLD_NOLOAD) && defined(RTLD_NODELETE)
++   Dl_info dli;
++   if (dladdr((const void *)pending_dtor, &dli) && dli.dli_fname)
++      (void)dlopen(dli.dli_fname, RTLD_NOLOAD | RTLD_NODELETE);
++#endif
 +   pending_key_ready = pthread_key_create(&pending_key, pending_dtor) == 0;
 +}
 +
@@ -1206,7 +1274,7 @@ index 3bf17ab5c62..0c284f2e91a 100644
  }
  
  static signed long
-@@ -66,30 +105,48 @@ msl_get(const void *key, signed long key_size, void *value, signed long value_si
+@@ -66,30 +112,48 @@ msl_get(const void *key, signed long key_size, void *value, signed long value_si
  {
     if (key_size <= 0 || value_size < 0)
        return 0;
@@ -1271,7 +1339,7 @@ diff --git a/src/util/disk_cache.c b/src/util/disk_cache.c
 index 53f04bc17db..5b73b0e4cdf 100644
 --- a/src/util/disk_cache.c
 +++ b/src/util/disk_cache.c
-@@ -537,16 +537,18 @@ blob_get_compressed(struct disk_cache *cache, const cache_key key,
+@@ -537,14 +537,20 @@ blob_get_compressed(struct disk_cache *cache, const cache_key key,
        MESA_TRACE_SCOPE("blob_get");
        entry_size = cache->blob_get_cb(key, CACHE_KEY_SIZE, entry, max_blob_size);
        if (entry_size > max_blob_size) {
@@ -1281,9 +1349,11 @@ index 53f04bc17db..5b73b0e4cdf 100644
 +         free(entry);
 +         entry = malloc(entry_size);
 +         if (!entry) {
++            /* Cancels any staged oversized-value entry in KK's custom callback;
++             * standard EGL_ANDROID_blob_cache callbacks treat (NULL, 0) as a query. */
 +            cache->blob_get_cb(key, CACHE_KEY_SIZE, NULL, 0);
-             return NULL;
-          }
++            return NULL;
++         }
 -         entry = larger;
           max_blob_size = entry_size;
           entry_size = cache->blob_get_cb(key, CACHE_KEY_SIZE, entry, max_blob_size);

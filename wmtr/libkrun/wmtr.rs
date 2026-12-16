@@ -11,8 +11,8 @@
 //! of an EXECBUFFER applies to its fence; WAITs of an EXECBUFFER without a fence are dropped.
 //!
 //! Each (context, ring) is an in-order timeline for libkrun and the guest: signalling a fence
-//! retires every earlier fence on its ring. Reply slots share rings (slot s waits on ring
-//! 1 + s % 62, events and slots >= 64 on ring 63, as the guest maps them), so fences on a ring
+//! retires every earlier fence on its ring. Reply slots share rings (slot < 62 waits on ring
+//! 1 + slot, events and slots >= 62 on ring 63, as the guest maps them), so fences on a ring
 //! are completed strictly in FIFO order: a fence whose condition already holds waits behind an
 //! earlier one that is still pending.
 //!
@@ -45,7 +45,9 @@ const WMTR_VGPU_WAIT: u32 = 3;
 const CMD_SIZE: usize = 24;
 /// Blob ids are wmtr blob numbers 0..MAX_BLOBS (0 is the ring); each id is created once.
 const MAX_BLOBS: u64 = 1024;
-/// Largest blob, advertised to the guest as max_blob in the capset.
+const MAX_BLOBS_USIZE: usize = MAX_BLOBS as usize;
+/// Largest blob, advertised to the guest as max_blob in the capset (below 4 GiB so
+/// 32-bit byte sizes in wmtr_free_entry and WMTR_REF_ARENA never truncate to 0).
 const MAX_BLOB_SIZE: u64 = (4u64 << 30) - 16384;
 
 /// Version of the interface between this context and the host library: the exported functions
@@ -196,13 +198,28 @@ fn ring_for_slot(slot: u32) -> usize {
     if slot < 62 { 1 + slot as usize } else { 63 }
 }
 
+struct Waiters {
+    rings: [VecDeque<Waiter>; 64],
+    custom: BTreeMap<u8, VecDeque<Waiter>>,
+}
+
+impl Waiters {
+    fn new() -> Self {
+        Self {
+            rings: std::array::from_fn(|_| VecDeque::new()),
+            custom: BTreeMap::new(),
+        }
+    }
+}
+
 /// State shared with the executor's callbacks (which run on executor/dispatch threads).
 struct Shared {
     lib: HostLib,
-    blob_ptrs: Box<[AtomicUsize; MAX_BLOBS as usize]>,
-    blob_sizes: Box<[AtomicU64; MAX_BLOBS as usize]>,
-    /// Fences not yet completed, per ring (0..64), in submission order.
-    waiters: Mutex<Box<[VecDeque<Waiter>; 64]>>,
+    blob_gens: Box<[AtomicU64; MAX_BLOBS_USIZE]>,
+    blob_ptrs: Box<[AtomicUsize; MAX_BLOBS_USIZE]>,
+    blob_sizes: Box<[AtomicU64; MAX_BLOBS_USIZE]>,
+    /// Fences not yet completed, per ring, in submission order.
+    waiters: Mutex<Waiters>,
     host: Mutex<usize>,
     fence_handler: RutabagaFenceHandler,
 }
@@ -210,7 +227,7 @@ struct Shared {
 extern "C" fn cb_blob_ptr(ctx: *mut c_void, blob: u32, size: *mut u64) -> *mut c_void {
     // SAFETY: ctx is the Shared the context keeps alive until the executor is destroyed.
     let s = unsafe { &*(ctx as *const Shared) };
-    match s.blob_get(blob) {
+    match s.blob(blob) {
         Some((p, n)) => {
             // SAFETY: size points to the caller's u64.
             unsafe { *size = n };
@@ -223,41 +240,40 @@ extern "C" fn cb_blob_ptr(ctx: *mut c_void, blob: u32, size: *mut u64) -> *mut c
 extern "C" fn cb_wake(ctx: *mut c_void, slot: u32) {
     // SAFETY: as above.
     let s = unsafe { &*(ctx as *const Shared) };
-    if slot == u32::MAX {
-        s.signal_ready();
-    } else {
-        s.signal_ready_ring(ring_for_slot(slot));
-    }
+    s.signal_ready_slot(slot);
 }
 
 impl Shared {
-    fn blob_get(&self, blob: u32) -> Option<(usize, u64)> {
+    /// Lock-free per-slot seqlock read so `(ptr, size)` can never tear across attach/detach.
+    fn blob(&self, blob: u32) -> Option<(usize, u64)> {
         let idx = blob as usize;
-        if idx >= MAX_BLOBS as usize {
+        if idx >= MAX_BLOBS_USIZE {
             return None;
         }
-        let p = self.blob_ptrs[idx].load(Ordering::Acquire);
-        if p == 0 {
-            return None;
+        loop {
+            let g1 = self.blob_gens[idx].load(Ordering::Acquire);
+            if (g1 & 1) != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let ptr = self.blob_ptrs[idx].load(Ordering::Relaxed);
+            let size = self.blob_sizes[idx].load(Ordering::Relaxed);
+            std::sync::atomic::fence(Ordering::Acquire);
+            let g2 = self.blob_gens[idx].load(Ordering::Relaxed);
+            if g1 == g2 {
+                return (ptr != 0 && size != 0).then_some((ptr, size));
+            }
         }
-        let n = self.blob_sizes[idx].load(Ordering::Acquire);
-        Some((p, n))
     }
 
-    fn blob_set(&self, blob: u32, ptr: usize, size: u64) {
+    fn blob_store(&self, blob: u32, ptr: usize, size: u64) {
         let idx = blob as usize;
-        self.blob_sizes[idx].store(size, Ordering::Release);
-        self.blob_ptrs[idx].store(ptr, Ordering::Release);
-    }
-
-    fn blob_clear_if(&self, blob: u32, ptr: usize, size: u64) {
-        let idx = blob as usize;
-        if idx < MAX_BLOBS as usize
-            && self.blob_ptrs[idx].load(Ordering::Acquire) == ptr
-            && self.blob_sizes[idx].load(Ordering::Acquire) == size
-        {
-            self.blob_ptrs[idx].store(0, Ordering::Release);
-        }
+        let g = self.blob_gens[idx].load(Ordering::Relaxed);
+        self.blob_gens[idx].store(g.wrapping_add(1), Ordering::Relaxed);
+        std::sync::atomic::fence(Ordering::SeqCst);
+        self.blob_sizes[idx].store(size, Ordering::Relaxed);
+        self.blob_ptrs[idx].store(ptr, Ordering::Relaxed);
+        self.blob_gens[idx].store(g.wrapping_add(2), Ordering::Release);
     }
 
     /// The executor's progress on `slot`, 0 once teardown has begun. The handle lock is held
@@ -281,13 +297,44 @@ impl Shared {
         }
     }
 
-    /// A reply arrived on one ring: collect its ready fences under lock, signal outside.
-    fn signal_ready_ring(&self, ring: usize) {
+    fn collect_custom_ready(&self, waiters: &mut Waiters, out: &mut Vec<RutabagaFence>) {
+        if waiters.custom.is_empty() {
+            return;
+        }
+        let mut empty = Vec::new();
+        for (&ring, queue) in &mut waiters.custom {
+            self.collect_ready(queue, out);
+            if queue.is_empty() {
+                empty.push(ring);
+            }
+        }
+        for ring in empty {
+            waiters.custom.remove(&ring);
+        }
+    }
+
+    /// A reply arrived on `slot`: collect ready fences under lock, signal outside.
+    fn signal_ready_slot(&self, slot: u32) {
+        if slot == u32::MAX {
+            self.signal_ready();
+            return;
+        }
         let mut ready = Vec::new();
         {
-            let mut rings = self.waiters.lock().unwrap();
-            let idx = ring.min(63);
-            self.collect_ready(&mut rings[idx], &mut ready);
+            let mut waiters = self.waiters.lock().unwrap();
+            let ring = ring_for_slot(slot);
+            self.collect_ready(&mut waiters.rings[ring], &mut ready);
+            if !waiters.rings[0].is_empty() {
+                self.collect_ready(&mut waiters.rings[0], &mut ready);
+            }
+            // Compatibility for legacy guests waiting for slot 62/63 on ring 1+(slot%62).
+            if slot == 62 || slot == 63 {
+                let compat = 1 + (slot as usize % 62);
+                if compat != ring && !waiters.rings[compat].is_empty() {
+                    self.collect_ready(&mut waiters.rings[compat], &mut ready);
+                }
+            }
+            self.collect_custom_ready(&mut waiters, &mut ready);
         }
         for fence in ready {
             self.fence_handler.call(fence);
@@ -298,10 +345,11 @@ impl Shared {
     fn signal_ready(&self) {
         let mut ready = Vec::new();
         {
-            let mut rings = self.waiters.lock().unwrap();
-            for queue in rings.iter_mut() {
+            let mut waiters = self.waiters.lock().unwrap();
+            for queue in &mut waiters.rings {
                 self.collect_ready(queue, &mut ready);
             }
+            self.collect_custom_ready(&mut waiters, &mut ready);
         }
         for fence in ready {
             self.fence_handler.call(fence);
@@ -345,7 +393,7 @@ impl RutabagaContext for WmtrContext {
             return Err(RutabagaError::SpecViolation("wmtr: bad blob"));
         }
         let blob = id as u32;
-        if self.shared.blob_get(blob).is_some() {
+        if self.shared.blob(blob).is_some() {
             return Err(RutabagaError::SpecViolation("wmtr: blob id in use"));
         }
         let reuse = self
@@ -354,8 +402,8 @@ impl RutabagaContext for WmtrContext {
             .position(|&(_, sz)| sz == size)
             .map(|idx| self.freed_maps.swap_remove(idx));
         let name = CString::new(format!("/wmtr.{}.{}.{}", std::process::id(), resource_id, blob)).unwrap();
-        // SAFETY: plain POSIX shm calls; every result is checked.
-        let (fd, ptr) = unsafe {
+        // SAFETY: plain POSIX shm calls; every result is checked. Never munmap before Drop.
+        let (fd, ptr, tracked_already) = unsafe {
             let fd = libc::shm_open(name.as_ptr(), libc::O_RDWR | libc::O_CREAT | libc::O_EXCL, 0o600);
             if fd < 0 {
                 if let Some(slot) = reuse {
@@ -371,22 +419,51 @@ impl RutabagaContext for WmtrContext {
                 }
                 return Err(RutabagaError::SpecViolation("wmtr: ftruncate failed"));
             }
-            let (addr, flags) = match reuse {
-                Some((va, _)) => (va as *mut c_void, libc::MAP_SHARED | libc::MAP_FIXED),
-                None => (std::ptr::null_mut(), libc::MAP_SHARED),
-            };
-            let p = libc::mmap(addr, size as usize, libc::PROT_READ | libc::PROT_WRITE, flags, fd, 0);
-            if p == libc::MAP_FAILED {
-                libc::close(fd);
-                if let Some(slot) = reuse {
-                    self.freed_maps.push(slot);
+            if let Some((va, _)) = reuse {
+                let p = libc::mmap(
+                    va as *mut c_void,
+                    size as usize,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_SHARED | libc::MAP_FIXED,
+                    fd,
+                    0,
+                );
+                if p != libc::MAP_FAILED {
+                    (fd, p as usize, true)
+                } else {
+                    // Keep the existing anonymous overlay mapped in self.maps; allocate a fresh VA.
+                    let p2 = libc::mmap(
+                        std::ptr::null_mut(),
+                        size as usize,
+                        libc::PROT_READ | libc::PROT_WRITE,
+                        libc::MAP_SHARED,
+                        fd,
+                        0,
+                    );
+                    if p2 == libc::MAP_FAILED {
+                        libc::close(fd);
+                        return Err(RutabagaError::SpecViolation("wmtr: mmap failed"));
+                    }
+                    (fd, p2 as usize, false)
                 }
-                return Err(RutabagaError::SpecViolation("wmtr: mmap failed"));
+            } else {
+                let p = libc::mmap(
+                    std::ptr::null_mut(),
+                    size as usize,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_SHARED,
+                    fd,
+                    0,
+                );
+                if p == libc::MAP_FAILED {
+                    libc::close(fd);
+                    return Err(RutabagaError::SpecViolation("wmtr: mmap failed"));
+                }
+                (fd, p as usize, false)
             }
-            (fd, p as usize)
         };
-        self.shared.blob_set(blob, ptr, size);
-        if reuse.is_none() {
+        self.shared.blob_store(blob, ptr, size);
+        if !tracked_already {
             self.maps.push((ptr, size));
         }
         self.resource_blobs.insert(resource_id, (blob, ptr, size));
@@ -443,7 +520,9 @@ impl RutabagaContext for WmtrContext {
             return; // the ring lives as long as the executor
         }
         self.resource_blobs.remove(&resource.resource_id);
-        self.shared.blob_clear_if(blob, ptr, size);
+        if self.shared.blob(blob) == Some((ptr, size)) {
+            self.shared.blob_store(blob, 0, 0);
+        }
         // SAFETY: replaces this context's own mapping of the blob, which nothing else refers to.
         let p = unsafe {
             libc::mmap(
@@ -468,10 +547,20 @@ impl RutabagaContext for WmtrContext {
         // takes this lock in cb_wake, so a reply cannot slip between the push and the check.
         let mut ready = Vec::new();
         {
-            let mut rings = self.shared.waiters.lock().unwrap();
-            let queue = &mut rings[(fence.ring_idx as usize).min(63)];
-            queue.push_back(Waiter { fence, wait });
-            self.shared.collect_ready(queue, &mut ready);
+            let mut waiters = self.shared.waiters.lock().unwrap();
+            let ring = fence.ring_idx as usize;
+            if ring < 64 {
+                let queue = &mut waiters.rings[ring];
+                queue.push_back(Waiter { fence, wait });
+                self.shared.collect_ready(queue, &mut ready);
+            } else {
+                let queue = waiters.custom.entry(fence.ring_idx).or_default();
+                queue.push_back(Waiter { fence, wait });
+                self.shared.collect_ready(queue, &mut ready);
+                if queue.is_empty() {
+                    waiters.custom.remove(&fence.ring_idx);
+                }
+            }
         }
         for fence in ready {
             self.shared.fence_handler.call(fence);
@@ -495,7 +584,7 @@ impl WmtrContext {
                     if !self.host().is_null() {
                         return Err(RutabagaError::SpecViolation("wmtr: ring already started"));
                     }
-                    let ring = match self.shared.blob_get(0) {
+                    let ring = match self.shared.blob(0) {
                         Some((p, n)) if n >= self.shared.lib.ring_bytes => p,
                         // the guest sizes blob 0; the executor reads and writes the ring at fixed
                         // offsets up to its layout, so a shorter blob never reaches it
@@ -541,10 +630,17 @@ impl Drop for WmtrContext {
             unsafe { (self.shared.lib.destroy)(h) };
         }
         // complete anything still waiting (in ring order, outside the waiter lock) so guest pollers do not hang
-        let remaining: Vec<RutabagaFence> = {
-            let mut rings = self.shared.waiters.lock().unwrap();
-            rings.iter_mut().flat_map(|q| q.drain(..).map(|w| w.fence)).collect()
-        };
+        let mut remaining = Vec::new();
+        {
+            let mut waiters = self.shared.waiters.lock().unwrap();
+            for queue in &mut waiters.rings {
+                remaining.extend(queue.drain(..).map(|w| w.fence));
+            }
+            for queue in waiters.custom.values_mut() {
+                remaining.extend(queue.drain(..).map(|w| w.fence));
+            }
+            waiters.custom.clear();
+        }
         for fence in remaining {
             self.shared.fence_handler.call(fence);
         }
@@ -611,9 +707,10 @@ impl Wmtr {
         WmtrContext {
             shared: Arc::new(Shared {
                 lib: self.lib,
-                blob_ptrs: Box::new([const { AtomicUsize::new(0) }; MAX_BLOBS as usize]),
-                blob_sizes: Box::new([const { AtomicU64::new(0) }; MAX_BLOBS as usize]),
-                waiters: Mutex::new(Box::new([const { VecDeque::new() }; 64])),
+                blob_gens: Box::new([const { AtomicU64::new(0) }; MAX_BLOBS_USIZE]),
+                blob_ptrs: Box::new([const { AtomicUsize::new(0) }; MAX_BLOBS_USIZE]),
+                blob_sizes: Box::new([const { AtomicU64::new(0) }; MAX_BLOBS_USIZE]),
+                waiters: Mutex::new(Waiters::new()),
                 host: Mutex::new(0),
                 fence_handler,
             }),
@@ -880,11 +977,11 @@ mod tests {
         let (comp, handler) = component(Arc::new(Mutex::new(Vec::new())));
         let mut ctx = comp.new_context(handler);
         ctx.context_create_blob(11, blob(0, 65536), None).unwrap();
-        let ring = ctx.shared.blob_get(0).unwrap();
+        let ring = ctx.shared.blob(0).unwrap();
         assert!(ctx.context_create_blob(12, blob(0, 65536), None).is_err());
         assert!(ctx.context_create_blob(13, blob(1 << 32, 4096), None).is_err());
         assert!(ctx.context_create_blob(14, blob(u64::MAX, 4096), None).is_err());
-        assert_eq!(ctx.shared.blob_get(0).unwrap(), ring);
+        assert_eq!(ctx.shared.blob(0).unwrap(), ring);
         assert_eq!(ctx.maps.len(), 1);
         // the last valid id works; the guest is told the size limit
         ctx.context_create_blob(15, blob(MAX_BLOBS - 1, 4096), None).unwrap();
@@ -1010,6 +1107,112 @@ mod tests {
         ctx.context_create_fence(fence(90, 6)).unwrap();
         ctx.submit_cmd(&mut cmd(WMTR_VGPU_RING, 0, 0), &[]).unwrap();
         assert_eq!(*done.lock().unwrap(), vec![90]);
+        drop(ctx);
+    }
+
+    fn footprint() -> u64 {
+        // SAFETY: an all-zero rusage_info_v2 is a valid out-parameter.
+        let mut ri: libc::rusage_info_v2 = unsafe { std::mem::zeroed() };
+        // SAFETY: ri is a rusage_info_v2, the size flavor RUSAGE_INFO_V2 writes.
+        let rc = unsafe {
+            libc::proc_pid_rusage(
+                std::process::id() as i32,
+                libc::RUSAGE_INFO_V2,
+                &mut ri as *mut _ as *mut libc::rusage_info_t,
+            )
+        };
+        assert_eq!(rc, 0);
+        ri.ri_phys_footprint
+    }
+
+    /// An arena blob the guest releases (detach, then the VMM's unref drops the fd) leaves this
+    /// process's footprint and the executor's blob table; the ring blob stays; the number can be
+    /// created again. Blobs are plain shared memory: no executor involved.
+    #[test]
+    fn detach_releases_the_blob_memory() {
+        let (comp, handler) = component(Arc::new(Mutex::new(Vec::new())));
+        let mut ctx = comp.new_context(handler);
+        let blob_ptr = |c: &WmtrContext, b: u32| {
+            let mut n = 0u64;
+            (cb_blob_ptr(Arc::as_ptr(&c.shared) as *mut c_void, b, &mut n) as *mut u8, n)
+        };
+        let size: u64 = 64 << 20;
+        let ring = ctx.context_create_blob(61, blob(0, 1 << 20), None).unwrap();
+        let res = ctx.context_create_blob(62, blob(3, size), None).unwrap();
+        let (p, n) = blob_ptr(&ctx, 3);
+        assert!(!p.is_null() && n == size);
+        // SAFETY: p is the context's mapping of `size` bytes.
+        unsafe { std::ptr::write_bytes(p, 0x5a, size as usize) };
+        let before = footprint();
+        ctx.detach(&res);
+        drop(res); // the VMM's unref closes the last descriptor
+        let after = footprint();
+        assert!(
+            before >= after + size * 9 / 10,
+            "footprint {} -> {} MiB after releasing a {} MiB blob",
+            before >> 20,
+            after >> 20,
+            size >> 20
+        );
+        assert!(blob_ptr(&ctx, 3).0.is_null(), "released blob still resolves for the executor");
+        ctx.detach(&ring);
+        assert!(!blob_ptr(&ctx, 0).0.is_null(), "detaching the ring must not drop it");
+        let _again = ctx.context_create_blob(63, blob(3, size), None).unwrap();
+        assert_eq!(blob_ptr(&ctx, 3).1, size);
+    }
+
+    #[test]
+    fn detach_reuses_va_without_growing_maps() {
+        let (comp, handler) = component(Arc::new(Mutex::new(Vec::new())));
+        let mut ctx = comp.new_context(handler);
+        let size: u64 = 1 << 20;
+        let r1 = ctx.context_create_blob(71, blob(1, size), None).unwrap();
+        let p1 = ctx.shared.blob(1).unwrap().0;
+        assert_eq!(ctx.maps.len(), 1);
+        ctx.detach(&r1);
+        drop(r1);
+
+        let r2 = ctx.context_create_blob(72, blob(2, size), None).unwrap();
+        let p2 = ctx.shared.blob(2).unwrap().0;
+        assert_eq!(p2, p1, "detached VA of same size should be reused");
+        assert_eq!(ctx.maps.len(), 1, "VA reuse must not grow self.maps");
+        ctx.detach(&r2);
+        drop(r2);
+
+        for i in 0..24u64 {
+            let r = ctx.context_create_blob(100 + i as u32, blob(10 + i, size), None).unwrap();
+            ctx.detach(&r);
+        }
+        assert_eq!(ctx.maps.len(), 1, "repeated VA reuse must keep self.maps bounded");
+    }
+
+    #[test]
+    fn slot_62_63_broadcast_and_custom_ring_wake() {
+        let _serial = serial();
+        let done = Arc::new(Mutex::new(Vec::new()));
+        let (comp, handler) = component(done.clone());
+        let mut ctx = comp.create_context(9, RUTABAGA_CAPSET_WMTR, None, handler).unwrap();
+        ctx.context_create_blob(1, blob(0, 65536), None).unwrap();
+        ctx.submit_cmd(&mut cmd(WMTR_VGPU_RING, 0, 0), &[]).unwrap();
+
+        // Slots 62 and 63 map to ring 63 (matching WMTR_CLIENT_SLOTS = 62).
+        ctx.submit_cmd(&mut cmd(WMTR_VGPU_WAIT, 62, 1), &[]).unwrap();
+        ctx.context_create_fence(fence(100, 63)).unwrap();
+        ctx.submit_cmd(&mut cmd(WMTR_VGPU_WAIT, 63, 1), &[]).unwrap();
+        ctx.context_create_fence(fence(101, 63)).unwrap();
+        // Custom ring (>= 64) still wakes cleanly.
+        ctx.submit_cmd(&mut cmd(WMTR_VGPU_WAIT, 10, 1), &[]).unwrap();
+        ctx.context_create_fence(fence(102, 70)).unwrap();
+        assert!(done.lock().unwrap().is_empty());
+
+        reply(62);
+        assert_eq!(*done.lock().unwrap(), vec![100]);
+        reply(63);
+        assert_eq!(*done.lock().unwrap(), vec![100, 101]);
+
+        PROGRESS[10].fetch_add(1, Ordering::SeqCst);
+        unsafe { ((*FAKE.lock().unwrap().as_ref().unwrap().ops).wake)(FAKE.lock().unwrap().as_ref().unwrap().ctx, u32::MAX) };
+        assert_eq!(*done.lock().unwrap(), vec![100, 101, 102]);
         drop(ctx);
     }
 }

@@ -292,10 +292,10 @@ index d0d458e..afa1e97 100644
  		if (mvkBlitEnc.mtlBlitEncoder) { [mvkBlitEnc.mtlBlitEncoder endEncoding]; }
  		if (mvkBlitEnc.mtlCmdBuffer) {
 -			[mvkBlitEnc.mtlCmdBuffer commit];
-+			commitResidencySetIfDirty();
 +			if (MVKQueue* q = getAnyQueue()) {
 +				q->commitMTLCommandBuffer(mvkBlitEnc.mtlCmdBuffer);
 +			} else {
++				commitResidencySetIfDirty();
 +				[mvkBlitEnc.mtlCmdBuffer commit];
 +			}
  			[mvkBlitEnc.mtlCmdBuffer waitUntilCompleted];
@@ -426,17 +426,16 @@ diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKQueue.mm b/MoltenVK/MoltenVK/GPUObj
 index ad93f5f..736cd06 100644
 --- a/MoltenVK/MoltenVK/GPUObjects/MVKQueue.mm
 +++ b/MoltenVK/MoltenVK/GPUObjects/MVKQueue.mm
-@@ -157,7 +157,8 @@
+@@ -157,7 +157,7 @@
  	}
  	@autoreleasepool {
  		auto* mtlCmdBuff = getMTLCommandBuffer(cmdUse);
 -		[mtlCmdBuff commit];
-+		if (mtlCmdBuff) { _device->commitResidencySetIfDirty(); }
 +		commitMTLCommandBuffer(mtlCmdBuff);
  		[mtlCmdBuff waitUntilCompleted];
  	}
  	return _device->getConfigurationResult();
-@@ -180,12 +181,220 @@
+@@ -180,12 +181,227 @@
  	addPerformanceInterval(getPerformanceStats().queue.retrieveMTLCommandBuffer, startTime);
  	NSString* mtlCmdBuffLabel = getMTLCommandBufferLabel(cmdUse);
  	setMetalObjectLabel(mtlCmdBuff, mtlCmdBuffLabel);
@@ -470,6 +469,7 @@ index ad93f5f..736cd06 100644
 +		}
 +		for (auto& cb : ready) { cb(); }
 +	}];
++	_device->commitResidencySetIfDirty();
 +	[mtlCmdBuff commit];
 +	std::vector<std::function<void()>> ready;
 +	{
@@ -509,6 +509,9 @@ index ad93f5f..736cd06 100644
 +		std::lock_guard<std::mutex> lock(_releaseMarkerLock);
 +		if (_activeHandlers > 0) { _activeHandlers--; }
 +		if (markerSeq > _completedMarkerSeq) { _completedMarkerSeq = markerSeq; }
++		if (_activeHandlers == 0 && _committingCmdBufs == 0 && _submittedCmdBufSeq > _completedMarkerSeq) {
++			_completedMarkerSeq = _submittedCmdBufSeq;
++		}
 +		if (_inFlightMarkerSeq <= _completedMarkerSeq) { _inFlightMarkerSeq = 0; }
 +		extractSatisfiedReleaseCallbacksLocked(ready);
 +		_commitCV.notify_all();
@@ -567,7 +570,7 @@ index ad93f5f..736cd06 100644
 +			_activeHandlers++;
 +			_pendingMarkerRetry = false;
 +			_commitCV.notify_all();
-+		} else if (_isDestroying || attempt >= 100) {
++		} else if (_isDestroying) {
 +			_commitCV.wait(lock, [this]() {
 +				return _committingCmdBufs == 0 && _activeHandlers == 0;
 +			});
@@ -580,10 +583,13 @@ index ad93f5f..736cd06 100644
 +			for (auto& cb : ready) { cb(); }
 +			return;
 +		} else {
++			uint32_t nextAttempt = attempt < 100 ? attempt + 1 : 100;
++			uint64_t delayNs = 1000000ULL << (attempt < 4 ? attempt : 4);
++			if (delayNs > 10000000ULL) { delayNs = 10000000ULL; }
 +			lock.unlock();
-+			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1000000ULL),
++			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)delayNs),
 +						   dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
-+				retryPendingReleaseMarker(attempt + 1);
++				retryPendingReleaseMarker(nextAttempt);
 +			});
 +			return;
 +		}
@@ -680,23 +686,21 @@ index ad93f5f..736cd06 100644
  	_submissionCaptureScope->destroy();
  
  	[_mtlCmdBuffLabelBeginCommandBuffer release];
-@@ -557,7 +781,10 @@ static void mvkLogMetalCommandBufferDiagnostics(id<MTLCommandBuffer> cb) {
+@@ -557,7 +781,9 @@ static void mvkLogMetalCommandBufferDiagnostics(id<MTLCommandBuffer> cb) {
  
  	// Retrieve the result before committing MTLCommandBuffer, because finish() will destroy this instance.
  	VkResult rslt = mtlCmdBuff ? getConfigurationResult() : VK_ERROR_OUT_OF_POOL_MEMORY;
 -	[mtlCmdBuff commit];
 +	if (mtlCmdBuff) {
-+		_device->commitResidencySetIfDirty();
 +		_queue->commitMTLCommandBuffer(mtlCmdBuff);
 +	}
  	[mtlCmdBuff release];		// retained
  
  	// If we need to signal completion, but an error occurred and the MTLCommandBuffer
-@@ -747,8 +974,9 @@ static void mvkLogMetalCommandBufferDiagnostics(id<MTLCommandBuffer> cb) {
+@@ -747,8 +974,8 @@ static void mvkLogMetalCommandBufferDiagnostics(id<MTLCommandBuffer> cb) {
  	// Retrieve the result first, because finish() will destroy this instance.
  	VkResult rslt = getConfigurationResult();
  	if (mtlCmdBuff) {
-+		_device->commitResidencySetIfDirty();
  		[mtlCmdBuff addCompletedHandler: ^(id<MTLCommandBuffer> mtlCB) { this->finish(); }];
 -		[mtlCmdBuff commit];
 +		_queue->commitMTLCommandBuffer(mtlCmdBuff);

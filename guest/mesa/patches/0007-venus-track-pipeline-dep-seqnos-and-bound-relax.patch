@@ -402,7 +402,7 @@ index 2308ce43bb2..80e7d80af2f 100644
     vn_object_base_fini(&cache->base);
     vk_free(alloc, cache);
  }
-@@ -462,23 +491,49 @@ vn_get_target_ring(struct vn_device *dev)
+@@ -462,23 +491,53 @@ vn_get_target_ring(struct vn_device *dev)
     if (vn_tls_get_async_pipeline_create())
        return dev->primary_ring;
  
@@ -447,6 +447,10 @@ index 2308ce43bb2..80e7d80af2f 100644
 +   if (!cache)
 +      return;
 +
++   if (likely(atomic_load_explicit(&cache->sync.synced,
++                                   memory_order_acquire)))
++      return;
++
 +   simple_mtx_lock(&cache->sync_mutex);
 +   if (likely(atomic_load_explicit(&cache->sync.synced,
 +                                   memory_order_acquire))) {
@@ -481,7 +485,7 @@ index 2308ce43bb2..80e7d80af2f 100644
  
     struct vk_pipeline_cache_header *header = pData;
     VkResult result;
-@@ -534,9 +596,20 @@ vn_MergePipelineCaches(VkDevice device,
+@@ -534,9 +596,15 @@ vn_MergePipelineCaches(VkDevice device,
                         const VkPipelineCache *pSrcCaches)
  {
     struct vn_device *dev = vn_device_from_handle(device);
@@ -492,16 +496,11 @@ index 2308ce43bb2..80e7d80af2f 100644
 +      vn_pipeline_cache_from_handle(dstCache);
 +
 +   struct vn_ring_submit_command ring_submit;
-+   simple_mtx_lock(&dst_cache->sync_mutex);
 +   vn_submit_vkMergePipelineCaches(dev->primary_ring, 0, device, dstCache,
 +                                   srcCacheCount, pSrcCaches, &ring_submit);
-+   if (!ring_submit.ring_seqno_valid) {
-+      simple_mtx_unlock(&dst_cache->sync_mutex);
++   if (!ring_submit.ring_seqno_valid)
 +      return vn_error(dev->instance, VK_ERROR_OUT_OF_HOST_MEMORY);
-+   }
-+   vn_primary_ring_sync_init(&dst_cache->sync, &ring_submit);
-+   dst_cache->sync_gen++;
-+   simple_mtx_unlock(&dst_cache->sync_mutex);
++   vn_pipeline_cache_sync_update(dst_cache, &ring_submit);
  
     return VK_SUCCESS;
  }
