@@ -16,7 +16,7 @@ gfx=${XDG_RUNTIME_DIR:?}/steam/env/gfx.txt
 # not gfx.txt: the launch wrapper overwrites inherited variables from this file.
 # Leave explicit stock/user lists alone, including their precedence over titles.
 budget=
-for word in $(cat /proc/cmdline); do
+for word in $(cat "${STEAMAC_CMDLINE:-/proc/cmdline}" 2>/dev/null); do
     case $word in steamac.gpu_mib=*) budget=${word#*=} ;; esac
 done
 case $budget in

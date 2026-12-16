@@ -187,3 +187,8 @@ run "steamac.gfx=dxmt"
 [ ! -e "$N/pfx/.steamac-dxmt" ] || fail thin "mark left"
 echo "steam-gfx-path: $([ $fails = 0 ] && echo passed || echo FAILED)"
 exit $((fails > 0))
+
+# last-arg-wins on cmdline
+echo "steamac.gfx=dxmt steamac.gfx=vulkan" > "$CMDLINE"
+bash "$SCRIPT"
+[ ! -d "$PROTON/files/lib/wine/dxvk/x86_64-windows/.steamac-dxmt" ]

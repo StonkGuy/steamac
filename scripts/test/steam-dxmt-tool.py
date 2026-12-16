@@ -146,7 +146,7 @@ class ToolTests:
         self.assertTrue((tool / "steam-dxmt-env").is_file())
         self.assertFalse((tool / "steam-dxmt-env").is_symlink())
         self.assertNotEqual((tool / "steam-dxmt-env").stat().st_mode & 0o111, 0)
-        self.assertEqual(json.loads((self.dest / tool_builder.RECEIPT).read_text())["v"], 6)
+        self.assertEqual(json.loads((self.dest / tool_builder.RECEIPT).read_text())["v"], 7)
         self.assertIn('"/run %verb%"', (tool / "toolmanifest.vdf").read_text())
         self.assertIn('"' + self.variant.name + '"', (self.dest / "compatibilitytool.vdf").read_text())
         for name in ("steampipe_fixups.json", "dist.lock", "user_settings.py"):
@@ -353,14 +353,14 @@ class ToolTests:
         self.assertFalse(self.available())
         self.assertTrue(self.install())
         self.assertTrue(self.available())
-        # Old receipt version (5) triggers rebuild to 6
+        # Old receipt version (6) triggers rebuild to 7
         receipt_path = self.dest / tool_builder.RECEIPT
         old = json.loads(receipt_path.read_text())
-        old["v"] = 5
+        old["v"] = 6
         receipt_path.write_text(json.dumps(old))
         self.assertFalse(self.available())
         self.assertTrue(self.install())
-        self.assertEqual(json.loads(receipt_path.read_text())["v"], 6)
+        self.assertEqual(json.loads(receipt_path.read_text())["v"], 7)
         # Updating steam-dxmt-env triggers rebuild
         alt_env = self.root / "alt-dxmt-env"
         alt_env.write_text(tool_builder.env_helper().read_text() + "\n# updated\n")
@@ -370,6 +370,25 @@ class ToolTests:
             self.assertTrue(self.install())
             self.assertTrue(self.available())
             self.assertEqual((self.dest / "tool/steam-dxmt-env").read_bytes(), alt_env.read_bytes())
+
+
+
+    def test_getcompatpath_short_circuits_and_pe_header_validated(self):
+        self.install()
+        compatdata = self.root / "compatdata/999"
+        profiles = self.root / ".config/steamac/game-profiles.json"
+        profiles.parent.mkdir(parents=True)
+        profiles.write_text(json.dumps({"v": 1, "games": {"999": {"gfx": "dxmt", "dxmt_upscale": 1.5}}}))
+        calls = self.run_tool(compatdata, "getcompatpath", "/foo")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][2], "getcompatpath /foo")
+        self.assertFalse((compatdata / "pfx/drive_c/windows/system32/winemetal.dll").exists())
+        # Non-Wine-builtin PE marker is refused cleanly without corrupting DLL
+        bad = bytearray(pe(self.variant.pe_machines[0]))
+        bad[64:80] = b"NOT WINE BUILTIN"
+        (self.payload / f"{self.arch}-windows/d3d11.dll").write_bytes(bytes(bad))
+        with self.assertRaisesRegex(ValueError, "Wine builtin header"):
+            self.install()
 
 
 class Arm64ecToolTests(ToolTests, unittest.TestCase):

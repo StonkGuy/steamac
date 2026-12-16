@@ -29,6 +29,8 @@ config.vdf only when it exits. The shared VDF helpers keep every byte outside th
 Usage: steam-compat-default dxmt|vulkan
 Test overrides: STEAMAC_STEAM_ROOT, STEAMAC_GFX_STATE, STEAMAC_DXMT_DIR.
 """
+import importlib.machinery
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -128,7 +130,7 @@ def library_apps(steam):
     folders = steam / "steamapps/libraryfolders.vdf"
     if not folders.exists():
         return {}
-    values, _, _ = vdf_entries(folders.read_text())
+    values, _, _ = vdf_entries(folders.read_text(encoding="utf-8", errors="replace"))
     libs = {path[1]: Path(value) for path, (value, _, _, _) in values.items()
             if len(path) == 3 and path[0] == "libraryfolders" and path[2] == "path"}
     apps = {}
@@ -186,6 +188,12 @@ def read_appinfo(path, wanted):
                 out[name.lower()], at = kv(at)
             elif kind == 0x01:
                 out[name.lower()], at = cstr(at)
+            elif kind == 0x05:
+                end = at
+                while end + 1 < len(data) and (data[end] != 0 or data[end + 1] != 0):
+                    end += 2
+                out[name.lower()] = data[at:end].decode("utf-16-le", "replace")
+                at = end + 2
             elif kind in (0x02, 0x03, 0x04, 0x06):
                 at += 4
             elif kind in (0x07, 0x0a):
@@ -227,7 +235,7 @@ def profile_games():
     path = runtime if runtime.exists() else persisted
     if not path.exists() or not path.stat().st_size:
         return {}
-    profiles = json.loads(path.read_text())
+    profiles = json.loads(path.read_text(encoding="utf-8"))
     return {appid: profile for appid, profile in profiles["games"].items() if isinstance(profile, dict)}
 
 
@@ -268,7 +276,8 @@ def _launch_options(steam, appids):
             continue
         # Tolerant read-only scan: Steam's localconfig.vdf can hold duplicate sibling keys.
         stack = []
-        tokens = [m[0] for m in VDF_TOKEN.finditer(text) if not m[0].startswith("//")]
+        start = 1 if text.startswith("\ufeff") else 0
+        tokens = [m[0] for m in VDF_TOKEN.finditer(text, start) if not m[0].startswith("//")]
         i = 0
         while i < len(tokens):
             tok = tokens[i]
@@ -284,10 +293,17 @@ def _launch_options(steam, appids):
             val = tokens[i + 1]
             if val == "{":
                 stack.append(key)
-            elif val != "}" and len(stack) == len(prefix) + 1 and tuple(stack[:len(prefix)]) == prefix \
-                    and stack[-1] in wanted and key == "launchoptions":
-                found[stack[-1]].append(vdf_unquote(val))
-            i += 2
+                i += 2
+            elif val == "}":
+                if not stack:
+                    break
+                stack.pop()
+                i += 2
+            else:
+                if len(stack) == len(prefix) + 1 and tuple(stack[:len(prefix)]) == prefix \
+                        and stack[-1] in wanted and key == "launchoptions":
+                    found[stack[-1]].append(vdf_unquote(val))
+                i += 2
     return found
 
 
@@ -322,18 +338,22 @@ def _has_anticheat_install(steam, libs, appid):
         game_dir = lib / "steamapps/common" / installdir
         if not game_dir.is_dir():
             continue
-        try:
-            with os.scandir(game_dir) as entries:
-                for entry in entries:
-                    low = entry.name.lower()
-                    if low in ANTI_CHEAT_FILES_LOWER or low.startswith("easyanticheat"):
-                        return True
-                    if entry.is_dir(follow_symlinks=False):
-                        subdir = Path(entry.path)
-                        if any((subdir / marker).exists() for marker in ANTI_CHEAT_FILES):
+        def _scan_dir(directory, depth):
+            try:
+                with os.scandir(directory) as entries:
+                    for entry in entries:
+                        low = entry.name.lower()
+                        if low in ANTI_CHEAT_FILES_LOWER or low.startswith("easyanticheat") \
+                                or (low.startswith("beservice") and low.endswith(".exe")):
                             return True
-        except OSError:
-            continue
+                        if depth < 3 and entry.is_dir(follow_symlinks=False) and _scan_dir(entry.path, depth + 1):
+                            return True
+            except OSError:
+                return False
+            return False
+
+        if _scan_dir(game_dir, 0):
+            return True
     return False
 
 
@@ -398,13 +418,29 @@ def release_owned(appid, state_dir=None):
     atomic_write(marker, json.dumps(data) + "\n")
 
 
+_dxmt_tool_mod = None
+
+
+def _dxmt_tool_module():
+    global _dxmt_tool_mod
+    if _dxmt_tool_mod is None:
+        builder = Path(__file__).with_name("steam-dxmt-tool")
+        loader = importlib.machinery.SourceFileLoader("steam_dxmt_tool_inline", str(builder))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        _dxmt_tool_mod = mod
+    return _dxmt_tool_mod
+
+
 def dxmt_tool(steam, variants=None):
     """The tool DXMT games go to now, or None (they stay on Steam's default tool)."""
-    builder = Path(__file__).with_name("steam-dxmt-tool")
-    for variant, name in TOOLS:
-        if variants is not None and variant not in variants:
+    mod = _dxmt_tool_module()
+    for variant_key, name in TOOLS:
+        if variants is not None and variant_key not in variants:
             continue
-        if subprocess.run([sys.executable, str(builder), "--check", variant]).returncode == 0:
+        v = mod.VARIANTS[variant_key]
+        if mod.available(v, steam / "steamapps/common" / v.source, steam / "compatibilitytools.d" / v.directory):
             return name
     payload = Path(os.environ.get("STEAMAC_DXMT_DIR") or "/usr/lib/steamac/dxmt")
     if (payload / "x86_64-unix/winemetal.so").is_file() and not (steam / "steamapps/common" / BOOTSTRAP_DIR / "proton").is_file():
@@ -416,8 +452,8 @@ def main(mode):
     steam = Path(os.environ.get("STEAMAC_STEAM_ROOT") or Path.home() / ".local/share/Steam")
     state_dir = default_state_dir()
     config = steam / "config/config.vdf"
-    marker = state_dir / "compat-default.json"
-    previous = json.loads(marker.read_text()) if marker.exists() else {}
+    marker, loaded = _load_marker(state_dir)
+    previous = loaded or {}
     mapped = set(previous.get("mapped", []))
 
     def previous_mapping(appid):
@@ -430,7 +466,7 @@ def main(mode):
         if mode == "dxmt":
             log("no " + str(config) + " yet; games are mapped at the next start")
         return
-    text = config.read_text()
+    text = config.read_text(encoding="utf-8")
     current = mappings(text)
     # Entries changed in Steam since we wrote them belong to the user now.
     for appid in sorted(mapped):

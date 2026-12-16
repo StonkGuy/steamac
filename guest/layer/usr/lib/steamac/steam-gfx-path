@@ -27,7 +27,12 @@ log() { echo "steam-gfx-path: $*" >&2; }
 
 mode=vulkan
 cmdline=$(cat "$CMDLINE" 2>/dev/null)
-[[ $cmdline =~ (^|[[:space:]])steamac\.gfx=dxmt($|[[:space:]]) ]] && mode=dxmt
+for w in $cmdline; do
+    case $w in
+        steamac.gfx=dxmt) mode=dxmt ;;
+        steamac.gfx=*) mode=vulkan ;;
+    esac
+done
 if [[ $mode == dxmt && ! -f $PAYLOAD/x86_64-unix/winemetal.so && ! -f $PAYLOAD/aarch64-unix/winemetal.so ]]; then
     log "no DXMT files in $PAYLOAD; using Vulkan"; mode=vulkan
 fi

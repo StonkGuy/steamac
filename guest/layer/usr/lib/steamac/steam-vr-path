@@ -30,7 +30,7 @@ log() { echo "steam-vr-path: $*" >&2; }
 sum() { cksum < "$1" 2>/dev/null | cut -d' ' -f1; }
 
 mode=off
-for w in $(cat "$CMDLINE" 2>/dev/null); do case $w in steamac.vr=1) mode=on ;; esac; done
+for w in $(cat "$CMDLINE" 2>/dev/null); do case $w in steamac.vr=1) mode=on ;; steamac.vr=*) mode=off ;; esac; done
 if [[ $mode == on ]]; then
     for f in $FILES runtime/bin/linux64/vrclient.so; do
         [[ -f $PAYLOAD/$f ]] || { log "no $f in $PAYLOAD; VR stays off"; mode=off; break; }

@@ -59,6 +59,7 @@ print(" sparseResidencyImage2D =", os.environ.get("TEST_SPARSE_IMAGE_RESIDENCY",
         probe.chmod(0o755)
         (self.home / "mode").write_text("true")
         self.env = dict(os.environ, HOME=str(self.home), XDG_RUNTIME_DIR=str(self.home / "runtime"),
+                        STEAMAC_VENUS_CACHE="0",
                         PATH=str(self.bin) + os.pathsep + os.environ["PATH"])
         self.set_options(None)
 
@@ -274,23 +275,55 @@ print(" sparseResidencyImage2D =", os.environ.get("TEST_SPARSE_IMAGE_RESIDENCY",
         self.run_script()
         self.assertEqual(self.app_options("570"), "USER=1 %command%")
 
-    def test_profile_overrides_builtin_without_feature_gate(self):
+    def test_profile_safely_merges_with_builtin_when_backed(self):
         (self.home / "mode").write_text("false")
         profiles = {DRAGONS_DOGMA_2: {"env": "PROTON_LOG=1"}, PRAGMATA: {"env": "PROTON_LOG=0"}}
         self.profiles(profiles)
         self.run_script()
+        # Device does not back built-in features: profile env still applies on its own.
         for appid, profile in profiles.items():
             self.assertEqual(self.app_options(appid), profile["env"] + " %command%")
-        self.assertFalse((self.home / "calls").exists())
-        self.profiles({})
-        self.run_script()
-        for appid in profiles:
-            self.assertIsNone(self.app_options(appid))
+        # When device backs built-in features, built-in TITLES merge with profile env (profile wins per var).
         (self.home / "mode").write_text("true")
         self.env["TEST_SPARSE_IMAGE_RESIDENCY"] = "true"
+        self.profiles({DRAGONS_DOGMA_2: {"env": "VKD3D_SHADER_MODEL=6_7 PROTON_LOG=1"},
+                       PRAGMATA: {"env": ""}})
         self.run_script()
-        for appid in profiles:
-            self.assertEqual(self.app_options(appid), " ".join(titles.TITLES[appid][0]) + " %command%")
+        self.assertEqual(
+            self.app_options(DRAGONS_DOGMA_2),
+            "VKD3D_DISABLE_EXTENSIONS= VKD3D_FEATURE_LEVEL=12_1 VKD3D_SHADER_MODEL=6_7 PROTON_LOG=1 %command%",
+        )
+        # Empty env never wipes built-in defaults.
+        self.assertEqual(self.app_options(PRAGMATA), " ".join(titles.TITLES[PRAGMATA][0]) + " %command%")
+        self.profiles({})
+        self.run_script()
+        self.assertEqual(self.app_options(DRAGONS_DOGMA_2), " ".join(titles.TITLES[DRAGONS_DOGMA_2][0]) + " %command%")
+        self.assertEqual(self.app_options(PRAGMATA), " ".join(titles.TITLES[PRAGMATA][0]) + " %command%")
+
+    def test_env_allowlist_compound_ops_and_library_gating(self):
+        # Reject disallowed variable names / %command% in profile env
+        self.profiles({"570": {"env": "LD_PRELOAD=/evil.so"}, "730": {"env": "DXVK_X=%command%"}})
+        self.run_script()
+        self.assertIsNone(self.app_options("570"))
+        self.assertIsNone(self.app_options("730"))
+        # Skip LaunchOptions with compound shell operators before %command%
+        key = (*titles.VDF_PATH, "570", "LaunchOptions")
+        compound = "FOO=1 && bar %command%"
+        self.config.write_text(titles.vdf_set(self.config.read_text(), key, compound))
+        self.profiles({"570": {"env": "PROTON_LOG=1"}})
+        self.run_script()
+        self.assertEqual(self.app_options("570"), compound)
+        # When libraryfolders.vdf exists without built-in titles installed, skip vulkaninfo probe
+        self.marker.unlink(missing_ok=True)
+        self.set_options(None)
+        libs = self.home / ".local/share/Steam/steamapps/libraryfolders.vdf"
+        libs.parent.mkdir(parents=True, exist_ok=True)
+        libs.write_text('"libraryfolders" { "0" { "path" "/x" "apps" { "570" "1" } } }\n')
+        (self.home / "calls").unlink(missing_ok=True)
+        self.profiles({"570": {"env": "PROTON_LOG=1"}})
+        self.run_script()
+        self.assertFalse((self.home / "calls").exists())
+        self.assertEqual(self.app_options("570"), "PROTON_LOG=1 %command%")
 
     def test_forza_has_no_forced_launch_options(self):
         self.assertNotIn("1293830", titles.TITLES)

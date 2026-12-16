@@ -8,6 +8,7 @@
 #   steamac-vdf del FILE KEY/KEY/...           removes the key or section (and parents left empty by it: no)
 import os
 import sys
+import tempfile
 
 
 def tokens(text):
@@ -26,7 +27,7 @@ def tokens(text):
             j, out = i + 1, []
             while j < n and text[j] != '"':
                 if text[j] == "\\" and j + 1 < n:
-                    out.append({"n": "\n", "t": "\t", "\\": "\\", '"': '"'}.get(text[j + 1], text[j + 1]))
+                    out.append({"n": "\n", "r": "\r", "t": "\t", "\\": "\\", '"': '"'}.get(text[j + 1], text[j + 1]))
                     j += 2
                 else:
                     out.append(text[j])
@@ -42,6 +43,7 @@ def tokens(text):
 
 
 def parse(text):
+    text = text.lstrip("\ufeff")
     root, stack, key = [], [], None
     cur = root
     for t in tokens(text):
@@ -61,7 +63,7 @@ def parse(text):
 
 
 def esc(s):
-    return s.replace("\\", "\\\\").replace('"', '\\"')
+    return s.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
 
 
 def dump(node, depth=0, out=None):
@@ -120,10 +122,19 @@ def main(argv):
         if e is None:
             return 0
         node.remove(e)
-    tmp = path + ".steamac-tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        f.write(dump(root))
-    os.replace(tmp, path)
+    parent = os.path.dirname(os.path.abspath(path)) or "."
+    mode = os.stat(path).st_mode & 0o777 if os.path.exists(path) else 0o600
+    fd, tmp = tempfile.mkstemp(prefix=os.path.basename(path) + ".", dir=parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
+            f.write(dump(root))
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
     return 0
 
 

@@ -51,9 +51,15 @@ class ClockFormatTests(unittest.TestCase):
 
     def test_malformed_vdf_is_rejected(self):
         for text in ['"UserLocalConfigStore" {', '}', '"key"', '"store" { "key" }',
-                     '"store" { "key" "1" "key" "2" }', '"UserLocalConfigStore" {} "']:
+                     '"UserLocalConfigStore" {} "']:
             with self.assertRaises(ValueError):
                 clock.vdf_entries(text)
+        with self.assertRaises(ValueError):
+            clock.vdf_entries('"store" { "key" "1" "key" "2" }', strict=True)
+
+    def test_duplicate_scalar_and_bom_in_non_strict_mode(self):
+        values, _, _ = clock.vdf_entries('\ufeff"Store" { "Key" "first" "key" "second" }')
+        self.assertEqual(values[("store", "key")][0], "first")
 
     def test_repeated_blocks_with_distinct_values_are_allowed(self):
         values, _, _ = clock.vdf_entries('"Store" { "First" "1" } "store" { "Second" "2" }')

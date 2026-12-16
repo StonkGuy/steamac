@@ -29,6 +29,7 @@ vr=0 apps=""
 for w in $(cat "$CMDLINE" 2>/dev/null); do
     case $w in
         steamac.vr=1) vr=1 ;;
+        steamac.vr=*) vr=0 ;;
         steamac.vr_companion=*) apps=${w#steamac.vr_companion=} ;;
     esac
 done
