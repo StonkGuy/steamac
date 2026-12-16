@@ -5,8 +5,8 @@ Subject: [PATCH] rutabaga_gfx: macos: wmtr: lock-free blobs, fixed waiters,
  and VA reuse
 
 ---
- src/rutabaga_gfx/src/wmtr.rs | 342 ++++++++++++++++++++++----------------
- 1 file changed, 285 insertions(+), 57 deletions(-)
+ src/rutabaga_gfx/src/wmtr.rs | 347 ++++++++++++++++++++++----------------
+ 1 file changed, 290 insertions(+), 57 deletions(-)
 
 diff --git a/src/rutabaga_gfx/src/wmtr.rs b/src/rutabaga_gfx/src/wmtr.rs
 index b349268..25f04a0 100644
@@ -454,7 +454,7 @@ index b349268..25f04a0 100644
          assert_eq!(ctx.maps.len(), 1);
          // the last valid id works; the guest is told the size limit
          ctx.context_create_blob(15, blob(MAX_BLOBS - 1, 4096), None).unwrap();
-@@ -986,5 +1159,60 @@
+@@ -986,5 +1159,65 @@
          assert!(!blob_ptr(&ctx, 0).0.is_null(), "detaching the ring must not drop it");
          let _again = ctx.context_create_blob(63, blob(3, size), None).unwrap();
          assert_eq!(blob_ptr(&ctx, 3).1, size);
@@ -510,7 +510,12 @@ index b349268..25f04a0 100644
 +        assert_eq!(*done.lock().unwrap(), vec![100, 101]);
 +
 +        PROGRESS[10].fetch_add(1, Ordering::SeqCst);
-+        unsafe { ((*FAKE.lock().unwrap().as_ref().unwrap().ops).wake)(FAKE.lock().unwrap().as_ref().unwrap().ctx, u32::MAX) };
++        let (ops, ctx_ptr) = {
++            let f = FAKE.lock().unwrap();
++            let f = f.as_ref().unwrap();
++            (f.ops, f.ctx)
++        };
++        unsafe { ((*ops).wake)(ctx_ptr, u32::MAX) };
 +        assert_eq!(*done.lock().unwrap(), vec![100, 101, 102]);
 +        drop(ctx);
 +    }

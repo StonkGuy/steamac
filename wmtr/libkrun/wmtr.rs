@@ -1211,7 +1211,12 @@ mod tests {
         assert_eq!(*done.lock().unwrap(), vec![100, 101]);
 
         PROGRESS[10].fetch_add(1, Ordering::SeqCst);
-        unsafe { ((*FAKE.lock().unwrap().as_ref().unwrap().ops).wake)(FAKE.lock().unwrap().as_ref().unwrap().ctx, u32::MAX) };
+        let (ops, ctx_ptr) = {
+            let f = FAKE.lock().unwrap();
+            let f = f.as_ref().unwrap();
+            (f.ops, f.ctx)
+        };
+        unsafe { ((*ops).wake)(ctx_ptr, u32::MAX) };
         assert_eq!(*done.lock().unwrap(), vec![100, 101, 102]);
         drop(ctx);
     }
