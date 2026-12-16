@@ -1711,11 +1711,9 @@ int main(void) {
           CHECK(atomic_load(&other_done) == 1 && other_st == 0 && other_ret == 70,
                 "executor stalled behind blocked async nextDrawable (done=%d st=%x ret=%llu)",
                 atomic_load(&other_done), other_st, other_ret);
-          /* cross-slot pool pop while present_q is active (dec_slot=1 invariant):
-             slot X drains P1 (deferred to present_q), then opens P2 and allocates Probe2 into P2;
-             with dec_slot=1, P2 waits behind P1's pop so Probe2 stays alive until P2 pops */
+          /* Scoped present_q tracking: an unrelated slot's pool alloc/drain/sync runs immediately without
+             stalling behind slot 0's blocked nextDrawable; only calls referencing slot 0's pending handles defer. */
           atomic_store(&probe_alive, 0);
-          __block _Atomic int slotx_stage = 0;
           __block _Atomic int slotx_alive_after_p1 = -1;
           __block _Atomic int slotx_alive_after_p2 = -1;
           __block _Atomic int slotx_done = 0;
@@ -1724,12 +1722,11 @@ int main(void) {
             remote(10, &p1);
             remote(53, &ar1);
             struct unixcall_generic_obj_uint64_ret q = {0};
-            remote(39, &q); /* flush P1 + ar1 creation while present_q is blocked */
+            remote(39, &q);
             obj_handle_t h1 = p1.ret;
-            remote(1, &h1);  /* deferred to present_q behind blocked nextDrawable */
-            remote(10, &p2); /* must wait behind h1 release (dec_slot=1) */
-            atomic_store(&slotx_stage, 1);
-            remote(53, &ar2); /* sync: blocks behind h1 + p2 on present_q because slot_deferred > 0 */
+            remote(1, &h1);
+            remote(10, &p2);
+            remote(53, &ar2);
             struct unixcall_generic_obj_uint64_ret q2_sync = {0};
             remote(39, &q2_sync);
             atomic_store(&slotx_alive_after_p1, atomic_load(&probe_alive));
@@ -1739,16 +1736,23 @@ int main(void) {
             atomic_store(&slotx_alive_after_p2, atomic_load(&probe_alive));
             atomic_store(&slotx_done, 1);
           });
-          for (int i = 0; i < 2000 && !atomic_load(&slotx_stage); i++) usleep(1000);
-          CHECK(atomic_load(&slotx_stage) == 1, "cross-slot pool test did not reach deferred release");
-          usleep(20000);
-          CHECK(atomic_load(&slotx_done) == 0, "cross-slot P2 ran ahead of deferred P1 pop (dec_slot=1 missing)");
-          atomic_store(&drawable_hold, 0);
-          for (int i = 0; i < 2000 && !atomic_load(&slotx_done); i++) usleep(1000);
+          for (int i = 0; i < 500 && !atomic_load(&slotx_done); i++) usleep(1000);
           CHECK(atomic_load(&slotx_done) == 1 && atomic_load(&slotx_alive_after_p1) == 1 &&
                 atomic_load(&slotx_alive_after_p2) == 0,
-                "cross-slot deferred pool pop: done=%d alive_after_p1=%d alive_after_p2=%d",
+                "unrelated slot stalled or pool broken while nextDrawable held: done=%d p1=%d p2=%d",
                 atomic_load(&slotx_done), atomic_load(&slotx_alive_after_p1), atomic_load(&slotx_alive_after_p2));
+          /* Cross-slot call referencing pending handle cb.ret defers until present_q finishes */
+          __block _Atomic int dep_done = 0;
+          dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            struct unixcall_generic_obj_noret dep_wt = {cb.ret};
+            remote(13, &dep_wt);
+            atomic_store(&dep_done, 1);
+          });
+          usleep(20000);
+          CHECK(atomic_load(&dep_done) == 0, "dependent cross-slot call ran ahead of pending present_q cb");
+          atomic_store(&drawable_hold, 0);
+          for (int i = 0; i < 2000 && !atomic_load(&dep_done); i++) usleep(1000);
+          CHECK(atomic_load(&dep_done) == 1, "dependent cross-slot call did not complete");
           struct unixcall_generic_obj_noret wt = {cb.ret};
           CHECK(remote(13, &wt) == 0, "wait after unblocked present_q");
         }

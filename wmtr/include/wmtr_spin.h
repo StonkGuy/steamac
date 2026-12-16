@@ -13,6 +13,9 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <time.h>
+#if defined(__x86_64__) || defined(__i386__)
+#include <pthread.h>
+#endif
 
 #define WMTR_SPIN_US_DEFAULT 20
 
@@ -32,20 +35,84 @@ wmtr_now_ns(void) {
   return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
 }
 
+#if defined(__aarch64__)
+static inline uint64_t
+wmtr_cycles(void) {
+  uint64_t v;
+  __asm__ __volatile__("mrs %0, cntvct_el0" : "=r"(v));
+  return v;
+}
+
+static inline uint64_t
+wmtr_cycle_freq(void) {
+  static uint64_t freq;
+  uint64_t f = __atomic_load_n(&freq, __ATOMIC_RELAXED);
+  if (!f) {
+    __asm__ __volatile__("mrs %0, cntfrq_el0" : "=r"(f));
+    if (!f) f = 24000000ull;
+    __atomic_store_n(&freq, f, __ATOMIC_RELAXED);
+  }
+  return f;
+}
+
+static inline uint64_t
+wmtr_ns_to_cycles(uint64_t ns) {
+  uint64_t f = wmtr_cycle_freq();
+  __uint128_t prod = (__uint128_t)ns * f;
+  return (uint64_t)(prod / 1000000000ull);
+}
+#elif defined(__x86_64__) || defined(__i386__)
+static inline uint64_t
+wmtr_cycles(void) {
+  uint32_t lo, hi;
+  __asm__ __volatile__("rdtsc" : "=a"(lo), "=d"(hi));
+  return ((uint64_t)hi << 32) | lo;
+}
+
+static uint64_t wmtr_tsc_hz;
+static pthread_once_t wmtr_tsc_once = PTHREAD_ONCE_INIT;
+
+static void
+wmtr_tsc_calibrate(void) {
+  uint64_t t0 = wmtr_now_ns();
+  uint64_t c0 = wmtr_cycles();
+  struct timespec ts = {0, 2000000};
+  nanosleep(&ts, NULL);
+  uint64_t t1 = wmtr_now_ns();
+  uint64_t c1 = wmtr_cycles();
+  uint64_t dt = t1 - t0, dc = c1 - c0;
+  uint64_t hz = (dt >= 500000ull && dc > 0) ? (uint64_t)(((__uint128_t)dc * 1000000000ull) / dt) : 0;
+  __atomic_store_n(&wmtr_tsc_hz, hz, __ATOMIC_RELEASE);
+}
+
+static inline uint64_t
+wmtr_ns_to_cycles(uint64_t ns) {
+  pthread_once(&wmtr_tsc_once, wmtr_tsc_calibrate);
+  uint64_t hz = __atomic_load_n(&wmtr_tsc_hz, __ATOMIC_ACQUIRE);
+  if (!hz) return 0;
+  return (uint64_t)(((__uint128_t)ns * hz) / 1000000000ull);
+}
+#else
+static inline uint64_t wmtr_cycles(void) { return wmtr_now_ns(); }
+static inline uint64_t wmtr_ns_to_cycles(uint64_t ns) { return ns; }
+#endif
+
 /* spin budget for a call of class `cls` (WMTR_CLASS_*: 0 A, 1 S, 2 B, 3 C), from WMTR_SPIN_US once */
 static inline uint64_t
 wmtr_spin_budget_ns(int cls) {
   static uint64_t budget = ~0ull;
   if (cls == 2 || cls == 3) return 0;
-  if (budget == ~0ull) {
+  uint64_t b = __atomic_load_n(&budget, __ATOMIC_RELAXED);
+  if (b == ~0ull) {
     /* parsed by hand: strtoul binds to glibc 2.38's __isoc23_strtoul with a new compiler */
     const char *e = getenv("WMTR_SPIN_US");
     uint64_t us = WMTR_SPIN_US_DEFAULT;
     if (e && *e >= '0' && *e <= '9')
       for (us = 0; *e >= '0' && *e <= '9'; e++) us = us * 10 + (uint64_t)(*e - '0');
-    budget = us * 1000ull;
+    b = us * 1000ull;
+    __atomic_store_n(&budget, b, __ATOMIC_RELAXED);
   }
-  return budget;
+  return b;
 }
 
 /* poll *done >= seq for at most budget_ns; returns 1 when it got there */
@@ -53,11 +120,21 @@ static inline int
 wmtr_spin_wait(volatile uint64_t *done, uint64_t seq, uint64_t budget_ns) {
   if (__atomic_load_n(done, __ATOMIC_ACQUIRE) >= seq) return 1;
   if (!budget_ns) return 0;
-  uint64_t end = wmtr_now_ns() + budget_ns;
-  for (unsigned i = 1;; i++) {
-    wmtr_cpu_relax();
-    if (__atomic_load_n(done, __ATOMIC_ACQUIRE) >= seq) return 1;
-    if (!(i & 63) && wmtr_now_ns() >= end) return 0;
+  uint64_t cyc_budget = wmtr_ns_to_cycles(budget_ns);
+  if (cyc_budget) {
+    uint64_t end = wmtr_cycles() + cyc_budget;
+    for (unsigned i = 1;; i++) {
+      wmtr_cpu_relax();
+      if (__atomic_load_n(done, __ATOMIC_ACQUIRE) >= seq) return 1;
+      if (!(i & 63) && (int64_t)(wmtr_cycles() - end) >= 0) return 0;
+    }
+  } else {
+    uint64_t end = wmtr_now_ns() + budget_ns;
+    for (unsigned i = 1;; i++) {
+      wmtr_cpu_relax();
+      if (__atomic_load_n(done, __ATOMIC_ACQUIRE) >= seq) return 1;
+      if (!(i & 63) && wmtr_now_ns() >= end) return 0;
+    }
   }
 }
 

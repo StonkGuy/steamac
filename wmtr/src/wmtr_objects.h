@@ -41,34 +41,107 @@ static struct object_entry *object_find(struct wmtr_host *h, uint64_t value, int
   }
   return insert ? empty : NULL;
 }
+struct drop_out {
+  id end_enc;
+  uint64_t end_enc_cb;
+  uint64_t forget_queue;
+  uint64_t drop_drawable_cid;
+  uint8_t was_layer;
+  uint8_t dropped_last;
+};
 static void object_encoder_ended(struct wmtr_host *h, uint64_t value);
-static id object_drop(struct wmtr_host *h, uint64_t obj, int pool) {
-  id end_enc = nil;
-  if (!obj || !object_checks(h)) return nil;
-  pthread_mutex_lock(&h->object_lock);
+static void end_dropped_encoder(id end_enc);
+static void ready_layer_clear(struct wmtr_host *h, uint64_t layer);
+static void display_invalidate_layer(struct wmtr_host *h, uint64_t layer);
+static void drawable_handle_delete(struct wmtr_host *h, uint64_t cid);
+static int cb_qr_take(struct wmtr_host *h, uint64_t cb, id *client_out, id *serving_out);
+
+static void object_drop_locked(struct wmtr_host *h, uint64_t obj, int pool, struct drop_out *out) {
+  memset(out, 0, sizeof *out);
+  if (!obj || !object_checks(h)) return;
   struct object_entry *e = object_find(h, obj, 0);
   if (pool && e && e->pool_refs) e->pool_refs--;
   if (e && e->refs && !--e->refs) {
-    if (e->queue) qr_forget(h, obj);
+    if (e->queue) out->forget_queue = obj;
     if (e->open_encoder) {
-      end_enc = [(id)(uintptr_t)obj retain];
-      object_encoder_ended(h, obj);
+      out->end_enc = [(id)(uintptr_t)obj retain];
+      out->end_enc_cb = e->encoder_cb;
+      e->open_encoder = 0;
+      e->encoder_cb = 0;
     }
+    out->was_layer = e->is_layer;
+    out->drop_drawable_cid = e->drawable_cid;
+    out->dropped_last = 1;
     e->value = UINT64_MAX; e->encoder_cb = 0; e->cb_open_encoders = 0;
+    e->is_layer = 0; e->drawable_cid = 0;
     h->object_count--;
   }
-  pthread_mutex_unlock(&h->object_lock);
-  return end_enc;
+}
+
+static void object_drop_finish(struct wmtr_host *h, uint64_t obj, const struct drop_out *out) {
+  if (out->drop_drawable_cid) drawable_handle_delete(h, out->drop_drawable_cid);
+  if (out->dropped_last && h->queues) {
+    id qr_c = nil, qr_s = nil;
+    if (cb_qr_take(h, obj, &qr_c, &qr_s)) { [qr_c release]; [qr_s release]; }
+  }
+  if (out->forget_queue) qr_forget(h, out->forget_queue);
+  if (out->end_enc) {
+    end_dropped_encoder(out->end_enc);
+    if (out->end_enc_cb) {
+      os_unfair_lock_lock(&h->object_lock);
+      struct object_entry *cbe = object_find(h, out->end_enc_cb, 0);
+      if (cbe && cbe->cb_open_encoders) cbe->cb_open_encoders--;
+      os_unfair_lock_unlock(&h->object_lock);
+    }
+  }
+  if (out->was_layer && out->dropped_last) {
+    ready_layer_clear(h, obj);
+    display_invalidate_layer(h, obj);
+  }
+}
+
+static id object_drop(struct wmtr_host *h, uint64_t obj, int pool) {
+  struct drop_out out;
+  if (!obj || !object_checks(h)) return nil;
+  os_unfair_lock_lock(&h->object_lock);
+  object_drop_locked(h, obj, pool, &out);
+  os_unfair_lock_unlock(&h->object_lock);
+  object_drop_finish(h, obj, &out);
+  return nil;
 }
 #define OBJECT_LEASE_INLINE 64
 struct object_walk {
   struct wmtr_host *h; uint8_t *base; uint32_t size; int mode; uint16_t call;
   id *leased; uint32_t n_leased, cap_leased; uint64_t last_leased;
   uint64_t bad_handle; int saw_nil, saw_live, saw_end_encoding;
+  uint64_t lease_seen[128];
 };
-enum { OBJECT_VALIDATE, OBJECT_LEASE, OBJECT_UNLEASE, OBJECT_EXPORT, OBJECT_VALIDATE_LEASE, OBJECT_RESOLVE_CLIENT };
-static inline int object_validating(int mode) { return mode == OBJECT_VALIDATE || mode == OBJECT_VALIDATE_LEASE; }
+enum {
+  OBJECT_VALIDATE,
+  OBJECT_LEASE,
+  OBJECT_UNLEASE,
+  OBJECT_EXPORT,
+  OBJECT_VALIDATE_LEASE,
+  OBJECT_RESOLVE_CLIENT,
+  OBJECT_RESOLVE_AND_VALIDATE,
+  OBJECT_RESOLVE_AND_LEASE
+};
+static inline int object_validating(int mode) {
+  return mode == OBJECT_VALIDATE || mode == OBJECT_VALIDATE_LEASE ||
+         mode == OBJECT_RESOLVE_AND_VALIDATE || mode == OBJECT_RESOLVE_AND_LEASE;
+}
+static inline int object_resolving(int mode) {
+  return mode == OBJECT_RESOLVE_CLIENT || mode == OBJECT_RESOLVE_AND_VALIDATE || mode == OBJECT_RESOLVE_AND_LEASE;
+}
 static int object_lease_push(struct object_walk *w, uint64_t value) {
+  if (value == w->last_leased) return 1;
+  if (!w->n_leased) memset(w->lease_seen, 0, sizeof w->lease_seen);
+  uint32_t b = (uint32_t)((value >> 4) * 0x9e3779b1u) & 127u;
+  for (uint32_t p = 0; p < 8; p++) {
+    uint64_t slot = w->lease_seen[(b + p) & 127u];
+    if (slot == value) return 1;
+    if (!slot) { w->lease_seen[(b + p) & 127u] = value; break; }
+  }
   if (w->n_leased == w->cap_leased) {
     uint32_t nc = w->cap_leased ? w->cap_leased * 2 : OBJECT_LEASE_INLINE;
     id *p = w->cap_leased == OBJECT_LEASE_INLINE && w->leased ? malloc(nc * sizeof *p) : realloc(w->leased, nc * sizeof *p);
@@ -106,26 +179,28 @@ static int object_unknown_ok(struct object_walk *w, uint64_t value) {
 static int object_field(struct object_walk *w, obj_handle_t *field) {
   uint64_t value = *field;
   if (!value) return 1;
-  if (w->mode == OBJECT_RESOLVE_CLIENT) {
+  if (object_resolving(w->mode)) {
     if (object_plain_field(w, field)) return 1;
     if ((value & WMTR_REF_MASK) != WMTR_HANDLE_TAG) {
       if (field != (obj_handle_t *)w->base) w->saw_live = 1;
-      return 1;
+      if (w->mode == OBJECT_RESOLVE_CLIENT) return 1;
+    } else {
+      uint64_t obj = 0;
+      int knil = 0;
+      if (!resolve_client_handle(w->h, value, &obj, &knil)) {
+        w->bad_handle = value;
+        return 0;
+      }
+      *field = obj;
+      value = obj;
+      if (field != (obj_handle_t *)w->base) {
+        if (obj) w->saw_live = 1;
+        else w->saw_nil = 1;
+      }
+      if (w->mode == OBJECT_RESOLVE_CLIENT || !value) return 1;
     }
-    uint64_t obj = 0;
-    int knil = 0;
-    if (!resolve_client_handle(w->h, value, &obj, &knil)) {
-      w->bad_handle = value;
-      return 0;
-    }
-    *field = obj;
-    if (field != (obj_handle_t *)w->base) {
-      if (obj) w->saw_live = 1;
-      else w->saw_nil = 1;
-    }
-    return 1;
   }
-  if (w->mode == OBJECT_VALIDATE_LEASE) {
+  if (w->mode == OBJECT_VALIDATE_LEASE || w->mode == OBJECT_RESOLVE_AND_LEASE) {
     if (value == w->last_leased) return 1;
     struct object_entry *e = object_find(w->h, value, 0);
     if (!e || !e->refs) {
@@ -160,7 +235,10 @@ static int object_field(struct object_walk *w, obj_handle_t *field) {
       w->h->object_count++;
       e->value = value; e->refs = e->pool_refs = e->cb_open_encoders = 0;
       e->plain = w->call == 108; e->queue = w->call == 9;
-      e->open_encoder = 0; e->encoder_cb = 0;
+      e->is_layer = (w->call == 72 && field != (obj_handle_t *)w->base) ? 1 : 0;
+      e->open_encoder = 0; e->encoder_cb = 0; e->drawable_cid = 0;
+    } else if (w->call == 72 && field != (obj_handle_t *)w->base) {
+      e->is_layer = 1;
     }
     if (is_enc && (!e->open_encoder || e->encoder_cb != cb)) {
       if (e->open_encoder && e->encoder_cb) {
@@ -275,7 +353,7 @@ static int objects_walk(struct object_walk *w, uint8_t *payload, int output) {
     struct unixcall_mtlresidencyset_addallocations *p = (void *)payload;
     obj_handle_t *a = (void *)p->allocations.ptr;
     if (!object_range(w, a, p->count, sizeof *a)) return 0;
-    if (w->mode == OBJECT_RESOLVE_CLIENT) {
+    if (object_resolving(w->mode)) {
       uint64_t out_n = 0;
       for (uint64_t i = 0; i < p->count; i++) {
         int was_nz = a[i] != 0;
@@ -299,7 +377,7 @@ static int objects_walk(struct object_walk *w, uint8_t *payload, int output) {
        * winemetal_unix.c names only the render Nop, so the generated table lacks blit/compute */
       if (c->type == 0) { prev = c; c = next; continue; }
       int prev_nil = w->saw_nil;
-      if (w->mode == OBJECT_RESOLVE_CLIENT) w->saw_nil = 0;
+      if (object_resolving(w->mode)) w->saw_nil = 0;
       if ((call == 36 && c->type == WMTBlitCommandEndEncoding) ||
           (call == 37 && c->type == WMTComputeCommandEndEncoding) ||
           (call == 38 && c->type == WMTRenderCommandEndEncoding))
@@ -325,14 +403,14 @@ static int objects_walk(struct object_walk *w, uint8_t *payload, int output) {
 #undef CMD
 #undef CMDS
       }
-      if (w->mode == OBJECT_RESOLVE_CLIENT && w->saw_nil &&
+      if (object_resolving(w->mode) && w->saw_nil &&
           (call == 36 || (call == 37 && c->type == WMTComputeCommandUseResource) ||
            (call == 38 && c->type == WMTRenderCommandUseResource))) {
         if (prev) prev->next.ptr = next;
         else ((struct unixcall_generic_obj_cmd_noret *)payload)->cmd_head.ptr = next;
         w->saw_nil = prev_nil | 1;
       } else {
-        if (w->mode == OBJECT_RESOLVE_CLIENT) w->saw_nil |= prev_nil;
+        if (object_resolving(w->mode)) w->saw_nil |= prev_nil;
         prev = c;
       }
       c = next;

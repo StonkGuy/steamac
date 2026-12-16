@@ -103,9 +103,19 @@ map_blob(struct vg_priv *p, uint32_t blob, uint64_t size, uint32_t *bo_out) {
   }
   struct drm_virtgpu_map m = {0};
   m.handle = cb.bo_handle;
-  if (xioctl(p->fd, DRM_IOCTL_VIRTGPU_MAP, &m) < 0) { fprintf(stderr, "wmtr: map blob %u: %s\n", blob, strerror(errno)); return NULL; }
+  if (xioctl(p->fd, DRM_IOCTL_VIRTGPU_MAP, &m) < 0) {
+    fprintf(stderr, "wmtr: map blob %u: %s\n", blob, strerror(errno));
+    struct drm_gem_close gc = {cb.bo_handle, 0};
+    xioctl(p->fd, DRM_IOCTL_GEM_CLOSE, &gc);
+    return NULL;
+  }
   void *v = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, p->fd, (off_t)m.offset);
-  if (v == MAP_FAILED) { fprintf(stderr, "wmtr: mmap blob %u: %s\n", blob, strerror(errno)); return NULL; }
+  if (v == MAP_FAILED) {
+    fprintf(stderr, "wmtr: mmap blob %u: %s\n", blob, strerror(errno));
+    struct drm_gem_close gc = {cb.bo_handle, 0};
+    xioctl(p->fd, DRM_IOCTL_GEM_CLOSE, &gc);
+    return NULL;
+  }
   if (bo_out) *bo_out = cb.bo_handle;
   return v;
 }
@@ -162,9 +172,9 @@ v_kick(struct wmtr_transport *t) {
 
 static void
 v_wait(struct wmtr_transport *t, volatile uint64_t *done, uint64_t seq, uint32_t slot, uint64_t spin_ns) {
-  if (wmtr_spin_wait(done, seq, spin_ns)) return;
+  if (spin_ns && wmtr_spin_wait(done, seq, spin_ns)) return;
   struct vg_priv *p = t->priv;
-  uint32_t ring = slot == WMTR_EVENT_SLOT ? 63 : 1 + slot % 62;
+  uint32_t ring = slot >= WMTR_CLIENT_SLOTS ? 63 : 1 + slot;
   /* At most one WAIT in flight per waiting thread: the host answers a fenced command only when its
    * fence completes, so every pending WAIT holds control-queue descriptors. Re-submitting on each
    * poll timeout (an idle event listener waits indefinitely) filled the queue and stalled every

@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <time.h>
 
 #include "winemetal_thunks.h"
@@ -35,6 +36,7 @@ static int client_handles = 1;
 static int published_on = 1;
 /* WMTR_ASYNC_DRAWABLE=0 turns off client-assigned handles for MetalLayer_nextDrawable / MetalDrawable_texture */
 static int async_drawable = 1;
+static int async_batch_on = 1;
 /* WMTUpdateDisplaySetting calls sent: the published display setting is only current once the host has executed
  * as many (wmtr_display_state.updates). A host older than that field never counts: after the first update every
  * question goes to it, as without the published state */
@@ -63,6 +65,9 @@ static pthread_key_t slot_key;
 
 /* arena */
 struct arena_blob { uint8_t *base; uint64_t size; uint32_t id; };
+#define BLOB_KIND_POOL 1
+#define BLOB_KIND_STAGE 2
+static uint8_t blob_kind[WMTR_MAX_BLOBS];
 struct range { uint64_t off, size; };
 struct arena_free { struct range *r; int n, cap; };
 static struct arena_blob blobs[WMTR_MAX_BLOBS];
@@ -79,8 +84,14 @@ static uint64_t arena_keep_bytes = UINT64_MAX; /* UINT64_MAX: never release (no 
 static uint64_t arena_trim_ns = 1000000000ull;
 uint64_t wmtr_arena_released_blobs, wmtr_arena_released_bytes; /* tests */
 
+static void batch_flush_locked(void);
+static void batch_flush(void);
+static void b_thread_cleanup(void);
+
 static void
 slot_release(void *p) {
+  batch_flush();
+  b_thread_cleanup();
   int s = (int)(intptr_t)p - 1;
   if (s >= 0) atomic_fetch_and(&slot_bitmap, ~(1ull << s));
 }
@@ -93,7 +104,7 @@ static pthread_mutex_t trace_lock = PTHREAD_MUTEX_INITIALIZER;
 static void
 trace_call(char tag, uint16_t call, const void *params, uint32_t size, NTSTATUS st) {
   uint64_t q[4] = {0, 0, 0, 0};
-  if (call <= 1) q[0] = (uint64_t)(uintptr_t)params;
+  if (call <= 1) q[0] = params ? *(const obj_handle_t *)params : 0;
   else memcpy(q, params, size < sizeof q ? size : sizeof q);
   pthread_mutex_lock(&trace_lock);
   fprintf(trace_f, "%c %ld %u %x %llx %llx %llx %llx\n", tag, (long)syscall(SYS_gettid), call, (unsigned)st,
@@ -111,6 +122,8 @@ wmtr_init(void) {
   if (ps && *ps) published_on = env_int(ps) != 0;
   const char *ad = getenv("WMTR_ASYNC_DRAWABLE");
   if (ad && *ad) async_drawable = env_int(ad) != 0;
+  const char *ab = getenv("WMTR_ASYNC_BATCH");
+  if (ab && *ab) async_batch_on = env_int(ab) != 0;
   const char *tp = getenv("WMTR_TRACE");
   if (tp && *tp) {
     char path[512];
@@ -140,10 +153,11 @@ static int
 my_slot(void) {
   intptr_t v = (intptr_t)pthread_getspecific(slot_key);
   if (v) return (int)v - 1;
+  const uint64_t mask = (WMTR_CLIENT_SLOTS >= 64) ? ~0ull : ((1ull << WMTR_CLIENT_SLOTS) - 1ull);
   for (;;) {
     uint64_t m = atomic_load(&slot_bitmap);
-    if (m == ~0ull) { sched_yield(); continue; }
-    int s = __builtin_ctzll(~m);
+    if ((m & mask) == mask) { sched_yield(); continue; }
+    int s = __builtin_ctzll((~m) & mask);
     if (atomic_compare_exchange_weak(&slot_bitmap, &m, m | (1ull << s))) {
       pthread_setspecific(slot_key, (void *)(intptr_t)(s + 1));
       return s;
@@ -154,33 +168,61 @@ my_slot(void) {
 /* ---------------------------------------------------------------------------------------------
  * arena allocator: page-granular first fit per blob; freed ranges also come back from the host
  * (NoCopy MTLBuffer deallocator) through the ring's free queue. */
-static void
-range_add(struct arena_free *f, uint64_t off, uint64_t size) {
+static int
+range_add(struct arena_free *f, uint64_t off, uint64_t size, uint64_t *prev_sz_out) {
   int i = 0;
   while (i < f->n && f->r[i].off < off) i++;
   /* merge with neighbours */
   if (i > 0 && f->r[i - 1].off + f->r[i - 1].size == off) {
+    uint64_t prev_sz = f->r[i - 1].size;
     f->r[i - 1].size += size;
     if (i < f->n && f->r[i - 1].off + f->r[i - 1].size == f->r[i].off) {
+      if (f->r[i].size > prev_sz) prev_sz = f->r[i].size;
       f->r[i - 1].size += f->r[i].size;
       memmove(&f->r[i], &f->r[i + 1], (f->n - i - 1) * sizeof(*f->r));
       f->n--;
     }
-    return;
+    if (prev_sz_out) *prev_sz_out = prev_sz;
+    return i - 1;
   }
-  if (i < f->n && off + size == f->r[i].off) { f->r[i].off = off; f->r[i].size += size; return; }
+  if (i < f->n && off + size == f->r[i].off) {
+    if (prev_sz_out) *prev_sz_out = f->r[i].size;
+    f->r[i].off = off; f->r[i].size += size;
+    return i;
+  }
+  if (prev_sz_out) *prev_sz_out = 0;
   if (f->n == f->cap) { f->cap = f->cap ? f->cap * 2 : 16; f->r = realloc(f->r, f->cap * sizeof(*f->r)); }
   memmove(&f->r[i + 1], &f->r[i], (f->n - i) * sizeof(*f->r));
   f->r[i].off = off; f->r[i].size = size; f->n++;
+  return i;
 }
 
 static uint64_t now_ns(void);
 
+static void
+arena_advise_free(void *addr, uint64_t size) {
+  if (!addr || size < (256u << 10)) return;
+#ifdef __APPLE__
+  madvise(addr, (size_t)size, MADV_FREE);
+#elif defined(MADV_DONTNEED)
+  madvise(addr, (size_t)size, MADV_DONTNEED);
+#endif
+}
+
 /* returns a range to blob `b`; a blob whose whole size is free becomes idle */
 static void
 arena_put_locked(uint32_t b, uint64_t off, uint64_t size) {
+  if (!size) return;
   struct arena_free *f = &blob_free[b];
-  range_add(f, off, size);
+  uint64_t prev_max = 0;
+  int idx = range_add(f, off, size, &prev_max);
+  if (blobs[b].base && f->r[idx].size >= (256u << 10)) {
+    /* Advise contiguous freed >= 256 KiB subranges once upon crossing the threshold, or for newly freed large chunks */
+    if (prev_max < (256u << 10))
+      arena_advise_free(blobs[b].base + f->r[idx].off, f->r[idx].size);
+    else if (size >= (256u << 10))
+      arena_advise_free(blobs[b].base + off, size);
+  }
   if (!blob_idle_since[b] && f->n == 1 && f->r[0].off == 0 && f->r[0].size == blobs[b].size) {
     blob_idle_since[b] = arena_keep_bytes == UINT64_MAX ? 1 : now_ns();
     atomic_fetch_add_explicit(&arena_idle_bytes, blobs[b].size, memory_order_relaxed);
@@ -189,7 +231,7 @@ arena_put_locked(uint32_t b, uint64_t off, uint64_t size) {
 
 static void
 drain_host_frees_locked(void) {
-  uint64_t h = __atomic_load_n(&R->free_head, __ATOMIC_ACQUIRE), t = R->free_tail;
+  uint64_t h = __atomic_load_n(&R->free_head, __ATOMIC_ACQUIRE), t = __atomic_load_n(&R->free_tail, __ATOMIC_RELAXED);
   for (; t < h; t++) {
     struct wmtr_free_entry e = R->free_ring[t % WMTR_FREE_RING];
     if (e.blob && e.blob < nblobs && blobs[e.blob].base) arena_put_locked(e.blob, e.offset, e.size);
@@ -215,7 +257,7 @@ arena_trim_locked(void) {
     if (!blob_idle_since[b] || now - blob_idle_since[b] < arena_trim_ns) continue;
     uint64_t size = blobs[b].size;
     T->release_blob(T, b, blobs[b].base, size);
-    blobs[b].base = NULL; blobs[b].size = 0;
+    blobs[b].base = NULL; blobs[b].size = 0; blob_kind[b] = 0;
     blob_free[b].n = 0;
     blob_idle_since[b] = 0;
     atomic_fetch_sub_explicit(&arena_idle_bytes, size, memory_order_relaxed);
@@ -227,11 +269,13 @@ arena_trim_locked(void) {
 /* zero: the memory must read as zeros (a new MTLBuffer). A new blob is zero-filled by the kernel; a reused
  * range holds a freed buffer's or a staged payload's bytes */
 static void *
-arena_alloc(uint64_t size, uint32_t *blob_out, uint32_t *off_out, int zero) {
+arena_alloc(uint64_t size, uint32_t *blob_out, uint32_t *off_out, int zero, uint8_t kind) {
+  if (!size) return NULL;
   size = (size + WMTR_PAGE - 1) & ~(uint64_t)(WMTR_PAGE - 1);
   pthread_mutex_lock(&arena_lock);
   drain_host_frees_locked();
   for (uint32_t b = 1; b < nblobs; b++) {
+    if (blob_kind[b] != kind) continue;
     struct arena_free *f = &blob_free[b];
     for (int i = 0; i < f->n; i++) {
       if (f->r[i].size >= size) {
@@ -256,17 +300,18 @@ arena_alloc(uint64_t size, uint32_t *blob_out, uint32_t *off_out, int zero) {
   uint64_t bsize = size > WMTR_ARENA_BLOB_BYTES ? size : WMTR_ARENA_BLOB_BYTES;
   uint8_t *p = T->add_blob(T, b, bsize);
   if (!p) { pthread_mutex_unlock(&arena_lock); LOG(0, "add_blob %u (%llu bytes) failed\n", b, (unsigned long long)bsize); return NULL; }
-  blobs[b].base = p; blobs[b].size = bsize; blobs[b].id = b;
+  blobs[b].base = p; blobs[b].size = bsize; blobs[b].id = b; blob_kind[b] = kind;
   if (b == nblobs) nblobs++;
-  if (bsize > size) range_add(&blob_free[b], size, bsize - size);
+  if (bsize > size) range_add(&blob_free[b], size, bsize - size, NULL);
   pthread_mutex_unlock(&arena_lock);
-  LOG(2, "arena blob %u: %llu MiB\n", b, (unsigned long long)(bsize >> 20));
+  LOG(2, "arena blob %u (kind %u): %llu MiB\n", b, kind, (unsigned long long)(bsize >> 20));
   *blob_out = b; *off_out = 0;
   return p;
 }
 
 static void
 arena_free(uint32_t blob, uint32_t off, uint64_t size) {
+  if (!blob || !size || blob >= nblobs || !blobs[blob].base) return;
   size = (size + WMTR_PAGE - 1) & ~(uint64_t)(WMTR_PAGE - 1);
   pthread_mutex_lock(&arena_lock);
   arena_put_locked(blob, off, size);
@@ -277,7 +322,7 @@ arena_free(uint32_t blob, uint32_t off, uint64_t size) {
 /* after a sync call: take the host's frees and trim, only when there is something to do */
 static void
 arena_maintain(void) {
-  if (__atomic_load_n(&R->free_head, __ATOMIC_RELAXED) == R->free_tail &&
+  if (__atomic_load_n(&R->free_head, __ATOMIC_RELAXED) == __atomic_load_n(&R->free_tail, __ATOMIC_RELAXED) &&
       atomic_load_explicit(&arena_idle_bytes, memory_order_relaxed) <= arena_keep_bytes)
     return;
   pthread_mutex_lock(&arena_lock);
@@ -302,6 +347,18 @@ struct builder {
   int error;
 };
 static __thread struct builder B;
+static __thread int tls_low_priority;
+
+__attribute__((visibility("default"))) void
+wmtr_set_low_priority(int low) {
+  tls_low_priority = low ? 1 : 0;
+}
+
+static void
+b_thread_cleanup(void) {
+  free(B.buf); B.buf = NULL; B.cap = B.len = 0;
+  free(B.relocs); B.relocs = NULL; B.n_reloc = B.cap_reloc = 0;
+}
 
 static uint32_t
 b_grow(uint32_t need) {
@@ -344,7 +401,7 @@ b_in(uint32_t field_off, const void *src, uint64_t size) {
   if (!src) { uint64_t z = 0; memcpy(B.buf + field_off, &z, 8); return UINT32_MAX; }
   if (size > INLINE_IN_MAX && B.n_stage < MAX_STAGE) {
     uint32_t blob, off;
-    uint8_t *p = arena_alloc(size, &blob, &off, 0);
+    uint8_t *p = arena_alloc(size, &blob, &off, 0, BLOB_KIND_STAGE);
     if (p) {
       memcpy(p, src, size);
       B.stages[B.n_stage++] = (struct stage){blob, off, size};
@@ -364,11 +421,11 @@ b_out(uint32_t field_off, void *dst, uint64_t size, int inout) {
   if (!dst) { uint64_t z = 0; memcpy(B.buf + field_off, &z, 8); return; }
   if (B.n_out == MAX_OUT) { B.error = 1; return; }
   B.force_sync = 1;
-  uint32_t used = 0;
-  for (int i = 0; i < B.n_out; i++) if (!B.dsts[i].arena) used += B.outs[i].size;
-  if (size > INLINE_OUT_MAX || used + size + B.params_size > WMTR_SLOT_BYTES) {
+  uint32_t used = WMTR_ALIGN8(B.params_size);
+  for (int i = 0; i < B.n_out; i++) if (!B.dsts[i].arena && B.outs[i].size) used += WMTR_ALIGN8(B.outs[i].size);
+  if (size > INLINE_OUT_MAX || used + WMTR_ALIGN8(size) > WMTR_SLOT_BYTES) {
     uint32_t blob, off;
-    uint8_t *p = (B.n_stage < MAX_STAGE) ? arena_alloc(size, &blob, &off, 0) : NULL;
+    uint8_t *p = (B.n_stage < MAX_STAGE) ? arena_alloc(size, &blob, &off, 0, BLOB_KIND_STAGE) : NULL;
     if (!p) { B.error = 1; return; }
     if (inout) memcpy(p, dst, size);
     B.stages[B.n_stage++] = (struct stage){blob, off, size};
@@ -432,15 +489,96 @@ send_built_flags(uint16_t call, uint16_t extra_flags, void *params, uint32_t par
   return send_built_flags_aux(call, extra_flags, params, params_size, NULL);
 }
 
+#define ASYNC_BATCH_CAP 65536u
+struct async_batch { uint8_t buf[ASYNC_BATCH_CAP]; uint32_t len; };
+static __thread struct async_batch AB;
+
+static int
+is_batchable_async(uint16_t call, uint16_t extra_flags) {
+  if (!async_batch_on || (extra_flags & WMTR_F_CONTROL) || B.n_stage) return 0;
+  switch (call) {
+  case 33: case 36: case 37: case 38: case 45: case 58: case 59:
+  case 86: case 87: case 102: case 103: case 107:
+    return 1;
+  default:
+    return 0;
+  }
+}
+
+static uint64_t
+ring_write_bytes_locked(const void *src, uint32_t total, uint64_t head) {
+  uint32_t pos = (uint32_t)(head % WMTR_RING_BYTES);
+  uint32_t to_end = WMTR_RING_BYTES - pos;
+  uint64_t need = total + (to_end < total ? to_end : 0);
+  for (int spins = 0; ring_space() < need; spins++) {
+    if (__atomic_load_n(&R->host_idle, __ATOMIC_SEQ_CST) && wmtr_claim_kick(&R->host_idle)) {
+      pthread_mutex_unlock(&ring_lock);
+      T->kick(T);
+      pthread_mutex_lock(&ring_lock);
+      head = R->head;
+      pos = (uint32_t)(head % WMTR_RING_BYTES);
+      to_end = WMTR_RING_BYTES - pos;
+      need = total + (to_end < total ? to_end : 0);
+      continue;
+    }
+    if (spins > 64) {
+      pthread_mutex_unlock(&ring_lock);
+      sched_yield();
+      pthread_mutex_lock(&ring_lock);
+      head = R->head;
+      pos = (uint32_t)(head % WMTR_RING_BYTES);
+      to_end = WMTR_RING_BYTES - pos;
+      need = total + (to_end < total ? to_end : 0);
+    }
+  }
+  if (to_end < total) {
+    if (to_end >= sizeof(struct wmtr_req)) {
+      struct wmtr_req w = {0};
+      w.size = to_end; w.flags = WMTR_F_WRAP;
+      memcpy(ring_data + pos, &w, sizeof w);
+    }
+    head += to_end; pos = 0;
+  }
+  memcpy(ring_data + pos, src, total);
+  return head + total;
+}
+
+static void
+batch_flush_locked(void) {
+  if (!AB.len) return;
+  uint64_t head = ring_write_bytes_locked(AB.buf, AB.len, R->head);
+  __atomic_store_n(&R->head, head, __ATOMIC_RELEASE);
+  AB.len = 0;
+}
+
+static void
+batch_flush(void) {
+  if (!AB.len) return;
+  pthread_mutex_lock(&ring_lock);
+  batch_flush_locked();
+  __atomic_thread_fence(__ATOMIC_SEQ_CST);
+  int kick = wmtr_claim_kick(&R->host_idle);
+  pthread_mutex_unlock(&ring_lock);
+  if (kick) T->kick(T);
+}
+
+static void
+b_free_stages(void) {
+  for (int i = 0; i < B.n_stage; i++) arena_free(B.stages[i].blob, B.stages[i].off, B.stages[i].size);
+  B.n_stage = 0;
+}
+
 static NTSTATUS
 send_built_flags_aux(uint16_t call, uint16_t extra_flags, void *params, uint32_t params_size, uint64_t aux[2]) {
   int sync = 0;
-  if (B.error) { LOG(0, "call %u: request too complex\n", call); return STATUS_UNSUCCESSFUL; }
+  if (B.error) { LOG(0, "call %u: request too complex\n", call); b_free_stages(); return STATUS_UNSUCCESSFUL; }
   sync |= B.force_sync;
   int slot = my_slot(); /* async requests carry it too: the host keeps per-thread autorelease state */
   struct wmtr_req_ext hdr = {0};
   hdr.h.call = call;
-  hdr.h.flags = (sync ? WMTR_F_SYNC : 0) | extra_flags;
+  uint16_t prio = (tls_low_priority && !(extra_flags & WMTR_F_CONTROL) &&
+                   call < WMTR_NCALLS && call_cls[call] == WMTR_CLS_C && call != 29) ? WMTR_F_LOW_PRIORITY : 0;
+  hdr.h.flags = (sync ? WMTR_F_SYNC : 0) | extra_flags | prio;
   hdr.h.slot = slot;
   hdr.h.params_size = params_size;
   hdr.n_reloc = (uint16_t)B.n_reloc;
@@ -449,9 +587,24 @@ send_built_flags_aux(uint16_t call, uint16_t extra_flags, void *params, uint32_t
   uint32_t poff = wmtr_req_payload_offset(&hdr);
   uint32_t total = WMTR_ALIGN8(poff + B.len);
   hdr.h.size = total;
-  if (total > WMTR_RING_BYTES / 2) { LOG(0, "call %u: request %u bytes too large\n", call, total); return STATUS_UNSUCCESSFUL; }
+  if (total > WMTR_RING_BYTES / 2) { LOG(0, "call %u: request %u bytes too large\n", call, total); b_free_stages(); return STATUS_UNSUCCESSFUL; }
+
+  if (!sync && is_batchable_async(call, extra_flags) && total <= ASYNC_BATCH_CAP) {
+    if (AB.len + total > ASYNC_BATCH_CAP) batch_flush();
+    uint8_t *bdst = AB.buf + AB.len;
+    uint32_t hdr_end = (uint32_t)(sizeof hdr + 4u * B.n_reloc + sizeof(struct wmtr_out) * B.n_out);
+    if (poff > hdr_end) memset(bdst + hdr_end, 0, poff - hdr_end);
+    if (total > poff + B.len) memset(bdst + poff + B.len, 0, total - (poff + B.len));
+    memcpy(bdst, &hdr, sizeof hdr);
+    if (B.n_reloc) memcpy(bdst + sizeof hdr, B.relocs, 4u * B.n_reloc);
+    if (B.n_out) memcpy(bdst + sizeof hdr + 4u * B.n_reloc, B.outs, sizeof(struct wmtr_out) * B.n_out);
+    memcpy(bdst + poff, B.buf, B.len);
+    AB.len += total;
+    return STATUS_SUCCESS;
+  }
 
   pthread_mutex_lock(&ring_lock);
+  if (AB.len) batch_flush_locked();
   uint64_t seq = 0;
   if (sync) seq = slots[slot].done_seq + 1;
   hdr.h.seq = seq;
@@ -460,8 +613,25 @@ send_built_flags_aux(uint16_t call, uint16_t extra_flags, void *params, uint32_t
   uint32_t to_end = WMTR_RING_BYTES - pos;
   uint64_t need = total + (to_end < total ? to_end : 0);
   for (int spins = 0; ring_space() < need; spins++) {
-    if (wmtr_claim_kick(&R->host_idle)) T->kick(T);
-    if (spins > 64) sched_yield();
+    if (__atomic_load_n(&R->host_idle, __ATOMIC_SEQ_CST) && wmtr_claim_kick(&R->host_idle)) {
+      pthread_mutex_unlock(&ring_lock);
+      T->kick(T);
+      pthread_mutex_lock(&ring_lock);
+      head = R->head;
+      pos = (uint32_t)(head % WMTR_RING_BYTES);
+      to_end = WMTR_RING_BYTES - pos;
+      need = total + (to_end < total ? to_end : 0);
+      continue;
+    }
+    if (spins > 64) {
+      pthread_mutex_unlock(&ring_lock);
+      sched_yield();
+      pthread_mutex_lock(&ring_lock);
+      head = R->head;
+      pos = (uint32_t)(head % WMTR_RING_BYTES);
+      to_end = WMTR_RING_BYTES - pos;
+      need = total + (to_end < total ? to_end : 0);
+    }
   }
   if (to_end < total) {
     if (to_end >= sizeof(struct wmtr_req)) {
@@ -473,27 +643,34 @@ send_built_flags_aux(uint16_t call, uint16_t extra_flags, void *params, uint32_t
   }
   uint8_t *dst = ring_data + pos;
   memcpy(dst, &hdr, sizeof hdr);
-  memcpy(dst + sizeof hdr, B.relocs, 4u * B.n_reloc);
-  memcpy(dst + sizeof hdr + 4u * B.n_reloc, B.outs, sizeof(struct wmtr_out) * B.n_out);
+  if (B.n_reloc) memcpy(dst + sizeof hdr, B.relocs, 4u * B.n_reloc);
+  if (B.n_out) memcpy(dst + sizeof hdr + 4u * B.n_reloc, B.outs, sizeof(struct wmtr_out) * B.n_out);
   memcpy(dst + poff, B.buf, B.len);
   __atomic_store_n(&R->head, head + total, __ATOMIC_RELEASE);
   __atomic_thread_fence(__ATOMIC_SEQ_CST);
-  if (wmtr_claim_kick(&R->host_idle)) T->kick(T);
+  int need_kick = wmtr_claim_kick(&R->host_idle);
   pthread_mutex_unlock(&ring_lock);
+  if (need_kick) T->kick(T);
 
   if (!sync) return STATUS_SUCCESS;
   struct wmtr_slot *s = &slots[slot];
   if (__atomic_load_n(&s->done_seq, __ATOMIC_ACQUIRE) < seq) {
-    __atomic_store_n(&s->waiting, 1, __ATOMIC_SEQ_CST);
     int cls = (extra_flags & WMTR_F_CONTROL) || call >= WMTR_NCALLS ? WMTR_CLS_S : call_cls[call];
-    T->wait(T, &s->done_seq, seq, slot, wmtr_spin_budget_ns(cls));
-    __atomic_store_n(&s->waiting, 0, __ATOMIC_RELAXED);
-    (void)__atomic_load_n(&s->done_seq, __ATOMIC_ACQUIRE);
+    uint64_t spin_ns = wmtr_spin_budget_ns(cls);
+    if (!wmtr_spin_wait(&s->done_seq, seq, spin_ns)) {
+      __atomic_store_n(&s->waiting, 1, __ATOMIC_SEQ_CST);
+      if (__atomic_load_n(&s->done_seq, __ATOMIC_SEQ_CST) < seq)
+        T->wait(T, &s->done_seq, seq, slot, 0);
+      __atomic_store_n(&s->waiting, 0, __ATOMIC_RELAXED);
+      (void)__atomic_load_n(&s->done_seq, __ATOMIC_ACQUIRE);
+    }
   }
   if (aux) { aux[0] = s->aux[0]; aux[1] = s->aux[1]; }
   NTSTATUS st = (NTSTATUS)s->status;
+  uint32_t slot_out = s->out_size;
+  if (slot_out > WMTR_SLOT_BYTES) slot_out = WMTR_SLOT_BYTES;
   /* copy back: params, restoring the caller's pointer fields, then outputs in order */
-  if (params && params_size) {
+  if (params && params_size && params_size <= slot_out) {
     uint8_t saved[1024];
     uint32_t n = params_size < sizeof saved ? params_size : sizeof saved;
     memcpy(saved, params, n);
@@ -504,55 +681,117 @@ send_built_flags_aux(uint16_t call, uint16_t extra_flags, void *params, uint32_t
   uint32_t o = WMTR_ALIGN8(params_size);
   for (int i = 0; i < B.n_out; i++) {
     if (B.dsts[i].arena) { memcpy(B.dsts[i].dst, B.dsts[i].arena, B.dsts[i].size); continue; }
-    memcpy(B.dsts[i].dst, (const void *)(s->data + o), B.outs[i].size);
+    if (B.outs[i].size && o <= slot_out && B.outs[i].size <= slot_out - o)
+      memcpy(B.dsts[i].dst, (const void *)(s->data + o), B.outs[i].size);
     o += WMTR_ALIGN8(B.outs[i].size);
   }
-  for (int i = 0; i < B.n_stage; i++) arena_free(B.stages[i].blob, B.stages[i].off, B.stages[i].size);
+  b_free_stages();
   arena_maintain();
   return st;
 }
 
 /* ---------------------------------------------------------------------------------------------
  * per-object client knowledge */
-#define MAPN 65536
 struct kv { uint64_t k, v; };
-static struct kv tex_fmt[MAPN];        /* texture handle -> WMTPixelFormat */
-static struct kv shader_counts[MAPN];  /* sm50 shader -> NumConstantBuffers | NumArguments << 32 */
-static struct kv host_blobs[4096];     /* compiled bitcode host pointers (key) -> size */
+struct dyn_map { struct kv *slots; uint32_t cap, count, tombs; };
+static struct dyn_map tex_fmt;            /* texture handle -> WMTPixelFormat */
+static struct dyn_map shader_counts;      /* sm50 shader -> NumConstantBuffers | NumArguments << 32 */
+static struct dyn_map host_blobs;         /* compiled bitcode host pointers (key) -> size */
+static struct dyn_map bitcode_data;       /* sm50_bitcode_t -> Data host pointer (cleaned on case 78) */
 static pthread_mutex_t map_lock = PTHREAD_MUTEX_INITIALIZER;
 
+static inline uint32_t
+map_hash(uint64_t k) {
+  uint64_t x = k * 0x9e3779b97f4a7c15ull;
+  return (uint32_t)(x ^ (x >> 32));
+}
+
 static void
-map_put(struct kv *m, uint32_t n, uint64_t k, uint64_t v) {
-  if (!k) return;
+map_rehash(struct dyn_map *d, uint32_t new_cap) {
+  struct kv *ns = calloc(new_cap, sizeof *ns);
+  if (!ns) return;
+  uint32_t nc = 0;
+  for (uint32_t i = 0; i < d->cap; i++) {
+    uint64_t k = d->slots[i].k;
+    if (!k || k == ~0ull) continue;
+    uint32_t pos = map_hash(k) & (new_cap - 1);
+    while (ns[pos].k) pos = (pos + 1) & (new_cap - 1);
+    ns[pos] = d->slots[i];
+    nc++;
+  }
+  free(d->slots);
+  d->slots = ns;
+  d->cap = new_cap;
+  d->count = nc;
+  d->tombs = 0;
+}
+
+static void
+map_put(struct dyn_map *d, uint64_t k, uint64_t v) {
+  if (!k || k == ~0ull) return;
   pthread_mutex_lock(&map_lock);
-  uint32_t i = (uint32_t)((k >> 4) * 0x9E3779B1u) & (n - 1);
+  if (!d->cap) map_rehash(d, 4096);
+  else if ((d->count + d->tombs + 1) * 10 >= d->cap * 7)
+    map_rehash(d, d->count * 2 >= d->cap ? d->cap * 2 : d->cap);
+  struct kv *m = d->slots;
+  uint32_t n = d->cap, i = map_hash(k) & (n - 1);
+  int32_t tomb = -1;
   for (uint32_t c = 0; c < n; c++, i = (i + 1) & (n - 1)) {
-    if (m[i].k == k || m[i].k == 0 || m[i].k == ~0ull) { m[i].k = k; m[i].v = v; break; }
+    if (m[i].k == k) { m[i].v = v; pthread_mutex_unlock(&map_lock); return; }
+    if (m[i].k == ~0ull) { if (tomb < 0) tomb = (int32_t)i; }
+    else if (m[i].k == 0) {
+      uint32_t ins = tomb >= 0 ? (uint32_t)tomb : i;
+      if (tomb >= 0) d->tombs--;
+      m[ins].k = k; m[ins].v = v; d->count++;
+      pthread_mutex_unlock(&map_lock);
+      return;
+    }
+  }
+  if (tomb >= 0) {
+    m[tomb].k = k; m[tomb].v = v; d->tombs--; d->count++;
   }
   pthread_mutex_unlock(&map_lock);
 }
+
 static int
-map_get(struct kv *m, uint32_t n, uint64_t k, uint64_t *v) {
-  if (!k) return 0;
+map_get(struct dyn_map *d, uint64_t k, uint64_t *v) {
+  if (!k || k == ~0ull) return 0;
   int found = 0;
   pthread_mutex_lock(&map_lock);
-  uint32_t i = (uint32_t)((k >> 4) * 0x9E3779B1u) & (n - 1);
-  for (uint32_t c = 0; c < n; c++, i = (i + 1) & (n - 1)) {
-    if (m[i].k == k) { *v = m[i].v; found = 1; break; }
-    if (m[i].k == 0) break;
+  if (d->cap) {
+    struct kv *m = d->slots;
+    uint32_t n = d->cap, i = map_hash(k) & (n - 1);
+    for (uint32_t c = 0; c < n; c++, i = (i + 1) & (n - 1)) {
+      if (m[i].k == k) { *v = m[i].v; found = 1; break; }
+      if (m[i].k == 0) break;
+    }
   }
   pthread_mutex_unlock(&map_lock);
   return found;
 }
-static void
-map_del(struct kv *m, uint32_t n, uint64_t k) {
+
+static int
+map_del(struct dyn_map *d, uint64_t k, uint64_t *old_v) {
+  if (!k || k == ~0ull) return 0;
+  int found = 0;
   pthread_mutex_lock(&map_lock);
-  uint32_t i = (uint32_t)((k >> 4) * 0x9E3779B1u) & (n - 1);
-  for (uint32_t c = 0; c < n; c++, i = (i + 1) & (n - 1)) {
-    if (m[i].k == k) { m[i].k = ~0ull; break; }
-    if (m[i].k == 0) break;
+  if (d->cap) {
+    struct kv *m = d->slots;
+    uint32_t n = d->cap, i = map_hash(k) & (n - 1);
+    for (uint32_t c = 0; c < n; c++, i = (i + 1) & (n - 1)) {
+      if (m[i].k == k) {
+        if (old_v) *old_v = m[i].v;
+        m[i].k = ~0ull; m[i].v = 0;
+        if (d->count) d->count--;
+        d->tombs++;
+        found = 1;
+        break;
+      }
+      if (m[i].k == 0) break;
+    }
   }
   pthread_mutex_unlock(&map_lock);
+  return found;
 }
 
 /* Answers that never change while the object lives, kept so the call does not wait for the host:
@@ -570,8 +809,11 @@ struct align_ent { uint64_t dev, fmt, val; };
 static struct align_ent align_cache[ALIGN_N];
 static _Atomic uint64_t align_dev[ALIGN_DEVS]; /* devices with entries in align_cache */
 #define DRAWABLE_N 64
-struct drawable_ent { _Atomic uint64_t d; uint64_t tex; };
-static struct drawable_ent drawable_tex[DRAWABLE_N]; /* drawable -> texture from nextDrawable's reply sideband */
+struct drawable_ent { _Atomic uint64_t d; uint64_t tex, layer; };
+static struct drawable_ent drawable_tex[DRAWABLE_N]; /* drawable -> texture/layer from nextDrawable sideband */
+#define LAYER_PROPS_N 16
+struct layer_prop_ent { uint64_t layer; uint32_t w, h, fmt; int valid; };
+static struct layer_prop_ent layer_props[LAYER_PROPS_N];
 static pthread_mutex_t cache_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static inline struct drawable_ent *
@@ -590,18 +832,58 @@ drawable_get(obj_handle_t d, uint64_t *tex) {
 }
 
 static void
-drawable_put(obj_handle_t d, uint64_t tex) {
+drawable_put(obj_handle_t d, uint64_t tex, uint64_t layer) {
   if (!d) return;
   struct drawable_ent *e = drawable_slot(d);
   pthread_mutex_lock(&cache_lock);
-  if (tex) {
+  if (tex || layer) {
     atomic_store_explicit(&e->d, d, memory_order_relaxed);
     e->tex = tex;
+    e->layer = layer;
   } else if (atomic_load_explicit(&e->d, memory_order_relaxed) == d) {
     atomic_store_explicit(&e->d, 0, memory_order_relaxed);
     e->tex = 0;
+    e->layer = 0;
   }
   pthread_mutex_unlock(&cache_lock);
+}
+
+static void
+layer_props_set(uint64_t layer, uint32_t w, uint32_t h, uint32_t fmt) {
+  if (!layer) return;
+  pthread_mutex_lock(&cache_lock);
+  int empty = -1;
+  for (int i = 0; i < LAYER_PROPS_N; i++) {
+    if (layer_props[i].layer == layer) {
+      layer_props[i] = (struct layer_prop_ent){layer, w, h, fmt, w && h};
+      pthread_mutex_unlock(&cache_lock);
+      return;
+    }
+    if (!layer_props[i].layer && empty < 0) empty = i;
+  }
+  int slot = empty >= 0 ? empty : (int)(layer % LAYER_PROPS_N);
+  layer_props[slot] = (struct layer_prop_ent){layer, w, h, fmt, w && h};
+  pthread_mutex_unlock(&cache_lock);
+}
+
+static int
+layer_props_for_drawable(uint64_t d, uint32_t *w, uint32_t *h, uint32_t *fmt) {
+  if (!d) return 0;
+  int ok = 0;
+  pthread_mutex_lock(&cache_lock);
+  struct drawable_ent *de = drawable_slot(d);
+  uint64_t layer = (atomic_load_explicit(&de->d, memory_order_relaxed) == d) ? de->layer : 0;
+  if (layer) {
+    for (int i = 0; i < LAYER_PROPS_N; i++) {
+      if (layer_props[i].layer == layer && layer_props[i].valid) {
+        *w = layer_props[i].w; *h = layer_props[i].h; *fmt = layer_props[i].fmt;
+        ok = 1;
+        break;
+      }
+    }
+  }
+  pthread_mutex_unlock(&cache_lock);
+  return ok;
 }
 
 static inline struct dims_ent *
@@ -637,15 +919,17 @@ dims_put(obj_handle_t tex, int height, uint64_t v) {
 static void
 cache_forget(obj_handle_t h) {
   if (!h) return;
+  map_del(&tex_fmt, h, NULL);
   struct dims_ent *e = dims_slot(h);
   struct drawable_ent *de = drawable_slot(h);
   int dev = 0;
   for (int i = 0; i < ALIGN_DEVS; i++) dev |= atomic_load_explicit(&align_dev[i], memory_order_relaxed) == h;
-  if (atomic_load_explicit(&e->h, memory_order_relaxed) != h &&
-      atomic_load_explicit(&de->d, memory_order_relaxed) != h && !dev) return;
+  int lp = 0;
   pthread_mutex_lock(&cache_lock);
   if (atomic_load_explicit(&e->h, memory_order_relaxed) == h) { atomic_store_explicit(&e->h, 0, memory_order_relaxed); e->w = e->ht = 0; }
-  if (atomic_load_explicit(&de->d, memory_order_relaxed) == h) { atomic_store_explicit(&de->d, 0, memory_order_relaxed); de->tex = 0; }
+  if (atomic_load_explicit(&de->d, memory_order_relaxed) == h) { atomic_store_explicit(&de->d, 0, memory_order_relaxed); de->tex = 0; de->layer = 0; }
+  for (int i = 0; i < LAYER_PROPS_N; i++) if (layer_props[i].layer == h) { layer_props[i].valid = 0; layer_props[i].layer = 0; lp = 1; }
+  (void)lp;
   if (dev) {
     for (int i = 0; i < ALIGN_N; i++) if (align_cache[i].dev == h) align_cache[i].dev = 0;
     for (int i = 0; i < ALIGN_DEVS; i++) if (atomic_load_explicit(&align_dev[i], memory_order_relaxed) == h) atomic_store_explicit(&align_dev[i], 0, memory_order_relaxed);
@@ -896,11 +1180,11 @@ data_type_size(uint32_t t) {
 static uint32_t
 texture_format(obj_handle_t tex) {
   uint64_t v;
-  if (map_get(tex_fmt, MAPN, tex, &v)) return (uint32_t)v;
+  if (map_get(&tex_fmt, tex, &v)) return (uint32_t)v;
   struct unixcall_generic_obj_uint64_ret p = {tex, 0};
   b_begin(&p, sizeof p);
   send_built(39, 1, &p, sizeof p);
-  map_put(tex_fmt, MAPN, tex, p.ret);
+  map_put(&tex_fmt, tex, p.ret);
   return (uint32_t)p.ret;
 }
 
@@ -908,7 +1192,7 @@ texture_format(obj_handle_t tex) {
  * wait (WMTR_F_CLIENT_HANDLE). DXMT only passes these results back to later calls, which the ring orders after
  * the creation; a failed creation is reported by the host and the calls using its handle fail there. */
 static _Atomic uint64_t next_handle, next_cb_handle;
-static __thread uint32_t next_pool;
+static _Atomic uint32_t next_pool[WMTR_SLOTS];
 static _Atomic uint64_t layer_gen, layer_clean_gen;
 
 static int
@@ -925,13 +1209,16 @@ send_client_handle(uint16_t call, void *params, uint32_t size) {
   uint32_t ret_off;
   b_begin(params, size);
   if (call == 10) {
-    handle = WMTR_HANDLE_TAG | WMTR_HANDLE_POOL | (uint64_t)my_slot() << 32 | ++next_pool;
+    int slot = my_slot();
+    uint32_t seq = atomic_fetch_add_explicit(&next_pool[slot], 1, memory_order_relaxed) + 1;
+    handle = WMTR_HANDLE_TAG | WMTR_HANDLE_POOL | ((uint64_t)slot << 32) | seq;
     ret_off = OFF(struct unixcall_generic_obj_ret, ret);
   } else if (call == 11) {
-    handle = WMTR_HANDLE_TAG | WMTR_HANDLE_CB | ((atomic_fetch_add_explicit(&next_cb_handle, 1, memory_order_relaxed) + 1) & (WMTR_HANDLE_CB - 1));
+    handle = WMTR_HANDLE_TAG | WMTR_HANDLE_CB | ((atomic_fetch_add_explicit(&next_cb_handle, 1, memory_order_relaxed) + 1) & (WMTR_HANDLE_DRAWABLE - 1));
     ret_off = OFF(struct unixcall_generic_obj_obj_ret, ret);
   } else {
-    handle = WMTR_HANDLE_TAG | ((atomic_fetch_add_explicit(&next_handle, 1, memory_order_relaxed) + 1) & (WMTR_HANDLE_CB - 1));
+    uint64_t tag_space = (call == 66 || call == 67) ? WMTR_HANDLE_DRAWABLE : 0ull;
+    handle = WMTR_HANDLE_TAG | tag_space | ((atomic_fetch_add_explicit(&next_handle, 1, memory_order_relaxed) + 1) & (WMTR_HANDLE_DRAWABLE - 1));
     ret_off = (call == 30 || call == 66 || call == 67)
                   ? OFF(struct unixcall_generic_obj_obj_ret, ret)
                   : OFF(struct unixcall_generic_obj_uint64_obj_ret, ret);
@@ -969,13 +1256,14 @@ dispatch(uint16_t call, void *params, uint32_t size, int sync) {
   switch (call) {
   case 12: { /* MTLCommandBuffer_commit */
     uint64_t handle = ((struct unixcall_generic_obj_noret *)params)->handle;
-    if (cb_is_client(handle)) {
+    b_begin(params, size);
+    NTSTATUS st = send_built(call, sync, params, size);
+    if (st == STATUS_SUCCESS && cb_is_client(handle)) {
       uint64_t idx = WMTR_CB_INDEX(handle), num = WMTR_CB_NUMBER(handle);
       uint64_t cur = atomic_load_explicit(&cb_committed[idx], memory_order_relaxed);
       while (cur < num && !atomic_compare_exchange_weak_explicit(&cb_committed[idx], &cur, num, memory_order_release, memory_order_relaxed)) {}
     }
-    b_begin(params, size);
-    break;
+    return st;
   }
   case 13: { /* MTLCommandBuffer_waitUntilCompleted */
     uint64_t handle = ((struct unixcall_generic_obj_noret *)params)->handle;
@@ -1012,15 +1300,20 @@ dispatch(uint16_t call, void *params, uint32_t size, int sync) {
   case 18: { /* MTLDevice_newBuffer */
     struct unixcall_mtldevice_newbuffer *p = params;
     struct WMTBufferInfo *info = p->info.ptr;
+    p->ret = 0;
     uint32_t blob = 0, off = 0;
     void *mem = NULL;
     int private_storage = (info->options & 0xf0) == WMTResourceStorageModePrivate;
     if (!private_storage || info->memory.ptr) {
       /* caller-placed memory (DXMT's CpuPlaced buffers) is not host-visible: back the buffer with arena
        * memory holding the same initial bytes; DXMT reads the pointer back from info->memory */
-      mem = arena_alloc(info->length, &blob, &off, !info->memory.ptr); /* Metal zero-fills a new buffer */
+      mem = arena_alloc(info->length, &blob, &off, !info->memory.ptr, BLOB_KIND_POOL); /* Metal zero-fills a new buffer */
       if (!mem) return STATUS_UNSUCCESSFUL;
-      if (info->memory.ptr) memcpy(mem, info->memory.ptr, info->length);
+      if (info->memory.ptr) {
+        memcpy(mem, info->memory.ptr, info->length);
+        uint64_t aligned = (info->length + WMTR_PAGE - 1) & ~(uint64_t)(WMTR_PAGE - 1);
+        if (aligned > info->length) memset((uint8_t *)mem + info->length, 0, aligned - info->length);
+      }
     }
     b_begin(p, size);
     void *caller_mem = info->memory.ptr;
@@ -1030,7 +1323,7 @@ dispatch(uint16_t call, void *params, uint32_t size, int sync) {
     if (mem) b_reloc(B.outs[0].off + OFF(struct WMTBufferInfo, memory), WMTR_REF_ARENA | ((uint64_t)blob << 32) | off);
     NTSTATUS st = send_built(call, 1, p, size);
     info->memory.ptr = mem;
-    if (!p->ret && mem) arena_free(blob, off, info->length);
+    if ((!p->ret || st != STATUS_SUCCESS) && mem) arena_free(blob, off, info->length);
     return st;
   }
   case 19: b_begin(params, size); b_out(OFF(struct unixcall_mtldevice_newsamplerstate, info), ((struct unixcall_mtldevice_newsamplerstate *)params)->info.ptr, sizeof(struct WMTSamplerInfo), 1); break;
@@ -1042,7 +1335,7 @@ dispatch(uint16_t call, void *params, uint32_t size, int sync) {
     b_out(OFF(struct unixcall_mtldevice_newtexture, info), info, sizeof *info, 1);
     NTSTATUS st = send_built(call, 1, p, size);
     cache_forget(p->ret);
-    map_put(tex_fmt, MAPN, p->ret, info->pixel_format);
+    map_put(&tex_fmt, p->ret, info->pixel_format);
     return st;
   }
   case 22: {
@@ -1052,7 +1345,7 @@ dispatch(uint16_t call, void *params, uint32_t size, int sync) {
     b_out(OFF(struct unixcall_mtlbuffer_newtexture, info), info, sizeof *info, 1);
     NTSTATUS st = send_built(call, 1, p, size);
     cache_forget(p->ret);
-    map_put(tex_fmt, MAPN, p->ret, info->pixel_format);
+    map_put(&tex_fmt, p->ret, info->pixel_format);
     return st;
   }
   case 23: {
@@ -1060,7 +1353,7 @@ dispatch(uint16_t call, void *params, uint32_t size, int sync) {
     b_begin(p, size);
     NTSTATUS st = send_built(call, 1, p, size);
     cache_forget(p->ret);
-    map_put(tex_fmt, MAPN, p->ret, p->format);
+    map_put(&tex_fmt, p->ret, p->format);
     return st;
   }
   case 24: { /* minimumLinearTextureAlignmentForPixelFormat: asked once per (device, format) */
@@ -1088,7 +1381,9 @@ dispatch(uint16_t call, void *params, uint32_t size, int sync) {
     if (client_handles && async_drawable && published_on &&
         lgen == atomic_load_explicit(&layer_clean_gen, memory_order_acquire) &&
         layer_is_ready(p->handle)) {
-      return send_client_handle(call, params, size);
+      NTSTATUS ast = send_client_handle(call, params, size);
+      if (ast == STATUS_SUCCESS && p->ret) drawable_put(p->ret, 0, p->handle);
+      return ast;
     }
     uint64_t aux[2] = {0, 0};
     b_begin(p, size);
@@ -1097,9 +1392,15 @@ dispatch(uint16_t call, void *params, uint32_t size, int sync) {
       if (p->ret) {
         if (aux[0] == p->ret && aux[1]) {
           cache_forget(aux[1]);
-          drawable_put(p->ret, aux[1]);
+          drawable_put(p->ret, aux[1], p->handle);
+          uint32_t lw = 0, lh = 0, lfmt = 0;
+          if (layer_props_for_drawable(p->ret, &lw, &lh, &lfmt)) {
+            if (lfmt) map_put(&tex_fmt, aux[1], lfmt);
+            dims_put(aux[1], 0, lw);
+            dims_put(aux[1], 1, lh);
+          }
         } else {
-          drawable_put(p->ret, 0);
+          drawable_put(p->ret, 0, p->handle);
         }
       }
       uint64_t cur = atomic_load_explicit(&layer_clean_gen, memory_order_relaxed);
@@ -1114,11 +1415,32 @@ dispatch(uint16_t call, void *params, uint32_t size, int sync) {
       if (!p->handle) { p->ret = 0; return STATUS_SUCCESS; }
       uint64_t tex;
       if (drawable_get(p->handle, &tex)) { p->ret = tex; return STATUS_SUCCESS; }
-      if (client_handles && async_drawable) return send_client_handle(call, params, size);
+      if (client_handles && async_drawable) {
+        obj_handle_t drv = p->handle;
+        NTSTATUS ast = send_client_handle(call, params, size);
+        if (ast == STATUS_SUCCESS && p->ret) {
+          uint32_t lw = 0, lh = 0, lfmt = 0;
+          if (layer_props_for_drawable(drv, &lw, &lh, &lfmt)) {
+            if (lfmt) map_put(&tex_fmt, p->ret, lfmt);
+            dims_put(p->ret, 0, lw);
+            dims_put(p->ret, 1, lh);
+          }
+        }
+        return ast;
+      }
     }
+    obj_handle_t drv = p->handle;
     b_begin(p, size);
     NTSTATUS st = send_built(call, 1, p, size);
-    if (st == STATUS_SUCCESS) cache_forget(p->ret);
+    if (st == STATUS_SUCCESS && p->ret) {
+      cache_forget(p->ret);
+      uint32_t lw = 0, lh = 0, lfmt = 0;
+      if (layer_props_for_drawable(drv, &lw, &lh, &lfmt)) {
+        if (lfmt) map_put(&tex_fmt, p->ret, lfmt);
+        dims_put(p->ret, 0, lw);
+        dims_put(p->ret, 1, lh);
+      }
+    }
     return st;
   }
   case 26: { struct unixcall_generic_obj_uint64_obj_ret *p = params; b_begin(p, size); b_cstr(OFF(struct unixcall_generic_obj_uint64_obj_ret, arg), (const char *)(uintptr_t)p->arg); break; }
@@ -1158,9 +1480,12 @@ dispatch(uint16_t call, void *params, uint32_t size, int sync) {
   case 58: b_begin(params, size); b_in(OFF(struct unixcall_mtlcommandbuffer_temporal_scale, props), ((struct unixcall_mtlcommandbuffer_temporal_scale *)params)->props.ptr, sizeof(struct WMTFXTemporalScalerProps)); break;
   case 60: case 61: b_begin(params, size); b_cstr(OFF(struct unixcall_nsstring_string, buffer_ptr), ((struct unixcall_nsstring_string *)params)->buffer_ptr.ptr); break;
   case 70: {
+    const struct unixcall_generic_obj_constptr_noret *lp = params;
+    const struct WMTLayerProps *props = lp->arg.ptr;
     atomic_fetch_add_explicit(&layer_gen, 1, memory_order_release);
+    if (props) layer_props_set(lp->handle, (uint32_t)props->drawable_width, (uint32_t)props->drawable_height, props->pixel_format);
     b_begin(params, size);
-    b_in(OFF(struct unixcall_generic_obj_constptr_noret, arg), ((struct unixcall_generic_obj_constptr_noret *)params)->arg.ptr, sizeof(struct WMTLayerProps));
+    b_in(OFF(struct unixcall_generic_obj_constptr_noret, arg), props, sizeof(struct WMTLayerProps));
     NTSTATUS st = send_built(call, sync, params, size);
     atomic_fetch_add_explicit(&layer_gen, 1, memory_order_release);
     return st;
@@ -1181,11 +1506,11 @@ dispatch(uint16_t call, void *params, uint32_t size, int sync) {
     NTSTATUS st = send_built(call, 1, p, size);
     if (p->shader && p->reflection) {
       const struct MTL_SHADER_REFLECTION *r = p->reflection;
-      map_put(shader_counts, MAPN, (uint64_t)(uintptr_t)*p->shader, r->NumConstantBuffers | ((uint64_t)r->NumArguments << 32));
+      map_put(&shader_counts, (uint64_t)(uintptr_t)*p->shader, r->NumConstantBuffers | ((uint64_t)r->NumArguments << 32));
     }
     return st;
   }
-  case 75: { struct sm50_destroy_params *p = params; map_del(shader_counts, MAPN, (uint64_t)(uintptr_t)p->shader); b_begin(p, size); break; }
+  case 75: { struct sm50_destroy_params *p = params; map_del(&shader_counts, (uint64_t)(uintptr_t)p->shader, NULL); b_begin(p, size); break; }
   case 76: { struct sm50_compile_params *p = params; b_begin(p, size);
     marshal_sm50_args(OFF(struct sm50_compile_params, args), p->args);
     b_cstr(OFF(struct sm50_compile_params, func_name), p->func_name);
@@ -1200,13 +1525,22 @@ dispatch(uint16_t call, void *params, uint32_t size, int sync) {
   case 77: { struct sm50_get_compiled_bitcode_params *p = params; b_begin(p, size);
     b_out(OFF(struct sm50_get_compiled_bitcode_params, data_out), p->data_out, sizeof(struct SM50_COMPILED_BITCODE), 0);
     NTSTATUS st = send_built(call, 1, p, size);
-    if (p->data_out) map_put(host_blobs, 4096, (uint64_t)(uintptr_t)p->data_out->Data, p->data_out->Size);
+    if (p->data_out && p->data_out->Data) {
+      uint64_t dp = (uint64_t)(uintptr_t)p->data_out->Data;
+      map_put(&host_blobs, dp, p->data_out->Size);
+      map_put(&bitcode_data, (uint64_t)(uintptr_t)p->bitcode, dp);
+    }
     return st; }
-  case 78: { struct sm50_destroy_bitcode_params *p = params; b_begin(p, size); break; }
+  case 78: {
+    struct sm50_destroy_bitcode_params *p = params;
+    uint64_t dp = 0;
+    if (map_del(&bitcode_data, (uint64_t)(uintptr_t)p->bitcode, &dp)) map_del(&host_blobs, dp, NULL);
+    b_begin(p, size); break;
+  }
   case 79: { struct sm50_get_error_message_params *p = params; b_begin(p, size);
     b_out(OFF(struct sm50_get_error_message_params, buffer), p->buffer, p->buffer_size, 0); break; }
   case 88: { struct sm50_get_arguments_info_params *p = params; uint64_t c = 0;
-    map_get(shader_counts, MAPN, (uint64_t)(uintptr_t)p->shader, &c);
+    map_get(&shader_counts, (uint64_t)(uintptr_t)p->shader, &c);
     b_begin(p, size);
     b_out(OFF(struct sm50_get_arguments_info_params, constant_buffers), p->constant_buffers, (c & 0xffffffff) * sizeof(struct MTL_SM50_SHADER_ARGUMENT), 0);
     b_out(OFF(struct sm50_get_arguments_info_params, arguments), p->arguments, (c >> 32) * sizeof(struct MTL_SM50_SHADER_ARGUMENT), 0);
@@ -1227,7 +1561,7 @@ dispatch(uint16_t call, void *params, uint32_t size, int sync) {
   case 101: { /* WMTQueryDisplaySettingForLayer: from the published display setting when it is this layer's */
     struct unixcall_query_display_setting_for_layer *p = params;
     const struct wmtr_display_state *d = &R->display;
-    uint64_t seq = __atomic_load_n(&d->seq, __ATOMIC_SEQ_CST);
+    uint64_t seq = __atomic_load_n(&d->seq, __ATOMIC_ACQUIRE);
     if (published_on && p->layer && p->hdr_metadata.ptr && !(seq & 1) &&
         __atomic_load_n(&d->layer, __ATOMIC_RELAXED) == p->layer) {
       struct WMTHDRMetadata hdr;
@@ -1245,7 +1579,8 @@ dispatch(uint16_t call, void *params, uint32_t size, int sync) {
       uint32_t *hm32 = (uint32_t *)&hdr;
       const volatile uint32_t *src32 = (const volatile uint32_t *)d->hdr_metadata;
       for (size_t i = 0; i < sizeof hdr / 4; i++) hm32[i] = __atomic_load_n(&src32[i], __ATOMIC_RELAXED);
-      if (__atomic_load_n(&d->seq, __ATOMIC_SEQ_CST) == seq && updates == __atomic_load_n(&display_updates, __ATOMIC_SEQ_CST)) {
+      __atomic_thread_fence(__ATOMIC_ACQUIRE);
+      if (__atomic_load_n(&d->seq, __ATOMIC_RELAXED) == seq && updates == __atomic_load_n(&display_updates, __ATOMIC_SEQ_CST)) {
         p->version = version;
         p->colorspace = (enum WMTColorSpace)colorspace;
         p->edr_value.maximum_edr_color_component_value = edr[0];
@@ -1264,7 +1599,7 @@ dispatch(uint16_t call, void *params, uint32_t size, int sync) {
   case 114: { /* DispatchData_alloc_init(native_ptr, length): copy guest bytes unless it is host bitcode */
     struct unixcall_generic_obj_uint64_obj_ret *p = params; uint64_t hs;
     b_begin(p, size);
-    if (!map_get(host_blobs, 4096, p->handle, &hs))
+    if (!map_get(&host_blobs, p->handle, &hs))
       b_in(OFF(struct unixcall_generic_obj_uint64_obj_ret, handle), (const void *)(uintptr_t)p->handle, p->arg);
     break; }
   case 115: case 117: { struct unixcall_cache_alloc_init *p = params; b_begin(p, size); b_cstr(OFF(struct unixcall_cache_alloc_init, path), p->path.ptr); break; }
@@ -1285,7 +1620,7 @@ dispatch(uint16_t call, void *params, uint32_t size, int sync) {
     b_out(OFF(struct unixcall_mtlheap_newtexture, info), i, sizeof *i, 1);
     NTSTATUS st = send_built(call, 1, p, size);
     cache_forget(p->ret);
-    map_put(tex_fmt, MAPN, p->ret, i->pixel_format);
+    map_put(&tex_fmt, p->ret, i->pixel_format);
     return st; }
   case 143: b_begin(params, size); b_out(OFF(struct unixcall_mtldevice_newicb, info), ((struct unixcall_mtldevice_newicb *)params)->info.ptr, sizeof(struct WMTIndirectCommandBufferInfo), 1); break;
   case 144: { struct unixcall_mtldevice_newlibrarywithsource *p = params; b_begin(p, size); b_in(OFF(struct unixcall_mtldevice_newlibrarywithsource, source), p->source.ptr, p->length); break; }

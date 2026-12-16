@@ -16,10 +16,12 @@ LLVM ?= ../work/out/host/llvm15
 ZSTD_LIB ?= $(shell pkg-config --variable=libdir libzstd 2>/dev/null)/libzstd.a
 OUT ?= build
 CC = clang
+MACOSX_DEPLOYMENT_TARGET ?= 15.0
+export MACOSX_DEPLOYMENT_TARGET
 
 INC = -Iinclude -Isrc -I../host/vrhost/include -I../guest/vr/include -I$(DXMT)/src/winemetal -I$(DXMT)/src/airconv
-CFLAGS = -O2 -g -Wall -Wno-unused-function $(INC)
-FRAMEWORKS = -framework Foundation -framework Metal -framework MetalFX -framework QuartzCore -framework Cocoa \
+CFLAGS = -O2 -g -Wall -Wno-unused-function -mmacosx-version-min=$(MACOSX_DEPLOYMENT_TARGET) $(INC)
+FRAMEWORKS = -framework Foundation -framework Metal -weak_framework MetalFX -framework QuartzCore -framework Cocoa \
              -framework CoreGraphics -framework ColorSync -framework CoreFoundation -framework IOSurface
 LLVM_LIBS = -L$(LLVM)/lib -lLLVMPasses -lLLVMTarget -lLLVMObjCARCOpts -lLLVMCoroutines -lLLVMipo \
   -lLLVMInstrumentation -lLLVMVectorize -lLLVMLinker -lLLVMIRReader -lLLVMAsmParser -lLLVMFrontendOpenMP \
@@ -36,21 +38,21 @@ $(OUT):
 	mkdir -p $(OUT)
 
 # DXMT's unix side, unchanged; its unix-call table becomes wmtr_impl_funcs
-$(OUT)/winemetal_unix.o: $(DXMT)/src/winemetal/unix/winemetal_unix.c | $(OUT)
+$(OUT)/winemetal_unix.o: $(DXMT)/src/winemetal/unix/winemetal_unix.c $(DXMT)/src/winemetal/*.h | $(OUT)
 	$(CC) $(CFLAGS) -ObjC -D__wine_unix_call_funcs=wmtr_impl_funcs -D__wine_unix_call_wow64_funcs=wmtr_impl_wow64_funcs \
 	  -Wno-deprecated-declarations -c $< -o $@
-$(OUT)/cache.o: $(DXMT)/src/winemetal/unix/cache.c | $(OUT)
+$(OUT)/cache.o: $(DXMT)/src/winemetal/unix/cache.c $(DXMT)/src/winemetal/*.h | $(OUT)
 	$(CC) $(CFLAGS) -ObjC -c $< -o $@
-$(OUT)/wmtr_host.o: src/wmtr_host.m include/*.h src/wmtr_calls.inc src/wmtr_objects.h src/wmtr_objects.inc src/wmtr_object_cmds.inc | $(OUT)
+$(OUT)/wmtr_host.o: src/wmtr_host.m include/*.h src/*.inc src/wmtr_objects.h ../host/vrhost/include/vrlink.h ../guest/vr/include/steamac_vr_guest.h | $(OUT)
 	$(CC) $(CFLAGS) -ObjC -c $< -o $@
 $(OUT)/wmtr_vr.o: src/wmtr_vr.m include/wmtr_vr.h ../host/vrhost/include/vrlink.h | $(OUT)
 	$(CC) $(CFLAGS) -ObjC -c $< -o $@
-$(OUT)/wmtr_store.o: src/wmtr_store.m include/wmtr_store.h | $(OUT)
+$(OUT)/wmtr_store.o: src/wmtr_store.m include/*.h | $(OUT)
 	$(CC) $(CFLAGS) -ObjC -c $< -o $@
 
 host: $(OUT)/libwmtr_host.dylib
 $(OUT)/libwmtr_host.dylib: $(OUT)/wmtr_host.o $(OUT)/wmtr_vr.o $(OUT)/wmtr_store.o $(OUT)/winemetal_unix.o $(OUT)/cache.o $(AIRCONV)
-	$(CC) -dynamiclib -install_name @rpath/libwmtr_host.dylib -o $@ $^ $(LLVM_LIBS) $(FRAMEWORKS) -lsqlite3
+	$(CC) -mmacosx-version-min=$(MACOSX_DEPLOYMENT_TARGET) -dynamiclib -install_name @rpath/libwmtr_host.dylib -o $@ $^ $(LLVM_LIBS) $(FRAMEWORKS) -lsqlite3
 	codesign -s - -f $@
 
 server: $(OUT)/wmtr-server
@@ -75,22 +77,22 @@ test: $(OUT)/wmtr_loopback $(OUT)/wmtr_present_test $(OUT)/wmtr_spin_test $(OUT)
 	./$(OUT)/wmtr_lifetime_test
 	./$(OUT)/wmtr_vr_copy_done_test
 	./$(OUT)/wmtr_dxmt_test $(OUT)/dxmt_test.metallib
-$(OUT)/wmtr_vr_copy_done_test: tests/wmtr_vr_copy_done_test.m src/wmtr_host.m src/wmtr_objects.h src/wmtr_objects.inc src/wmtr_object_cmds.inc src/wmtr_vr.m src/wmtr_store.m include/*.h ../host/vrhost/include/vrlink.h | $(OUT)
-	$(CC) $(CFLAGS) -o $@ tests/wmtr_vr_copy_done_test.m src/wmtr_vr.m src/wmtr_store.m -framework Foundation -framework Metal -framework Cocoa -framework QuartzCore -framework IOSurface
-$(OUT)/wmtr_lifetime_test: tests/wmtr_lifetime_test.m src/wmtr_host.m src/wmtr_objects.h src/wmtr_objects.inc src/wmtr_object_cmds.inc src/wmtr_vr.m src/wmtr_store.m include/*.h | $(OUT)
-	$(CC) $(CFLAGS) -o $@ tests/wmtr_lifetime_test.m src/wmtr_vr.m src/wmtr_store.m -framework Foundation -framework Metal -framework Cocoa -framework QuartzCore -framework IOSurface
+$(OUT)/wmtr_vr_copy_done_test: tests/wmtr_vr_copy_done_test.m src/wmtr_host.m src/wmtr_objects.h src/*.inc src/wmtr_vr.m src/wmtr_store.m include/*.h ../host/vrhost/include/vrlink.h | $(OUT)
+	$(CC) $(CFLAGS) -o $@ tests/wmtr_vr_copy_done_test.m src/wmtr_vr.m src/wmtr_store.m -framework Foundation -framework Metal -weak_framework MetalFX -framework Cocoa -framework QuartzCore -framework IOSurface
+$(OUT)/wmtr_lifetime_test: tests/wmtr_lifetime_test.m src/wmtr_host.m src/wmtr_objects.h src/*.inc src/wmtr_vr.m src/wmtr_store.m include/*.h | $(OUT)
+	$(CC) $(CFLAGS) -o $@ tests/wmtr_lifetime_test.m src/wmtr_vr.m src/wmtr_store.m -framework Foundation -framework Metal -weak_framework MetalFX -framework Cocoa -framework QuartzCore -framework IOSurface
 $(OUT)/wmtr_spin_test: tests/wmtr_spin_test.c include/wmtr_spin.h | $(OUT)
 	$(CC) -O2 -Wall $(INC) -o $@ tests/wmtr_spin_test.c -lpthread
 $(OUT)/wmtr_present_test: tests/wmtr_present_test.m $(OUT)/libwmtr_host.dylib
-	$(CC) $(CFLAGS) -o $@ tests/wmtr_present_test.m -L$(OUT) -lwmtr_host -Wl,-rpath,@executable_path -framework Cocoa -framework Metal -framework QuartzCore
+	$(CC) $(CFLAGS) -o $@ tests/wmtr_present_test.m -L$(OUT) -lwmtr_host -Wl,-rpath,@executable_path -framework Cocoa -framework Metal -weak_framework MetalFX -framework QuartzCore
 # DXMT's own guest API (winemetal_thunks.c) over the wmtr client into the production libwmtr_host
 $(OUT)/wmtr_dxmt_test: tests/wmtr_dxmt_test.m tests/dxmt-shim/wineunixlib.h src/wmtr_client.c include/*.h src/*.inc $(OUT)/libwmtr_host.dylib
 	$(CC) -Itests/dxmt-shim $(CFLAGS) -DNDEBUG -o $@ tests/wmtr_dxmt_test.m src/wmtr_client.c $(DXMT)/src/winemetal/winemetal_thunks.c \
-	  -L$(OUT) -lwmtr_host -Wl,-rpath,@executable_path -framework Foundation -framework Metal -framework QuartzCore
+	  -L$(OUT) -lwmtr_host -Wl,-rpath,@executable_path -framework Foundation -framework Metal -weak_framework MetalFX -framework QuartzCore
 $(OUT)/dxmt_test.metallib: tests/dxmt_test.metal | $(OUT)
 	xcrun -sdk macosx metal -o $@ $<
-$(OUT)/wmtr_loopback: tests/wmtr_loopback.m src/wmtr_host.m src/wmtr_objects.h src/wmtr_objects.inc src/wmtr_object_cmds.inc src/wmtr_vr.m src/wmtr_store.m src/wmtr_client.c include/*.h | $(OUT)
-	$(CC) $(CFLAGS) -DWMTR_TESTING -o $@ tests/wmtr_loopback.m src/wmtr_host.m src/wmtr_vr.m src/wmtr_store.m src/wmtr_client.c -framework Foundation -framework Metal -framework Cocoa -framework QuartzCore -framework IOSurface
+$(OUT)/wmtr_loopback: tests/wmtr_loopback.m src/wmtr_host.m src/wmtr_objects.h src/*.inc src/wmtr_vr.m src/wmtr_store.m src/wmtr_client.c include/*.h ../host/vrhost/include/vrlink.h ../guest/vr/include/steamac_vr_guest.h | $(OUT)
+	$(CC) $(CFLAGS) -DWMTR_TESTING -o $@ tests/wmtr_loopback.m src/wmtr_host.m src/wmtr_vr.m src/wmtr_store.m src/wmtr_client.c -framework Foundation -framework Metal -weak_framework MetalFX -framework Cocoa -framework QuartzCore -framework IOSurface
 
 # -mtls-dialect=gnu: newer GCC defaults to TLS descriptors, which need GLIBC_ABI_GNU2_TLS (absent in the
 # Steam Runtime's and the FEX rootfs's glibc), so the unixlib would not load
