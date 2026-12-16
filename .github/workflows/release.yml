@@ -96,7 +96,7 @@ jobs:
     runs-on: ${{ inputs.dxmt_runner || 'macos-26' }}
     timeout-minutes: 120
     env:
-      DEVELOPER_DIR: ${{ (inputs.dxmt_runner || 'macos-26') == 'macos-15' && '/Applications/Xcode_26.3.app/Contents/Developer' || ((inputs.dxmt_runner || 'macos-26') == 'xcode-27' && '/Applications/Xcode_27.1.app/Contents/Developer' || ((inputs.dxmt_runner || 'macos-26') == 'macos-26' && '/Applications/Xcode_26.6.app/Contents/Developer' || '')) }}
+      DEVELOPER_DIR: ${{ (inputs.dxmt_runner || 'macos-26') == 'macos-15' && '/Applications/Xcode_26.3.app/Contents/Developer' || ((inputs.dxmt_runner || 'macos-26') == 'xcode-27' && '/Applications/Xcode_27.1.app/Contents/Developer' || '/Applications/Xcode_26.6.app/Contents/Developer') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -147,7 +147,7 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: work/out/host/llvm15
-          key: llvm15-${{ runner.os }}-${{ runner.arch }}-${{ (inputs.dxmt_runner || 'macos-26') == 'macos-26' && 'xcode26.6' || ((inputs.dxmt_runner || 'macos-26') == 'macos-15' && 'xcode26.3' || ((inputs.dxmt_runner || 'macos-26') == 'xcode-27' && 'xcode27.1' || inputs.dxmt_runner)) }}-${{ hashFiles('host/dxmt/build.sh', 'host/dxmt/pin.env') }}
+          key: llvm15-${{ runner.os }}-${{ runner.arch }}-${{ (inputs.dxmt_runner || 'macos-26') == 'macos-15' && 'xcode26.3' || ((inputs.dxmt_runner || 'macos-26') == 'xcode-27' && 'xcode27.1' || 'xcode26.6') }}-${{ hashFiles('host/dxmt/build.sh', 'host/dxmt/pin.env') }}
       - name: DXMT source, LLVM 15
         run: host/dxmt/build.sh fetch llvm
       - if: steps.llvm.outputs.cache-hit != 'true'
@@ -392,7 +392,7 @@ jobs:
     runs-on: ${{ inputs.app_runner || 'macos-26' }}
     timeout-minutes: 240
     env:
-      DEVELOPER_DIR: ${{ (inputs.app_runner || 'macos-26') == 'xcode-27' && '/Applications/Xcode_27.1.app/Contents/Developer' || ((inputs.app_runner || 'macos-26') == 'macos-26' && '/Applications/Xcode_26.6.app/Contents/Developer' || '') }}
+      DEVELOPER_DIR: ${{ (inputs.app_runner || 'macos-26') == 'xcode-27' && '/Applications/Xcode_27.1.app/Contents/Developer' || '/Applications/Xcode_26.6.app/Contents/Developer' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
