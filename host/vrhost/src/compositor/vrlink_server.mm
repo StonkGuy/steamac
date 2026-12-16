@@ -98,6 +98,11 @@ struct ImportedEvent
 constexpr size_t kMaxSwapchains = 4;
 constexpr size_t kMaxPendingMach = 32;
 constexpr size_t kMaxImportedEvents = 64;
+
+uint64_t pending_mach_key(uint32_t sc_id, uint32_t img_count)
+{
+	return (uint64_t(sc_id) << 32) | uint64_t(img_count);
+}
 } // namespace
 
 struct VrLinkServer::impl
@@ -116,7 +121,7 @@ struct VrLinkServer::impl
 	std::atomic<uint64_t> frames{0};
 	uint64_t seq = 0;
 	std::unordered_map<uint32_t, std::unique_ptr<Swapchain>> chains;
-	std::unordered_map<uint32_t, PendingMachSwapchain> pending_mach;
+	std::unordered_map<uint64_t, PendingMachSwapchain> pending_mach;
 	std::unordered_map<uint32_t, ImportedEvent> events;
 
 	void import_event(uint32_t event_id, mach_port_t sp)
@@ -157,7 +162,7 @@ struct VrLinkServer::impl
 
 	bool take_pending_mach(uint32_t sc_id, Swapchain * sc)
 	{
-		auto it = pending_mach.find(sc_id);
+		auto it = pending_mach.find(pending_mach_key(sc_id, sc->desc.image_count));
 		if (it == pending_mach.end())
 			return false;
 		PendingMachSwapchain pm = std::move(it->second);
@@ -229,7 +234,8 @@ struct VrLinkServer::impl
 				if (dcount > VRL_MAX_IMAGES)
 					dcount = VRL_MAX_IMAGES;
 				uint32_t img_count = std::min<uint32_t>(m.sc.msg.image_count, dcount);
-				bool match = want_sc_id && sc && m.sc.msg.swapchain_id == want_sc_id;
+				bool match = want_sc_id && sc && m.sc.msg.swapchain_id == want_sc_id &&
+				             img_count == sc->desc.image_count;
 				PendingMachSwapchain pm;
 				pm.image_count = img_count;
 				pm.seq = ++seq;
@@ -263,7 +269,8 @@ struct VrLinkServer::impl
 					return true;
 				if (m.sc.msg.swapchain_id != 0 && img_count > 0)
 				{
-					if (pending_mach.size() >= kMaxPendingMach && !pending_mach.contains(m.sc.msg.swapchain_id))
+					const uint64_t key = pending_mach_key(m.sc.msg.swapchain_id, img_count);
+					if (pending_mach.size() >= kMaxPendingMach && !pending_mach.contains(key))
 					{
 						auto oldest = pending_mach.begin();
 						for (auto it = pending_mach.begin(); it != pending_mach.end(); ++it)
@@ -271,7 +278,7 @@ struct VrLinkServer::impl
 								oldest = it;
 						pending_mach.erase(oldest);
 					}
-					pending_mach[m.sc.msg.swapchain_id] = std::move(pm);
+					pending_mach[key] = std::move(pm);
 				}
 			}
 		}
@@ -537,6 +544,7 @@ VrLinkServer::~VrLinkServer()
 	stop();
 	close(p->fd);
 	p->events.clear();
+	p->pending_mach.clear();
 	p->chains.clear();
 	if (p->port)
 	{

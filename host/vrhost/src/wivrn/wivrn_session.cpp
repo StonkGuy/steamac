@@ -1327,6 +1327,11 @@ void WivrnSession::impl::accept_loop()
 		bool was = is_connected.exchange(false);
 		video_sender.clear();
 		{
+			std::lock_guard lock(cnx_mutex);
+			if (control && control->get_fd() >= 0)
+				::shutdown(control->get_fd(), SHUT_RDWR);
+		}
+		{
 			std::unique_lock sockets(sockets_mutex); // waits for a video send still using them
 			std::lock_guard lock(cnx_mutex);
 			control.reset();
@@ -1460,13 +1465,12 @@ void WivrnSession::start(SessionListener * l)
 
 void WivrnSession::stop()
 {
-	p->quit = true;
 	{
-		std::shared_lock sockets(p->sockets_mutex);
 		std::lock_guard lock(p->cnx_mutex);
 		if (p->control && p->control->get_fd() >= 0)
 			::shutdown(p->control->get_fd(), SHUT_RDWR);
 	}
+	p->quit = true;
 	p->eye_worker.stop();
 	p->video_sender.stop();
 	if (p->accept_thread.joinable())

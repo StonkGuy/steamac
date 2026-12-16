@@ -28,7 +28,10 @@
 #include <cstdio>
 #include <cstring>
 #include <map>
+#include <IOSurface/IOSurface.h>
+#include <mach/mach.h>
 #include <mutex>
+#include <servers/bootstrap.h>
 #include <sys/socket.h>
 #include <thread>
 #include <unistd.h>
@@ -252,11 +255,86 @@ static bool foveation_consistent(const std::vector<uint16_t> & v, uint32_t src, 
 	return sum == src and cnt == out and v[mid] > 0;
 }
 
+static void check_pending_mach_k4_warmup()
+{
+	int sv[2];
+	REQUIRE(socketpair(AF_UNIX, SOCK_DGRAM, 0, sv) == 0);
+	char name[96];
+	snprintf(name, sizeof name, "com.steamac.vrhost.k4test.%d", int(getpid()));
+	std::mutex fm;
+	std::condition_variable fcv;
+	std::vector<IOSurfaceID> got_ids;
+	VrLinkServer srv(sv[1], name, [&](const LinkFrame & f) {
+		std::lock_guard l(fm);
+		if (f.eye[0].surface)
+			got_ids.push_back(IOSurfaceGetID(f.eye[0].surface));
+		fcv.notify_all();
+	});
+	mach_port_t host_port = MACH_PORT_NULL;
+	REQUIRE(bootstrap_look_up(bootstrap_port, name, &host_port) == KERN_SUCCESS);
+	IOSurfaceRef surfs[VRL_MAX_IMAGES]{};
+	NSDictionary * props = @{(id)kIOSurfaceWidth: @64, (id)kIOSurfaceHeight: @64,
+	                         (id)kIOSurfaceBytesPerElement: @4, (id)kIOSurfacePixelFormat: @(uint32_t('BGRA'))};
+	for (uint32_t i = 0; i < VRL_MAX_IMAGES; i++)
+		surfs[i] = IOSurfaceCreate((__bridge CFDictionaryRef)props);
+	const uint32_t sc_id = 7;
+	for (uint32_t cnt = 1; cnt <= VRL_MAX_IMAGES; cnt++)
+	{
+		vrl_mach_swapchain m{};
+		m.header.msgh_bits = MACH_MSGH_BITS_COMPLEX | MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, 0);
+		m.header.msgh_size = sizeof m;
+		m.header.msgh_remote_port = host_port;
+		m.header.msgh_id = VRL_MACH_SWAPCHAIN_ID;
+		m.body.msgh_descriptor_count = cnt;
+		m.swapchain_id = sc_id;
+		m.image_count = cnt;
+		for (uint32_t j = 0; j < cnt; j++)
+		{
+			m.ports[j].name = IOSurfaceCreateMachPort(surfs[j]);
+			m.ports[j].disposition = MACH_MSG_TYPE_MOVE_SEND;
+			m.ports[j].type = MACH_MSG_PORT_DESCRIPTOR;
+		}
+		REQUIRE(mach_msg(&m.header, MACH_SEND_MSG, sizeof m, 0, MACH_PORT_NULL, MACH_MSG_TIMEOUT_NONE, MACH_PORT_NULL) == KERN_SUCCESS);
+	}
+	// Trigger drain_mach(0, nullptr) first so all 4 counts (1..4) enter pending_mach before VRL_SWAPCHAIN.
+	vrl_submit dummy{{VRL_SUBMIT, sizeof dummy}};
+	REQUIRE(::send(sv[0], &dummy, sizeof dummy, 0) == ssize_t(sizeof dummy));
+	for (uint32_t cnt = 3; cnt <= 4; cnt++)
+	{
+		vrl_swapchain sc{{VRL_SWAPCHAIN, sizeof sc}, sc_id, cnt, 64, 64, uint32_t(MTLPixelFormatBGRA8Unorm), 0};
+		REQUIRE(::send(sv[0], &sc, sizeof sc, 0) == ssize_t(sizeof sc));
+	}
+	vrl_submit sub{{VRL_SUBMIT, sizeof sub}};
+	sub.frame_id = 1;
+	for (int e = 0; e < 2; e++)
+	{
+		sub.eye[e] = {sc_id, 3, 0, 0, 64, 64, 0, 0};
+		sub.pose[e][3] = 1.0f;
+		sub.fov[e][0] = -0.8f; sub.fov[e][1] = 0.8f; sub.fov[e][2] = 0.8f; sub.fov[e][3] = -0.8f;
+	}
+	int64_t t0 = now_ns();
+	REQUIRE(::send(sv[0], &sub, sizeof sub, 0) == ssize_t(sizeof sub));
+	{
+		std::unique_lock l(fm);
+		CHECK(fcv.wait_for(l, std::chrono::milliseconds(500), [&] { return !got_ids.empty(); }));
+		CHECK(got_ids.size() == 1 && got_ids[0] == IOSurfaceGetID(surfs[3]));
+	}
+	int64_t elapsed_ms = (now_ns() - t0) / 1'000'000;
+	printf("pending_mach K=4 warmup: delivered slot 3 in %lld ms\n", (long long)elapsed_ms);
+	CHECK(elapsed_ms < 500);
+	srv.stop();
+	close(sv[0]);
+	mach_port_deallocate(mach_task_self(), host_port);
+	for (auto s : surfs) CFRelease(s);
+}
+
 int main()
 {
 	@autoreleasepool
 	{
 		signal(SIGPIPE, SIG_IGN);
+		if (!getenv("VR_E2E_LAYOUT") && !getenv("VR_E2E_RING") && !getenv("VR_E2E_FRAMES_IN_FLIGHT"))
+			check_pending_mach_k4_warmup();
 		// defaults keep the test short; VR_E2E_SRC / VR_E2E_OUT (WxH) / VR_E2E_FRAMES measure a headset-sized stream
 		uint32_t src_w = 640, src_h = 704, out_w = 384, out_h = 416;
 		int frames = 60;
