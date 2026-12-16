@@ -110,11 +110,12 @@ class Input : public StubIVRInput {
     for (size_t i = 0; i < manifest_.actions.size(); i++) {
       uint64_t h = handle(manifest_.actions[i].name);
       Slot &s = slots_[h - 1];
+      bool first = s.action < 0;
       s.action = (int)i;
       s.kind = parse_action_kind(manifest_.actions[i].type);
       if (manifest_.actions[i].skeleton == "/skeleton/hand/left") s.skel_hand = 0;
       else if (manifest_.actions[i].skeleton == "/skeleton/hand/right") s.skel_hand = 1;
-      action_slots_.push_back(h - 1);
+      if (first) action_slots_.push_back(h - 1);
     }
     for (const auto &sk : manifest_.skeletons) {
       auto it = handles_.find(sk.output);

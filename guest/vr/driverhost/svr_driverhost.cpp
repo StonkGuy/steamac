@@ -30,6 +30,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #ifdef _WIN32
@@ -176,10 +177,12 @@ class Host : public IVRDriverContext,
  public:
   svr::TrackerTable table;
   svr::TrackerView view;
-  std::mutex m;
+  mutable std::mutex m;
   std::mutex view_m;
   std::vector<std::unique_ptr<Device>> devices;
   Device *by_slot[SVR_TRK_MAX] = {};
+  std::unordered_map<uint32_t, Device *> by_id_map;
+  uint32_t next_object_id = 3;
   bool has_unactivated = false;
   std::vector<std::string> driver_names, driver_dirs;
   std::string current_driver;  // the driver being initialised / logging
@@ -202,8 +205,15 @@ class Host : public IVRDriverContext,
     else if (s == IVRDriverManager_Version) p = static_cast<IVRDriverManager *>(this);
     else if (s == IVRIOBuffer_Version) p = static_cast<IVRIOBuffer *>(this);
     else if (s == IVRDriverSpatialAnchors_Version) p = static_cast<IVRDriverSpatialAnchors *>(this);
-    if (!p) logf("%s asked for %s: not provided", current_driver.c_str(), s.c_str());
-    else if (g_verbose) logf("%s: interface %s", current_driver.c_str(), s.c_str());
+    if (!p || g_verbose) {
+      std::string drv;
+      {
+        std::lock_guard<std::mutex> g(m);
+        drv = current_driver;
+      }
+      if (!p) logf("%s asked for %s: not provided", drv.c_str(), s.c_str());
+      else logf("%s: interface %s", drv.c_str(), s.c_str());
+    }
     if (err) *err = p ? VRInitError_None : VRInitError_Init_InterfaceNotFound;
     return p;
   }
@@ -233,8 +243,9 @@ class Host : public IVRDriverContext,
       logf("%s: device %s refused: tracked-device table full", current_driver.c_str(), serial);
       return false;
     }
-    d->object_id = 3 + (uint32_t)d->slot;  // svr::kTrackerBase
+    d->object_id = next_object_id++;
     by_slot[d->slot] = d.get();
+    by_id_map[d->object_id] = d.get();
     has_unactivated = true;
     logf("%s: device %s class %d -> device index %u", current_driver.c_str(), serial, (int)cls, d->object_id);
     devices.push_back(std::move(d));
@@ -300,7 +311,12 @@ class Host : public IVRDriverContext,
     for (uint32_t i = limit; i < count; i++) out[i] = idle;
   }
   void RequestRestart(const char *reason, const char *, const char *, const char *) override {
-    logf("%s requests a restart: %s", current_driver.c_str(), reason ? reason : "");
+    std::string drv;
+    {
+      std::lock_guard<std::mutex> g(m);
+      drv = current_driver;
+    }
+    logf("%s requests a restart: %s", drv.c_str(), reason ? reason : "");
   }
   uint32_t GetFrameTimings(Compositor_FrameTiming *, uint32_t) override { return 0; }
   void SetDisplayEyeToHead(uint32_t, const HmdMatrix34_t &, const HmdMatrix34_t &) override {}
@@ -411,7 +427,12 @@ class Host : public IVRDriverContext,
     if (!msg) return;
     size_t len = strlen(msg);
     while (len && (msg[len - 1] == '\n' || msg[len - 1] == '\r')) len--;
-    fprintf(stderr, "svr-driverhost: [%s] %.*s\n", current_driver.c_str(), (int)len, msg);
+    std::string drv;
+    {
+      std::lock_guard<std::mutex> g(m);
+      drv = current_driver;
+    }
+    fprintf(stderr, "svr-driverhost: [%s] %.*s\n", drv.c_str(), (int)len, msg);
   }
 
   // ---------- IVRDriverInput (accepted, ignored: trackers carry no input a game reads) ----------
@@ -467,16 +488,24 @@ class Host : public IVRDriverContext,
   }
 
   // ---------- IVRDriverManager ----------
-  uint32_t GetDriverCount() const override { return (uint32_t)driver_names.size(); }
+  uint32_t GetDriverCount() const override {
+    std::lock_guard<std::mutex> g(m);
+    return (uint32_t)driver_names.size();
+  }
   uint32_t GetDriverName(DriverId_t i, char *buf, uint32_t len) override {
+    std::lock_guard<std::mutex> g(m);
     return i < driver_names.size() ? copy_out(driver_names[i], buf, len) : 0;
   }
   DriverHandle_t GetDriverHandle(const char *name) override {
+    std::lock_guard<std::mutex> g(m);
     for (size_t i = 0; i < driver_names.size(); i++)
       if (name && driver_names[i] == name) return kDriverContainer;
     return k_ulInvalidPropertyContainer;
   }
-  bool IsEnabled(DriverId_t i) const override { return i < driver_names.size(); }
+  bool IsEnabled(DriverId_t i) const override {
+    std::lock_guard<std::mutex> g(m);
+    return i < driver_names.size();
+  }
 
   // ---------- IVRIOBuffer / IVRDriverSpatialAnchors (not available) ----------
   EIOBufferError Open(const char *, EIOBufferMode, uint32_t, uint32_t, IOBufferHandle_t *) override {
@@ -517,12 +546,12 @@ class Host : public IVRDriverContext,
   }
 
   Device *by_id(uint32_t id) {
-    if (id < 3 || id >= 3 + SVR_TRK_MAX) return nullptr;
-    return by_slot[id - 3];
+    auto it = by_id_map.find(id);
+    return it != by_id_map.end() ? it->second : nullptr;
   }
   Device *by_container(PropertyContainerHandle_t c) {
-    return c >= kDeviceContainerBase && c < kDeviceContainerBase + 64 ? by_id((uint32_t)(c - kDeviceContainerBase))
-                                                                       : nullptr;
+    if (c < kDeviceContainerBase || c - kDeviceContainerBase > 0xffffffffull) return nullptr;
+    return by_id((uint32_t)(c - kDeviceContainerBase));
   }
   PropMap *container(PropertyContainerHandle_t c) {
     if (c == kDriverContainer) return &driver_props;
@@ -561,6 +590,7 @@ class Host : public IVRDriverContext,
       logf("device %s: tracked-device table full on publish", d->serial.c_str());
       if (d->slot >= 0 && d->slot < SVR_TRK_MAX && by_slot[d->slot] == d) by_slot[d->slot] = nullptr;
       d->slot = -1;
+      d->published = false;
       return;
     }
     if (slot != d->slot) {
@@ -568,7 +598,6 @@ class Host : public IVRDriverContext,
       if (d->slot >= 0 && d->slot < SVR_TRK_MAX && by_slot[d->slot] == d) by_slot[d->slot] = nullptr;
       if (slot < SVR_TRK_MAX) {
         d->slot = slot;
-        d->object_id = 3 + (uint32_t)slot;
         by_slot[slot] = d;
       }
     }
@@ -604,6 +633,7 @@ class Host : public IVRDriverContext,
         if (d->slot >= 0 && d->slot < SVR_TRK_MAX && by_slot[d->slot] == d) by_slot[d->slot] = nullptr;
         table.release(d->slot);
         d->slot = -1;
+        d->published = false;
         continue;
       }
       d->activated = true;
@@ -655,16 +685,20 @@ class Host : public IVRDriverContext,
   // "{driver_name}/resources/x" or a path relative to the driver's resources/<dir>
   std::string resolve(const std::string &name, const std::string &dir) {
     std::string rel = name;
-    std::string root = driver_dirs.empty() ? "" : driver_dirs.back();
-    if (!rel.empty() && rel[0] == '{') {
-      size_t e = rel.find('}');
-      if (e == std::string::npos) return "";
-      std::string drv = rel.substr(1, e - 1);
-      for (size_t i = 0; i < driver_names.size(); i++)
-        if (driver_names[i] == drv) root = driver_dirs[i];
-      rel = rel.substr(e + 1);
-      if (!rel.empty() && (rel[0] == '/' || rel[0] == '\\')) rel.erase(0, 1);
-      return root + "/" + rel;
+    std::string root;
+    {
+      std::lock_guard<std::mutex> g(m);
+      root = driver_dirs.empty() ? "" : driver_dirs.back();
+      if (!rel.empty() && rel[0] == '{') {
+        size_t e = rel.find('}');
+        if (e == std::string::npos) return "";
+        std::string drv = rel.substr(1, e - 1);
+        for (size_t i = 0; i < driver_names.size(); i++)
+          if (driver_names[i] == drv) root = driver_dirs[i];
+        rel = rel.substr(e + 1);
+        if (!rel.empty() && (rel[0] == '/' || rel[0] == '\\')) rel.erase(0, 1);
+        return root + "/" + rel;
+      }
     }
     if (!rel.empty() && (rel[0] == '/' || (rel.size() > 2 && rel[1] == ':'))) return rel;
     return root + "/resources/" + (dir.empty() ? "" : dir + "/") + rel;
@@ -752,9 +786,12 @@ bool load_driver(Host &h, const std::string &dir, Loaded *out) {
   svr::Json defaults;
   if (svr::read_file(dir + "/resources/settings/default.vrsettings", &text) && svr::Json::parse(text, &defaults, &err))
     h.merge_settings(defaults);
-  h.driver_names.push_back(name);
-  h.driver_dirs.push_back(dir);
-  h.current_driver = name;
+  {
+    std::lock_guard<std::mutex> g(h.m);
+    h.driver_names.push_back(name);
+    h.driver_dirs.push_back(dir);
+    h.current_driver = name;
+  }
   int rc = 0;
   auto *prov = (IServerTrackedDeviceProvider *)f(IServerTrackedDeviceProvider_Version, &rc);
   if (!prov) {
@@ -900,7 +937,10 @@ int run(int argc, char **argv) {
   while (!g_exit && (!end || now_ns() < end) && (then.empty() || child.running())) {
     h.service();
     for (auto &l : drivers) {
-      if (h.current_driver != l.name) h.current_driver = l.name;
+      {
+        std::lock_guard<std::mutex> g(h.m);
+        if (h.current_driver != l.name) h.current_driver = l.name;
+      }
       l.provider->RunFrame();
     }
     sleep_ms(period_ms);

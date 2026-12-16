@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // IVRCompositor: frame pacing (WaitGetPoses), eye texture submit, timing.
 #include <string.h>
+#include <atomic>
 
 #include "interfaces.h"
 #include "runtime.h"
@@ -11,8 +12,8 @@ namespace svr {
 namespace {
 class Compositor : public StubIVRCompositor {
  public:
-  void SetTrackingSpace(ETrackingUniverseOrigin o) override { origin_ = o; }
-  ETrackingUniverseOrigin GetTrackingSpace() override { return origin_; }
+  void SetTrackingSpace(ETrackingUniverseOrigin o) override { origin_.store(o, std::memory_order_relaxed); }
+  ETrackingUniverseOrigin GetTrackingSpace() override { return origin_.load(std::memory_order_relaxed); }
 
   EVRCompositorError WaitGetPoses(TrackedDevicePose_t *render, uint32_t nrender, TrackedDevicePose_t *game,
                                   uint32_t ngame) override {
@@ -23,7 +24,7 @@ class Compositor : public StubIVRCompositor {
       rt.pose_stats().wait_fail++;
       return VRCompositorError_DoNotHaveFocus;
     }
-    frame_start_ = fstart;
+    frame_start_.store(fstart, std::memory_order_relaxed);
     return VRCompositorError_None;
   }
 
@@ -66,7 +67,7 @@ class Compositor : public StubIVRCompositor {
     t->m_nNumFramePresents = 1;
     t->m_nReprojectionFlags = 0;
     if (size >= offsetof(Compositor_FrameTiming, m_flSystemTimeInSeconds) + sizeof(double))
-      t->m_flSystemTimeInSeconds = frame_start_ * 1e-9;
+      t->m_flSystemTimeInSeconds = frame_start_.load(std::memory_order_relaxed) * 1e-9;
     return true;
   }
   uint32_t GetFrameTimings(Compositor_FrameTiming *t, uint32_t n) override {
@@ -128,8 +129,8 @@ class Compositor : public StubIVRCompositor {
     return 1;
   }
 
-  ETrackingUniverseOrigin origin_ = TrackingUniverseStanding;
-  int64_t frame_start_ = 0;
+  std::atomic<ETrackingUniverseOrigin> origin_{TrackingUniverseStanding};
+  std::atomic<int64_t> frame_start_{0};
 };
 }  // namespace
 

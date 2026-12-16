@@ -5,6 +5,7 @@
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
+#include <mutex>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -187,13 +188,24 @@ void TrackerTable::close() {
 
 int TrackerTable::claim(const svr_trk_device &desc, bool present) {
   if (!t_ || !desc.serial[0]) return -1;
+  static std::mutex claim_m;
+  std::lock_guard<std::mutex> lock(claim_m);
   int slot = -1;
   // a restarted source takes over its old slot (same serial); otherwise the first free one
   for (int i = 0; i < SVR_TRK_MAX && slot < 0; i++) {
     svr_trk_device &d = t_->dev[i];
-    if (load_acq(&d.state) != SVR_TRK_FREE && !strncmp(d.serial, desc.serial, sizeof d.serial)) {
-      __atomic_store_n(&d.state, (uint32_t)SVR_TRK_CLAIMED, __ATOMIC_RELEASE);
-      slot = i;
+    uint32_t st = load_acq(&d.state);
+    if ((st == SVR_TRK_PRESENT || (present && st == SVR_TRK_CLAIMED)) &&
+        !strncmp(d.serial, desc.serial, sizeof d.serial)) {
+      uint32_t expected = st;
+      if (__atomic_compare_exchange_n(&d.state, &expected, (uint32_t)SVR_TRK_CLAIMED, false, __ATOMIC_ACQ_REL,
+                                      __ATOMIC_RELAXED)) {
+        if (!strncmp(d.serial, desc.serial, sizeof d.serial)) {
+          slot = i;
+        } else {
+          __atomic_store_n(&d.state, expected, __ATOMIC_RELEASE);
+        }
+      }
     }
   }
   for (int i = 0; i < SVR_TRK_MAX && slot < 0; i++) {
