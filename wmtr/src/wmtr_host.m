@@ -700,6 +700,9 @@ frame_record_on_completion(id<MTLCommandBuffer> cb, struct frame_counters c) {
   }];
 }
 
+#include "wmtr_fx.h"
+
+
 /* ------------------------------------------------------------------------------------------- *
  * shared resources (calls 120-124): DXMT shares a D3D11 MISC_SHARED texture or a shared fence through a Mach port
  * that it registers under a random name with the bootstrap server (121) and that another device looks up (122) and
@@ -1944,18 +1947,407 @@ host_call(struct wmtr_host *h, uint16_t call, uint8_t *params, const struct wmtr
     else if (call == 30 || call == 129) pp_event("B");
     else if (call == 47 || call == 48 || call == 146) pp_event(call == 146 ? "V" : "|");
   }
-  if (call == 47 || call == 48) { /* presentDrawable (both param structs start with buffer, drawable) */
-    id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)((struct unixcall_generic_obj_obj_noret *)params)->handle;
-    if (h->frames_on) frame_record_on_completion(cb, frame_counters_take(h)); /* record when the frame is done */
-    layer_policy_on_present(cb, (id)((struct unixcall_generic_obj_obj_noret *)params)->arg);
-    stream_capture_present(cb, (id)((struct unixcall_generic_obj_obj_noret *)params)->arg);
-    double duration = call == 48 ? ((struct unixcall_generic_obj_obj_double_noret *)params)->arg1 : 0;
-    trace_drawable_present((id)((struct unixcall_generic_obj_obj_noret *)params)->arg, duration);
+
+  /* call 70: cache layer props, override backing scale & target dims for FX, clamp framebuffer_only for stream capture */
+  if (call == 70) {
+    struct unixcall_generic_obj_constptr_noret *lp = (void *)params;
+    CAMetalLayer *layer = (CAMetalLayer *)(uintptr_t)lp->handle;
+    const struct WMTLayerProps *props = lp->arg.ptr;
+    if (layer && props && [layer isKindOfClass:[CAMetalLayer class]]) {
+      struct WMTLayerProps adj = *props;
+      int sc_on = atomic_load_explicit(&stream_capture_active, memory_order_relaxed);
+      if (sc_on) adj.framebuffer_only = false;
+      const char *mode = getenv("WMTR_PRESENT");
+      int overlay = mode && !strcmp(mode, "overlay");
+      const char *nd = getenv("WMTR_DRAWABLES");
+      int want_max_drawables = (nd && atoi(nd) == 3) ? 3 : 2;
+      int need_apply = 1, max_changed = 0;
+
+      os_unfair_lock_lock(&fx_lock);
+      struct fx_layer_state *fl = fx_layer_get_locked(layer, 1);
+      if (fl) {
+        fl->last_guest_props = *props;
+        fl->has_props = 1;
+        uint32_t out_w = (uint32_t)props->drawable_width, out_h = (uint32_t)props->drawable_height;
+        int want_sp = 0, want_fi = 0;
+        fx_compute_target_locked((uint32_t)props->drawable_width, (uint32_t)props->drawable_height,
+                                 &out_w, &out_h, &want_sp, &want_fi);
+        if (overlay && fx_cfg.backing_scale > 0.0f)
+          adj.contents_scale = fx_cfg.backing_scale;
+        if (overlay && (want_sp || want_fi) && fx_cfg.backing_w >= 64 && fx_cfg.backing_h >= 64) {
+          if (want_sp) {
+            adj.drawable_width = fx_cfg.backing_w;
+            adj.drawable_height = fx_cfg.backing_h;
+          }
+        }
+        uint64_t cfg_gen = atomic_load_explicit(&fx_cfg_gen, memory_order_acquire);
+        if (want_fi) want_max_drawables = 3;
+        if (fl->has_applied && fl->last_cfg_gen == cfg_gen &&
+            memcmp(&fl->last_applied_props, &adj, sizeof adj) == 0 &&
+            fl->last_max_drawables == want_max_drawables) {
+          need_apply = 0;
+        } else {
+          max_changed = (!fl->has_applied || fl->last_max_drawables != want_max_drawables);
+          fl->last_applied_props = adj;
+          fl->has_applied = 1;
+          fl->last_cfg_gen = cfg_gen;
+          fl->last_max_drawables = want_max_drawables;
+        }
+      }
+      os_unfair_lock_unlock(&fx_lock);
+
+      if (!need_apply) {
+        keep_autoreleased(h, r->h.slot, call, params);
+        return STATUS_SUCCESS;
+      }
+      struct unixcall_generic_obj_constptr_noret local_lp = *lp;
+      local_lp.arg.ptr = &adj;
+      NTSTATUS st = f(&local_lp);
+      if (st == STATUS_SUCCESS) {
+        if (max_changed) {
+          [layer retain];
+          dispatch_async(dispatch_get_main_queue(), ^{
+            layer.maximumDrawableCount = want_max_drawables;
+            [layer release];
+          });
+        }
+        ready_layer_clear(h, lp->handle);
+        stream_capture_layer_changed(call, params);
+      }
+      keep_autoreleased(h, r->h.slot, call, params);
+      return st;
+    }
   }
+
+  /* call 32: render pass redirection into 3-slot private FX target (or Path A TBDR encoder tracking) */
+  if (call == 32) {
+    struct unixcall_generic_obj_uint64_obj_ret *rp = (void *)params;
+    const struct WMTRenderPassInfo *info = (const struct WMTRenderPassInfo *)(uintptr_t)rp->arg;
+    CAMetalLayer *drv_layer = nil;
+    id drv = nil;
+    if (info && info->colors[0].texture &&
+        patha_lookup_tex((uint64_t)info->colors[0].texture, &drv_layer, &drv) && drv_layer) {
+      id<MTLTexture> dtex = (id<MTLTexture>)(uintptr_t)info->colors[0].texture;
+      int redirected = 0;
+      id<MTLTexture> slot_tex = nil;
+      uint32_t gw = 0, gh = 0, cur_idx = 0, drawable_matches_view = 0;
+      struct fx_layer_state *fl = NULL;
+
+      os_unfair_lock_lock(&fx_lock);
+      fl = fx_layer_get_locked(drv_layer, 1);
+      if (fl) {
+        gw = (fl->has_props && fl->last_guest_props.drawable_width >= 64) ?
+             (uint32_t)fl->last_guest_props.drawable_width : (uint32_t)dtex.width;
+        gh = (fl->has_props && fl->last_guest_props.drawable_height >= 64) ?
+             (uint32_t)fl->last_guest_props.drawable_height : (uint32_t)dtex.height;
+        uint32_t dw = (uint32_t)dtex.width, dh = (uint32_t)dtex.height;
+        drawable_matches_view = (fx_cfg.backing_w > 0 && fx_cfg.backing_h > 0 &&
+                                 dw == fx_cfg.backing_w && dh == fx_cfg.backing_h) ? 1u : 0u;
+        uint32_t out_w = gw, out_h = gh;
+        int want_sp = 0, want_fi = 0;
+        fx_compute_target_locked(gw, gh, &out_w, &out_h, &want_sp, &want_fi);
+        if (want_sp || want_fi) {
+          fx_rebuild_layer_locked(fl, drv_layer.device ? drv_layer.device : dtex.device, gw, gh,
+                                  dtex.pixelFormat, out_w, out_h, dw, dh, want_sp, want_fi);
+          if (fl->spatial_active || fl->fi_active) {
+            int chosen = -1;
+            for (int k = 0; k < 3; k++) {
+              uint32_t cand = (fl->cur_idx + 1u + (uint32_t)k) % 3u;
+              if (fl->fi_active && fl->frames_since_reset > 0 && cand == fl->prev_idx) continue;
+              if (atomic_load_explicit(&fl->slot_busy[cand], memory_order_acquire) == 0) {
+                chosen = (int)cand;
+                break;
+              }
+            }
+            if (chosen >= 0 && fl->color_slot[chosen]) {
+              fl->cur_idx = (uint32_t)chosen;
+              cur_idx = (uint32_t)chosen;
+              slot_tex = fl->color_slot[chosen];
+              redirected = 1;
+            }
+          }
+        }
+      }
+      os_unfair_lock_unlock(&fx_lock);
+
+      if (redirected && slot_tex) {
+        struct WMTRenderPassInfo local_info = *info;
+        struct unixcall_generic_obj_uint64_obj_ret local_rp = *rp;
+        local_info.colors[0].texture = (obj_handle_t)slot_tex;
+        local_info.render_target_width = gw;
+        local_info.render_target_height = gh;
+        local_rp.arg = (uint64_t)(uintptr_t)&local_info;
+        NTSTATUS st = f(&local_rp);
+        rp->ret = local_rp.ret;
+        if (st == STATUS_SUCCESS && rp->ret) {
+          os_unfair_lock_lock(&fx_lock);
+          cb_fx_put_locked(rp->handle, drv_layer, drv, fl, cur_idx, drawable_matches_view);
+          os_unfair_lock_unlock(&fx_lock);
+        }
+        keep_autoreleased(h, r->h.slot, call, params);
+        return st;
+      }
+      NTSTATUS st = f(params);
+      if (st == STATUS_SUCCESS && rp->ret)
+        patha_on_render_enc((id<MTLRenderCommandEncoder>)(uintptr_t)rp->ret, info);
+      keep_autoreleased(h, r->h.slot, call, params);
+      return st;
+    }
+  }
+
+  /* call 38 / call 33: Path A zero-pass TBDR cursor fusion before endEncoding */
+  if (call == 38) {
+    struct unixcall_generic_obj_cmd_noret *cp = (void *)params;
+    struct active_enc_ent ae;
+    if (patha_take_enc(cp->encoder, &ae)) {
+      if (cursor_should_draw()) {
+        struct wmtcmd_base *end_node = NULL;
+        struct wmtcmd_base *cur = (struct wmtcmd_base *)cp->cmd_head.ptr;
+        for (uint32_t steps = 0; cur && steps < 65536; steps++) {
+          if (cur->type == WMTRenderCommandEndEncoding && !cur->next.ptr) {
+            end_node = cur;
+            break;
+          }
+          cur = (struct wmtcmd_base *)cur->next.ptr;
+        }
+        if (end_node) end_node->type = WMTRenderCommandNop;
+        NTSTATUS st = f(params);
+        if (end_node) end_node->type = WMTRenderCommandEndEncoding;
+        if (st == STATUS_SUCCESS && end_node) {
+          id<MTLRenderCommandEncoder> enc = (id<MTLRenderCommandEncoder>)(uintptr_t)cp->encoder;
+          int matches_view = 0;
+          os_unfair_lock_lock(&fx_lock);
+          matches_view = (fx_cfg.backing_w > 0 && fx_cfg.backing_h > 0 &&
+                          ae.w == fx_cfg.backing_w && ae.h == fx_cfg.backing_h) ? 1 : 0;
+          os_unfair_lock_unlock(&fx_lock);
+          fx_encode_cursor(enc, enc.device, ae.pf, ae.w, ae.h, matches_view, 1);
+          patha_mark_cursor_drawn(ae.tex);
+          [enc endEncoding];
+        }
+        keep_autoreleased(h, r->h.slot, call, params);
+        return st;
+      }
+    }
+  }
+  if (call == 33) {
+    uint64_t enc_val = ((struct unixcall_generic_obj_noret *)params)->handle;
+    struct active_enc_ent ae;
+    if (patha_take_enc(enc_val, &ae) && cursor_should_draw()) {
+      id<MTLRenderCommandEncoder> enc = (id<MTLRenderCommandEncoder>)(uintptr_t)enc_val;
+      int matches_view = 0;
+      os_unfair_lock_lock(&fx_lock);
+      matches_view = (fx_cfg.backing_w > 0 && fx_cfg.backing_h > 0 &&
+                      ae.w == fx_cfg.backing_w && ae.h == fx_cfg.backing_h) ? 1 : 0;
+      os_unfair_lock_unlock(&fx_lock);
+      fx_encode_cursor(enc, enc.device, ae.pf, ae.w, ae.h, matches_view, 1);
+      patha_mark_cursor_drawn(ae.tex);
+    }
+  }
+
+  /* call 47 / 48: Path B (SpatialScaler + 2x FrameInterpolator + fused quad/cursor) or Path A present */
+  if (call == 47 || call == 48) {
+    id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)(uintptr_t)((struct unixcall_generic_obj_obj_noret *)params)->handle;
+    id drawable = (id)(uintptr_t)((struct unixcall_generic_obj_obj_noret *)params)->arg;
+    double duration = call == 48 ? ((struct unixcall_generic_obj_obj_double_noret *)params)->arg1 : 0.0;
+
+    struct cb_fx_ent fx_ent;
+    int has_fx = 0;
+    os_unfair_lock_lock(&fx_lock);
+    has_fx = cb_fx_take_locked((uint64_t)(uintptr_t)cb, &fx_ent);
+    os_unfair_lock_unlock(&fx_lock);
+
+    if (has_fx) {
+      id<CAMetalDrawable> d = (id<CAMetalDrawable>)drawable;
+      id<MTLTexture> dst = [d respondsToSelector:@selector(texture)] ? [d texture] : nil;
+      int matches_view = (int)fx_ent.drawable_matches_view;
+      (void)patha_consume_present(drawable);
+      if (cb && dst && fx_ent.fl) {
+        struct fx_layer_state *fl = fx_ent.fl;
+        uint32_t cur = fx_ent.cur_idx;
+        id<MTLTexture> src_tex = fl->color_slot[cur];
+        if (fl->spatial_active && fl->scaler) {
+          id<MTLTexture> sp_out = fl->fi_active ? fl->scaled_slot[cur] : fl->spatial_out;
+          if (sp_out) {
+            [fl->scaler setColorTexture:src_tex];
+            [fl->scaler setOutputTexture:sp_out];
+            [fl->scaler encodeToCommandBuffer:cb];
+            src_tex = sp_out;
+          }
+        }
+
+        int sc_on = atomic_load_explicit(&stream_capture_active, memory_order_relaxed);
+        int inflight = atomic_load_explicit(&fl->inflight_real_cbs, memory_order_acquire);
+        if (!fl->fi_active || !fl->fi || sc_on || inflight >= 2) {
+          fl->frames_since_reset = 0;
+          fx_encode_quad_and_cursor(cb, src_tex, dst, matches_view);
+          if (h->frames_on) frame_record_on_completion(cb, frame_counters_take(h));
+          layer_policy_on_present(cb, drawable);
+          stream_capture_present(cb, drawable);
+          trace_drawable_present(drawable, duration);
+          if (call == 48) [cb presentDrawable:d afterMinimumDuration:duration];
+          else [cb presentDrawable:d];
+        } else {
+          double now = (double)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) * 1e-9;
+          double dt = (fl->last_present_t > 0.0) ? (now - fl->last_present_t) : (1.0 / 60.0);
+          double clamped_dt = dt < (1.0 / 240.0) ? (1.0 / 240.0) : (dt > 0.1 ? 0.1 : dt);
+          if (fl->frames_since_reset > 0 && dt <= 0.1)
+            fl->ema_frame_dt = fl->ema_frame_dt * 0.75 + clamped_dt * 0.25;
+          double half_dur = fl->ema_frame_dt * 0.5;
+          if (half_dur < (1.0 / 240.0)) half_dur = 1.0 / 240.0;
+          if (half_dur > (1.0 / 30.0)) half_dur = 1.0 / 30.0;
+
+          int warmup = (fl->frames_since_reset < 2);
+          BOOL reset_hist = (fl->frames_since_reset == 0 || dt > 0.1) ? YES : NO;
+          uint32_t prev_i = fl->prev_idx;
+          id<MTLTexture> prev_tex = (fl->spatial_active ? fl->scaled_slot[prev_i] : fl->color_slot[prev_i]);
+          if (reset_hist || !prev_tex) prev_tex = src_tex;
+
+          os_unfair_lock_lock(&fx_lock);
+          struct fx_dev_cache *dc = fx_dev_for_locked(dst.device);
+          if (dc && (!dc->dummy_depth || !dc->dummy_motion))
+            fx_ensure_dummies_locked(dc, cb.commandQueue, [fl->fi depthTextureUsage], [fl->fi motionTextureUsage]);
+          id<MTLTexture> d_depth = dc ? [dc->dummy_depth retain] : nil;
+          id<MTLTexture> d_motion = dc ? [dc->dummy_motion retain] : nil;
+          os_unfair_lock_unlock(&fx_lock);
+
+          int direct_fi = (fl->fi_w == (uint32_t)dst.width && fl->fi_h == (uint32_t)dst.height);
+          id<MTLTexture> fi_target = direct_fi ? dst : fl->interp_tmp;
+          if (fi_target && d_depth && d_motion) {
+            [fl->fi setColorTexture:src_tex];
+            [fl->fi setPrevColorTexture:prev_tex];
+            [fl->fi setDepthTexture:d_depth];
+            [fl->fi setMotionTexture:d_motion];
+            [fl->fi setMotionVectorScaleX:0.0f];
+            [fl->fi setMotionVectorScaleY:0.0f];
+            [fl->fi setNearPlane:0.1f];
+            [fl->fi setFarPlane:1000.0f];
+            [fl->fi setFieldOfView:60.0f];
+            ((void (*)(id, SEL, float))objc_msgSend)(fl->fi, @selector(setAspectRatio:), (fl->fi_h ? (float)fl->fi_w / (float)fl->fi_h : 1.0f));
+            [fl->fi setDeltaTime:(float)clamped_dt];
+            [fl->fi setShouldResetHistory:reset_hist];
+            [fl->fi setOutputTexture:fi_target];
+            [fl->fi encodeToCommandBuffer:cb];
+
+            if (direct_fi) {
+              if (cursor_should_draw())
+                fx_encode_cursor_scissored_pass(cb, dst, matches_view);
+            } else {
+              fx_encode_quad_and_cursor(cb, fi_target, dst, matches_view);
+            }
+          } else {
+            fx_encode_quad_and_cursor(cb, src_tex, dst, matches_view);
+          }
+          [d_depth release];
+          [d_motion release];
+
+          if (warmup) {
+            if (h->frames_on) frame_record_on_completion(cb, frame_counters_take(h));
+            layer_policy_on_present(cb, drawable);
+            stream_capture_present(cb, drawable);
+            trace_drawable_present(drawable, duration);
+            if (call == 48) [cb presentDrawable:d afterMinimumDuration:duration];
+            else [cb presentDrawable:d];
+          } else {
+            if (h->frames_on) frame_record_on_completion(cb, frame_counters_take(h));
+            layer_policy_on_present(cb, drawable);
+            trace_drawable_present(drawable, half_dur);
+            [cb presentDrawable:d afterMinimumDuration:half_dur];
+
+            atomic_store_explicit(&fl->slot_busy[cur], 1, memory_order_release);
+            struct fx_pending_real pr = {
+                (uint64_t)(uintptr_t)cb,
+                [fx_ent.layer retain],
+                [cb.commandQueue retain],
+                [src_tex retain],
+                fx_layer_retain(fl),
+                cur,
+                matches_view,
+                half_dur
+            };
+            os_unfair_lock_lock(&fx_lock);
+            fx_push_pending_locked(pr);
+            os_unfair_lock_unlock(&fx_lock);
+          }
+          fl->prev_idx = cur;
+          fl->frames_since_reset++;
+          fl->last_present_t = now;
+        }
+      }
+      [fx_ent.layer release];
+      [fx_ent.drawable release];
+      fx_layer_release(fx_ent.fl);
+      keep_autoreleased(h, r->h.slot, call, params);
+      return STATUS_SUCCESS;
+    }
+
+    int cursor_drawn = patha_consume_present(drawable);
+    if (!cursor_drawn && cursor_should_draw() && [drawable respondsToSelector:@selector(texture)]) {
+      id<MTLTexture> dtex = [(id<CAMetalDrawable>)drawable texture];
+      if (dtex) {
+        int matches_view = 0;
+        os_unfair_lock_lock(&fx_lock);
+        matches_view = (fx_cfg.backing_w > 0 && fx_cfg.backing_h > 0 &&
+                        dtex.width == fx_cfg.backing_w && dtex.height == fx_cfg.backing_h) ? 1 : 0;
+        os_unfair_lock_unlock(&fx_lock);
+        fx_encode_cursor_scissored_pass(cb, dtex, matches_view);
+      }
+    }
+    if (h->frames_on) frame_record_on_completion(cb, frame_counters_take(h)); /* record when the frame is done */
+    layer_policy_on_present(cb, drawable);
+    stream_capture_present(cb, drawable);
+    trace_drawable_present(drawable, duration);
+  }
+
   NTSTATUS st = f(params);
+  if (call == 12 && st == STATUS_SUCCESS) {
+    uint64_t cb_val = ((struct unixcall_generic_obj_noret *)params)->handle;
+    struct fx_pending_real pr;
+    int has_pr = 0;
+    os_unfair_lock_lock(&fx_lock);
+    has_pr = fx_pop_pending_locked(cb_val, &pr);
+    os_unfair_lock_unlock(&fx_lock);
+    if (has_pr) {
+      id<CAMetalDrawable> realDrawable = pr.layer ? [pr.layer nextDrawable] : nil;
+      if (realDrawable && realDrawable.texture && pr.queue && pr.src_tex) {
+        id<MTLCommandBuffer> cbReal = [pr.queue commandBuffer];
+        if (cbReal) {
+          fx_encode_quad_and_cursor(cbReal, pr.src_tex, realDrawable.texture, pr.drawable_matches_view);
+          if (h->frames_on) frame_record_on_completion(cbReal, frame_counters_take(h));
+          stream_capture_present(cbReal, realDrawable);
+          struct fx_layer_state *fl = fx_layer_retain(pr.fl);
+          uint32_t busy_idx = pr.cur_idx;
+          atomic_fetch_add_explicit(&fl->inflight_real_cbs, 1, memory_order_acq_rel);
+          [cbReal addCompletedHandler:^(id<MTLCommandBuffer> done) {
+            atomic_store_explicit(&fl->slot_busy[busy_idx], 0, memory_order_release);
+            atomic_fetch_sub_explicit(&fl->inflight_real_cbs, 1, memory_order_acq_rel);
+            if (done.status == MTLCommandBufferStatusError) {
+              os_unfair_lock_lock(&fx_lock);
+              fl->frames_since_reset = 0;
+              os_unfair_lock_unlock(&fx_lock);
+            }
+            fx_layer_release(fl);
+          }];
+          [cbReal presentDrawable:realDrawable afterMinimumDuration:pr.half_dt];
+          [cbReal commit];
+        } else {
+          atomic_store_explicit(&pr.fl->slot_busy[pr.cur_idx], 0, memory_order_release);
+        }
+      } else {
+        atomic_store_explicit(&pr.fl->slot_busy[pr.cur_idx], 0, memory_order_release);
+        os_unfair_lock_lock(&fx_lock);
+        pr.fl->frames_since_reset = 0;
+        os_unfair_lock_unlock(&fx_lock);
+      }
+      [pr.layer release];
+      [pr.queue release];
+      [pr.src_tex release];
+      fx_layer_release(pr.fl);
+    }
+  }
   if (call == 67) {
     struct unixcall_generic_obj_obj_ret *dp = (void *)params;
     if (st == STATUS_SUCCESS && dp->ret) {
+      patha_record_drawable((id)(uintptr_t)dp->ret);
       ready_layer_set(h, dp->handle);
     } else {
       ready_layer_clear(h, dp->handle);
@@ -2572,6 +2964,8 @@ execute_opts(struct wmtr_host *h, uint8_t *rec, uint32_t len, int inline_exec, s
               object_encoder_ended(h, *(uint64_t *)payload);
               os_unfair_lock_unlock(&h->object_lock);
             }
+            if (dropped_val && (drop_res.dropped_last || !object_checks(h)) && !is_vpool(h, dropped_val))
+              patha_forget_obj(dropped_val);
             if (dropped_cached) {
               ready_layer_clear(h, dropped_val);
               display_invalidate_layer(h, dropped_val);
@@ -2795,6 +3189,9 @@ executor(void *arg) {
     if (tail == head) {
       FLUSH_TAIL();
       int got = 0;
+      uint64_t fresh0 = atomic_load_explicit(&h->spin_ticks, memory_order_relaxed);
+      if (!fresh0) h->cur_spin_ticks = 0;
+      else if (fresh0 > h->cur_spin_ticks) h->cur_spin_ticks = fresh0;
       uint64_t budget = h->force_zero_spin_once ? 0 : h->cur_spin_ticks;
       h->force_zero_spin_once = 0;
       if (budget) {
@@ -3171,6 +3568,7 @@ wmtr_host_destroy(struct wmtr_host *h) {
   h->n_views = 0;
   free(h->views); h->views = NULL; h->cap_views = 0;
   pthread_mutex_unlock(&h->view_lock);
+  fx_cleanup_if_idle();
   /* and the parsed shaders it never destroyed, as its SM50Destroy calls would (the queues are drained) */
   CFIndex n_sm50 = CFSetGetCount(h->sm50_live);
   const void **sm50 = n_sm50 ? malloc(n_sm50 * sizeof *sm50) : NULL;
@@ -3283,9 +3681,18 @@ wmtr_present_create_view(void *ctx, uint64_t hwnd, void *device, uint64_t *layer
   int overlay = mode && !strcmp(mode, "overlay");
   __block NSView *view = nil;
   __block CAMetalLayer *layer = nil;
+  __block BOOL usedAttach = NO;
+  os_unfair_lock_lock(&fx_lock);
+  int want_fi = fx_cfg.frame_interp && NSClassFromString(@"MTLFXFrameInterpolatorDescriptor") != Nil;
+  os_unfair_lock_unlock(&fx_lock);
+  const char *nd = getenv("WMTR_DRAWABLES");
+  NSUInteger maxDrawables = want_fi ? 3 : ((nd && atoi(nd) == 3) ? 3 : 2);
   dispatch_sync(dispatch_get_main_queue(), ^{
     layer = [CAMetalLayer layer];
     layer.device = (id<MTLDevice>)device;
+    layer.opaque = YES;
+    layer.backgroundColor = CGColorGetConstantColor(kCGColorBlack);
+    layer.maximumDrawableCount = maxDrawables;
     if (overlay) {
       for (NSWindow *w in [NSApp windows]) {
         NSView *vm = find_vm_view([w contentView]);
@@ -3295,19 +3702,18 @@ wmtr_present_create_view(void *ctx, uint64_t hwnd, void *device, uint64_t *layer
         layer.contentsScale = w.backingScaleFactor;
         layer.contentsGravity = kCAGravityResizeAspect;
         layer.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable;
-        layer.opaque = YES;
-        /* drawables the game layer may have in flight: 2 (WMTR_DRAWABLES=3 restores Core Animation's default).
-         * d3d11bench probe, DXMT, 60 Hz panel: app-reaction-to-present median 48.6 -> 41.3 ms, p90 52.1 -> 42.2 ms,
-         * presented fps unchanged (119 vs 119) */
-        const char *nd = getenv("WMTR_DRAWABLES");
-        ((CAMetalLayer *)layer).maximumDrawableCount = nd && atoi(nd) == 3 ? 3 : 2;
-        /* the launcher shows game layers only while a game has the guest's focus (VMView.gameLayersVisible) */
-        if ([vm respondsToSelector:@selector(gameLayersVisible)])
-          layer.hidden = ![[vm valueForKey:@"gameLayersVisible"] boolValue];
-        [vm.layer addSublayer:layer];
-        /* re-apply the view's layer policy (visibility, Metal HUD placement) now that the layer exists */
-        if ([vm respondsToSelector:@selector(gameLayersVisible)])
-          [vm setValue:[vm valueForKey:@"gameLayersVisible"] forKey:@"gameLayersVisible"];
+        if ([vm respondsToSelector:@selector(attachGameLayer:)]) {
+          ((void (*)(id, SEL, id))objc_msgSend)(vm, @selector(attachGameLayer:), layer);
+          usedAttach = YES;
+        } else {
+          /* the launcher shows game layers only while a game has the guest's focus (VMView.gameLayersVisible) */
+          if ([vm respondsToSelector:@selector(gameLayersVisible)])
+            layer.hidden = ![[vm valueForKey:@"gameLayersVisible"] boolValue];
+          [vm.layer addSublayer:layer];
+          /* re-apply the view's layer policy (visibility, Metal HUD placement) now that the layer exists */
+          if ([vm respondsToSelector:@selector(gameLayersVisible)])
+            [vm setValue:[vm valueForKey:@"gameLayersVisible"] forKey:@"gameLayersVisible"];
+        }
         break;
       }
       if (!view) NSLog(@"wmtr: no VMView found for the overlay presenter");
@@ -3328,26 +3734,32 @@ wmtr_present_create_view(void *ctx, uint64_t hwnd, void *device, uint64_t *layer
   });
   if (!view) return 0;
   *layer_out = (uint64_t)[layer retain];
-  /* the handle released by ReleaseMetalView: remember the layer to detach it */
-  objc_setAssociatedObject(view, (const void *)hwnd, layer, OBJC_ASSOCIATION_RETAIN);
-  return (uint64_t)view;
+  WMTRPresentView *pv = [[WMTRPresentView alloc] init];
+  pv->view = view;
+  pv->layer = [layer retain];
+  pv->overlay = overlay ? YES : NO;
+  pv->usedAttachSelector = usedAttach;
+  return (uint64_t)pv;
 }
 
 __attribute__((visibility("default"))) void
 wmtr_present_release_view(void *ctx, uint64_t v) {
-  NSView *view = (NSView *)v;
-  const char *mode = getenv("WMTR_PRESENT");
-  int overlay = mode && !strcmp(mode, "overlay");
+  WMTRPresentView *pv = (WMTRPresentView *)v;
+  if (!pv) return;
+  fx_layer_destroy(pv->layer);
   dispatch_async(dispatch_get_main_queue(), ^{
-    if (overlay) {
-      for (CALayer *l in [[view.layer sublayers] copy])
-        if ([l isKindOfClass:[CAMetalLayer class]] && l != view.layer) [l removeFromSuperlayer];
-      if ([view respondsToSelector:@selector(gameLayersVisible)])
-        [view setValue:[view valueForKey:@"gameLayersVisible"] forKey:@"gameLayersVisible"];
+    if (pv->overlay) {
+      if ([pv->view respondsToSelector:@selector(removeGameLayer:)]) {
+        ((void (*)(id, SEL, id))objc_msgSend)(pv->view, @selector(removeGameLayer:), pv->layer);
+      } else {
+        [pv->layer removeFromSuperlayer];
+        if ([pv->view respondsToSelector:@selector(gameLayersVisible)])
+          [pv->view setValue:[pv->view valueForKey:@"gameLayersVisible"] forKey:@"gameLayersVisible"];
+      }
     } else {
-      [[view window] close];
+      [[pv->view window] close];
     }
-    [view release];
+    [pv release];
   });
 }
 
