@@ -76,7 +76,7 @@ print(" sparseResidencyImage2D =", os.environ.get("TEST_SPARSE_IMAGE_RESIDENCY",
         return stored[0] if stored else None
 
     def state(self, appid=DRAGONS_DOGMA_2):
-        return json.loads(self.marker.read_text())["accounts"]["123"][appid]
+        return json.loads(self.marker.read_text())["accounts"]["123"].get(appid, {})
 
     def run_script(self):
         result = subprocess.run([sys.executable, "-B", str(path)], env=self.env, capture_output=True, text=True)

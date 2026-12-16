@@ -129,61 +129,76 @@ const BIN_HID_INPUT: u8 = 0x82;
 /// Decode complete binary frames (`0x81` ev, `0x82` hid-input) and ASCII newline commands from `rx`.
 pub fn decode_pad_stream(rx: &mut Vec<u8>) -> Vec<Command> {
     let mut cmds = Vec::new();
-    while let Some(&first) = rx.first() {
-        match first {
+    let mut pos = 0usize;
+    while pos < rx.len() {
+        let rem = &rx[pos..];
+        match rem[0] {
             BIN_EV => {
-                if rx.len() < 2 {
+                if rem.len() < 2 {
                     break;
                 }
-                let count = rx[1] as usize;
-                if count == 0 || count > 64 {
-                    rx.drain(..2);
+                let count = rem[1] as usize;
+                if count == 0 {
+                    pos += 2;
                     continue;
                 }
                 let total = 2 + count * 8;
-                if rx.len() < total {
+                if count > 64 {
+                    if rem.len() >= total {
+                        pos += total;
+                        continue;
+                    }
+                    if let Some(nl) = rem[1..].iter().position(|&b| b == b'\n') {
+                        pos += 1 + nl + 1;
+                        continue;
+                    }
+                    break;
+                }
+                if rem.len() < total {
                     break;
                 }
                 let mut events = Vec::with_capacity(count);
                 let mut valid = true;
                 for i in 0..count {
                     let base = 2 + i * 8;
-                    let t = u16::from_le_bytes([rx[base], rx[base + 1]]);
-                    let c = u16::from_le_bytes([rx[base + 2], rx[base + 3]]);
-                    let v = i32::from_le_bytes([rx[base + 4], rx[base + 5], rx[base + 6], rx[base + 7]]);
+                    let t = u16::from_le_bytes([rem[base], rem[base + 1]]);
+                    let c = u16::from_le_bytes([rem[base + 2], rem[base + 3]]);
+                    let v = i32::from_le_bytes([rem[base + 4], rem[base + 5], rem[base + 6], rem[base + 7]]);
                     if !matches!(t, EV_KEY | EV_ABS) {
                         valid = false;
                         break;
                     }
                     events.push((t, c, v));
                 }
-                rx.drain(..total);
+                pos += total;
                 if valid {
                     cmds.push(Command::Frame(events));
                 }
             }
             BIN_HID_INPUT => {
-                if rx.len() < 3 {
+                if rem.len() < 3 {
                     break;
                 }
-                let len = u16::from_le_bytes([rx[1], rx[2]]) as usize;
-                if len == 0 || len > uhid::DATA_MAX {
-                    rx.clear();
-                    break;
+                let len = u16::from_le_bytes([rem[1], rem[2]]) as usize;
+                if len == 0 {
+                    pos += 3;
+                    continue;
                 }
                 let total = 3 + len;
-                if rx.len() < total {
+                if rem.len() < total {
                     break;
                 }
-                cmds.push(Command::HidInput(rx[3..total].to_vec()));
-                rx.drain(..total);
+                if len <= uhid::DATA_MAX {
+                    cmds.push(Command::HidInput(rem[3..total].to_vec()));
+                }
+                pos += total;
             }
             _ => {
-                let Some(nl) = rx.iter().position(|&b| b == b'\n') else {
+                let Some(nl) = rem.iter().position(|&b| b == b'\n') else {
                     break;
                 };
-                let line = String::from_utf8_lossy(&rx[..nl]).into_owned();
-                rx.drain(..=nl);
+                let line = String::from_utf8_lossy(&rem[..nl]).into_owned();
+                pos += nl + 1;
                 match parse(&line) {
                     Some(cmd) => cmds.push(cmd),
                     None if !line.trim().is_empty() => eprintln!("fx-pad: ignoring {:?}", line.trim()),
@@ -191,6 +206,11 @@ pub fn decode_pad_stream(rx: &mut Vec<u8>) -> Vec<Command> {
                 }
             }
         }
+    }
+    if pos >= rx.len() {
+        rx.clear();
+    } else if pos > 0 {
+        rx.drain(..pos);
     }
     cmds
 }
@@ -781,6 +801,14 @@ mod tests {
             ]
         );
         assert!(rx.is_empty());
+
+        // Oversized binary HID input must skip its full payload without wiping subsequent commands.
+        let mut rx2 = vec![BIN_HID_INPUT];
+        rx2.extend_from_slice(&((uhid::DATA_MAX + 5) as u16).to_le_bytes());
+        rx2.extend_from_slice(&vec![0xaa; uhid::DATA_MAX + 5]);
+        rx2.extend_from_slice(b"remove\n");
+        assert_eq!(decode_pad_stream(&mut rx2), vec![Command::Remove]);
+        assert!(rx2.is_empty());
     }
 
     #[test]

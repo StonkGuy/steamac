@@ -43,7 +43,7 @@ def vdf_entries(text, *, strict=False):
         if token[0] == "}":
             if not stack:
                 raise ValueError("unbalanced VDF closing brace")
-            blocks[tuple(stack)] = token.start()
+            blocks.setdefault(tuple(stack), token.start())
             stack.pop()
             i += 1
             continue

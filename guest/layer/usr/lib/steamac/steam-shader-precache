@@ -169,7 +169,9 @@ def _shadercache_roots():
     folders = root / "steamapps/libraryfolders.vdf"
     if folders.is_file():
         try:
-            sys.path.insert(0, str(Path(__file__).parent))
+            helper_dir = str(Path(__file__).parent)
+            if helper_dir not in sys.path:
+                sys.path.insert(0, helper_dir)
             from steam_vdf import vdf_entries
             values, _, _ = vdf_entries(folders.read_text(encoding="utf-8", errors="replace"))
             for p, (val, _, _, _) in values.items():

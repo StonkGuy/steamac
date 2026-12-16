@@ -26,7 +26,8 @@ FILES = [Path("usr/bin") / name for name in
 FILES += [Path(name) for name in ("FEXCompatTool", "VERSIONS.txt", "ConfigTemplate.json")]
 EAC_PREFIX = "/usr/lib/steamac/eac-launch 438100"
 OPTIONS = EAC_PREFIX + " %command%"
-SHELL_OPS = ("&&", "||", ";", "|", "`", "$(", "<", ">")
+SHELL_OPS = ("`", "$(")
+SHELL_PUNCT = frozenset({";", "|", "||", "&&", "&", "<", ">", "<<", ">>"})
 
 
 def atomic_write_text(path, text, *, mode=0o644):
@@ -106,10 +107,12 @@ def _wrappable_var_command(current):
     if not current or "%command%" not in current or any(op in current for op in SHELL_OPS):
         return None
     try:
-        tokens = shlex.split(current)
+        lex = shlex.shlex(current, posix=True, punctuation_chars=True)
+        lex.whitespace_split = True
+        tokens = list(lex)
     except ValueError:
         return None
-    if "%command%" not in tokens:
+    if any(tok in SHELL_PUNCT for tok in tokens) or "%command%" not in tokens:
         return None
     idx = tokens.index("%command%")
     if idx == 0:
@@ -130,6 +133,16 @@ def _sync_title_defaults_marker(account, old_val, new_val):
         marker = state.get("accounts", {}).get(account, {}).get("438100")
         if isinstance(marker, dict) and marker.get("last") == old_val:
             marker["last"] = new_val
+            prev = marker.get("previous")
+            if prev is None or prev == "":
+                marker["previous"] = OPTIONS
+            elif isinstance(prev, str) and "/usr/lib/steamac/eac-launch" not in prev:
+                wrapped_prev = _wrappable_var_command(prev)
+                if wrapped_prev is not None:
+                    marker["previous"] = wrapped_prev
+                elif "%command%" in prev:
+                    pos = prev.index("%command%")
+                    marker["previous"] = prev[:pos] + EAC_PREFIX + " " + prev[pos:]
             atomic_write_text(marker_path, json.dumps(state, sort_keys=True) + "\n", mode=0o600)
     except (OSError, ValueError, AttributeError):
         pass

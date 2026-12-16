@@ -69,11 +69,15 @@ fn valid_appid(appid: &str) -> bool {
 
 const ENV_PREFIXES: &[&str] = &[
     "VKD3D_", "DXVK_", "PROTON_", "WINE_", "MESA_", "RADV_", "VK_", "DXMT_", "MTL_", "STEAMAC_",
+    "FEX_", "WMTR_", "EAC_", "MVK_", "SDL_", "MANGOHUD_", "STEAM_COMPAT_", "ENABLE_", "DISABLE_",
+];
+const ENV_EXACT: &[&str] = &[
+    "MANGOHUD", "WINEDLLOVERRIDES", "WINEDEBUG", "WINEESYNC", "WINEFSYNC", "WINENTSYNC",
 ];
 
 fn valid_env_word(word: &str) -> bool {
     let Some((name, val)) = word.split_once('=') else { return false };
-    if !ENV_PREFIXES.iter().any(|p| name.starts_with(p)) {
+    if !(ENV_EXACT.contains(&name) || ENV_PREFIXES.iter().any(|p| name.starts_with(p))) {
         return false;
     }
     if !name.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_') {
@@ -86,7 +90,7 @@ fn valid_env_word(word: &str) -> bool {
 }
 
 fn valid_env(env: &str) -> bool {
-    if env.len() > 256 || env.chars().any(char::is_control) {
+    if env.len() > 1024 || env.chars().any(char::is_control) {
         return false;
     }
     if env.is_empty() {
@@ -98,6 +102,24 @@ fn valid_env(env: &str) -> bool {
     env.split(' ').all(valid_env_word)
 }
 
+fn valid_profile_entry(appid: &str, profile: &serde_json::Value) -> bool {
+    if !valid_appid(appid) {
+        return false;
+    }
+    let Some(profile) = profile.as_object() else { return false };
+    for (key, value) in profile {
+        match key.as_str() {
+            "gfx" if matches!(value.as_str(), Some("dxmt" | "vulkan")) => {}
+            "env" if value.as_str().is_some_and(valid_env) => {}
+            "dxmt_upscale" if value.as_f64().is_some_and(|v| v.is_finite() && v > 1.0 && v <= 2.0) => {}
+            "dxmt_fps" if value.as_u64().is_some_and(|v| (1..=240).contains(&v)) => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+#[cfg(test)]
 fn validate(bytes: &[u8]) -> io::Result<()> {
     let bad = || io::Error::new(io::ErrorKind::InvalidInput, "invalid profile JSON");
     let root: serde_json::Value = serde_json::from_slice(bytes).map_err(|_| bad())?;
@@ -105,19 +127,31 @@ fn validate(bytes: &[u8]) -> io::Result<()> {
     if root.len() != 2 || root.get("v").and_then(|v| v.as_u64()) != Some(1) { return Err(bad()); }
     let games = root.get("games").and_then(|v| v.as_object()).ok_or_else(bad)?;
     for (appid, profile) in games {
-        if !valid_appid(appid) { return Err(bad()); }
-        let profile = profile.as_object().ok_or_else(bad)?;
-        for (key, value) in profile {
-            match key.as_str() {
-                "gfx" if matches!(value.as_str(), Some("dxmt" | "vulkan")) => {}
-                "env" if value.as_str().is_some_and(valid_env) => {}
-                "dxmt_upscale" if value.as_f64().is_some_and(|v| v.is_finite() && v > 1.0 && v <= 2.0) => {}
-                "dxmt_fps" if value.as_u64().is_some_and(|v| (1..=240).contains(&v)) => {}
-                _ => return Err(bad()),
-            }
-        }
+        if !valid_profile_entry(appid, profile) { return Err(bad()); }
     }
     Ok(())
+}
+
+fn sanitize(bytes: &[u8]) -> io::Result<Vec<u8>> {
+    let bad = || io::Error::new(io::ErrorKind::InvalidInput, "invalid profile JSON");
+    let root: serde_json::Value = serde_json::from_slice(bytes).map_err(|_| bad())?;
+    let root = root.as_object().ok_or_else(bad)?;
+    if root.len() != 2 || root.get("v").and_then(|v| v.as_u64()) != Some(1) { return Err(bad()); }
+    let games = root.get("games").and_then(|v| v.as_object()).ok_or_else(bad)?;
+    let mut kept = serde_json::Map::new();
+    let mut skipped = false;
+    for (appid, profile) in games {
+        if valid_profile_entry(appid, profile) {
+            kept.insert(appid.clone(), profile.clone());
+        } else {
+            eprintln!("fx-progress: skipping invalid profile for appid {appid:?}");
+            skipped = true;
+        }
+    }
+    if !skipped {
+        return Ok(bytes.to_vec());
+    }
+    serde_json::to_vec(&serde_json::json!({ "v": 1, "games": kept })).map_err(|_| bad())
 }
 
 fn runtime() -> PathBuf {
@@ -184,8 +218,12 @@ fn status(sha: &str, applied: &str, active: bool) -> &'static str {
     if active && sha != applied.trim() { "pending" } else { "applied" }
 }
 
-fn state_is_active(state: &str) -> bool {
-    matches!(state.trim(), "active" | "activating" | "reloading")
+fn state_is_active(state: &str, runtime: &Path) -> bool {
+    match state.trim() {
+        "active" | "reloading" => true,
+        "activating" => runtime.join("profiles-applied.sha256").exists(),
+        _ => false,
+    }
 }
 
 fn sync_status(bytes: &[u8], sha: &str, runtime: &Path, active: bool) -> &'static str {
@@ -206,8 +244,8 @@ fn sync_status(bytes: &[u8], sha: &str, runtime: &Path, active: bool) -> &'stati
 }
 
 fn apply(encoded: &str) -> io::Result<String> {
-    let bytes = codec::unbase64(encoded).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid base64"))?;
-    validate(&bytes)?;
+    let raw_bytes = codec::unbase64(encoded).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid base64"))?;
+    let bytes = sanitize(&raw_bytes)?;
     let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/home/steamos"));
     let rt = runtime();
     persist(&bytes, &home, &rt)?;
@@ -218,7 +256,7 @@ fn apply(encoded: &str) -> io::Result<String> {
         .stderr(Stdio::null())
         .output()
         .ok()
-        .is_some_and(|out| out.status.success() && state_is_active(&String::from_utf8_lossy(&out.stdout)));
+        .is_some_and(|out| out.status.success() && state_is_active(&String::from_utf8_lossy(&out.stdout), &rt));
     Ok(format!("profiles-ok {sha} {}", sync_status(&bytes, &sha, &rt, active)))
 }
 
@@ -255,6 +293,7 @@ mod tests {
             r#"{"v":1,"games":{"894020":{"gfx":"dxmt","dxmt_upscale":1.5,"dxmt_fps":60}}}"#,
             r#"{"v":1,"games":{"894020":{"gfx":"dxmt","dxmt_upscale":2,"dxmt_fps":1}}}"#,
             r#"{"v":1,"games":{"894020":{"gfx":"dxmt","dxmt_upscale":1.25,"dxmt_fps":240}}}"#,
+            r#"{"v":1,"games":{"438100":{"env":"FEX_TSO=0 WMTR_PRESENT=overlay MANGOHUD=1 WINEDLLOVERRIDES=d3d11=n"}}}"#,
         ] {
             validate(valid.as_bytes()).unwrap();
         }
@@ -291,12 +330,28 @@ mod tests {
 
     #[test]
     fn steam_active_states_include_activating_and_reloading() {
-        for s in ["active", "activating\n", "reloading"] {
-            assert!(state_is_active(s), "{s:?}");
+        let dir = std::env::temp_dir().join(format!("fx-profiles-state-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for s in ["active", "reloading"] {
+            assert!(state_is_active(s, &dir), "{s:?}");
         }
+        assert!(!state_is_active("activating\n", &dir), "activating before profiles-applied.sha256 exists must not report active");
+        std::fs::write(dir.join("profiles-applied.sha256"), "abc\n").unwrap();
+        assert!(state_is_active("activating\n", &dir), "activating with applied marker is active");
         for s in ["inactive", "failed", "deactivating", ""] {
-            assert!(!state_is_active(s), "{s:?}");
+            assert!(!state_is_active(s, &dir), "{s:?}");
         }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn sanitize_skips_invalid_game_without_dropping_valid_games() {
+        let input = br#"{"v":1,"games":{"570":{"gfx":"dxmt","env":"FEX_TSO=0"},"999":{"env":"LD_PRELOAD=/tmp/bad.so"}}}"#;
+        let out = sanitize(input).unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert!(parsed["games"].get("570").is_some());
+        assert!(parsed["games"].get("999").is_none());
     }
 
     #[test]

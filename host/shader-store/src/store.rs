@@ -16,7 +16,7 @@ use std::fs::{self, File};
 use std::hash::{Hash, Hasher};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{fence, AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::thread::JoinHandle;
@@ -136,83 +136,57 @@ fn reader_pool_cap() -> usize {
     std::thread::available_parallelism().map(|n| n.get().clamp(4, 32)).unwrap_or(8)
 }
 
+type ShmStamp = (u64, u64, [u32; 4]);
+
 #[cfg(unix)]
-struct ShmMap {
-    ptr: *const u8,
-    len: usize,
+struct ShmFile {
+    file: File,
+    dev: u64,
+    ino: u64,
 }
 
 #[cfg(unix)]
-unsafe impl Send for ShmMap {}
-#[cfg(unix)]
-unsafe impl Sync for ShmMap {}
-
-#[cfg(unix)]
-impl ShmMap {
-    fn open(dir: &Path) -> Option<Self> {
-        use std::os::fd::AsRawFd;
-        const PROT_READ: i32 = 1;
-        const MAP_SHARED: i32 = 1;
-        const HDR_LEN: usize = 96;
-        extern "C" {
-            fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut u8;
-        }
-        let file = File::open(dir.join("index.sqlite-shm")).ok()?;
-        let len = file.metadata().ok()?.len() as usize;
-        if len < HDR_LEN {
-            return None;
-        }
-        let map_len = 4096usize.min(len);
-        let ptr = unsafe { mmap(std::ptr::null_mut(), map_len, PROT_READ, MAP_SHARED, file.as_raw_fd(), 0) };
-        if ptr == usize::MAX as *mut u8 || ptr.is_null() {
-            return None;
-        }
-        Some(ShmMap { ptr, len: map_len })
+impl ShmFile {
+    fn open(path: &Path) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let file = File::open(path).ok()?;
+        let meta = file.metadata().ok()?;
+        Some(ShmFile { file, dev: meta.dev(), ino: meta.ino() })
     }
 
-    /// Tear-free snapshot of SQLite's WalIndexHdr `(iChange, mxFrame, aSalt[0], aSalt[1])`.
-    /// Returns `None` if header copy 0 and copy 1 differ or look uninitialized.
-    fn stamp(&self) -> Option<[u32; 4]> {
+    /// Tear-free snapshot of SQLite's WalIndexHdr `(iChange, mxFrame, aSalt[0], aSalt[1])` via pread.
+    /// Reads copy 1 -> Acquire fence -> copy 0, avoiding SIGBUS on -shm truncation/unlink.
+    fn stamp(&self) -> Option<ShmStamp> {
+        use std::os::unix::fs::FileExt;
         const WALINDEX_VERSION: u32 = 3_007_000;
-        let base = self.ptr as *const AtomicU32;
-        let mut c0 = [0u32; 12];
-        let mut c1 = [0u32; 12];
-        for (i, dst) in c0.iter_mut().enumerate() {
-            *dst = unsafe { (&*base.add(i)).load(Ordering::Acquire) };
-        }
-        for (i, dst) in c1.iter_mut().enumerate() {
-            *dst = unsafe { (&*base.add(12 + i)).load(Ordering::Acquire) };
-        }
-        if c0 != c1 || c0[0] != WALINDEX_VERSION || (c0[3] & 0xff) != 1 {
+        let mut b1 = [0u8; 48];
+        let mut b0 = [0u8; 48];
+        self.file.read_exact_at(&mut b1, 48).ok()?;
+        fence(Ordering::Acquire);
+        self.file.read_exact_at(&mut b0, 0).ok()?;
+        if b0 != b1 {
             return None;
         }
-        Some([c0[2], c0[4], c0[8], c0[9]])
-    }
-}
-
-#[cfg(unix)]
-impl Drop for ShmMap {
-    fn drop(&mut self) {
-        if !self.ptr.is_null() {
-            extern "C" {
-                fn munmap(addr: *mut u8, len: usize) -> i32;
-            }
-            unsafe {
-                munmap(self.ptr as *mut u8, self.len);
-            }
+        let word = |i: usize| -> u32 {
+            let off = i * 4;
+            u32::from_ne_bytes([b0[off], b0[off + 1], b0[off + 2], b0[off + 3]])
+        };
+        if word(0) != WALINDEX_VERSION || (word(3) & 0xff) != 1 {
+            return None;
         }
+        Some((self.dev, self.ino, [word(2), word(4), word(8), word(9)]))
     }
 }
 
 #[cfg(not(unix))]
-struct ShmMap;
+struct ShmFile;
 
 #[cfg(not(unix))]
-impl ShmMap {
-    fn open(_dir: &Path) -> Option<Self> {
+impl ShmFile {
+    fn open(_path: &Path) -> Option<Self> {
         None
     }
-    fn stamp(&self) -> Option<[u32; 4]> {
+    fn stamp(&self) -> Option<ShmStamp> {
         None
     }
 }
@@ -220,11 +194,11 @@ impl ShmMap {
 #[derive(Default)]
 struct KeyIndex {
     hashes: HashSet<u64>,
-    stamp: Option<[u32; 4]>,
+    stamp: Option<ShmStamp>,
 }
 
 enum Op {
-    Put { ns: String, key: Vec<u8>, value: Vec<u8>, at: i64, app: u32 },
+    Put { ns: String, key: Vec<u8>, value: Vec<u8>, at: i64, app: u32, charged: usize },
     Delete { id: i64 },
     Clear(Sender<bool>),
     ClearApp { app: u32, done: Sender<bool> },
@@ -272,7 +246,7 @@ struct Shared {
     reader_cap: usize,
     touches: [Mutex<HashMap<i64, Touch>>; TOUCH_SHARDS],
     key_index: RwLock<KeyIndex>,
-    shm: Mutex<Option<ShmMap>>,
+    shm: RwLock<Option<ShmFile>>,
     budget: AtomicU64,
     app: AtomicU32,
     bytes: AtomicU64,
@@ -303,12 +277,36 @@ impl Shared {
         }
     }
 
-    fn shm_stamp(&self) -> Option<[u32; 4]> {
-        let mut guard = self.shm.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.is_none() {
-            *guard = ShmMap::open(&self.dir);
+    fn shm_stamp(&self) -> Option<ShmStamp> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let path = self.dir.join("index.sqlite-shm");
+            let meta = fs::metadata(&path).ok()?;
+            let (dev, ino) = (meta.dev(), meta.ino());
+            {
+                let guard = self.shm.read().unwrap_or_else(|e| e.into_inner());
+                if let Some(shm) = guard.as_ref() {
+                    if shm.dev == dev && shm.ino == ino {
+                        return shm.stamp();
+                    }
+                }
+            }
+            let fresh = ShmFile::open(&path)?;
+            let mut guard = self.shm.write().unwrap_or_else(|e| e.into_inner());
+            if let Some(shm) = guard.as_ref() {
+                if shm.dev == dev && shm.ino == ino {
+                    return shm.stamp();
+                }
+            }
+            let stamp = fresh.stamp();
+            *guard = Some(fresh);
+            stamp
         }
-        guard.as_ref().and_then(ShmMap::stamp)
+        #[cfg(not(unix))]
+        {
+            None
+        }
     }
 
     fn blob_path(&self, id: i64) -> PathBuf {
@@ -551,7 +549,7 @@ impl Store {
         for _ in 0..reader_cap {
             readers.push(open_reader_connection(&dir.join("index.sqlite"))?);
         }
-        let shm = ShmMap::open(dir);
+        let shm = ShmFile::open(&dir.join("index.sqlite-shm"));
         let touches = std::array::from_fn(|_| Mutex::new(HashMap::new()));
         let shared = Arc::new(Shared {
             store_id: NEXT_STORE_ID.fetch_add(1, Ordering::Relaxed),
@@ -560,7 +558,7 @@ impl Store {
             reader_cap,
             touches,
             key_index: RwLock::new(KeyIndex::default()),
-            shm: Mutex::new(shm),
+            shm: RwLock::new(shm),
             budget: AtomicU64::new(budget),
             app: AtomicU32::new(0),
             bytes: AtomicU64::new(bytes as u64),
@@ -613,7 +611,7 @@ impl Store {
         let store_id = self.shared.store_id;
         let tls_conn = TLS_READERS.with(|cell| {
             let mut list = cell.borrow_mut();
-            list.retain(|(_, w, _)| w.strong_count() > 0);
+            list.retain(|(_, w, _)| w.upgrade().is_some_and(|s| !s.closed.load(Ordering::Acquire)));
             if let Some(pos) = list.iter().position(|(id, _, _)| *id == store_id) {
                 Some(list.swap_remove(pos).2)
             } else {
@@ -743,16 +741,16 @@ impl Store {
     pub fn put(&self, ns: &str, key: &[u8], value: &[u8]) -> Result<()> {
         check(ns, key, value.len())?;
         self.shared.counters.puts.fetch_add(1, Ordering::Relaxed);
-        let size = value.len();
+        let charged = value.len().saturating_add(key.len()).saturating_add(ns.len()).saturating_add(64);
         let mut cur = self.shared.queued_bytes.load(Ordering::Relaxed);
         loop {
-            if cur >= MAX_QUEUED_BYTES || (cur > 0 && cur.saturating_add(size) > MAX_QUEUED_BYTES) {
+            if cur >= MAX_QUEUED_BYTES || (cur > 0 && cur.saturating_add(charged) > MAX_QUEUED_BYTES) {
                 self.shared.counters.dropped.fetch_add(1, Ordering::Relaxed);
                 return Ok(());
             }
             match self.shared.queued_bytes.compare_exchange_weak(
                 cur,
-                cur + size,
+                cur + charged,
                 Ordering::AcqRel,
                 Ordering::Relaxed,
             ) {
@@ -766,11 +764,12 @@ impl Store {
             value: value.to_vec(),
             at: self.shared.now(),
             app: self.shared.app.load(Ordering::Relaxed),
+            charged,
         };
         if self.send(op) {
             Ok(())
         } else {
-            sub_queued_bytes(&self.shared.queued_bytes, size);
+            sub_queued_bytes(&self.shared.queued_bytes, charged);
             Err(Error::Closed)
         }
     }
@@ -878,6 +877,12 @@ impl Store {
             let _ = writer.join();
             self.shared.closed.store(true, Ordering::Release);
             self.shared.readers.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            let store_id = self.shared.store_id;
+            TLS_READERS.with(|cell| {
+                cell.borrow_mut().retain(|(id, w, _)| {
+                    *id != store_id && w.upgrade().is_some_and(|s| !s.closed.load(Ordering::Acquire))
+                });
+            });
         }
     }
 }
@@ -951,7 +956,16 @@ impl StagedBlob {
     }
 
     fn move_to(&mut self, dest: &Path) -> io::Result<()> {
-        fs::rename(&self.path, dest)?;
+        if let Err(e) = fs::rename(&self.path, dest) {
+            if e.kind() == io::ErrorKind::NotFound {
+                if let Some(parent) = dest.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::rename(&self.path, dest)?;
+            } else {
+                return Err(e);
+            }
+        }
         self.moved = true;
         Ok(())
     }
@@ -988,6 +1002,7 @@ struct PreparedBatch {
     evict: bool,
     closing: bool,
     staging_failed: bool,
+    batch_charged: usize,
 }
 
 #[derive(Default)]
@@ -1044,6 +1059,7 @@ impl Writer {
                 }
             }
             let prepared = self.prepare_batch(ops);
+            let batch_charged = prepared.batch_charged;
             let batch_ok = match self.batch(prepared.ops) {
                 Ok(()) => true,
                 Err(e) => {
@@ -1051,6 +1067,7 @@ impl Writer {
                     false
                 }
             };
+            sub_queued_bytes(&self.shared.queued_bytes, batch_charged);
             let mut evict_ok = true;
             if prepared.evict
                 || self.shared.bytes.load(Ordering::Relaxed) > self.shared.budget.load(Ordering::Relaxed)
@@ -1083,6 +1100,7 @@ impl Writer {
         let mut evict = false;
         let mut closing = false;
         let mut staging_failed = false;
+        let mut batch_charged: usize = 0;
         for op in ops {
             match op {
                 Op::Flush(waiter) => waiters.push(Waiter::Flush(waiter)),
@@ -1097,14 +1115,14 @@ impl Writer {
                     out.push(BatchOp::ClearApp(app));
                 }
                 Op::Delete { id } => out.push(BatchOp::Delete(id)),
-                Op::Put { ns, key, value, at, app } => {
+                Op::Put { ns, key, value, at, app, charged } => {
                     let size = value.len();
-                    sub_queued_bytes(&self.shared.queued_bytes, size);
                     let crc = crc32fast::hash(&value);
                     let payload = if size > INLINE_MAX {
                         match StagedBlob::stage(&self.shared.dir, &value) {
                             Ok(blob) => StagedPayload::Staged(blob),
                             Err(e) => {
+                                sub_queued_bytes(&self.shared.queued_bytes, charged);
                                 eprintln!("shader-store: blob staging failed (skipping put): {e}");
                                 staging_failed = true;
                                 continue;
@@ -1113,11 +1131,12 @@ impl Writer {
                     } else {
                         StagedPayload::Inline(value)
                     };
+                    batch_charged = batch_charged.saturating_add(charged);
                     out.push(BatchOp::Put { ns, key, size, crc, payload, at, app });
                 }
             }
         }
-        PreparedBatch { ops: out, waiters, evict, closing, staging_failed }
+        PreparedBatch { ops: out, waiters, evict, closing, staging_failed, batch_charged }
     }
 
     fn batch(&mut self, ops: Vec<BatchOp>) -> Result<()> {
@@ -1227,7 +1246,7 @@ impl Writer {
                 let post_stamp = shared.shm_stamp();
                 let clean_single_step = matches!(
                     (pre_stamp, post_stamp),
-                    (Some(a), Some(b)) if b[0] == a[0].wrapping_add(1) && b[2] == a[2] && b[3] == a[3]
+                    (Some((d1, i1, a)), Some((d2, i2, b))) if d1 == d2 && i1 == i2 && b[0] == a[0].wrapping_add(1) && b[2] == a[2] && b[3] == a[3]
                 );
                 if need_index_rebuild {
                     refresh_key_index_consistent(&self.conn, &shared);

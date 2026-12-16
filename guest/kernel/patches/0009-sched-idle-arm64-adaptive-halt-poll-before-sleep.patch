@@ -118,7 +118,7 @@ idle_poll_us=N on the kernel command line, or written to
 +			continue;
 +
 +		loop_count = 0;
-+		if (local_clock_noinstr() - time_start > limit_ns)
++		if (!READ_ONCE(idle_poll_us) || local_clock_noinstr() - time_start > limit_ns)
 +			break;
 +	}
 +	raw_local_irq_disable();
@@ -134,56 +134,57 @@ idle_poll_us=N on the kernel command line, or written to
  /* Weak implementations for optional arch specific functions */
  void __weak arch_cpu_idle_prepare(void) { }
  void __weak arch_cpu_idle_enter(void) { }
-@@ -279,6 +364,7 @@
+@@ -279,6 +364,8 @@
  {
  	int cpu = smp_processor_id();
  	bool got_tick = false;
 +	bool polled = false;
++	u64 idle_start = 0;
  
  	if (cpu_is_offline(cpu)) {
  		local_irq_disable();
-@@ -351,8 +437,43 @@
+@@ -351,6 +438,43 @@
  		if (cpu_idle_force_poll || tick_check_broadcast_expired()) {
  			tick_nohz_idle_restart_tick();
  			cpu_idle_poll();
 +			if (tick_nohz_idle_got_tick())
 +				got_tick = true;
-+		} else if (!polled && READ_ONCE(idle_poll_us)) {
-+			u64 max_ns = (u64)READ_ONCE(idle_poll_us) * NSEC_PER_USEC;
-+			u64 cur_ns = min(this_cpu_read(idle_poll_cur_ns), max_ns);
++		} else {
++			unsigned int poll_us = READ_ONCE(idle_poll_us);
++			u64 max_ns = min((u64)poll_us * NSEC_PER_USEC, (u64)TICK_NSEC);
 +
-+			if (cur_ns > 0) {
-+				if (cpu_idle_poll_bounded(cur_ns)) {
-+					grow_idle_poll_ns(max_ns);
++			if (!polled && max_ns) {
++				u64 cur_ns = min(this_cpu_read(idle_poll_cur_ns), max_ns);
++
++				idle_start = local_clock();
++				if (cur_ns > 0) {
++					if (cpu_idle_poll_bounded(cur_ns)) {
++						grow_idle_poll_ns(max_ns);
++					} else {
++						shrink_idle_poll_ns();
++						polled = true;
++					}
++					/* Preserve any tick seen during polling into the sleep pass. */
++					if (tick_nohz_idle_got_tick())
++						got_tick = true;
 +				} else {
-+					shrink_idle_poll_ns();
-+					polled = true;
++					cpuidle_idle_call(got_tick);
++					polled = false;
++					got_tick = tick_nohz_idle_got_tick();
++					if (need_resched() && local_clock() - idle_start < max_ns)
++						grow_idle_poll_ns(max_ns);
 +				}
-+				/* Preserve any tick seen during polling into the sleep pass. */
-+				if (tick_nohz_idle_got_tick())
-+					got_tick = true;
-+			} else {
-+				u64 sleep_start = local_clock();
-+
++			} else if (max_ns) {
 +				cpuidle_idle_call(got_tick);
 +				polled = false;
 +				got_tick = tick_nohz_idle_got_tick();
-+				if (local_clock() - sleep_start < max_ns)
++				if (need_resched() && local_clock() - idle_start < max_ns)
 +					grow_idle_poll_ns(max_ns);
++			} else {
++				cpuidle_idle_call(got_tick);
++				polled = false;
++				got_tick = tick_nohz_idle_got_tick();
 +			}
-+		} else if (READ_ONCE(idle_poll_us)) {
-+			u64 max_ns = (u64)READ_ONCE(idle_poll_us) * NSEC_PER_USEC;
-+			u64 sleep_start = local_clock();
-+
-+			cpuidle_idle_call(got_tick);
-+			polled = false;
-+			got_tick = tick_nohz_idle_got_tick();
-+			if (local_clock() - sleep_start < max_ns)
-+				grow_idle_poll_ns(max_ns);
- 		} else {
- 			cpuidle_idle_call(got_tick);
-+			polled = false;
-+			got_tick = tick_nohz_idle_got_tick();
  		}
 -		got_tick = tick_nohz_idle_got_tick();
  		arch_cpu_idle_exit();

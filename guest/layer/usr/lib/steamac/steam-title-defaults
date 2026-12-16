@@ -57,9 +57,22 @@ TITLES = {
 }
 
 VDF_PATH = ("UserLocalConfigStore", "Software", "Valve", "Steam", "apps")
-ENV_PREFIXES = ("VKD3D_", "DXVK_", "PROTON_", "WINE_", "MESA_", "RADV_", "VK_", "DXMT_", "MTL_", "STEAMAC_")
+ENV_PREFIXES = ("VKD3D_", "DXVK_", "PROTON_", "WINE_", "MESA_", "RADV_", "VK_", "DXMT_", "MTL_", "STEAMAC_",
+                "FEX_", "WMTR_", "EAC_", "MVK_", "SDL_", "MANGOHUD_", "STEAM_COMPAT_", "ENABLE_", "DISABLE_")
+ENV_EXACT = frozenset({"MANGOHUD", "WINEDLLOVERRIDES", "WINEDEBUG", "WINEESYNC", "WINEFSYNC", "WINENTSYNC"})
 ENV_VALUE_RE = re.compile(r"^[A-Za-z0-9_.,:;+/=-]*$")
-COMPOUND_OPS_RE = re.compile(r"&&|\|\||[;|]")
+SHELL_PUNCT = frozenset({";", "|", "||", "&&", "&"})
+
+
+def _has_compound_ops(prefix):
+    if "`" in prefix or "$(" in prefix:
+        return True
+    try:
+        lex = shlex.shlex(prefix, posix=True, punctuation_chars=True)
+        lex.whitespace_split = True
+        return any(tok in SHELL_PUNCT for tok in lex)
+    except ValueError:
+        return True
 
 
 def vdf_set(text, path, value):
@@ -161,7 +174,7 @@ def want_launch_options(current, needed):
             print("steam-title-defaults: launch options without %command%, leaving them", file=sys.stderr)
             return None
         prefix = current[:current.index("%command%")]
-        if COMPOUND_OPS_RE.search(prefix):
+        if _has_compound_ops(prefix):
             print("steam-title-defaults: compound launch options before %command%, leaving them", file=sys.stderr)
             return None
         if all(word in current.split() for word in needed):
@@ -203,7 +216,7 @@ def _valid_env_word(word):
     if "=" not in word:
         return None
     name, value = word.split("=", 1)
-    if not any(name.startswith(p) for p in ENV_PREFIXES):
+    if not (name in ENV_EXACT or any(name.startswith(p) for p in ENV_PREFIXES)):
         return None
     if not re.fullmatch(r"[A-Z0-9_]+", name):
         return None
@@ -252,7 +265,7 @@ def profile_titles():
         if not isinstance(profile, dict):
             continue
         raw = profile.get("env")
-        if not isinstance(raw, str) or not raw.strip() or len(raw) > 256:
+        if not isinstance(raw, str) or not raw.strip() or len(raw) > 1024:
             continue
         words = []
         valid = True
@@ -293,14 +306,12 @@ def _resolve_needed(appid, prof_words, installed, owned, current):
         if not owned and cand_wanted is None:
             # Either raw LaunchOptions without %command%, compound ops, or already carries merged words.
             hand_added = (current and "%command%" in current
-                          and not COMPOUND_OPS_RE.search(current[:current.index("%command%")])
+                          and not _has_compound_ops(current[:current.index("%command%")])
                           and all(word in current.split() for word in merged))
             if not hand_added:
                 return None, False
         backed = device_backs(needs)
         if backed is None:
-            if prof_words:
-                return prof_words, False
             return None, True
         if backed:
             return merged, False
@@ -328,11 +339,11 @@ def main():
                 path = (*VDF_PATH, appid, "LaunchOptions")
                 stored = values.get(tuple(part.lower() for part in path))
                 current = stored[0] if stored else None
-                marker = acct_state.setdefault(appid, {}) if (installed is None or appid in installed or appid in profiles or appid in acct_state) else {}
+                marker = acct_state.get(appid, {})
                 if marker.get("user") is True or ("last" in marker and current != marker["last"]):
                     # An observed user edit stays theirs, even if it later matches ours again.
                     if marker.get("user") is not True:
-                        marker["user"] = True
+                        marker = dict(marker, user=True)
                         acct_state[appid] = marker
                         print("steam-title-defaults: keeping " + appid + " launch options (user edit)", file=sys.stderr)
                     continue
@@ -350,7 +361,7 @@ def main():
                     if not needed or not current or "%command%" not in current:
                         continue
                     prefix = current[:current.index("%command%")]
-                    if COMPOUND_OPS_RE.search(prefix):
+                    if _has_compound_ops(prefix):
                         continue
                     # Hand-added defaults become ours, too: removing them later is a user edit.
                     owned = True

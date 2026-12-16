@@ -87,51 +87,66 @@ def sha256(path):
     return digest.hexdigest()
 
 
-def hexpthk_section(image, name):
-    """(rva, virtual size, file offset, raw size, header entry offset) of the x64 entry-stub section."""
+def pe_sections(image, name):
+    """List of (sec_name, rva, vsize, raw, rsize, entry_offset) for every PE section."""
     pe = struct.unpack_from("<I", image, 0x3C)[0]
-    if image[pe:pe + 4] != b"PE\0\0":
+    if pe + 24 > len(image) or image[pe:pe + 4] != b"PE\0\0":
         raise PatchError(f"{name}: not a PE file")
     count = struct.unpack_from("<H", image, pe + 6)[0]
     table = pe + 24 + struct.unpack_from("<H", image, pe + 20)[0]
+    sections = []
     for index in range(count):
         entry = table + 40 * index
-        if image[entry:entry + 8].rstrip(b"\0") == b".hexpthk":
-            vsize, rva, rsize, raw = struct.unpack_from("<IIII", image, entry + 8)
-            if rva != raw:
-                raise PatchError(f"{name}: .hexpthk rva {rva:#x} != file offset {raw:#x}; "
-                                 "this tool only handles images whose sections are stored where they load")
+        if entry + 40 > len(image):
+            break
+        sec_name = image[entry:entry + 8].rstrip(b"\0")
+        vsize, rva, rsize, raw = struct.unpack_from("<IIII", image, entry + 8)
+        sections.append((sec_name, rva, vsize, raw, rsize, entry))
+    return sections
+
+
+def rva_to_offset(sections, rva, size=1):
+    """Translate an RVA using the PE section table, returning file offset or None."""
+    for _, sec_rva, vsize, raw, rsize, _ in sections:
+        span = min(vsize, rsize) if vsize else rsize
+        if sec_rva <= rva and (rva - sec_rva) + size <= span:
+            return raw + (rva - sec_rva)
+    return None
+
+
+def hexpthk_section(image, name):
+    """(rva, virtual size, file offset, raw size, header entry offset) of the x64 entry-stub section."""
+    for sec_name, rva, vsize, raw, rsize, entry in pe_sections(image, name):
+        if sec_name == b".hexpthk":
             return rva, vsize, raw, rsize, entry
     raise PatchError(f"{name}: no .hexpthk section (not an ARM64X image?)")
 
 
-def find_stub(image, name, section, ec_body, required=True):
-    """(stub_offset, target_offset) of the one x64 stub whose jump lands on ec_body."""
-    _, vsize, raw, _, _ = section
+def find_stub(image, name, section, ec_body, required=True, sections=None):
+    """(stub_offset, target_rva) of the one x64 stub whose jump lands on ec_body."""
+    sec_rva, vsize, raw, rsize, _ = section
+    if sections is None:
+        sections = pe_sections(image, name)
+    scan_end = raw + min(vsize, rsize) - STUB_SIZE + 1
     found = []
-    for offset in range(raw, raw + vsize - STUB_SIZE + 1, STUB_SIZE):
+    for offset in range(raw, scan_end, STUB_SIZE):
         stub = image[offset:offset + STUB_SIZE]
         if stub[:10] != FFS_HEAD or stub[14:] != FFS_TAIL:
             continue
-        target = offset + 14 + struct.unpack_from("<i", stub, 10)[0]
-        if 0 <= target <= len(image) - len(ec_body) and image[target:target + len(ec_body)] == ec_body:
-            found.append((offset, target))
-    if not found:
-        if required:
-            raise PatchError(f"{name}: expected exactly one entry stub for the function, found 0")
-        return None
+        stub_rva = sec_rva + (offset - raw)
+        target_rva = stub_rva + 14 + struct.unpack_from("<i", stub, 10)[0]
+        target = rva_to_offset(sections, target_rva, len(ec_body))
+        if target is not None and 0 <= target <= len(image) - len(ec_body) and image[target:target + len(ec_body)] == ec_body:
+            found.append((offset, target_rva))
     if len(found) != 1:
-        raise PatchError(f"{name}: expected exactly one entry stub for the function, found {len(found)}")
+        if required:
+            raise PatchError(f"{name}: expected exactly one entry stub for the function, found {len(found)}")
+        return None
     return found[0]
 
 
 def claim_cave_after_stubs(image, name, section, size):
-    """File offset of size bytes of int3 padding right after the stubs, now part of the section.
-
-    The padding shares the last page of the stubs, but x64 code beyond the section's
-    VirtualSize faults when executed (seen with FEX-2611: access violation on execute),
-    so the section is grown to cover what is used.
-    """
+    """(file_offset, new_vsize) for size bytes of int3 padding right after the stubs."""
     _, vsize, raw, rsize, entry = section
     start = raw + (vsize + 15 & ~15)
     page_end = raw + (vsize + 0xFFF & ~0xFFF)
@@ -139,12 +154,23 @@ def claim_cave_after_stubs(image, name, section, size):
         raise PatchError(f"{name}: no room for {size} bytes after the stubs in their last page")
     if image[start:start + size] != b"\xcc" * size:
         raise PatchError(f"{name}: the padding after the stubs is not int3 at {start:#x}")
-    struct.pack_into("<I", image, entry + 8, start + size - raw + 15 & ~15)
-    return start
+    new_vsize = (start + size - raw + 15) & ~15
+    struct.pack_into("<I", image, entry + 8, new_vsize)
+    return start, new_vsize
 
 
-def patch_inline_teb(image, name, section, label, ec_body, x64_code, required):
-    hit = find_stub(image, name, section, ec_body, required=required)
+def stamp_patched_pe(image):
+    """Perturb COFF TimeDateStamp and clear OptionalHeader.CheckSum to invalidate cached FEX CodeMap entries."""
+    pe = struct.unpack_from("<I", image, 0x3C)[0]
+    ts = struct.unpack_from("<I", image, pe + 8)[0]
+    struct.pack_into("<I", image, pe + 8, ts ^ 0x50465831)
+    opt_size = struct.unpack_from("<H", image, pe + 20)[0]
+    if opt_size >= 68 and pe + 24 + 68 <= len(image):
+        struct.pack_into("<I", image, pe + 24 + 64, 0)
+
+
+def patch_inline_teb(image, name, section, label, ec_body, x64_code, required, sections=None):
+    hit = find_stub(image, name, section, ec_body, required=required, sections=sections)
     if hit is None:
         return None
     stub, _ = hit
@@ -152,47 +178,55 @@ def patch_inline_teb(image, name, section, label, ec_body, x64_code, required):
     return f"{label} stub at {stub:#x}"
 
 
-def patch_tls_get_value(image, name, section, required=True):
-    hit = find_stub(image, name, section, EC_TLS_GET_VALUE, required=required)
+def patch_tls_get_value(image, name, section, required=True, sections=None):
+    hit = find_stub(image, name, section, EC_TLS_GET_VALUE, required=required, sections=sections)
     if hit is None:
-        return None
-    stub, target = hit
+        return None, section
+    stub, target_rva = hit
+    sec_rva, _, raw, rsize, entry = section
     size = X64_TLS_SLOW_JMP_AT + 5
-    cave = claim_cave_after_stubs(image, name, section, size)
-    slow = cave + X64_TLS_SLOW_JMP_AT
-    code = X64_TLS_GET_VALUE + b"\xe9" + struct.pack("<i", target - (slow + 5))
+    cave, new_vsize = claim_cave_after_stubs(image, name, section, size)
+    stub_rva = sec_rva + (stub - raw)
+    cave_rva = sec_rva + (cave - raw)
+    slow_rva = cave_rva + X64_TLS_SLOW_JMP_AT
+    code = X64_TLS_GET_VALUE + b"\xe9" + struct.pack("<i", target_rva - (slow_rva + 5))
     image[cave:cave + size] = code
-    jump = b"\xe9" + struct.pack("<i", cave - (stub + 5))
+    jump = b"\xe9" + struct.pack("<i", cave_rva - (stub_rva + 5))
     image[stub:stub + STUB_SIZE] = jump + b"\xcc" * (STUB_SIZE - len(jump))
-    return f"TlsGetValue stub at {stub:#x}, code at {cave:#x}"
+    return f"TlsGetValue stub at {stub:#x}, code at {cave:#x}", (sec_rva, new_vsize, raw, rsize, entry)
 
 
 def patch_kernel32(image, name):
+    sections = pe_sections(image, name)
     section = hexpthk_section(image, name)
-    notes = [patch_inline_teb(image, name, section, "GetCurrentThreadId", EC_GET_CURRENT_THREAD_ID, X64_GET_CURRENT_THREAD_ID, True)]
+    notes = [patch_inline_teb(image, name, section, "GetCurrentThreadId", EC_GET_CURRENT_THREAD_ID, X64_GET_CURRENT_THREAD_ID, True, sections=sections)]
     for label, ec, x64 in (
         ("GetCurrentProcessId", EC_GET_CURRENT_PROCESS_ID, X64_GET_CURRENT_PROCESS_ID),
         ("GetLastError", EC_GET_LAST_ERROR, X64_GET_LAST_ERROR),
         ("SetLastError", EC_SET_LAST_ERROR, X64_SET_LAST_ERROR),
     ):
-        note = patch_inline_teb(image, name, section, label, ec, x64, False)
+        note = patch_inline_teb(image, name, section, label, ec, x64, False, sections=sections)
         if note:
             notes.append(note)
+    stamp_patched_pe(image)
     return "; ".join(notes)
 
 
 def patch_kernelbase(image, name):
+    sections = pe_sections(image, name)
     section = hexpthk_section(image, name)
-    notes = [patch_tls_get_value(image, name, section, required=True)]
+    tls_note, section = patch_tls_get_value(image, name, section, required=True, sections=sections)
+    notes = [tls_note]
     for label, ec, x64 in (
         ("GetCurrentThreadId", EC_GET_CURRENT_THREAD_ID, X64_GET_CURRENT_THREAD_ID),
         ("GetCurrentProcessId", EC_GET_CURRENT_PROCESS_ID, X64_GET_CURRENT_PROCESS_ID),
         ("GetLastError", EC_GET_LAST_ERROR, X64_GET_LAST_ERROR),
         ("SetLastError", EC_SET_LAST_ERROR, X64_SET_LAST_ERROR),
     ):
-        note = patch_inline_teb(image, name, section, label, ec, x64, False)
+        note = patch_inline_teb(image, name, section, label, ec, x64, False, sections=sections)
         if note:
             notes.append(note)
+    stamp_patched_pe(image)
     return "; ".join(notes)
 
 
@@ -248,7 +282,7 @@ def stock_version():
 def is_owned_tool(path):
     """True only if path is a compatibility tool directory created by proton-fx."""
     receipt = path / RECEIPT
-    if not path.is_dir() or not receipt.is_file():
+    if path.is_symlink() or receipt.is_symlink() or not path.is_dir() or not receipt.is_file():
         return False
     try:
         data = json.loads(receipt.read_text())
@@ -358,6 +392,13 @@ def build():
     log(f"built {TOOL}; restart Steam once so that it lists the tool")
 
 
+def _safe_sha256(path):
+    try:
+        return sha256(path)
+    except OSError:
+        return None
+
+
 def status():
     version = stock_version()
     print(f"stock:   {version}")
@@ -365,14 +406,19 @@ def status():
     if not receipt.is_file():
         print("patched: not built (run: proton-fx build)")
         return
-    record = json.loads(receipt.read_text())
-    same_stock = record["stock_version"] == version and all(
-        sha256(STOCK / item["file"]) == item["stock_sha256"] for item in record["applied"])
+    try:
+        record = json.loads(receipt.read_text())
+    except (OSError, ValueError) as error:
+        print(f"patched: unreadable receipt ({error})")
+        return
+    same_stock = record.get("stock_version") == version and all(
+        _safe_sha256(STOCK / item["file"]) == item["stock_sha256"] for item in record.get("applied", []))
     state = "current" if same_stock else "STOCK HAS CHANGED (run: proton-fx build)"
-    print(f"patched: {record['stock_version']}  [{state}]")
-    for item in record["applied"]:
-        intact = sha256(TOOL / item["file"]) == item["sha256"]
-        print(f"  {item['patch']}: {'in place' if intact else 'FILE CHANGED since the build'}")
+    print(f"patched: {record.get('stock_version', '?')}  [{state}]")
+    for item in record.get("applied", []):
+        digest = _safe_sha256(TOOL / item["file"])
+        note = "missing" if digest is None else ("in place" if digest == item["sha256"] else "FILE CHANGED since the build")
+        print(f"  {item['patch']}: {note}")
     for reason in record.get("left_stock", []):
         print(f"  NOT applied: {reason}")
     print(f"in use:  {'yes' if tool_in_use() else 'no'}")

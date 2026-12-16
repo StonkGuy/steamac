@@ -27,7 +27,9 @@ def tokens(text):
             j, out = i + 1, []
             while j < n and text[j] != '"':
                 if text[j] == "\\" and j + 1 < n:
-                    out.append({"n": "\n", "r": "\r", "t": "\t", "\\": "\\", '"': '"'}.get(text[j + 1], text[j + 1]))
+                    ch = text[j + 1]
+                    esc_map = {"n": "\n", "r": "\r", "t": "\t", "\\": "\\", '"': '"'}
+                    out.append(esc_map[ch] if ch in esc_map else "\\" + ch)
                     j += 2
                 else:
                     out.append(text[j])
