@@ -216,6 +216,8 @@ struct mock_device {
     unsigned create_tex_calls;
     unsigned create_fence_calls;
     BOOL fail_exportable_fence;
+    BOOL fail_misc_shared;
+    UINT last_create_misc_flags;
 };
 
 static struct mock_fence *fence_from_i(ID3D11Fence *f) { return CONTAINING_RECORD(f, struct mock_fence, fence); }
@@ -426,6 +428,9 @@ static HRESULT STDMETHODCALLTYPE md_create_tex2d(ID3D11Device *iface, const D3D1
     struct mock_device *d = dev_from_i(iface);
     (void)init;
     d->create_tex_calls++;
+    d->last_create_misc_flags = desc->MiscFlags;
+    if (d->fail_misc_shared && (desc->MiscFlags & D3D11_RESOURCE_MISC_SHARED))
+        return E_FAIL;
     *out = &create_mock_tex(d, desc)->tex;
     return S_OK;
 }
@@ -714,12 +719,43 @@ int main(void) {
     fence_from_i(ring.eyes[0].slots[acq.slot_idx].fence)->completed = acq.next_val;
     odd_tex->tex.lpVtbl->Release(&odd_tex->tex);
 
-    /* 7. Device switch + destroy release every D3D11 object cleanly (0 leaks) */
+    /* 7. Verify SHARED MiscFlags + device switch retires pending slots instead of UAF + MISC_SHARED fallback */
+    CHECK((tex_from_i(ring.eyes[0].slots[0].tex)->desc.MiscFlags & D3D11_RESOURCE_MISC_SHARED) != 0,
+          "copy-ring slot created with D3D11_RESOURCE_MISC_SHARED");
+    CHECK(dxmt_copy_ring_acquire(&ring, 0, (IUnknown *)&src_l->tex, NULL, ~0u, &acq), "pre-switch pending acquire");
+    dxmt_copy_ring_commit(&ring, &acq, 0);
+    retired_f = fence_from_i(ring.eyes[0].slots[acq.slot_idx].fence);
+    retired_val = acq.next_val;
+    textures_before_resize = live_textures;
+
     dev2 = create_mock_device(0x2000, 0x6000);
+    dev2->fail_misc_shared = TRUE;
     src2 = create_mock_tex(dev2, &eye_desc);
     CHECK(dxmt_copy_ring_acquire(&ring, 0, (IUnknown *)&src2->tex, NULL, ~0u, &acq), "device switch acquire");
-    dxmt_copy_ring_commit(&ring, &acq, 0);
     CHECK(ring.device == &dev2->dev, "ring switched to new device");
+    CHECK(ring.retired != NULL, "device switch kept pending old slot retired instead of freeing early");
+    CHECK(tex_from_i(ring.eyes[0].slots[acq.slot_idx].tex)->desc.MiscFlags == 0,
+          "device switch fallback to MiscFlags=0 when MISC_SHARED fails");
+
+    /* Complete old retired fence; fill remaining 3 slots, then verify lost-device ~(UINT64)0 on slot 0 completes without GPU wait */
+    fence_from_i(ring.eyes[0].slots[acq.slot_idx].fence)->completed = ~(UINT64)0;
+    dxmt_copy_ring_commit(&ring, &acq, 0);
+    for (i = 0; i < 3; i++) {
+        CHECK(dxmt_copy_ring_acquire(&ring, 0, (IUnknown *)&src2->tex, NULL, ~0u, &acq2), "fill dev2 slot");
+        dxmt_copy_ring_commit(&ring, &acq2, 0);
+    }
+    textures_before_resize = live_textures;
+    retired_f->completed = retired_val;
+    waits_before = dev2->ctx->gpu_wait_calls;
+    CHECK(dxmt_copy_ring_acquire(&ring, 0, (IUnknown *)&src2->tex, NULL, ~0u, &acq2), "reacquire with ~(UINT64)0 fence");
+    CHECK(acq2.slot_idx == acq.slot_idx && dev2->ctx->gpu_wait_calls == waits_before,
+          "lost-device sentinel ~(UINT64)0 treated as completed with 0 GPU waits");
+    CHECK(live_textures == textures_before_resize - 1,
+          "retired pre-switch slot drained once completed (%d vs %d)", live_textures, textures_before_resize - 1);
+    dxmt_copy_ring_commit(&ring, &acq2, 0);
+    for (i = 0; i < 4; i++)
+        if (ring.eyes[0].slots[i].fence)
+            fence_from_i(ring.eyes[0].slots[i].fence)->completed = ring.eyes[0].slots[i].pending_val;
 
     src_l->tex.lpVtbl->Release(&src_l->tex);
     src_r->tex.lpVtbl->Release(&src_r->tex);

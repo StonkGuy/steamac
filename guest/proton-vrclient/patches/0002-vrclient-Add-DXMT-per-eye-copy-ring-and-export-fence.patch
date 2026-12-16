@@ -5,7 +5,7 @@ Subject: [PATCH] vrclient: Add DXMT per-eye copy ring and export fence
 
 Co-Authored-By: Gemini <noreply@google.com>
 ---
- vrclient_x64/dxmt-copy-ring.h      | 509 +++++++++++++++++++++++++++++
+ vrclient_x64/dxmt-copy-ring.h      | 577 +++++++++++++++++++++++++++++
  vrclient_x64/dxmt-interop.h        |  24 +-
  vrclient_x64/vrclient_main.c       |   1 +
  vrclient_x64/vrclient_private.h    |   1 +
@@ -18,7 +18,7 @@ new file mode 100644
 index 0000000..e25c9da
 --- /dev/null
 +++ b/vrclient_x64/dxmt-copy-ring.h
-@@ -0,0 +1,509 @@
+@@ -0,0 +1,577 @@
 +/*
 + * Per-eye K=4 copy ring for DXMT VR texture export (steamac).
 + * Copies/resolves the game's render target into a ring of staging D3D11 textures each paired
@@ -38,9 +38,13 @@ index 0000000..e25c9da
 +
 +#ifndef _WIN32
 +#include <pthread.h>
++#include <time.h>
 +#endif
 +
 +#define DXMT_COPY_RING_SIZE 4u
++#ifndef D3D11_RESOURCE_MISC_SHARED
++#define D3D11_RESOURCE_MISC_SHARED 0x2L
++#endif
 +
 +struct dxmt_copy_slot
 +{
@@ -119,13 +123,17 @@ index 0000000..e25c9da
 +    LeaveCriticalSection( &ring->cs );
 +}
 +#else
++static pthread_mutex_t dxmt_ring_init_cs = PTHREAD_MUTEX_INITIALIZER;
++
 +static inline void dxmt_ring_lock( struct dxmt_copy_ring *ring )
 +{
++    pthread_mutex_lock( &dxmt_ring_init_cs );
 +    if (!ring->cs_init)
 +    {
 +        pthread_mutex_init( &ring->cs, NULL );
 +        ring->cs_init = 1;
 +    }
++    pthread_mutex_unlock( &dxmt_ring_init_cs );
 +    pthread_mutex_lock( &ring->cs );
 +}
 +
@@ -148,6 +156,39 @@ index 0000000..e25c9da
 +    }
 +}
 +
++static inline BOOL dxmt_fence_done( ID3D11Fence *fence, UINT64 val )
++{
++    UINT64 completed;
++    if (!fence || !val) return TRUE;
++    completed = fence->lpVtbl->GetCompletedValue( fence );
++    return completed >= val || completed == ~(UINT64)0;
++}
++
++static inline void dxmt_wait_fence_bounded( ID3D11Fence *fence, UINT64 val, unsigned ms )
++{
++#ifdef _WIN32
++    HANDLE ev;
++    if (dxmt_fence_done( fence, val )) return;
++    ev = CreateEventA( NULL, FALSE, FALSE, NULL );
++    if (ev)
++    {
++        if (SUCCEEDED(fence->lpVtbl->SetEventOnCompletion( fence, val, ev )))
++            WaitForSingleObject( ev, (DWORD)ms );
++        CloseHandle( ev );
++    }
++#else
++    unsigned waited = 0;
++    while (!dxmt_fence_done( fence, val ) && waited < ms)
++    {
++        struct timespec ts;
++        ts.tv_sec = 0;
++        ts.tv_nsec = 1000000L;
++        nanosleep( &ts, NULL );
++        waited++;
++    }
++#endif
++}
++
 +static inline void dxmt_release_slot( struct dxmt_copy_slot *s )
 +{
 +    if (s->exp_fence) s->exp_fence->lpVtbl->Release( s->exp_fence );
@@ -163,11 +204,11 @@ index 0000000..e25c9da
 +    while (*pp)
 +    {
 +        struct dxmt_retired_slot *r = *pp;
-+        BOOL can_free = force || (!r->slot.in_flight &&
-+                                  (!r->slot.fence || !r->slot.pending_val ||
-+                                   r->slot.fence->lpVtbl->GetCompletedValue( r->slot.fence ) >= r->slot.pending_val));
-+        if (can_free)
++        BOOL done = !r->slot.in_flight && dxmt_fence_done( r->slot.fence, r->slot.pending_val );
++        if (done || force)
 +        {
++            if (force && !done && r->slot.fence && r->slot.pending_val)
++                dxmt_wait_fence_bounded( r->slot.fence, r->slot.pending_val, 50u );
 +            *pp = r->next;
 +            dxmt_release_slot( &r->slot );
 +            free( r );
@@ -187,9 +228,7 @@ index 0000000..e25c9da
 +    {
 +        struct dxmt_retired_slot *r;
 +        if (!er->slots[i].tex && !er->slots[i].fence) continue;
-+        if (!er->slots[i].in_flight &&
-+            (!er->slots[i].fence || !er->slots[i].pending_val ||
-+             er->slots[i].fence->lpVtbl->GetCompletedValue( er->slots[i].fence ) >= er->slots[i].pending_val))
++        if (!er->slots[i].in_flight && dxmt_fence_done( er->slots[i].fence, er->slots[i].pending_val ))
 +        {
 +            dxmt_release_slot( &er->slots[i] );
 +            continue;
@@ -214,13 +253,33 @@ index 0000000..e25c9da
 +    er->format = DXGI_FORMAT_UNKNOWN;
 +}
 +
++static inline void dxmt_copy_ring_release_device_locked( struct dxmt_copy_ring *ring )
++{
++    if (ring->ctx4) { ring->ctx4->lpVtbl->Release( ring->ctx4 ); ring->ctx4 = NULL; }
++    if (ring->ctx) { ring->ctx->lpVtbl->Release( ring->ctx ); ring->ctx = NULL; }
++    if (ring->device5) { ring->device5->lpVtbl->Release( ring->device5 ); ring->device5 = NULL; }
++    if (ring->device) { ring->device->lpVtbl->Release( ring->device ); ring->device = NULL; }
++}
++
++static inline void dxmt_copy_ring_switch_device_locked( struct dxmt_copy_ring *ring )
++{
++    dxmt_retire_eye_locked( ring, 0 );
++    dxmt_retire_eye_locked( ring, 1 );
++    dxmt_copy_ring_release_device_locked( ring );
++}
++
 +static inline void dxmt_copy_ring_reset_locked( struct dxmt_copy_ring *ring )
 +{
 +    uint32_t e, i;
 +    for (e = 0; e < 2; e++)
 +    {
 +        for (i = 0; i < DXMT_COPY_RING_SIZE; i++)
-+            dxmt_release_slot( &ring->eyes[e].slots[i] );
++        {
++            struct dxmt_copy_slot *s = &ring->eyes[e].slots[i];
++            if (!s->in_flight && s->fence && s->pending_val && !dxmt_fence_done( s->fence, s->pending_val ))
++                dxmt_wait_fence_bounded( s->fence, s->pending_val, 50u );
++            dxmt_release_slot( s );
++        }
 +        ring->eyes[e].cursor = 0;
 +        ring->eyes[e].gen++;
 +        ring->eyes[e].width = 0;
@@ -228,10 +287,7 @@ index 0000000..e25c9da
 +        ring->eyes[e].format = DXGI_FORMAT_UNKNOWN;
 +    }
 +    dxmt_drain_retired_locked( ring, TRUE );
-+    if (ring->ctx4) { ring->ctx4->lpVtbl->Release( ring->ctx4 ); ring->ctx4 = NULL; }
-+    if (ring->ctx) { ring->ctx->lpVtbl->Release( ring->ctx ); ring->ctx = NULL; }
-+    if (ring->device5) { ring->device5->lpVtbl->Release( ring->device5 ); ring->device5 = NULL; }
-+    if (ring->device) { ring->device->lpVtbl->Release( ring->device ); ring->device = NULL; }
++    dxmt_copy_ring_release_device_locked( ring );
 +}
 +
 +static inline void dxmt_copy_ring_destroy( struct dxmt_copy_ring *ring )
@@ -334,7 +390,7 @@ index 0000000..e25c9da
 +            src_tex2d->lpVtbl->Release( src_tex2d );
 +            return FALSE;
 +        }
-+        dxmt_copy_ring_reset_locked( ring );
++        dxmt_copy_ring_switch_device_locked( ring );
 +        ring->device = dev;
 +        ring->device5 = dev5;
 +        ring->ctx = ctx;
@@ -366,7 +422,7 @@ index 0000000..e25c9da
 +            chosen = idx;
 +            break;
 +        }
-+        if (!s->pending_val || s->fence->lpVtbl->GetCompletedValue( s->fence ) >= s->pending_val)
++        if (dxmt_fence_done( s->fence, s->pending_val ))
 +        {
 +            chosen = idx;
 +            break;
@@ -405,11 +461,23 @@ index 0000000..e25c9da
 +        cdesc.SampleDesc.Count = 1;
 +        cdesc.Usage = D3D11_USAGE_DEFAULT;
 +        cdesc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
++        cdesc.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
 +
 +        hr = ring->device->lpVtbl->CreateTexture2D( ring->device, &cdesc, NULL, &slot->tex );
 +        if (FAILED(hr))
 +        {
++            cdesc.MiscFlags = 0;
++            hr = ring->device->lpVtbl->CreateTexture2D( ring->device, &cdesc, NULL, &slot->tex );
++        }
++        if (FAILED(hr))
++        {
 +            cdesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
++            cdesc.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
++            hr = ring->device->lpVtbl->CreateTexture2D( ring->device, &cdesc, NULL, &slot->tex );
++        }
++        if (FAILED(hr))
++        {
++            cdesc.MiscFlags = 0;
 +            hr = ring->device->lpVtbl->CreateTexture2D( ring->device, &cdesc, NULL, &slot->tex );
 +        }
 +        if (SUCCEEDED(hr) && slot->tex)
