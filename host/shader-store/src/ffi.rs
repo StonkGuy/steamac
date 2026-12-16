@@ -11,7 +11,7 @@ use crate::store::{Stats, Store};
 static STORE: RwLock<Option<Arc<Store>>> = RwLock::new(None);
 
 fn current() -> Option<Arc<Store>> {
-    STORE.read().ok()?.clone()
+    STORE.read().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 fn guard<T>(fallback: T, f: impl FnOnce() -> T) -> T {
@@ -26,6 +26,9 @@ unsafe fn str_arg<'a>(s: *const c_char) -> Option<&'a str> {
 }
 
 unsafe fn bytes_arg<'a>(p: *const u8, len: usize) -> Option<&'a [u8]> {
+    if len > isize::MAX as usize {
+        return None;
+    }
     if p.is_null() {
         return if len == 0 { Some(&[]) } else { None };
     }
@@ -44,7 +47,13 @@ pub unsafe extern "C" fn steamac_store_open(dir: *const c_char, budget: u64) -> 
         steamac_store_close();
         match Store::open(Path::new(dir), budget) {
             Ok(store) => {
-                *STORE.write().unwrap() = Some(Arc::new(store));
+                let prev = {
+                    let mut guard = STORE.write().unwrap_or_else(|e| e.into_inner());
+                    guard.replace(Arc::new(store))
+                };
+                if let Some(prev) = prev {
+                    prev.close();
+                }
                 0
             }
             Err(e) => {
@@ -59,7 +68,10 @@ pub unsafe extern "C" fn steamac_store_open(dir: *const c_char, budget: u64) -> 
 #[no_mangle]
 pub extern "C" fn steamac_store_close() {
     guard((), || {
-        let store = STORE.write().ok().and_then(|mut s| s.take());
+        let store = {
+            let mut guard = STORE.write().unwrap_or_else(|e| e.into_inner());
+            guard.take()
+        };
         if let Some(store) = store {
             store.close();
         }
