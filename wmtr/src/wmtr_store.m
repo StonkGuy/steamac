@@ -9,6 +9,7 @@
  * game's executable) with a NUL, then DXMT's key. Values are DXMT's bytes as they are. */
 #import <Foundation/Foundation.h>
 #include <dlfcn.h>
+#include <malloc/malloc.h>
 #include <pthread.h>
 #include <string.h>
 
@@ -65,11 +66,11 @@ store_key(WmtrStoreCache *cache, const void *key, uint64_t key_length) {
 
 bool
 wmtr_store_cache_call(unsigned call, void *params) {
-  if (!wmtr_store_available())
-    return false;
   switch (call) {
   case 115: /* CacheReader_alloc_init */
   case 117: /* CacheWriter_alloc_init */ {
+    if (!wmtr_store_available())
+      return false;
     struct unixcall_cache_alloc_init *p = params;
     const char *path = p->path.ptr ? p->path.ptr : "";
     uint8_t version[8];
@@ -85,9 +86,11 @@ wmtr_store_cache_call(unsigned call, void *params) {
   case 116: /* CacheReader_get */ {
     struct unixcall_cache_get *p = params;
     id cache = (id)p->cache;
-    if (!cache || ![cache isKindOfClass:[WmtrStoreCache class]])
+    if (!cache || (uintptr_t)cache <= 0xffff || !malloc_size(cache) || ![cache isKindOfClass:[WmtrStoreCache class]])
       return false;
     p->ret_data = 0;
+    if (!wmtr_store_available() || (p->key_length && !p->key.ptr))
+      return true;
     @autoreleasepool {
       NSData *key = store_key(cache, p->key.ptr, p->key_length);
       uint8_t *value = NULL;
@@ -103,10 +106,10 @@ wmtr_store_cache_call(unsigned call, void *params) {
   case 118: /* CacheWriter_set */ {
     struct unixcall_cache_set *p = params;
     id cache = (id)p->cache;
-    if (!cache || ![cache isKindOfClass:[WmtrStoreCache class]])
+    if (!cache || (uintptr_t)cache <= 0xffff || !malloc_size(cache) || ![cache isKindOfClass:[WmtrStoreCache class]])
       return false;
     dispatch_data_t value = (dispatch_data_t)p->value_data;
-    if (!value)
+    if (!value || !wmtr_store_available() || (p->key_length && !p->key.ptr))
       return true;
     @autoreleasepool {
       NSData *key = store_key(cache, p->key.ptr, p->key_length);

@@ -146,7 +146,10 @@ enum SettingsSelfTest {
     }
 
     static func run(_ o: Options, overrides: [LauncherSettings.Key: String]) -> Never {
-        let settings = LauncherSettings.shared
+        let selftestDomain = "es.fxgam.steamac.selftest-settings-\(UUID().uuidString)"
+        let previousDomain = getenv("STEAMAC_DEFAULTS_DOMAIN").map { String(cString: $0) }
+        setenv("STEAMAC_DEFAULTS_DOMAIN", selftestDomain, 1)
+        let settings = LauncherSettings()
         let profileID = 2147483646
         let profileTestEnv = "STEAMAC_SELFTEST=\(profileID)"
         let savedProfile = settings.profile(for: profileID)
@@ -233,6 +236,9 @@ enum SettingsSelfTest {
             if settings.profile(for: profileID) != GameProfile() { failures.append("profiles: removeGame retained profile") }
             if let savedName { settings.setGameName(savedName, for: profileID) }
             settings.setProfile(savedProfile, for: profileID)
+            settings.defaults.removePersistentDomain(forName: selftestDomain)
+            if let previousDomain { setenv("STEAMAC_DEFAULTS_DOMAIN", previousDomain, 1) }
+            else { unsetenv("STEAMAC_DEFAULTS_DOMAIN") }
             log("selftest-settings: \(failures.isEmpty ? "PASS" : "FAIL: " + failures.joined(separator: ", "))")
             exit(failures.isEmpty ? 0 : 1)
         }
@@ -512,8 +518,10 @@ enum SettingsSelfTest {
             func labels(in window: NSWindow) -> [String] {
                 var out: [String] = []
                 var seen = Set<ObjectIdentifier>()
-                func walkCocoa(_ node: AnyObject) {
-                    guard seen.insert(ObjectIdentifier(node)).inserted else { return }
+                var visited = 0
+                func walkCocoa(_ node: AnyObject, depth: Int = 0) {
+                    guard depth < 32, visited < 4096, seen.insert(ObjectIdentifier(node)).inserted else { return }
+                    visited += 1
                     if let tf = node as? NSTextField, !tf.stringValue.isEmpty {
                         out.append(tf.stringValue)
                     }
@@ -522,11 +530,11 @@ enum SettingsSelfTest {
                         if let a = ax.accessibilityValue() as? NSAttributedString, !a.string.isEmpty { out.append(a.string) }
                         if let s = ax.accessibilityLabel(), !s.isEmpty { out.append(s) }
                         if let s = ax.accessibilityTitle(), !s.isEmpty { out.append(s) }
-                        for child in ax.accessibilityChildren() ?? [] { walkCocoa(child as AnyObject) }
-                        for child in ax.accessibilityChildrenInNavigationOrder() ?? [] { walkCocoa(child as AnyObject) }
+                        for child in ax.accessibilityChildren() ?? [] { walkCocoa(child as AnyObject, depth: depth + 1) }
+                        for child in ax.accessibilityChildrenInNavigationOrder() ?? [] { walkCocoa(child as AnyObject, depth: depth + 1) }
                     }
                     if let view = node as? NSView {
-                        for sub in view.subviews { walkCocoa(sub) }
+                        for sub in view.subviews { walkCocoa(sub, depth: depth + 1) }
                     }
                 }
                 if let root = window.contentView {
@@ -701,11 +709,33 @@ enum SettingsSelfTest {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
                 capture(tab.name, sw.snapshot())
                 if tab == .games {
+                    func cocoaPopups(in window: NSWindow) -> Int {
+                        var count = 0
+                        var seen = Set<ObjectIdentifier>()
+                        var visited = 0
+                        func walk(_ node: AnyObject, depth: Int = 0) {
+                            guard depth < 32, visited < 4096, seen.insert(ObjectIdentifier(node)).inserted else { return }
+                            visited += 1
+                            if node is NSPopUpButton || ((node as? NSButton).map { "\($0)".contains("Popup") || "\(type(of: $0))".contains("Popup") } ?? false)
+                                || (node as? NSAccessibilityProtocol)?.accessibilityRole() == .popUpButton {
+                                count += 1
+                            }
+                            if let ax = node as? NSAccessibilityProtocol {
+                                for child in ax.accessibilityChildren() ?? [] { walk(child as AnyObject, depth: depth + 1) }
+                                for child in ax.accessibilityChildrenInNavigationOrder() ?? [] { walk(child as AnyObject, depth: depth + 1) }
+                            }
+                            if let view = node as? NSView {
+                                for sub in view.subviews { walk(sub, depth: depth + 1) }
+                            }
+                        }
+                        if let root = window.contentView { walk(root) }
+                        return count
+                    }
                     var axPopups = 0
                     walkAX(in: sw.window) { el in
                         if axString(el, kAXRoleAttribute) == kAXPopUpButtonRole { axPopups += 1 }
                     }
-                    if max(popups(in: sw.window.contentView).count, axPopups) < 5 {
+                    if max(max(popups(in: sw.window.contentView).count, cocoaPopups(in: sw.window)), axPopups) < 5 {
                         failures.append("profiles: graphics/driver/dxmt/rating pickers not rendered")
                     }
                 }

@@ -744,6 +744,13 @@ private struct DisplayTab: View {
                            now: true)
                 }
                 .disabled(!Renderer.superResolutionSupported && !settings.superResolution)
+                Toggle(isOn: $settings.frameInterpolation) {
+                    Label2(title: "MetalFX frame interpolation",
+                           detail: !Renderer.frameInterpolationSupported ? String(localized: "Requires macOS 26 or newer on Apple silicon.")
+                               : String(localized: "Synthesizes intermediate frames on DXMT games for up to 2× smoother motion."),
+                           now: true)
+                }
+                .disabled(!Renderer.frameInterpolationSupported && !settings.frameInterpolation)
             }
         }
     }
@@ -1161,7 +1168,7 @@ private struct ShadersTab: View {
 
     private func share(_ usage: ShaderStore.Usage) -> some View {
         HStack(spacing: 8) {
-            ProgressView(value: Double(usage.bytes), total: Double(max(model.stats.bytes, 1)))
+            ProgressView(value: Double(min(usage.bytes, max(model.stats.bytes, 1))), total: Double(max(model.stats.bytes, 1)))
                 .frame(width: 90)
             Text(verbatim: ShaderStore.displaySize(usage.bytes))
                 .monospacedDigit().foregroundStyle(.secondary).frame(minWidth: 64, alignment: .trailing)

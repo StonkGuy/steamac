@@ -2,6 +2,7 @@ import CKrun
 import Foundation
 import Metal
 import MetalFX
+import ObjectiveC
 import QuartzCore
 
 /// Uploads guest frames into an MTLTexture (swizzled per virtio-gpu format) and draws them
@@ -19,8 +20,11 @@ final class Renderer {
     private let nearest: MTLSamplerState
     /// One frame texture shared by three ring slots, so an upload need not wait for the previous
     /// frame's command buffer to stop sampling before it can overwrite texels.
+    private let stateLock = NSLock()
+    private let pacingQueue = DispatchQueue(label: "steamac.renderer.pacing", qos: .userInteractive)
     private struct FrameSlot {
         var texture: MTLTexture
+        var backingBuffer: FrameBuffer?
         /// Command buffer that samples this slot last, or nil if none has. Commands on one queue
         /// start and finish in commit order, so the newest buffer stands in for the older ones.
         var user: MTLCommandBuffer?
@@ -29,25 +33,41 @@ final class Renderer {
         var busy: Bool { user.map { $0.status != .completed } ?? false }
     }
     private var slots: [FrameSlot] = []
+    private var linearCache: [ObjectIdentifier: MTLTexture] = [:]
     /// Slot the draw path samples: the one `upload` wrote most recently.
     private var currentSlot = 0
     /// Monotonic per-draw counter stamped into the slot a command buffer samples.
     private var useSeq = 0
     /// The texture shown last; read by the presenter for sizing and by `fitRect`/`encode`.
-    var texture: MTLTexture? { slots.indices.contains(currentSlot) ? slots[currentSlot].texture : nil }
+    var texture: MTLTexture? {
+        stateLock.withLock { slots.indices.contains(currentSlot) ? slots[currentSlot].texture : nil }
+    }
     /// Self-test hook: copy the next presented drawable (requires layer.framebufferOnly = false)
     /// and hand back BGRA bytes + size on a Metal completion thread.
-    var captureNextDraw: (([UInt8], Int, Int) -> Void)?
+    var captureNextDraw: (([UInt8], Int, Int) -> Void)? {
+        get { stateLock.withLock { _captureNextDraw } }
+        set { stateLock.withLock { _captureNextDraw = newValue } }
+    }
+    private var _captureNextDraw: (([UInt8], Int, Int) -> Void)?
     /// Called once, on the main queue, after a drawable has actually reached the screen.
-    var onFirstOnScreen: (() -> Void)?
+    var onFirstOnScreen: (() -> Void)? {
+        get { stateLock.withLock { _onFirstOnScreen } }
+        set { stateLock.withLock { _onFirstOnScreen = newValue } }
+    }
+    private var _onFirstOnScreen: (() -> Void)?
     private var textureGeneration = -1
     /// Minimum time each new drawable stays on screen (`present(_:afterMinimumDuration:)`), set by
     /// VMView from the guest refresh rate and its screen (`minimumFrameDuration(...)`); 0 = the
     /// next refresh. The guest clock is not phase-locked to the Mac's, so a frame flushed near a
     /// refresh boundary was shown one refresh early or late: a 60 Hz guest on a 120 Hz display
     /// held frames for one, two or three refreshes. Now it holds every frame for two.
-    var minimumFrameDuration: CFTimeInterval = 0 {
-        didSet { PerfStats.instance.setMinimumFrameDuration(minimumFrameDuration) }
+    private var _minimumFrameDuration: CFTimeInterval = 0
+    var minimumFrameDuration: CFTimeInterval {
+        get { stateLock.withLock { _minimumFrameDuration } }
+        set {
+            stateLock.withLock { _minimumFrameDuration = newValue }
+            PerfStats.instance.setMinimumFrameDuration(newValue)
+        }
     }
     /// Main thread: drawables presented with a minimum duration and not yet on screen. While one
     /// waits, a new frame is drawn once it is shown instead of blocking the main thread (input)
@@ -81,17 +101,34 @@ final class Renderer {
 
     /// MetalFX spatial upscaling of the guest frame to its on-screen pixel size whenever that is
     /// larger (Settings > Display, "MetalFX super resolution"); otherwise the plain linear/nearest draw.
-    var superResolution = false {
-        didSet { if !superResolution { releaseScaler() } }
+    var superResolution: Bool {
+        get { stateLock.withLock { _superResolution } }
+        set { stateLock.withLock { _superResolution = newValue; if !newValue { releaseScaler() } } }
     }
+    private var _superResolution = false
     /// Lower-game-resolution mode (Settings > Display > "Upscale lower game resolutions"): set by the
     /// window while the guest shows the game's own size. nil = off (no cost, the code path above is
     /// unchanged). Set: MetalFX runs for upscales up to this factor per axis (even without
     /// `superResolution`); larger ones use the bilinear draw (no MetalFX, crisp integer nearest off).
-    var upscaleCap: Double? = nil
+    var upscaleCap: Double? {
+        get { stateLock.withLock { _upscaleCap } }
+        set { stateLock.withLock { _upscaleCap = newValue } }
+    }
+    private var _upscaleCap: Double? = nil
     /// The MetalFX spatial scaler runs on this Mac's GPU (every Apple silicon Mac).
     static let superResolutionSupported: Bool =
         MTLCreateSystemDefaultDevice().map { MTLFXSpatialScalerDescriptor.supportsDevice($0) } ?? false
+    /// MetalFX color-only frame interpolation support (macOS 26+, resolved dynamically for macOS 15.0 minos).
+    static let frameInterpolationSupported: Bool = {
+        if let host = WmtrHostBridge.frameInterpolationSupported() { return host }
+        guard let cls = NSClassFromString("MTLFXFrameInterpolatorDescriptor") as? NSObject.Type,
+              let dev = MTLCreateSystemDefaultDevice() else { return false }
+        let sel = NSSelectorFromString("supportsDevice:")
+        typealias SupportsFn = @convention(c) (AnyObject, Selector, MTLDevice) -> ObjCBool
+        guard let meta = object_getClass(cls),
+              let imp = class_getMethodImplementation(meta, sel) else { return false }
+        return unsafeBitCast(imp, to: SupportsFn.self)(cls, sel, dev).boolValue
+    }()
     /// Scaler + its output texture for the current input format/size -> output size.
     private var scaler: MTLFXSpatialScaler?
     private var upscaled: MTLTexture?
@@ -153,14 +190,60 @@ final class Renderer {
         }
     }
 
-    /// Upload the damaged part of `frame` (everything if the texture is new) into a free ring
-    /// slot: only when every slot is still being sampled does this wait for the GPU.
+    /// Upload the damaged part of `frame` (zero-copy linear MTLBuffer when alignment holds, else
+    /// tile-swizzled replace into a free ring slot).
     func upload(_ frame: TakenFrame) {
         let b = frame.buffer
+        let (pf, swizzle) = Renderer.textureLayout(for: b.format)
+        let key = ObjectIdentifier(b)
+
+        stateLock.lock()
+        if textureGeneration != frame.generation {
+            linearCache.removeAll()
+        }
+        var linearTex = linearCache[key]
+        if linearTex == nil, let ltex = b.makeLinearTexture(device: device, pixelFormat: pf, swizzle: swizzle) {
+            linearCache[key] = ltex
+            linearTex = ltex
+        }
+        if let linearTex {
+            if let reused = slots.first(where: { $0.backingBuffer === b && $0.busy })?.user {
+                stateLock.unlock()
+                reused.waitUntilCompleted()
+                stateLock.lock()
+            }
+            if slots.isEmpty || textureGeneration != frame.generation
+                || slots[0].texture.width != b.width || slots[0].texture.height != b.height
+                || slots[0].backingBuffer == nil {
+                slots = (0..<Renderer.slotCount).map { _ in FrameSlot(texture: linearTex, backingBuffer: b) }
+                currentSlot = 0
+                textureGeneration = frame.generation
+            }
+            var chosen = currentSlot
+            if slots[chosen].busy {
+                if let free = slots.indices.first(where: { !slots[$0].busy }) {
+                    chosen = free
+                } else {
+                    chosen = slots.indices.min { slots[$0].seq < slots[$1].seq } ?? chosen
+                    let cbWait = slots[chosen].user
+                    stateLock.unlock()
+                    cbWait?.waitUntilCompleted()
+                    stateLock.lock()
+                }
+                currentSlot = chosen
+            }
+            slots[chosen].texture = linearTex
+            slots[chosen].backingBuffer = b
+            slots[chosen].user = nil
+            stateLock.unlock()
+            return
+        }
+
         var full = frame.damage == nil
-        if texture == nil || textureGeneration != frame.generation
-            || texture!.width != b.width || texture!.height != b.height {
-            let (pf, swizzle) = Renderer.textureLayout(for: b.format)
+        let curTex = slots.indices.contains(currentSlot) ? slots[currentSlot].texture : nil
+        if curTex == nil || textureGeneration != frame.generation
+            || curTex!.width != b.width || curTex!.height != b.height
+            || slots[0].backingBuffer != nil {
             let td = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: pf, width: b.width, height: b.height, mipmapped: false)
             td.usage = .shaderRead
             td.storageMode = .shared
@@ -172,7 +255,7 @@ final class Renderer {
             textureGeneration = frame.generation
             full = true
         }
-        guard !slots.isEmpty else { return }
+        guard !slots.isEmpty else { stateLock.unlock(); return }
         var chosen = currentSlot
         if slots[chosen].busy {
             if let free = slots.indices.first(where: { !slots[$0].busy }) {
@@ -181,12 +264,18 @@ final class Renderer {
             } else {
                 // Every slot is in flight: wait for the oldest command buffer, as before.
                 chosen = slots.indices.min { slots[$0].seq < slots[$1].seq } ?? chosen
-                slots[chosen].user?.waitUntilCompleted()
+                let cbWait = slots[chosen].user
+                stateLock.unlock()
+                cbWait?.waitUntilCompleted()
+                stateLock.lock()
             }
             full = true
             currentSlot = chosen
         }
         slots[chosen].user = nil
+        let targetTex = slots[chosen].texture
+        stateLock.unlock()
+
         let rect: DamageRect
         if full {
             rect = DamageRect(x0: 0, y0: 0, x1: b.width, y1: b.height)
@@ -195,9 +284,9 @@ final class Renderer {
         } else {
             return
         }
-        let src = b.ptr.advanced(by: rect.y0 * b.stride + rect.x0 * 4)
-        slots[chosen].texture.replace(region: MTLRegionMake2D(rect.x0, rect.y0, rect.x1 - rect.x0, rect.y1 - rect.y0),
-                                      mipmapLevel: 0, withBytes: src, bytesPerRow: b.stride)
+        let srcPtr = b.ptr.advanced(by: rect.y0 * b.stride + rect.x0 * 4)
+        targetTex.replace(region: MTLRegionMake2D(rect.x0, rect.y0, rect.x1 - rect.x0, rect.y1 - rect.y0),
+                          mipmapLevel: 0, withBytes: srcPtr, bytesPerRow: b.stride)
     }
 
     /// Use the window queue so the next upload waits for every reader of the shared scanout: the
@@ -206,18 +295,24 @@ final class Renderer {
         guard let cb = queue.makeCommandBuffer() else { return }
         encode(cb)
         cb.commit()
-        if slots.indices.contains(currentSlot) {
-            slots[currentSlot].user = cb
-            useSeq += 1
-            slots[currentSlot].seq = useSeq
+        stateLock.withLock {
+            if slots.indices.contains(currentSlot) {
+                slots[currentSlot].user = cb
+                slots[currentSlot].backingBuffer?.markGPUUse(cb)
+                useSeq += 1
+                slots[currentSlot].seq = useSeq
+            }
         }
     }
 
     func dropTexture() {
-        slots = []
-        currentSlot = 0
-        textureGeneration = -1
-        releaseScaler()
+        stateLock.withLock {
+            slots = []
+            linearCache.removeAll()
+            currentSlot = 0
+            textureGeneration = -1
+            releaseScaler()
+        }
     }
 
     /// Aspect-fit rect of the texture inside a target of `size` (pixels).
@@ -278,28 +373,32 @@ final class Renderer {
         return (s, out)
     }
 
-    private func encode(into target: MTLTexture, commandBuffer cb: MTLCommandBuffer) {
-        // Snap to whole pixels; nearest sampling for exact integer scale factors and for the
-        // MetalFX output (already at the viewport's size).
-        var source = texture, vp = MTLViewport(), nearestSampling = false
-        if let texture {
-            let fit = fitRect(in: CGSize(width: target.width, height: target.height))
+    private func encodeLocked(into target: MTLTexture, commandBuffer cb: MTLCommandBuffer) {
+        // Caller holds stateLock.
+        let srcTexture = slots.indices.contains(currentSlot) ? slots[currentSlot].texture : nil
+        var source = srcTexture, vp = MTLViewport(), nearestSampling = false
+        if let srcTexture {
+            let fit = Renderer.fit(content: CGSize(width: srcTexture.width, height: srcTexture.height),
+                                   in: CGRect(origin: .zero, size: CGSize(width: target.width, height: target.height)))
             vp = MTLViewport(originX: Double(fit.minX.rounded()), originY: Double(fit.minY.rounded()),
                              width: Double(fit.width.rounded()), height: Double(fit.height.rounded()), znear: 0, zfar: 1)
-            let sx = vp.width / Double(texture.width), sy = vp.height / Double(texture.height)
-            nearestSampling = upscaleCap == nil && sx >= 1 && abs(sx - sx.rounded()) < 0.001 && abs(sy - sx) < 0.001
-            let metalFXAllowed = upscaleCap.map { max(sx, sy) <= $0 } ?? superResolution
+            let sx = vp.width / Double(srcTexture.width), sy = vp.height / Double(srcTexture.height)
+            nearestSampling = _upscaleCap == nil && sx >= 1 && abs(sx - sx.rounded()) < 0.001 && abs(sy - sx) < 0.001
+            let metalFXAllowed = _upscaleCap.map { max(sx, sy) <= $0 } ?? _superResolution
             if metalFXAllowed, sx > 1, sy > 1,
-               case let (s, out)? = scaler(for: texture, width: Int(vp.width), height: Int(vp.height)) {
-                s.colorTexture = texture   // a new frame texture of the same size reuses the scaler
+               case let (s, out)? = scaler(for: srcTexture, width: Int(vp.width), height: Int(vp.height)) {
+                s.colorTexture = srcTexture   // a new frame texture of the same size reuses the scaler
                 s.encode(commandBuffer: cb)
                 source = out
                 nearestSampling = true
             }
         }
+        let fullCover = source != nil
+            && Int(vp.originX) == 0 && Int(vp.originY) == 0
+            && Int(vp.width) == target.width && Int(vp.height) == target.height
         let rp = MTLRenderPassDescriptor()
         rp.colorAttachments[0].texture = target
-        rp.colorAttachments[0].loadAction = .clear
+        rp.colorAttachments[0].loadAction = fullCover ? .dontCare : .clear
         rp.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
         rp.colorAttachments[0].storeAction = .store
         guard let enc = cb.makeRenderCommandEncoder(descriptor: rp) else { return }
@@ -315,19 +414,26 @@ final class Renderer {
 
     /// `stamp.flushedAt` > 0 marks a new guest frame for the perf stats (on-screen time, latency, export).
     func draw(to layer: CAMetalLayer, stamp: PerfStats.FrameStamp = .init()) {
-        let paced = minimumFrameDuration > 0
-        if paced, queuedPresents >= 1 {
+        let minDur = minimumFrameDuration
+        let paced = minDur > 0
+
+        stateLock.lock()
+        if paced, queuedPresents >= 2 {
             let waited = CACurrentMediaTime() - lastQueuedPresent
             if waited < Self.presentedHandlerTimeout {
-                // Keep the newest guest frame's stamp (a redraw without a new frame has flushedAt 0).
                 let held = deferredDraw?.stamp ?? .init()
                 deferredDraw = (layer, stamp.flushedAt >= held.flushedAt ? stamp : held)
-                if !deferredDrawTimerArmed {
-                    deferredDrawTimerArmed = true
-                    DispatchQueue.main.asyncAfter(deadline: .now() + (Self.presentedHandlerTimeout - waited)) { [weak self] in
+                let armTimer = !deferredDrawTimerArmed
+                if armTimer { deferredDrawTimerArmed = true }
+                stateLock.unlock()
+                if armTimer {
+                    pacingQueue.asyncAfter(deadline: .now() + (Self.presentedHandlerTimeout - waited)) { [weak self] in
                         guard let self else { return }
-                        self.deferredDrawTimerArmed = false
-                        if let d = self.deferredDraw { self.draw(to: d.layer, stamp: d.stamp) }
+                        let pendingDraw = self.stateLock.withLock { () -> (layer: CAMetalLayer, stamp: PerfStats.FrameStamp)? in
+                            self.deferredDrawTimerArmed = false
+                            return self.deferredDraw
+                        }
+                        if let d = pendingDraw { self.draw(to: d.layer, stamp: d.stamp) }
                     }
                 }
                 return
@@ -335,12 +441,17 @@ final class Renderer {
             queuedPresents = 0
         }
         deferredDraw = nil
+        let wantFirstOnScreen = (_onFirstOnScreen != nil)
+        let capture = !layer.framebufferOnly ? _captureNextDraw : nil
+        if capture != nil { _captureNextDraw = nil }
+        stateLock.unlock()
+
         let perf = stamp.flushedAt > 0 ? PerfStats.shared : nil
         let t0 = perf != nil ? CACurrentMediaTime() : 0
         guard layer.drawableSize.width >= 1, layer.drawableSize.height >= 1,
               let drawable = layer.nextDrawable(),
               let cb = queue.makeCommandBuffer() else { return }
-        if onFirstOnScreen != nil {
+        if wantFirstOnScreen {
             drawable.addPresentedHandler { [weak self] d in
                 guard d.presentedTime > 0 else { return }   // dropped, or the window is not on screen yet
                 DispatchQueue.main.async {
@@ -352,8 +463,6 @@ final class Renderer {
         }
         if let perf {
             perf.waitedForDrawable(ms: (CACurrentMediaTime() - t0) * 1000)
-            // The drawable's real on-screen time against when its rendering completed: a fixed
-            // refresh shows it at the next grid refresh, a variable one when it arrives.
             let completed = CompletionTime()
             cb.addCompletedHandler { _ in
                 completed.at = CACurrentMediaTime()
@@ -361,9 +470,23 @@ final class Renderer {
             }
             drawable.addPresentedHandler { d in perf.presented(at: d.presentedTime, completedAt: completed.at) }
         }
-        encode(into: drawable.texture, commandBuffer: cb)
-        if let capture = captureNextDraw, !layer.framebufferOnly {
-            captureNextDraw = nil
+
+        stateLock.lock()
+        encodeLocked(into: drawable.texture, commandBuffer: cb)
+        let activeIdx = slots.indices.contains(currentSlot) ? currentSlot : -1
+        if activeIdx >= 0 {
+            slots[activeIdx].user = cb
+            slots[activeIdx].backingBuffer?.markGPUUse(cb)
+            useSeq += 1
+            slots[activeIdx].seq = useSeq
+        }
+        if paced {
+            queuedPresents += 1
+            lastQueuedPresent = CACurrentMediaTime()
+        }
+        stateLock.unlock()
+
+        if let capture {
             let t = drawable.texture
             let w = t.width, h = t.height
             if let buf = device.makeBuffer(length: w * h * 4, options: .storageModeShared),
@@ -378,27 +501,21 @@ final class Renderer {
             }
         }
         if paced {
-            queuedPresents += 1
-            lastQueuedPresent = CACurrentMediaTime()
             drawable.addPresentedHandler { [weak self] _ in
-                DispatchQueue.main.async {
-                    guard let self else { return }
-                    self.queuedPresents = max(0, self.queuedPresents - 1)
-                    if let d = self.deferredDraw { self.draw(to: d.layer, stamp: d.stamp) }
+                guard let self else { return }
+                self.pacingQueue.async {
+                    let pendingDraw = self.stateLock.withLock { () -> (layer: CAMetalLayer, stamp: PerfStats.FrameStamp)? in
+                        self.queuedPresents = max(0, self.queuedPresents - 1)
+                        return self.deferredDraw
+                    }
+                    if let d = pendingDraw { self.draw(to: d.layer, stamp: d.stamp) }
                 }
             }
-            cb.present(drawable, afterMinimumDuration: minimumFrameDuration)
+            cb.present(drawable, afterMinimumDuration: minDur)
         } else {
             cb.present(drawable)
         }
         cb.commit()
-        // The frame texture in this command buffer is in use until it completes; the next upload
-        // picks another slot rather than waiting.
-        if slots.indices.contains(currentSlot) {
-            slots[currentSlot].user = cb
-            useSeq += 1
-            slots[currentSlot].seq = useSeq
-        }
     }
 
     /// Render exactly like `draw(to:)` into an offscreen BGRA texture and read it back
@@ -409,7 +526,9 @@ final class Renderer {
         td.storageMode = .shared
         let target = device.makeTexture(descriptor: td)!
         let cb = queue.makeCommandBuffer()!
-        encode(into: target, commandBuffer: cb)
+        stateLock.withLock {
+            encodeLocked(into: target, commandBuffer: cb)
+        }
         cb.commit()
         cb.waitUntilCompleted()
         var out = [UInt8](repeating: 0, count: width * height * 4)

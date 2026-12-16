@@ -50,4 +50,11 @@ uint32_t wmtr_host_shared_names(void);
 #define WMTR_HOST_SPIN_US_DEFAULT 100
 void wmtr_host_set_spin(struct wmtr_host *h, uint64_t ns);
 
+/* D2D / MetalFX / TBDR Metal cursor host integration (also lookup-compatible via dlsym). */
+void wmtr_view_set_backing(uint32_t backing_w, uint32_t backing_h, float backing_scale, float view_w, float view_h);
+void wmtr_cursor_set_image(const void *bgra_premul, uint32_t width, uint32_t height, uint32_t bytes_per_row, uint64_t generation);
+void wmtr_cursor_set_state(int visible, int suppressed, float norm_x, float norm_y, float norm_w, float norm_h);
+void wmtr_fx_configure(int spatial, int frame_interp, float upscale_cap, float render_scale);
+int wmtr_fx_frame_interpolation_supported(void);
+
 #endif

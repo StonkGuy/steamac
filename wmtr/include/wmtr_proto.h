@@ -23,8 +23,9 @@
 #define WMTR_RING_BYTES (8u << 20)       /* request ring */
 #define WMTR_SLOTS 64                    /* reply slots (one per client thread) */
 #define WMTR_SLOT_BYTES (64u << 10)      /* reply slot payload */
-#define WMTR_ARENA_BLOB_BYTES (64u << 20)/* arena blob size */
+#define WMTR_ARENA_BLOB_BYTES (16u << 20)/* arena blob size */
 #define WMTR_MAX_BLOBS 1024
+#define WMTR_CLIENT_SLOTS 62             /* client slots map 1:1 to virtio-gpu rings 1..62 */
 /* winemetal unix calls: DXMT's table (src/wmtr_calls.inc, 0..145) plus WMTVRSubmit (146) */
 #define WMTR_NCALLS 147
 
@@ -47,6 +48,7 @@ struct wmtr_req {
 #define WMTR_F_WRAP 2u    /* padding record: skip to ring start */
 #define WMTR_F_CONTROL 4u /* transport control (call = WMTR_CTL_*) */
 #define WMTR_F_CLIENT_HANDLE 8u /* the call's `ret` holds a handle the client assigned (see below) */
+#define WMTR_F_LOW_PRIORITY 16u /* background compile QoS hint (dispatched to utility compile queue) */
 
 /* Client-assigned handles: creations whose result the caller only passes back to later calls (autorelease
  * pools, command buffers, command encoders) are sent async with `ret` set to a handle the client chose. The host records
@@ -56,7 +58,8 @@ struct wmtr_req {
 #define WMTR_HANDLE_TAG 0x5743000000000000ull  /* "WC"; never a host pointer (bits 63..48) */
 #define WMTR_HANDLE_POOL 0x0000800000000000ull /* | slot << 32 | n: autorelease pool of reply slot `slot` */
 #define WMTR_HANDLE_CB 0x0000400000000000ull   /* command buffer handle (own counter off encoder/drawable slots) */
-#define WMTR_HANDLE_SLOTS 65536                /* encoder/drawable/CB handles live in host table */
+#define WMTR_HANDLE_DRAWABLE 0x0000200000000000ull /* drawable/texture handle (eviction-free table) */
+#define WMTR_HANDLE_SLOTS 65536                /* encoder/CB handles live in bounded direct table */
 
 enum {
   WMTR_CTL_HELLO = 1,    /* params: struct wmtr_hello */

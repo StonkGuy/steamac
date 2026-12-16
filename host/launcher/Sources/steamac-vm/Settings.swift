@@ -24,7 +24,7 @@ final class LauncherSettings: ObservableObject {
              closeAction, checkForUpdates, followMacTime, followMacKeyboard, shareClipboard, shareConcealedClipboard, shareGameStats
         // Display
         case dpiSource, fixedDPI, fixedWidthMM, fixedHeightMM, refreshRate, followWindowSize, windowWidth, windowHeight,
-             windowSizePreset, retinaResolution, metalHUD, superResolution, renderScale, upscaleLowerResolutions
+             windowSizePreset, retinaResolution, metalHUD, superResolution, frameInterpolation, renderScale, upscaleLowerResolutions
         // Mouse
         case autoCaptureGames, gameNames
         // Controller
@@ -417,6 +417,7 @@ final class LauncherSettings: ObservableObject {
     @Published var metalHUD = false { didSet { save(.metalHUD, metalHUD) } }
     /// MetalFX spatial upscaling of the guest picture to the window's pixel size (Renderer); applies now.
     @Published var superResolution = false { didSet { save(.superResolution, superResolution) } }
+    @Published var frameInterpolation = false { didSet { save(.frameInterpolation, frameInterpolation) } }
     /// Guest render scale 0.25...1.0 of the window's pixel size (Options.renderScale): the guest
     /// renders fewer pixels and MetalFX super resolution upscales them to the window; next start.
     @Published var renderScale = 1.0 { didSet { save(.renderScale, renderScale) } }
@@ -628,6 +629,7 @@ final class LauncherSettings: ObservableObject {
         bool(.retinaResolution, &retinaResolution)
         bool(.metalHUD, &metalHUD)
         bool(.superResolution, &superResolution)
+        bool(.frameInterpolation, &frameInterpolation)
         bool(.upscaleLowerResolutions, &upscaleLowerResolutions)
         if let v = d.object(forKey: Key.renderScale.rawValue) as? Double { renderScale = min(1, max(0.25, v)) }
         bool(.autoCaptureGames, &autoCaptureGames)
@@ -744,6 +746,7 @@ final class LauncherSettings: ObservableObject {
         case .retinaResolution: guard let b else { return false }; retinaResolution = b
         case .metalHUD: guard let b else { return false }; metalHUD = b
         case .superResolution: guard let b else { return false }; superResolution = b
+        case .frameInterpolation: guard let b else { return false }; frameInterpolation = b
         case .upscaleLowerResolutions: guard let b else { return false }; upscaleLowerResolutions = b
         case .renderScale: guard let d, (0.25...1.0).contains(d) else { return false }; renderScale = d
         case .autoCaptureGames: guard let b else { return false }; autoCaptureGames = b
@@ -822,7 +825,7 @@ final class LauncherSettings: ObservableObject {
         fixedHeightMM = fresh.fixedHeightMM; refreshRate = fresh.refreshRate; followWindowSize = fresh.followWindowSize
         windowWidth = fresh.windowWidth; windowHeight = fresh.windowHeight; windowSizePreset = fresh.windowSizePreset
         retinaResolution = fresh.retinaResolution
-        metalHUD = fresh.metalHUD; superResolution = fresh.superResolution; renderScale = fresh.renderScale
+        metalHUD = fresh.metalHUD; superResolution = fresh.superResolution; frameInterpolation = fresh.frameInterpolation; renderScale = fresh.renderScale
         upscaleLowerResolutions = fresh.upscaleLowerResolutions
         autoCaptureGames = fresh.autoCaptureGames
         virtualPad = fresh.virtualPad; padType = fresh.padType; dualSensePassthrough = fresh.dualSensePassthrough

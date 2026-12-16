@@ -234,9 +234,9 @@ int main(void) { @autoreleasepool {
   uint64_t borrowed=ob.ret; CHECK(call(b,1,&borrowed,8)==STATUS_INVALID_HANDLE && alive==1);
   struct unixcall_generic_obj_uint64_ret leased_query={ob.ret,0};
   struct object_walk lease={b,(uint8_t *)&leased_query,sizeof leased_query,OBJECT_LEASE,5};
-  pthread_mutex_lock(&b->object_lock);
+  os_unfair_lock_lock(&b->object_lock);
   CHECK(objects_walk(&lease,(void *)&leased_query,0));
-  pthread_mutex_unlock(&b->object_lock);
+  os_unfair_lock_unlock(&b->object_lock);
   pool=pb.ret; CHECK(call(b,1,&pool,8)==0); CHECK(alive==1);
   lease.mode=OBJECT_UNLEASE; CHECK(objects_walk(&lease,(void *)&leased_query,0)); CHECK(alive==0);
   struct unixcall_generic_obj_ret owned={0}; CHECK(call(a,4,&owned,sizeof owned)==0);
@@ -749,12 +749,12 @@ int main(void) { @autoreleasepool {
     struct unixcall_mtlcommandbuffer_blitcommandencoderwithsamplebuffers sbenc = {.cmdbuf = cb2.ret};
     CHECK(call(a, 129, &sbenc, sizeof sbenc) == 0 && sbenc.ret);
     CHECK(call_cmd_end(a, 36, sbenc.ret, WMTBlitCommandEndEncoding) == 0 && !a->faulted);
-    pthread_mutex_lock(&a->object_lock);
+    os_unfair_lock_lock(&a->object_lock);
     struct object_entry *eb = object_find(a, benc.ret, 0), *ec = object_find(a, cenc.ret, 0),
                         *er = object_find(a, renc, 0), *es = object_find(a, sbenc.ret, 0), *ecb = object_find(a, cb2.ret, 0);
     CHECK(eb && !eb->open_encoder && ec && !ec->open_encoder && er && !er->open_encoder &&
           es && !es->open_encoder && ecb && ecb->cb_open_encoders == 0);
-    pthread_mutex_unlock(&a->object_lock);
+    os_unfair_lock_unlock(&a->object_lock);
     struct unixcall_generic_obj_obj_uint64_noret sig = {cb2.ret, sev.ret, 9};
     CHECK(call(a, 17, &sig, sizeof sig) == 0 && !a->faulted);
     struct unixcall_generic_obj_noret cm = {cb2.ret};
@@ -795,12 +795,12 @@ int main(void) { @autoreleasepool {
       benc = (struct unixcall_generic_obj_obj_ret){cb_tmp.ret, 0};
       CHECK(call(a, 30, &benc, sizeof benc) == 0 && benc.ret == (uint64_t)probes[i]);
       next_encoder_probe = nil;
-      pthread_mutex_lock(&a->object_lock);
+      os_unfair_lock_lock(&a->object_lock);
       struct object_entry *ep = object_find(a, benc.ret, 0), *ecbt = object_find(a, cb_tmp.ret, 0), *ecb2 = object_find(a, cb2.ret, 0);
       if (ecbt && ecbt->cb_open_encoders) ecbt->cb_open_encoders--;
       if (ep) ep->encoder_cb = cb2.ret;
       if (ecb2) ecb2->cb_open_encoders++;
-      pthread_mutex_unlock(&a->object_lock);
+      os_unfair_lock_unlock(&a->object_lock);
     }
     sig = (struct unixcall_generic_obj_obj_uint64_noret){cb2.ret, (obj_handle_t)0, 11};
     before = dispatched;
@@ -808,10 +808,10 @@ int main(void) { @autoreleasepool {
     int all_ended = 1;
     for (int i = 0; i < 20; i++) if (probes[i]->ended != 1) all_ended = 0;
     CHECK(all_ended);
-    pthread_mutex_lock(&a->object_lock);
+    os_unfair_lock_lock(&a->object_lock);
     ecb = object_find(a, cb2.ret, 0);
     CHECK(ecb && ecb->cb_open_encoders == 0);
-    pthread_mutex_unlock(&a->object_lock);
+    os_unfair_lock_unlock(&a->object_lock);
     destroy_host(a);
     next_encoder_probe = nil;
     }
@@ -841,10 +841,10 @@ int main(void) { @autoreleasepool {
     CHECK(retained_probe->ended == 0);
     CHECK(call(a, 1, &enc_h, 8) == 0 && !a->faulted); /* drop last ref via call 1: must end before release */
     CHECK(retained_probe->ended == 1);
-    pthread_mutex_lock(&a->object_lock);
+    os_unfair_lock_lock(&a->object_lock);
     ecb = object_find(a, cb2.ret, 0);
     CHECK(ecb && ecb->cb_open_encoders == 0);
-    pthread_mutex_unlock(&a->object_lock);
+    os_unfair_lock_unlock(&a->object_lock);
     /* (c) VPOOL_LOOSE eviction (no open vpool) ends evicted EncoderProbe before dealloc */
     EncoderProbe *loose_probe = [[EncoderProbe alloc] init];
     next_encoder_probe = loose_probe;
@@ -900,10 +900,10 @@ int main(void) { @autoreleasepool {
         CHECK(sbenc.ret == 0);
       }
       CHECK(gst == STATUS_INVALID_PARAMETER && dispatched == before && a->faulted);
-      pthread_mutex_lock(&a->object_lock);
+      os_unfair_lock_lock(&a->object_lock);
       ecb = object_find(a, cb2.ret, 0);
       CHECK(ecb && ecb->cb_open_encoders == 0);
-      pthread_mutex_unlock(&a->object_lock);
+      os_unfair_lock_unlock(&a->object_lock);
       destroy_host(a);
     }
     [rt_tex release];

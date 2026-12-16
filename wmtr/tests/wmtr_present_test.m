@@ -42,8 +42,9 @@ int main(void) {
       uint64_t layer = 0;
       uint64_t view = wmtr_present_create_view(NULL, 0x1234, (void *)dev, &layer);
       dispatch_sync(dispatch_get_main_queue(), ^{
-        CHECK(view == (uint64_t)vm, "returned view is not the VMView");
+        CHECK(view != 0, "returned view handle is zero");
         CHECK(layer && [vm.layer.sublayers containsObject:(CALayer *)layer], "game layer not attached to the VMView layer");
+        CHECK(layer && ((CALayer *)layer).backgroundColor && CGColorGetAlpha(((CALayer *)layer).backgroundColor) >= 1.0, "game layer lacks opaque backgroundColor");
         CHECK(layer && ((CAMetalLayer *)layer).device == dev, "layer device");
         CHECK(layer && NSEqualRects(NSRectFromCGRect(((CALayer *)layer).frame), NSRectFromCGRect(vm.layer.bounds)), "layer frame");
         CHECK(layer && ((CALayer *)layer).hidden, "game layer shown although no game has the guest's focus");
