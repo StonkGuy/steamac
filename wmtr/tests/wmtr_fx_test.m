@@ -136,7 +136,9 @@ static NTSTATUS fx_new_tex(void *a) {
 }
 static NTSTATUS fx_next_drawable(void *a) {
   struct unixcall_generic_obj_obj_ret *p = a;
-  p->ret = p->handle ? (obj_handle_t)[(CAMetalLayer *)p->handle nextDrawable] : 0;
+  id<CAMetalDrawable> d = p->handle ? [(CAMetalLayer *)p->handle nextDrawable] : nil;
+  p->ret = (obj_handle_t)d;
+  if (d) atomic_store(&last_drawable_tex_host, (uint64_t)(uintptr_t)[d texture]);
   return 0;
 }
 static NTSTATUS fx_set_props(void *a) {
@@ -302,10 +304,56 @@ static NTSTATUS remote(int call, void *p) { return ((fn_t)__wine_unix_call_funcs
 }
 @end
 
+static int
+probe_fi_format(id<MTLDevice> dev, MTLPixelFormat pf, uint32_t fi_w, uint32_t fi_h) {
+  if (!dev) return 0;
+  Class fiCls = NSClassFromString(@"MTLFXFrameInterpolatorDescriptor");
+  if (!fiCls || ![(id)fiCls respondsToSelector:@selector(supportsDevice:)] ||
+      !((BOOL (*)(id, SEL, id))objc_msgSend)((id)fiCls, @selector(supportsDevice:), dev))
+    return 0;
+  id desc = [[fiCls alloc] init];
+  if (!desc) return 0;
+  ((void (*)(id, SEL, MTLPixelFormat))objc_msgSend)(desc, @selector(setColorTextureFormat:), pf);
+  ((void (*)(id, SEL, MTLPixelFormat))objc_msgSend)(desc, @selector(setOutputTextureFormat:), pf);
+  ((void (*)(id, SEL, MTLPixelFormat))objc_msgSend)(desc, @selector(setDepthTextureFormat:), MTLPixelFormatR32Float);
+  ((void (*)(id, SEL, MTLPixelFormat))objc_msgSend)(desc, @selector(setMotionTextureFormat:), MTLPixelFormatRG16Float);
+  if ([desc respondsToSelector:@selector(setUITextureFormat:)])
+    ((void (*)(id, SEL, MTLPixelFormat))objc_msgSend)(desc, @selector(setUITextureFormat:), MTLPixelFormatInvalid);
+  ((void (*)(id, SEL, NSUInteger))objc_msgSend)(desc, @selector(setInputWidth:), 16);
+  ((void (*)(id, SEL, NSUInteger))objc_msgSend)(desc, @selector(setInputHeight:), 16);
+  ((void (*)(id, SEL, NSUInteger))objc_msgSend)(desc, @selector(setOutputWidth:), fi_w);
+  ((void (*)(id, SEL, NSUInteger))objc_msgSend)(desc, @selector(setOutputHeight:), fi_h);
+  if ([desc respondsToSelector:@selector(setRequiresPrevColorTexture:)])
+    ((void (*)(id, SEL, BOOL))objc_msgSend)(desc, @selector(setRequiresPrevColorTexture:), YES);
+  id fi = ((id (*)(id, SEL, id))objc_msgSend)(desc, @selector(newFrameInterpolatorWithDevice:), dev);
+  [desc release];
+  if (!fi) return 0;
+  [fi release];
+  return 1;
+}
+
 static void
 exercise_fx_format(id<MTLDevice> dev, obj_handle_t q_h, id<MTLCommandQueue> q_obj, MockVMView *vm, NSWindow *win,
                    MTLPixelFormat pf, uint32_t gw, uint32_t gh, uint32_t bw, uint32_t bh,
                    int use_spatial, int use_fi) {
+  uint32_t tw = gw, th = gh;
+  if (gw >= 64 && gh >= 64 && bw >= 64 && bh >= 64) {
+    double ar_g = (double)gw / (double)gh;
+    double ar_b = (double)bw / (double)bh;
+    double fw = (double)bw, fh = (double)bh;
+    if (ar_b > ar_g) fw = fh * ar_g;
+    else fh = fw / ar_g;
+    tw = ((uint32_t)(fw + 0.5)) & ~1u;
+    th = ((uint32_t)(fh + 0.5)) & ~1u;
+    if (tw < 2) tw = 2;
+    if (th < 2) th = 2;
+  }
+  uint32_t fi_w = use_spatial ? tw : gw;
+  uint32_t fi_h = use_spatial ? th : gh;
+  int fi_supported = wmtr_fx_frame_interpolation_supported();
+  int fi_fmt_ok = (use_fi && fi_supported) ? probe_fi_format(dev, pf, fi_w, fi_h) : 0;
+  int expect_fx = use_spatial || fi_fmt_ok;
+
   wmtr_view_set_backing(bw, bh, 1.0f, (float)bw, (float)bh);
   wmtr_fx_configure(use_spatial, use_fi, 0.0f, 1.0f);
 
@@ -323,7 +371,7 @@ exercise_fx_format(id<MTLDevice> dev, obj_handle_t q_h, id<MTLCommandQueue> q_ob
   dispatch_sync(dispatch_get_main_queue(), ^{
     CHECK([vm.attached containsObject:layer], "attachGameLayer not used");
     CHECK(layer.backgroundColor && CGColorGetAlpha(layer.backgroundColor) >= 1.0, "missing opaque backgroundColor");
-    if (use_fi) CHECK(layer.maximumDrawableCount == 3, "FI maximumDrawableCount != 3 (%lu)", (unsigned long)layer.maximumDrawableCount);
+    if (use_fi && fi_supported) CHECK(layer.maximumDrawableCount == 3, "FI maximumDrawableCount != 3 (%lu)", (unsigned long)layer.maximumDrawableCount);
     else CHECK(layer.maximumDrawableCount == 2, "non-FI maximumDrawableCount != 2 (%lu)", (unsigned long)layer.maximumDrawableCount);
     layer.frame = vm.layer.bounds;
     (void)win;
@@ -360,6 +408,7 @@ exercise_fx_format(id<MTLDevice> dev, obj_handle_t q_h, id<MTLCommandQueue> q_ob
     rpi.render_target_width = gw;
     rpi.render_target_height = gh;
     struct unixcall_generic_obj_uint64_obj_ret re = {.handle = cb.ret, .arg = (uint64_t)(uintptr_t)&rpi};
+    last_render_color0 = nil;
     CHECK(remote(32, &re) == 0 && re.ret != 0, "call 32 frame %d fmt=%lu", f, (unsigned long)pf);
 
     struct wmtcmd_base endc = {.type = WMTRenderCommandEndEncoding};
@@ -369,14 +418,14 @@ exercise_fx_format(id<MTLDevice> dev, obj_handle_t q_h, id<MTLCommandQueue> q_ob
     int before_p = atomic_load(&impl_present_count);
     struct unixcall_generic_obj_obj_double_noret pr = {.handle = cb.ret, .arg0 = nd.ret, .arg1 = 1.0 / 120.0};
     CHECK(remote(48, &pr) == 0, "call 48 frame %d", f);
-    if (use_spatial || use_fi) {
+    if (expect_fx) {
       CHECK(atomic_load(&impl_present_count) == before_p, "double presentDrawable in FX call 48!");
     }
     struct unixcall_generic_obj_noret cm = {.handle = cb.ret};
     CHECK(remote(12, &cm) == 0, "call 12 frame %d", f);
     struct unixcall_generic_obj_noret wd = {.handle = cb.ret};
     CHECK(remote(13, &wd) == 0, "call 13 frame %d", f);
-    if (use_spatial || use_fi) {
+    if (expect_fx) {
       CHECK(last_render_color0 != nil &&
             (uint64_t)(uintptr_t)last_render_color0 != atomic_load(&last_drawable_tex_host),
             "FX call 32 fmt=%lu f=%d sp=%d fi=%d color0=%llx drv=%llx",
@@ -403,6 +452,8 @@ int main(void) {
     id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
     id<MTLCommandQueue> q_obj = [dev newCommandQueue];
     CHECK(dev && q_obj, "Metal device/queue");
+    printf("wmtr_fx_test: device=%s supportsFI=%d\n", [[dev name] UTF8String], wmtr_fx_frame_interpolation_supported());
+    fflush(stdout);
     g_dev = dev;
 
     NSWindow *win = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 256, 256)
@@ -438,6 +489,7 @@ int main(void) {
       exercise_fx_format(dev, nq.ret, q_live, vm, win, MTLPixelFormatBGRA8Unorm_sRGB, 128, 128, 256, 256, 1, 1);
       exercise_fx_format(dev, nq.ret, q_live, vm, win, MTLPixelFormatRGB10A2Unorm,   128,  96, 256, 256, 1, 1); /* letterbox interp_tmp + HDR PQ */
       exercise_fx_format(dev, nq.ret, q_live, vm, win, MTLPixelFormatRGBA16Float,    128, 128, 256, 256, 0, 1); /* FI only + HDR scRGB */
+      exercise_fx_format(dev, nq.ret, q_live, vm, win, MTLPixelFormatRGBA16Float,    128, 128, 256, 256, 1, 0); /* SpatialScaler + HDR scRGB without FI */
       exercise_fx_format(dev, nq.ret, q_live, vm, win, MTLPixelFormatBGRA8Unorm,      256, 256, 256, 256, 0, 0); /* Path A TBDR cursor fusion */
       wmtr_fx_configure(0, 0, 0.0f, 1.0f);
 
@@ -526,6 +578,7 @@ int main(void) {
 
       wmtr_host_destroy(H);
       printf(failures ? "wmtr_fx_test: %d FAILED\n" : "wmtr_fx_test: all passed\n", failures);
+      fflush(stdout);
       _exit(failures != 0);
     });
     [NSApp run];

@@ -132,17 +132,22 @@ wmtr_cursor_set_state(int visible, int suppressed, float norm_x, float norm_y, f
   os_unfair_lock_unlock(&cursor_lock);
 }
 
-__attribute__((visibility("default"))) int
-wmtr_fx_frame_interpolation_supported(void) {
+static int
+fx_fi_supported_on_device(id<MTLDevice> dev) {
+  if (!dev) return 0;
   Class cls = NSClassFromString(@"MTLFXFrameInterpolatorDescriptor");
   if (!cls) return 0;
+  if (![(id)cls respondsToSelector:@selector(supportsDevice:)]) return 0;
+  return ((BOOL (*)(id, SEL, id))objc_msgSend)((id)cls, @selector(supportsDevice:), dev) ? 1 : 0;
+}
+
+__attribute__((visibility("default"))) int
+wmtr_fx_frame_interpolation_supported(void) {
   id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
   if (!dev) return 0;
-  BOOL ok = NO;
-  if ([(id)cls respondsToSelector:@selector(supportsDevice:)])
-    ok = ((BOOL (*)(id, SEL, id))objc_msgSend)((id)cls, @selector(supportsDevice:), dev);
+  int ok = fx_fi_supported_on_device(dev);
   [dev release];
-  return ok ? 1 : 0;
+  return ok;
 }
 
 __attribute__((visibility("default"))) void
@@ -966,7 +971,7 @@ fx_cleanup_all_layers(void) {
 }
 
 static void
-fx_compute_target_locked(uint32_t gw, uint32_t gh, uint32_t *tw_out, uint32_t *th_out, int *spatial_out, int *fi_out) {
+fx_compute_target_locked(id<MTLDevice> dev, uint32_t gw, uint32_t gh, uint32_t *tw_out, uint32_t *th_out, int *spatial_out, int *fi_out) {
   uint32_t bw = fx_cfg.backing_w, bh = fx_cfg.backing_h;
   uint32_t tw = gw, th = gh;
   if (gw >= 64 && gh >= 64 && bw >= 64 && bh >= 64) {
@@ -984,11 +989,16 @@ fx_compute_target_locked(uint32_t gw, uint32_t gh, uint32_t *tw_out, uint32_t *t
   float sx = gw ? (float)tw / (float)gw : 1.0f;
   float sy = gh ? (float)th / (float)gh : 1.0f;
   int under_cap = fx_cfg.upscale_cap <= 0.0f || fmaxf(sx, sy) <= fx_cfg.upscale_cap;
+  Class spCls = NSClassFromString(@"MTLFXSpatialScalerDescriptor");
+  int sp_ok = (spCls != Nil) &&
+              (!dev || ![(id)spCls respondsToSelector:@selector(supportsDevice:)] ||
+               ((BOOL (*)(id, SEL, id))objc_msgSend)((id)spCls, @selector(supportsDevice:), dev));
   /* Prevent double-upscaling if DXMT's own SpatialScaler already upscaled guest_w/h to target. */
-  int can_sp = spatial_cfg && under_cap &&
-               NSClassFromString(@"MTLFXSpatialScalerDescriptor") != Nil &&
+  int can_sp = spatial_cfg && under_cap && sp_ok &&
                gw >= 64 && gh >= 64 && tw >= gw && th >= gh && (tw > gw || th > gh);
-  int can_fi = fx_cfg.frame_interp && NSClassFromString(@"MTLFXFrameInterpolatorDescriptor") != Nil &&
+  int fi_ok = dev ? fx_fi_supported_on_device(dev)
+                  : (NSClassFromString(@"MTLFXFrameInterpolatorDescriptor") != Nil);
+  int can_fi = fx_cfg.frame_interp && fi_ok &&
                gw >= 64 && gh >= 64;
   *tw_out = can_sp ? tw : gw;
   *th_out = can_sp ? th : gh;
@@ -1054,9 +1064,9 @@ fx_rebuild_layer_locked(struct fx_layer_state *fl, id<MTLDevice> dev, uint32_t g
   fl->fi_h = fi_h;
 
   id fi = nil;
-  if (want_fi) {
+  if (want_fi && fx_fi_supported_on_device(dev)) {
     Class fiCls = NSClassFromString(@"MTLFXFrameInterpolatorDescriptor");
-    if (fiCls && ((BOOL (*)(id, SEL, id))objc_msgSend)((id)fiCls, @selector(supportsDevice:), dev)) {
+    if (fiCls) {
       id desc = [[fiCls alloc] init];
       ((void (*)(id, SEL, MTLPixelFormat))objc_msgSend)(desc, @selector(setColorTextureFormat:), pf);
       ((void (*)(id, SEL, MTLPixelFormat))objc_msgSend)(desc, @selector(setOutputTextureFormat:), pf);

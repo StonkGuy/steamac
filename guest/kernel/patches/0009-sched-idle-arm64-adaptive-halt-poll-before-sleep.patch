@@ -143,7 +143,7 @@ idle_poll_us=N on the kernel command line, or written to
  
  	if (cpu_is_offline(cpu)) {
  		local_irq_disable();
-@@ -351,8 +438,43 @@
+@@ -351,10 +438,45 @@
  		if (cpu_idle_force_poll || tick_check_broadcast_expired()) {
  			tick_nohz_idle_restart_tick();
  			cpu_idle_poll();
@@ -189,3 +189,5 @@ idle_poll_us=N on the kernel command line, or written to
  		}
 -		got_tick = tick_nohz_idle_got_tick();
  		arch_cpu_idle_exit();
+ 	}
+ 

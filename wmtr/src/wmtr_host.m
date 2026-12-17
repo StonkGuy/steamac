@@ -2036,7 +2036,7 @@ host_call(struct wmtr_host *h, uint16_t call, uint8_t *params, const struct wmtr
         fl->last_guest_props = *props;
         fl->has_props = 1;
         uint32_t out_w = (uint32_t)props->drawable_width, out_h = (uint32_t)props->drawable_height;
-        fx_compute_target_locked((uint32_t)props->drawable_width, (uint32_t)props->drawable_height,
+        fx_compute_target_locked(layer.device, (uint32_t)props->drawable_width, (uint32_t)props->drawable_height,
                                  &out_w, &out_h, &want_sp_top, &want_fi_top);
         if (want_fi_top) adj.framebuffer_only = false;
         if (overlay && fx_cfg.backing_scale > 0.0f)
@@ -2150,7 +2150,7 @@ host_call(struct wmtr_host *h, uint16_t call, uint8_t *params, const struct wmtr
                                    dw == fx_cfg.backing_w && dh == fx_cfg.backing_h) ? 1u : 0u;
           uint32_t out_w = gw, out_h = gh;
           int want_sp = 0, want_fi = 0;
-          fx_compute_target_locked(gw, gh, &out_w, &out_h, &want_sp, &want_fi);
+          fx_compute_target_locked(drv_layer.device ? drv_layer.device : dtex.device, gw, gh, &out_w, &out_h, &want_sp, &want_fi);
           if (compat && (want_sp || want_fi)) {
             fx_rebuild_layer_locked(fl, drv_layer.device ? drv_layer.device : dtex.device, gw, gh,
                                     dtex.pixelFormat, out_w, out_h, dw, dh, dtex.usage,
@@ -3960,7 +3960,7 @@ wmtr_present_create_view(void *ctx, uint64_t hwnd, void *device, uint64_t *layer
   __block CAMetalLayer *layer = nil;
   __block BOOL usedAttach = NO;
   os_unfair_lock_lock(&fx_lock);
-  int want_fi = fx_cfg.frame_interp && NSClassFromString(@"MTLFXFrameInterpolatorDescriptor") != Nil;
+  int want_fi = fx_cfg.frame_interp && fx_fi_supported_on_device((id<MTLDevice>)device);
   os_unfair_lock_unlock(&fx_lock);
   const char *nd = getenv("WMTR_DRAWABLES");
   NSUInteger maxDrawables = want_fi ? 3 : ((nd && atoi(nd) == 3) ? 3 : 2);
