@@ -135,6 +135,7 @@ public:
 
 private:
 	void on_frame(const LinkFrame &);
+	void on_composed(const LinkFrame &, int64_t gpu_ns, bool superseded);
 	void on_sent(const LinkFrame &, int64_t sent); // the sink's thread
 	void on_frame_error();
 	void on_message(const void *, size_t);

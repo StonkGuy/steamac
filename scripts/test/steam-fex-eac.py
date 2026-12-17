@@ -320,10 +320,20 @@ class GameSetupTests(unittest.TestCase):
         cpus = int(subprocess.run(["getconf", "_NPROCESSORS_ONLN"], text=True, capture_output=True).stdout)
         self.assertTrue(topology.startswith("16:"))
         self.assertEqual(config, "d3d11.compilerThreads = %d;d3d11.metalSpatialUpscaleFactor = 1.5" % max(2, cpus - 1))
-        # a topology the user set is theirs: neither it nor DXMT's pool is touched
+        # a topology the user set is theirs; DXMT's compile pool is still bounded unless already configured
         env["WINE_CPU_TOPOLOGY"] = "4:0,1,2,3"
         result = subprocess.run(["bash", str(RUN), "438100", *show], env=env, text=True, capture_output=True)
-        self.assertEqual(result.stdout.splitlines(), ["4:0,1,2,3", "d3d11.metalSpatialUpscaleFactor = 1.5"])
+        self.assertEqual(
+            result.stdout.splitlines(),
+            ["4:0,1,2,3", "d3d11.compilerThreads = %d;d3d11.metalSpatialUpscaleFactor = 1.5" % max(2, cpus - 1)],
+        )
+        # explicit d3d11.compilerThreads in DXMT_CONFIG is never overwritten
+        env["DXMT_CONFIG"] = "d3d11.compilerThreads = 3;d3d11.metalSpatialUpscaleFactor = 1.5"
+        result = subprocess.run(["bash", str(RUN), "438100", *show], env=env, text=True, capture_output=True)
+        self.assertEqual(
+            result.stdout.splitlines(),
+            ["4:0,1,2,3", "d3d11.compilerThreads = 3;d3d11.metalSpatialUpscaleFactor = 1.5"],
+        )
 
     def test_wrapper_disabled_leaves_environment_and_command_intact(self):
         self.cmdline.write_text("steamac.fex_eac=0")

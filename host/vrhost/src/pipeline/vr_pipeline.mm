@@ -521,24 +521,27 @@ void VrPipeline::on_frame(const LinkFrame & f)
 		frame = &fixed;
 	}
 	auto cache0 = bridge->out_cache_stats();
-	const uint64_t fid = frame->frame_id;
-	const uint32_t sc0 = frame->swapchain_id[0], sc1 = frame->swapchain_id[1];
-	const uint32_t img0 = frame->image_index[0], img1 = frame->image_index[1];
-	const int64_t recv_t = frame->received_time;
-	const int64_t submit_t = frame->app_submit_time;
-	const int64_t ready_t = frame->ready_time;
-	bridge->submit_async(*frame, [this, fid, sc0, sc1, img0, img1, recv_t, submit_t, ready_t](bool, int64_t gpu_ns, bool superseded) {
-		server->release(sc0, img0, fid);
-		server->release(sc1, img1, fid);
-		int64_t now = now_ns();
-		last_upscaler = bridge->last_upscaler();
-		last_compose_gpu_ns = gpu_ns;
-		int64_t copied = ready_t ? ready_t : std::max<int64_t>(submit_t, now - std::max<int64_t>(gpu_ns, 0));
-		in_flight.ready(fid, recv_t ? recv_t : now, submit_t, copied, superseded);
-	});
+	bridge->submit_async(
+	        *frame,
+	        +[](void * ctx, const LinkFrame & cf, bool, int64_t gpu_ns, bool superseded) {
+		        static_cast<VrPipeline *>(ctx)->on_composed(cf, gpu_ns, superseded);
+	        },
+	        this);
 	auto cache1 = bridge->out_cache_stats();
 	st.out_cache_hits += cache1.hits - cache0.hits;
 	st.out_cache_misses += cache1.misses - cache0.misses;
+}
+
+void VrPipeline::on_composed(const LinkFrame & cf, int64_t gpu_ns, bool superseded)
+{
+	server->release(cf.swapchain_id[0], cf.image_index[0], cf.frame_id);
+	server->release(cf.swapchain_id[1], cf.image_index[1], cf.frame_id);
+	int64_t now = now_ns();
+	last_upscaler = bridge->last_upscaler();
+	last_compose_gpu_ns = gpu_ns;
+	int64_t copied = cf.ready_time ? cf.ready_time
+	                               : std::max<int64_t>(cf.app_submit_time, now - std::max<int64_t>(gpu_ns, 0));
+	in_flight.ready(cf.frame_id, cf.received_time ? cf.received_time : now, cf.app_submit_time, copied, superseded);
 }
 
 void VrPipeline::on_sent(const LinkFrame & f, int64_t sent)

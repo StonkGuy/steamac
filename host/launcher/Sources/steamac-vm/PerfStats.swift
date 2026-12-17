@@ -775,14 +775,19 @@ final class VMMemoryDiagnostics: @unchecked Sendable {
         if PerfStats.shared != nil {
             line += " " + PerfStats.HostTelemetry.current().formatted
         }
-        var malloc = malloc_statistics_t()
-        malloc_zone_statistics(nil, &malloc)
-        let mallocSummary = "malloc-in-use=\(malloc.size_in_use >> 20) malloc-allocated=\(malloc.size_allocated >> 20)"
+        var mallocSummary: String?
+        if host.pressure != "normal" || PerfStats.shared != nil {
+            var malloc = malloc_statistics_t()
+            malloc_zone_statistics(nil, &malloc)
+            mallocSummary = "malloc-in-use=\(malloc.size_in_use >> 20) malloc-allocated=\(malloc.size_allocated >> 20)"
+        }
         lock.lock()
         if samples.count == 12 { samples.removeFirst() }
         samples.append(line)
-        cachedMallocSummary = mallocSummary
-        cachedHistory = Self.formatHistory(mallocSummary: mallocSummary, samples: samples)
+        if let mallocSummary {
+            cachedMallocSummary = mallocSummary
+        }
+        cachedHistory = Self.formatHistory(mallocSummary: cachedMallocSummary, samples: samples)
         lock.unlock()
         log("memory: " + line + " (MiB; overlapping categories)")
     }

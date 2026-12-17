@@ -44,7 +44,67 @@ struct wivrn_msghdr_x
 // would-block once at least one message was read.
 static inline int recvmmsg(int fd, struct mmsghdr * msgvec, unsigned int vlen, int flags, struct timespec *)
 {
-	unsigned int i = 0;
+	using recvmsg_x_fn = ssize_t (*)(int, wivrn_msghdr_x *, u_int, int);
+	static recvmsg_x_fn fn = reinterpret_cast<recvmsg_x_fn>(::dlsym(RTLD_DEFAULT, "recvmsg_x"));
+	static std::atomic<bool> use_x{fn != nullptr};
+
+	unsigned int recv_total = 0;
+	if (use_x.load(std::memory_order_relaxed) && vlen > 1)
+	{
+		while (recv_total < vlen)
+		{
+			wivrn_msghdr_x batch[64];
+			unsigned int n = vlen - recv_total;
+			if (n > 64)
+				n = 64;
+			for (unsigned int k = 0; k < n; ++k)
+			{
+				const msghdr & h = msgvec[recv_total + k].msg_hdr;
+				batch[k] = {
+				        h.msg_name,
+				        h.msg_namelen,
+				        h.msg_iov,
+				        int(h.msg_iovlen),
+				        h.msg_control,
+				        h.msg_controllen,
+				        h.msg_flags,
+				        0,
+				};
+			}
+			ssize_t r;
+			do
+				r = fn(fd, batch, n, flags | (recv_total ? MSG_DONTWAIT : 0));
+			while (r < 0 && errno == EINTR);
+			if (r < 0)
+			{
+				if (errno == ENOSYS || errno == EINVAL || errno == ENOTSUP || errno == EOPNOTSUPP)
+				{
+					use_x.store(false, std::memory_order_relaxed);
+					break;
+				}
+				if (recv_total > 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+					return int(recv_total);
+				return recv_total > 0 ? int(recv_total) : -1;
+			}
+			if (r == 0)
+				return int(recv_total);
+			for (ssize_t k = 0; k < r; ++k)
+			{
+				mmsghdr & dst = msgvec[recv_total + unsigned(k)];
+				dst.msg_hdr.msg_namelen = batch[k].msg_namelen;
+				dst.msg_hdr.msg_controllen = batch[k].msg_controllen;
+				dst.msg_hdr.msg_flags = batch[k].msg_flags;
+				dst.msg_len = unsigned(batch[k].msg_datalen);
+			}
+			recv_total += unsigned(r);
+			if (unsigned(r) < n)
+				return int(recv_total);
+		}
+		if (recv_total == vlen)
+			return int(recv_total);
+	}
+
+	unsigned int i = recv_total;
 	for (; i < vlen; ++i)
 	{
 		ssize_t r;

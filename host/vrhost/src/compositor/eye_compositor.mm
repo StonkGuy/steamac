@@ -396,30 +396,87 @@ struct EyeCompositor::impl
 	std::condition_variable inflight_cv;
 	size_t inflight_cbs = 0;
 
-	void inc_inflight()
+	struct SharedCompletion
 	{
-		std::lock_guard l(inflight_mutex);
+		impl * owner = nullptr;
+		int slot = -1;
+		CVPixelBufferRef out[2]{};
+		CVMetalTextureRef planes[2][2]{};
+		CVMetalTextureCacheRef tex_cache = nullptr;
+		AsyncDone done;
+		AsyncDoneFn done_fn = nullptr;
+		void * done_ctx = nullptr;
+
+		void release_resources()
+		{
+			bool flush = false;
+			for (auto & ep: planes)
+				for (auto & t: ep)
+					if (t)
+					{
+						CFRelease(t);
+						t = nullptr;
+						flush = true;
+					}
+			if (flush && tex_cache)
+				CVMetalTextureCacheFlush(tex_cache, 0);
+			if (tex_cache)
+			{
+				CFRelease(tex_cache);
+				tex_cache = nullptr;
+			}
+			for (auto & b: out)
+				if (b)
+				{
+					CVPixelBufferRelease(b);
+					b = nullptr;
+				}
+			done = {};
+			done_fn = nullptr;
+			done_ctx = nullptr;
+			owner = nullptr;
+		}
+
+		~SharedCompletion() { release_resources(); }
+	};
+	static_assert(kBoundsRing <= 8);
+	std::array<SharedCompletion, kBoundsRing> completion_pool{};
+	uint8_t completion_in_use = 0;
+
+	SharedCompletion * acquire_completion()
+	{
+		std::unique_lock l(inflight_mutex);
+		inflight_cv.wait(l, [&] { return inflight_cbs < kBoundsRing && completion_in_use != 0xFF; });
+		uint8_t free_mask = uint8_t(~completion_in_use);
+		int slot = __builtin_ctz(free_mask);
+		completion_in_use |= uint8_t(1u << slot);
 		inflight_cbs++;
+		auto * sc = &completion_pool[size_t(slot)];
+		sc->owner = this;
+		sc->slot = slot;
+		return sc;
 	}
-	void dec_inflight()
+	void release_completion(SharedCompletion * sc)
 	{
 		{
 			std::lock_guard l(inflight_mutex);
+			if (sc->slot >= 0)
+				completion_in_use &= uint8_t(~(1u << sc->slot));
+			sc->slot = -1;
 			if (inflight_cbs > 0)
 				inflight_cbs--;
 		}
 		inflight_cv.notify_all();
-	}
-	void wait_less_than(size_t limit)
-	{
-		std::unique_lock l(inflight_mutex);
-		inflight_cv.wait(l, [&] { return inflight_cbs < limit; });
 	}
 	void wait_idle()
 	{
 		std::unique_lock l(inflight_mutex);
 		inflight_cv.wait(l, [&] { return inflight_cbs == 0; });
 	}
+
+	void compose_async_impl(const EyeSource src_in[2], const EyeFov fov[2], const float eye_x[2],
+	                        CVPixelBufferRef out[2], std::shared_ptr<const FoveationParams> params[2],
+	                        const ComposeFence & fence, AsyncDone done, AsyncDoneFn done_fn, void * done_ctx);
 
 	void drop_idle_entries();
 	id<MTLTexture> acquire_input_texture(IOSurfaceRef surface, MTLPixelFormat fmt);
@@ -744,19 +801,37 @@ void EyeCompositor::compose_async(const EyeSource src_in[2], const EyeFov fov[2]
                                   CVPixelBufferRef out[2], std::shared_ptr<const FoveationParams> params[2],
                                   const ComposeFence & fence, AsyncDone done)
 {
+	p->compose_async_impl(src_in, fov, eye_x, out, params, fence, std::move(done), nullptr, nullptr);
+}
+
+void EyeCompositor::compose_async(const EyeSource src_in[2], const EyeFov fov[2], const float eye_x[2],
+                                  CVPixelBufferRef out[2], std::shared_ptr<const FoveationParams> params[2],
+                                  const ComposeFence & fence, AsyncDoneFn done_fn, void * done_ctx)
+{
+	p->compose_async_impl(src_in, fov, eye_x, out, params, fence, {}, done_fn, done_ctx);
+}
+
+void EyeCompositor::impl::compose_async_impl(const EyeSource src_in[2], const EyeFov fov[2], const float eye_x[2],
+                                             CVPixelBufferRef out[2], std::shared_ptr<const FoveationParams> params[2],
+                                             const ComposeFence & fence, AsyncDone done, AsyncDoneFn done_fn,
+                                             void * done_ctx)
+{
 	@autoreleasepool
 	{
+		auto invoke_fail = [&]() {
+			if (done_fn)
+				done_fn(done_ctx, false, 0);
+			else if (done)
+				done(false, 0);
+		};
 		if (!out || !out[0])
 		{
-			if (done)
-				done(false, 0);
+			invoke_fail();
 			return;
 		}
 		const bool sbs = (out[1] == nullptr);
-		// Keep a free bounds ring slot so GPU command buffers never read overwritten boundary tables.
-		p->wait_less_than(kBoundsRing);
-		const size_t ring_slot = size_t(p->frames++) % kBoundsRing;
-		p->drop_idle_entries();
+		frames++;
+		drop_idle_entries();
 
 		id<MTLTexture> in[2]{}, in_raw[2]{};
 		bool input_is_srgb[2]{};
@@ -773,18 +848,18 @@ void EyeCompositor::compose_async(const EyeSource src_in[2], const EyeFov fov[2]
 				break;
 			}
 			MTLPixelFormat raw_fmt = (MTLPixelFormat)src[e].pixel_format;
-			bool srgb = is_8bit_srgb(raw_fmt) || ((src[e].srgb || p->opt.force_srgb) && is_8bit_rgba_bgra(raw_fmt));
+			bool srgb = is_8bit_srgb(raw_fmt) || ((src[e].srgb || opt.force_srgb) && is_8bit_rgba_bgra(raw_fmt));
 			MTLPixelFormat fmt = srgb ? srgb_view(raw_fmt) : raw_fmt;
-			in[e] = p->acquire_input_texture(src[e].surface, fmt);
+			in[e] = acquire_input_texture(src[e].surface, fmt);
 			if (!in[e])
 			{
 				ok = false;
 				break;
 			}
-			upscaling[e] = p->opt.upscale_w > src[e].w && p->opt.upscale_h > src[e].h;
+			upscaling[e] = opt.upscale_w > src[e].w && opt.upscale_h > src[e].h;
 			if (upscaling[e])
 			{
-				ok = p->prepare_upscale(e, fmt, src[e].w, src[e].h);
+				ok = prepare_upscale(e, fmt, src[e].w, src[e].h);
 				if (!ok)
 					break;
 			}
@@ -792,18 +867,33 @@ void EyeCompositor::compose_async(const EyeSource src_in[2], const EyeFov fov[2]
 			{
 				bool srgb8 = srgb && is_8bit_rgba_bgra(raw_fmt);
 				input_is_srgb[e] = srgb8;
-				in_raw[e] = srgb8 ? p->acquire_input_texture(src[e].surface, raw_unorm_view(raw_fmt)) : in[e];
+				in_raw[e] = srgb8 ? acquire_input_texture(src[e].surface, raw_unorm_view(raw_fmt)) : in[e];
 				ok = in_raw[e] != nil;
 			}
 		}
 
 		CVMetalTextureRef planes[2][2] = {};
 		id<MTLTexture> luma[2]{}, chroma[2]{};
-		for (int e = 0; e < 2 && ok; e++)
+		if (ok)
 		{
-			CVPixelBufferRef target = sbs ? out[0] : out[e];
-			if (!p->acquire_output_textures(target, luma[e], chroma[e], planes[e]))
-				ok = false;
+			if (sbs)
+			{
+				if (!acquire_output_textures(out[0], luma[0], chroma[0], planes[0]))
+					ok = false;
+				else
+				{
+					luma[1] = luma[0];
+					chroma[1] = chroma[0];
+				}
+			}
+			else
+			{
+				for (int e = 0; e < 2 && ok; e++)
+				{
+					if (!acquire_output_textures(out[e], luma[e], chroma[e], planes[e]))
+						ok = false;
+				}
+			}
 		}
 
 		if (!ok)
@@ -812,20 +902,23 @@ void EyeCompositor::compose_async(const EyeSource src_in[2], const EyeFov fov[2]
 				for (auto t: ep)
 					if (t)
 						CFRelease(t);
-			if (done)
-				done(false, 0);
+			invoke_fail();
 			return;
 		}
+
+		// Acquire after prepare_upscale() (which calls wait_idle() on resize) so the current
+		// unsubmitted frame never deadlocks wait_idle().
+		SharedCompletion * sc = acquire_completion();
+		const size_t ring_slot = size_t(sc->slot);
 
 		id<MTLSharedEvent> wait_ev = fence.wait_event ? (__bridge id<MTLSharedEvent>)fence.wait_event : nil;
 		id<MTLSharedEvent> sig_ev[2] = {
 			fence.signal_event[0] ? (__bridge id<MTLSharedEvent>)fence.signal_event[0] : nil,
 			fence.signal_event[1] ? (__bridge id<MTLSharedEvent>)fence.signal_event[1] : nil,
 		};
-		const bool split_cbs = (sig_ev[0] != nil || sig_ev[1] != nil) && (sig_ev[0] != sig_ev[1]);
-		const float sharp = p->opt.sharpness;
+		const float sharp = opt.sharpness;
 		const MTLSize tg = MTLSizeMake(16, 8, 1);
-		const MTLSize grid_quad = MTLSizeMake(((p->out_w + 1u) / 2u + 15u) / 16u, ((p->out_h + 1u) / 2u + 7u) / 8u, 1);
+		const MTLSize grid_quad = MTLSizeMake(((out_w + 1u) / 2u + 15u) / 16u, ((out_h + 1u) / 2u + 7u) / 8u, 1);
 
 		auto encode_eye = [&](int e, id<MTLCommandBuffer> cb, id<MTLComputeCommandEncoder> shared_ce) -> bool {
 			id<MTLTexture> src_tex = in[e];
@@ -838,92 +931,94 @@ void EyeCompositor::compose_async(const EyeSource src_in[2], const EyeFov fov[2]
 				bool full_surface = es.x == 0 && es.y == 0 &&
 				                    es.w == IOSurfaceGetWidth(es.surface) &&
 				                    es.h == IOSurfaceGetHeight(es.surface);
-				MTLTextureUsage req_usage = p->fx[e] ? p->fx[e].colorTextureUsage : MTLTextureUsageShaderRead;
+				MTLTextureUsage req_usage = fx[e] ? fx[e].colorTextureUsage : MTLTextureUsageShaderRead;
 				if (full_surface && (src_tex.usage & req_usage) == req_usage)
 				{
 					up_src = src_tex;
 				}
 				else
 				{
-					if (!p->crop[e])
+					if (!crop[e])
 					{
-						MTLTextureDescriptor * cd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:p->crop_fmt[e]
-						                                                                         width:p->crop_w[e]
-						                                                                        height:p->crop_h[e]
+						MTLTextureDescriptor * cd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:crop_fmt[e]
+						                                                                         width:crop_w[e]
+						                                                                        height:crop_h[e]
 						                                                                     mipmapped:NO];
-						cd.usage = p->crop_usage[e];
+						cd.usage = crop_usage[e];
 						cd.storageMode = MTLStorageModePrivate;
-						p->crop[e] = [p->dev newTextureWithDescriptor:cd];
-						if (!p->crop[e])
+						crop[e] = [dev newTextureWithDescriptor:cd];
+						if (!crop[e])
 							return false;
 					}
 					id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
 					[be copyFromTexture:src_tex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(es.x, es.y, 0)
-					         sourceSize:MTLSizeMake(es.w, es.h, 1) toTexture:p->crop[e] destinationSlice:0
+					         sourceSize:MTLSizeMake(es.w, es.h, 1) toTexture:crop[e] destinationSlice:0
 					   destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
 					[be endEncoding];
-					up_src = p->crop[e];
+					up_src = crop[e];
 				}
-				if (p->fx[e])
+				if (fx[e])
 				{
-					p->fx[e].colorTexture = up_src;
-					p->fx[e].outputTexture = p->up[e];
-					p->fx[e].inputContentWidth = es.w;
-					p->fx[e].inputContentHeight = es.h;
-					[p->fx[e] encodeToCommandBuffer:cb];
+					fx[e].colorTexture = up_src;
+					fx[e].outputTexture = up[e];
+					fx[e].inputContentWidth = es.w;
+					fx[e].inputContentHeight = es.h;
+					[fx[e] encodeToCommandBuffer:cb];
 					used = "metalfx";
 				}
 				else
 				{
-					[p->bilinear[e] encodeToCommandBuffer:cb sourceTexture:up_src destinationTexture:p->up[e]];
+					[bilinear[e] encodeToCommandBuffer:cb sourceTexture:up_src destinationTexture:up[e]];
 					used = "bilinear";
 				}
-				src_tex = p->up[e];
-				src_raw_tex = p->up_raw[e];
+				src_tex = up[e];
+				src_raw_tex = up_raw[e];
 				es.x = es.y = 0;
-				es.w = p->opt.upscale_w;
-				es.h = p->opt.upscale_h;
-				is_srgb = is_8bit_srgb(p->up_fmt[e]);
+				es.w = opt.upscale_w;
+				es.h = opt.upscale_h;
+				is_srgb = is_8bit_srgb(up_fmt[e]);
 			}
 
-			impl::Key k{fov[e], eye_x[e], es.x, es.y, es.w, es.h, es.flip_y};
-			if (!p->key_valid[e] || !(p->key[e] == k))
+			Key k{opt.vd_foveation ? EyeFov{} : fov[e], opt.vd_foveation ? 0.0f : eye_x[e], es.x, es.y, es.w, es.h, es.flip_y};
+			if (!key_valid[e] || !(key[e] == k))
 			{
-				if (p->opt.vd_foveation)
+				if (opt.vd_foveation)
 				{
-					p->params[e] = std::make_shared<FoveationParams>();
-					p->cached_bx[e] = vd_foveation_boundaries(false, es.x, es.w, p->out_w);
-					p->cached_by[e] = vd_foveation_boundaries(es.flip_y, es.y, es.h, p->out_h);
+					this->params[e] = std::make_shared<FoveationParams>();
+					cached_bx[e] = vd_foveation_boundaries(false, es.x, es.w, out_w);
+					cached_by[e] = vd_foveation_boundaries(es.flip_y, es.y, es.h, out_h);
 				}
 				else
 				{
 					auto computed = std::make_shared<FoveationParams>(
-						compute_foveation(fov[e], eye_x[e], es.w, es.h, p->out_w, p->out_h));
-					p->cached_bx[e] = foveation_boundaries(computed->x, false, es.x, es.w, p->out_w);
-					p->cached_by[e] = foveation_boundaries(computed->y, es.flip_y, es.y, es.h, p->out_h);
-					p->params[e] = std::move(computed);
+						compute_foveation(fov[e], eye_x[e], es.w, es.h, out_w, out_h));
+					cached_bx[e] = foveation_boundaries(computed->x, false, es.x, es.w, out_w);
+					cached_by[e] = foveation_boundaries(computed->y, es.flip_y, es.y, es.h, out_h);
+					this->params[e] = std::move(computed);
 				}
-				p->key[e] = k;
-				p->key_valid[e] = true;
-				p->key_gen[e]++;
+				key[e] = k;
+				key_valid[e] = true;
+				key_gen[e]++;
 			}
-			if (p->bounds_gen[ring_slot][e] != p->key_gen[e])
+			if (bounds_gen[ring_slot][e] != key_gen[e])
 			{
-				if (not p->cached_bx[e].empty())
-					memcpy(p->bounds[ring_slot][e][0].contents, p->cached_bx[e].data(), p->cached_bx[e].size() * 4);
-				if (not p->cached_by[e].empty())
-					memcpy(p->bounds[ring_slot][e][1].contents, p->cached_by[e].data(), p->cached_by[e].size() * 4);
-				p->bounds_gen[ring_slot][e] = p->key_gen[e];
+				if (not cached_bx[e].empty())
+					memcpy(bounds[ring_slot][e][0].contents, cached_bx[e].data(), cached_bx[e].size() * 4);
+				if (not cached_by[e].empty())
+					memcpy(bounds[ring_slot][e][1].contents, cached_by[e].data(), cached_by[e].size() * 4);
+				bounds_gen[ring_slot][e] = key_gen[e];
 			}
 			if (params)
-				params[e] = p->params[e];
+				params[e] = this->params[e];
 
 			id<MTLComputeCommandEncoder> ce = shared_ce ? shared_ce : [cb computeCommandEncoder];
-			bool identity = sharp <= 0.0f && !p->opt.vd_foveation && es.w == p->out_w && es.h == p->out_h &&
-			                p->params[e] && p->params[e]->x.size() == 1 && p->params[e]->y.size() == 1;
+			if (!ce)
+				return false;
+			bool identity = sharp <= 0.0f && !opt.vd_foveation && es.w == out_w && es.h == out_h &&
+			                this->params[e] && this->params[e]->x.size() == 1 && this->params[e]->y.size() == 1;
 			int srgb_idx = is_srgb ? 1 : 0;
-			[ce setComputePipelineState:identity ? p->pso_identity[srgb_idx] : p->pso[srgb_idx]];
-			uint32_t x_off = (sbs && e == 1) ? p->out_w : 0u;
+			[ce setComputePipelineState:identity ? pso_identity[srgb_idx] : pso[srgb_idx]];
+			uint32_t x_off = (sbs && e == 1) ? out_w : 0u;
 			FoveateArgs args{
 				{es.x, es.y},
 				{es.x + es.w - 1u, es.y + es.h - 1u},
@@ -932,8 +1027,8 @@ void EyeCompositor::compose_async(const EyeSource src_in[2], const EyeFov fov[2]
 				es.y,
 				es.h,
 				uint32_t(es.flip_y),
-				p->out_w,
-				p->out_h,
+				out_w,
+				out_h,
 				x_off,
 			};
 			[ce setTexture:identity ? src_raw_tex : src_tex atIndex:0];
@@ -942,8 +1037,8 @@ void EyeCompositor::compose_async(const EyeSource src_in[2], const EyeFov fov[2]
 			if (!identity)
 			{
 				[ce setTexture:src_raw_tex atIndex:3];
-				[ce setBuffer:p->bounds[ring_slot][e][0] offset:0 atIndex:0];
-				[ce setBuffer:p->bounds[ring_slot][e][1] offset:0 atIndex:1];
+				[ce setBuffer:bounds[ring_slot][e][0] offset:0 atIndex:0];
+				[ce setBuffer:bounds[ring_slot][e][1] offset:0 atIndex:1];
 			}
 			[ce setBytes:&args length:sizeof args atIndex:2];
 			[ce dispatchThreadgroups:grid_quad threadsPerThreadgroup:tg];
@@ -952,193 +1047,115 @@ void EyeCompositor::compose_async(const EyeSource src_in[2], const EyeFov fov[2]
 			return true;
 		};
 
-		CVPixelBufferRef keep_out[2] = {
-			CVPixelBufferRetain(out[0]),
-			sbs ? nullptr : CVPixelBufferRetain(out[1]),
-		};
-
-		struct SharedCompletion
-		{
-			impl * owner = nullptr;
-			CVPixelBufferRef out[2]{};
-			CVMetalTextureRef planes[2][2]{};
-			CVMetalTextureCacheRef tex_cache = nullptr;
-			AsyncDone done;
-			std::atomic<int> remaining{1};
-			std::atomic<bool> ok{true};
-			std::atomic<int64_t> gpu_ns{0};
-
-			void release_resources()
-			{
-				bool flush = false;
-				for (auto & ep: planes)
-					for (auto & t: ep)
-						if (t)
-						{
-							CFRelease(t);
-							t = nullptr;
-							flush = true;
-						}
-				if (flush && tex_cache)
-					CVMetalTextureCacheFlush(tex_cache, 0);
-				if (tex_cache)
-				{
-					CFRelease(tex_cache);
-					tex_cache = nullptr;
-				}
-				for (auto & b: out)
-					if (b)
-					{
-						CVPixelBufferRelease(b);
-						b = nullptr;
-					}
-				done = {};
-				owner = nullptr;
-			}
-
-			~SharedCompletion() { release_resources(); }
-		};
-		auto sc = std::make_shared<SharedCompletion>();
-		sc->owner = p.get();
-		sc->out[0] = keep_out[0];
-		sc->out[1] = keep_out[1];
+		sc->out[0] = CVPixelBufferRetain(out[0]);
+		sc->out[1] = sbs ? nullptr : CVPixelBufferRetain(out[1]);
 		memcpy(sc->planes, planes, sizeof planes);
-		sc->tex_cache = p->cache ? (CVMetalTextureCacheRef)CFRetain(p->cache) : nullptr;
+		sc->tex_cache = cache ? (CVMetalTextureCacheRef)CFRetain(cache) : nullptr;
 		sc->done = std::move(done);
-		sc->remaining.store(split_cbs ? 2 : 1, std::memory_order_relaxed);
+		sc->done_fn = done_fn;
+		sc->done_ctx = done_ctx;
 
-		if (split_cbs)
+		auto fail_sc = [&]() {
+			auto d = std::move(sc->done);
+			auto fn = sc->done_fn;
+			void * ctx = sc->done_ctx;
+			sc->release_resources();
+			if (fn)
+				fn(ctx, false, 0);
+			else if (d)
+				d(false, 0);
+			release_completion(sc);
+		};
+
+		id<MTLCommandBuffer> cb = [queue commandBuffer];
+		if (!cb)
 		{
-			id<MTLCommandBuffer> cb0 = [p->queue commandBuffer];
-			id<MTLCommandBuffer> cb1 = [p->queue commandBuffer];
-			if (!cb0 || !cb1)
-			{
-				auto d = std::move(sc->done);
-				sc->release_resources();
-				if (d)
-					d(false, 0);
-				return;
-			}
-			if (wait_ev && fence.wait_value)
-			{
-				[cb0 encodeWaitForEvent:wait_ev value:fence.wait_value];
-				[cb1 encodeWaitForEvent:wait_ev value:fence.wait_value];
-			}
-			bool encoded = encode_eye(0, cb0, nil);
-			if (encoded && sig_ev[0] && fence.signal_value[0])
-				[cb0 encodeSignalEvent:sig_ev[0] value:fence.signal_value[0]];
-			encoded = encoded && encode_eye(1, cb1, nil);
-			if (encoded && sig_ev[1] && fence.signal_value[1])
-				[cb1 encodeSignalEvent:sig_ev[1] value:fence.signal_value[1]];
-			if (!encoded)
-			{
-				auto d = std::move(sc->done);
-				sc->release_resources();
-				if (d)
-					d(false, 0);
-				return;
-			}
-			p->used.store(used, std::memory_order_relaxed);
-			for (id<MTLCommandBuffer> cb: {cb0, cb1})
-			{
-				p->inc_inflight();
-				[cb addCompletedHandler:^(id<MTLCommandBuffer> completed) {
-					impl * owner = sc->owner;
-					bool c_ok = (completed.status == MTLCommandBufferStatusCompleted);
-					if (!c_ok)
-						sc->ok.store(false, std::memory_order_relaxed);
-					int64_t dt = int64_t((completed.GPUEndTime - completed.GPUStartTime) * 1e9);
-					if (dt > 0)
-						sc->gpu_ns.fetch_add(dt, std::memory_order_relaxed);
-					bool last = (sc->remaining.fetch_sub(1, std::memory_order_acq_rel) == 1);
-					if (last)
-					{
-						int64_t tot = sc->gpu_ns.load(std::memory_order_relaxed);
-						owner->gpu_ns.store(tot, std::memory_order_relaxed);
-						auto d = std::move(sc->done);
-						bool all_ok = sc->ok.load(std::memory_order_relaxed);
-						sc->release_resources();
-						if (d)
-							d(all_ok, tot);
-					}
-					owner->dec_inflight();
-				}];
-				[cb commit];
-			}
+			fail_sc();
+			return;
+		}
+		if (wait_ev && fence.wait_value)
+			[cb encodeWaitForEvent:wait_ev value:fence.wait_value];
+		bool encoded = true;
+		if (!upscaling[0] && !upscaling[1])
+		{
+			const MTLDispatchType dt = (!sbs || (out_w & 1u) == 0) ? MTLDispatchTypeConcurrent : MTLDispatchTypeSerial;
+			id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoderWithDispatchType:dt];
+			encoded = ce && encode_eye(0, cb, ce) && encode_eye(1, cb, ce);
+			[ce endEncoding];
 		}
 		else
 		{
-			id<MTLCommandBuffer> cb = [p->queue commandBuffer];
-			if (!cb)
-			{
-				auto d = std::move(sc->done);
-				sc->release_resources();
-				if (d)
-					d(false, 0);
-				return;
-			}
-			if (wait_ev && fence.wait_value)
-				[cb encodeWaitForEvent:wait_ev value:fence.wait_value];
-			bool encoded = true;
-			if (!upscaling[0] && !upscaling[1])
-			{
-				id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
-				encoded = encode_eye(0, cb, ce) && encode_eye(1, cb, ce);
-				[ce endEncoding];
-			}
-			else
-			{
-				encoded = encode_eye(0, cb, nil) && encode_eye(1, cb, nil);
-			}
-			if (!encoded)
-			{
-				auto d = std::move(sc->done);
-				sc->release_resources();
-				if (d)
-					d(false, 0);
-				return;
-			}
-			if (sig_ev[0])
-			{
-				uint64_t val = std::max(fence.signal_value[0], fence.signal_value[1]);
-				if (val)
-					[cb encodeSignalEvent:sig_ev[0] value:val];
-			}
-			p->used.store(used, std::memory_order_relaxed);
-			p->inc_inflight();
-			[cb addCompletedHandler:^(id<MTLCommandBuffer> completed) {
-				impl * owner = sc->owner;
-				bool c_ok = (completed.status == MTLCommandBufferStatusCompleted);
-				int64_t dt = int64_t((completed.GPUEndTime - completed.GPUStartTime) * 1e9);
-				owner->gpu_ns.store(dt, std::memory_order_relaxed);
-				auto d = std::move(sc->done);
-				sc->release_resources();
-				if (d)
-					d(c_ok, dt);
-				owner->dec_inflight();
-			}];
-			[cb commit];
+			encoded = encode_eye(0, cb, nil) && encode_eye(1, cb, nil);
 		}
+		if (!encoded)
+		{
+			fail_sc();
+			return;
+		}
+		if (sig_ev[0] && sig_ev[0] == sig_ev[1])
+		{
+			uint64_t val = std::max(fence.signal_value[0], fence.signal_value[1]);
+			if (val)
+				[cb encodeSignalEvent:sig_ev[0] value:val];
+		}
+		else
+		{
+			for (int e = 0; e < 2; e++)
+			{
+				if (sig_ev[e] && fence.signal_value[e])
+					[cb encodeSignalEvent:sig_ev[e] value:fence.signal_value[e]];
+			}
+		}
+		this->used.store(used, std::memory_order_relaxed);
+		[cb addCompletedHandler:^(id<MTLCommandBuffer> completed) {
+			impl * owner = sc->owner;
+			bool c_ok = (completed.status == MTLCommandBufferStatusCompleted);
+			int64_t dt = int64_t((completed.GPUEndTime - completed.GPUStartTime) * 1e9);
+			owner->gpu_ns.store(dt, std::memory_order_relaxed);
+			auto d = std::move(sc->done);
+			auto fn = sc->done_fn;
+			void * ctx = sc->done_ctx;
+			sc->release_resources();
+			if (fn)
+				fn(ctx, c_ok, dt);
+			else if (d)
+				d(c_ok, dt);
+			owner->release_completion(sc);
+		}];
+		[cb commit];
 	}
 }
 
 bool EyeCompositor::compose(const EyeSource src_in[2], const EyeFov fov[2], const float eye_x[2], CVPixelBufferRef out[2],
                             FoveationParams params[2])
 {
-	std::mutex m;
-	std::condition_variable cv;
-	bool finished = false;
-	bool result = false;
-	compose_async(src_in, fov, eye_x, out, params, {}, [&](bool ok, int64_t) {
-		{
-			std::lock_guard l(m);
-			result = ok;
-			finished = true;
-		}
-		cv.notify_one();
-	});
-	std::unique_lock l(m);
-	cv.wait(l, [&] { return finished; });
-	return result;
+	struct SyncState
+	{
+		std::mutex m;
+		std::condition_variable cv;
+		bool finished = false;
+		bool result = false;
+	} state;
+	std::shared_ptr<const FoveationParams> shared[2];
+	compose_async(
+		src_in, fov, eye_x, out, params ? shared : nullptr, {},
+		+[](void * ctx, bool ok, int64_t) {
+			auto * st = static_cast<SyncState *>(ctx);
+			{
+				std::lock_guard l(st->m);
+				st->result = ok;
+				st->finished = true;
+			}
+			st->cv.notify_one();
+		},
+		&state);
+	std::unique_lock l(state.m);
+	state.cv.wait(l, [&] { return state.finished; });
+	if (params)
+	{
+		for (int e = 0; e < 2; e++)
+			params[e] = shared[e] ? *shared[e] : FoveationParams{};
+	}
+	return state.result;
 }
 } // namespace vrhost

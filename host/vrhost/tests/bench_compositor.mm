@@ -8,14 +8,17 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include "compositor/eye_compositor.h"
+#include "compositor/vrlink_server.h"
 
 #include <CoreVideo/CoreVideo.h>
 #include <IOSurface/IOSurface.h>
 #include <algorithm>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <time.h>
 #include <unistd.h>
@@ -62,6 +65,9 @@ struct Workload
 	bool wide; // both eyes side by side in one texture
 	CompositorOptions opt;
 	const char * upscaler; // expected last_upscaler()
+	bool sbs = false;
+	bool fence_single_ev = false;
+	bool rotate_yaw = false;
 };
 
 double pct(std::vector<double> v, double q)
@@ -80,13 +86,15 @@ bool run(const Workload & w, int frames, int warmup, int64_t interval_ns)
 	EyeCompositor comp(w.out_w, w.out_h, w.opt);
 	NSDictionary * attrs = @{
 		(id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange),
-		(id)kCVPixelBufferWidthKey: @(w.out_w),
+		(id)kCVPixelBufferWidthKey: @(w.sbs ? w.out_w * 2 : w.out_w),
 		(id)kCVPixelBufferHeightKey: @(w.out_h),
 		(id)kCVPixelBufferIOSurfacePropertiesKey: @{},
 		(id)kCVPixelBufferMetalCompatibilityKey: @YES,
 	};
 	CVPixelBufferPoolRef pool = nullptr;
 	CVPixelBufferPoolCreate(nullptr, nullptr, (__bridge CFDictionaryRef)attrs, &pool);
+	id<MTLDevice> dev = w.fence_single_ev ? MTLCreateSystemDefaultDevice() : nil;
+	id<MTLSharedEvent> sig_ev = dev ? [dev newSharedEvent] : nil;
 	// Quest 3-like asymmetric per-eye FOV (radians: left, right, up, down)
 	EyeFov fov[2] = {{-0.94f, 0.70f, 0.77f, -0.96f}, {-0.70f, 0.94f, 0.77f, -0.96f}};
 	float ex[2] = {-0.032f, 0.032f};
@@ -110,11 +118,47 @@ bool run(const Workload & w, int frames, int warmup, int64_t interval_ns)
 			for (int e = 0; e < 2; e++)
 				src[e] = w.wide ? EyeSource{surf[img], uint32_t(MTLPixelFormatBGRA8Unorm), true, e * w.src_w, 0, w.src_w, w.src_h, false}
 				                : EyeSource{surf[2 * img + e], uint32_t(MTLPixelFormatBGRA8Unorm), true, 0, 0, w.src_w, w.src_h, false};
+			if (w.rotate_yaw)
+			{
+				float yaw = float(i) * 0.03f;
+				float half = 0.032f;
+				LinkFrame lf{};
+				lf.pose[0][4] = -half * std::cos(yaw);
+				lf.pose[0][6] = half * std::sin(yaw);
+				lf.pose[1][4] = half * std::cos(yaw);
+				lf.pose[1][6] = -half * std::sin(yaw);
+				CompositorBridge::eye_offsets(lf, ex);
+			}
 			CVPixelBufferRef out[2] = {};
-			for (auto & b: out)
-				CVPixelBufferPoolCreatePixelBuffer(nullptr, pool, &b);
+			CVPixelBufferPoolCreatePixelBuffer(nullptr, pool, &out[0]);
+			if (!w.sbs)
+				CVPixelBufferPoolCreatePixelBuffer(nullptr, pool, &out[1]);
 			int64_t t0 = now_ns();
-			ok = out[0] and out[1] and comp.compose(src, fov, ex, out, params);
+			if (w.fence_single_ev)
+			{
+				EyeCompositor::ComposeFence fence{};
+				fence.signal_event[0] = (__bridge void *)sig_ev;
+				fence.signal_value[0] = uint64_t(i + 1);
+				std::mutex m;
+				std::condition_variable cv;
+				bool finished = false;
+				bool async_ok = false;
+				comp.compose_async(src, fov, ex, out, params, fence, [&](bool res, int64_t) {
+					{
+						std::lock_guard l(m);
+						async_ok = res;
+						finished = true;
+					}
+					cv.notify_one();
+				});
+				std::unique_lock l(m);
+				cv.wait(l, [&] { return finished; });
+				ok = out[0] and (w.sbs or out[1]) and async_ok;
+			}
+			else
+			{
+				ok = out[0] and (w.sbs or out[1]) and comp.compose(src, fov, ex, out, params);
+			}
 			int64_t t1 = now_ns();
 			for (auto b: out)
 				if (b)
@@ -178,8 +222,10 @@ int main(int argc, char ** argv)
 		{"identity_1836x1924_srgb", 1836, 1924, 1836, 1924, false, plain, ""},
 		// WiVRn foveation to the Quest 3 WiVRn stream size
 		{"wivrn_fov_1836->918", 1836, 1924, 918, 962, false, plain, ""},
+		{"wivrn_fov_fence_yaw", 1836, 1924, 918, 962, false, plain, "", false, true, true},
 		// Virtual Desktop fixed foveated encoding (render 1.5x the stream)
 		{"vd_fov_1728->1152", 1728, 1824, 1152, 1216, false, vd, ""},
+		{"vd_fov_1728->1152_sbs", 1728, 1824, 1152, 1216, false, vd, "", true, true, true},
 		// render scale 0.5: MetalFX up to the render size, then WiVRn foveation
 		{"mfx_918->1836->918", 918, 962, 918, 962, false, mfx, "metalfx"},
 		{"mfx_918->1836->918_wide", 918, 962, 918, 962, true, mfx, "metalfx"},

@@ -341,6 +341,17 @@ void VtEncoder::impl::stalled()
 
 EncodedFrame VtEncoder::encode(CVPixelBufferRef buf, int64_t pts_ns, bool force_idr, BitstreamFormat bitstream_fmt)
 {
+	return encode(buf, pts_ns, force_idr, bitstream_fmt, {});
+}
+
+EncodedFrame VtEncoder::encode(CVPixelBufferRef buf, int64_t pts_ns, bool force_idr, std::vector<uint8_t> reuse_buf)
+{
+	return encode(buf, pts_ns, force_idr, BitstreamFormat::annexb, std::move(reuse_buf));
+}
+
+EncodedFrame VtEncoder::encode(CVPixelBufferRef buf, int64_t pts_ns, bool force_idr, BitstreamFormat bitstream_fmt,
+                               std::vector<uint8_t> reuse_buf)
+{
 	if (not p->session)
 		throw std::runtime_error("no VideoToolbox session (not recreated after a stall)");
 	// Reuse Pending across normal frames; detached only when the watchdog gives up on a stalled callback.
@@ -352,6 +363,8 @@ EncodedFrame VtEncoder::encode(CVPixelBufferRef buf, int64_t pts_ns, bool force_
 		pending->done = false;
 		pending->status = noErr;
 		pending->out.idr = false;
+		if (reuse_buf.capacity() > pending->out.annexb.capacity())
+			pending->out.annexb = std::move(reuse_buf);
 		pending->out.annexb.clear();
 		if (p->last_annexb_cap > 0)
 			pending->out.annexb.reserve(p->last_annexb_cap);

@@ -65,6 +65,8 @@ public:
 	// Synchronous: returns when the frame's bitstream is available. Input: '420f' CVPixelBuffer of the configured size.
 	// Throws EncodeStalled when the output does not come within the watchdog timeout (the session is replaced).
 	EncodedFrame encode(CVPixelBufferRef, int64_t pts_ns, bool force_idr, BitstreamFormat = BitstreamFormat::annexb);
+	EncodedFrame encode(CVPixelBufferRef, int64_t pts_ns, bool force_idr, std::vector<uint8_t> reuse_buf);
+	EncodedFrame encode(CVPixelBufferRef, int64_t pts_ns, bool force_idr, BitstreamFormat, std::vector<uint8_t> reuse_buf);
 	void set_bitrate(uint32_t bps);
 
 	bool hardware() const;

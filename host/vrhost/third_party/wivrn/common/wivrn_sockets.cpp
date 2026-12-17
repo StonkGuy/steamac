@@ -418,6 +418,15 @@ size_t wivrn::UDP::send_many_raw(std::span<serialization_packet> packets)
 
 	iv_counters.reserve(packets.size());
 
+	uint64_t next_iv = 0;
+	std::array<uint8_t, 16> full_iv;
+	if (encrypted)
+	{
+		next_iv = iv_counter.fetch_add(packets.size(), std::memory_order_relaxed);
+		ensure_udp_encrypter_key(encrypter, key);
+		memcpy(full_iv.data() + sizeof(uint64_t), send_iv_header.data(), send_iv_header.size());
+	}
+
 	size_t sent = 0;
 	for (serialization_packet & packet: packets)
 	{
@@ -425,15 +434,12 @@ size_t wivrn::UDP::send_many_raw(std::span<serialization_packet> packets)
 
 		if (encrypted)
 		{
-			iv_counters.push_back(iv_counter.fetch_add(1));
+			iv_counters.push_back(next_iv++);
 
-			std::array<uint8_t, 16> full_iv;
 			memcpy(full_iv.data(), &iv_counters.back(), sizeof(uint64_t)); // TODO: endianness?
-			memcpy(full_iv.data() + sizeof(uint64_t), send_iv_header.data(), send_iv_header.size());
 
 			iovecs.emplace_back(&iv_counters.back(), sizeof(uint64_t));
 
-			ensure_udp_encrypter_key(encrypter, key);
 			encrypter.set_iv(full_iv);
 			encrypter.encrypt_in_place(data);
 		}
@@ -469,6 +475,13 @@ size_t wivrn::UDP::send_many_raw(std::span<serialization_packet> packets)
 wivrn::deserialization_packet wivrn::TCP::receive_raw()
 {
 	static constexpr size_t max_payload = 16 * 1024 * 1024;
+
+	if (data.empty() and buffer and buffer.use_count() == 1)
+	{
+		size_t total_cap = size_t(data.data() - buffer.get()) + size_t(capacity_left);
+		data = {buffer.get(), 0};
+		capacity_left = ssize_t(total_cap);
+	}
 
 	ssize_t expected_size;
 

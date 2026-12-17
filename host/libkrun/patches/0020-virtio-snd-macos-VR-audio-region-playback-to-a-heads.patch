@@ -159,11 +159,21 @@ index 250e4dc..4a03d8d 100644
              wake,
          }
      }
-@@ -755,6 +784,19 @@ extern "C" fn render_output(
+@@ -755,6 +784,25 @@ extern "C" fn render_output(
          out[off..].fill(sh.silence.load(Ordering::Relaxed));
      }
-     mixer.render(out, device_out);
+-    mixer.render(out, device_out);
 +    let vr = sh.vr.load(Ordering::Acquire);
++    let mute_local = !vr.is_null() && sh.vr_mute.load(Ordering::Relaxed);
++    if mute_local {
++        device_out.fill(0);
++        if !flags.is_null() {
++            // SAFETY: flags points to the caller's action flags.
++            unsafe { *flags |= kAudioUnitRenderAction_OutputIsSilence };
++        }
++    } else {
++        mixer.render(out, device_out);
++    }
 +    if !vr.is_null() {
 +        // SAFETY: see `Shared::vr`; the staging buffers and vr_mixer are this callback's, as
 +        // scratch and mixer above.
@@ -172,9 +182,6 @@ index 250e4dc..4a03d8d 100644
 +        let stereo = &mut stereo[..want / fb * PLAY_CHANNELS * 4];
 +        vr_mixer.render(out, stereo);
 +        vr.write_play_f32(sh.rate.load(Ordering::Relaxed), stereo, pcm);
-+        if sh.vr_mute.load(Ordering::Relaxed) {
-+            device_out.fill(0);
-+        }
 +    }
      if running {
          if off < want {
@@ -389,12 +396,12 @@ index 250e4dc..4a03d8d 100644
          }
          if last.elapsed() >= HOUSEKEEPING {
              last = Instant::now();
-@@ -3350,6 +3538,213 @@ mod tests {
+@@ -3350,6 +3538,217 @@ mod tests {
          }
      }
  
-+    /// One render callback of 256 stereo frames on `shared`; returns what the device got.
-+    fn render_once(shared: &Shared) -> Vec<f32> {
++    /// One render callback of 256 stereo frames on `shared`; returns what the device got and action flags.
++    fn render_once(shared: &Shared) -> (Vec<f32>, u32) {
 +        let mut device = vec![0u8; 256 * 2 * 4];
 +        let mut io = AudioBufferList {
 +            mNumberBuffers: 1,
@@ -413,10 +420,11 @@ index 250e4dc..4a03d8d 100644
 +            256,
 +            &mut io,
 +        );
-+        device
++        let samples = device
 +            .chunks_exact(4)
 +            .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
-+            .collect()
++            .collect();
++        (samples, flags)
 +    }
 +
 +    /// The render callback copies what it plays into the VR play ring (stereo S16 at the guest
@@ -446,7 +454,8 @@ index 250e4dc..4a03d8d 100644
 +        let mut got = vec![0i16; 1024];
 +
 +        feed(1000);
-+        let device = render_once(&shared);
++        let (device, flags) = render_once(&shared);
++        assert_eq!(flags & kAudioUnitRenderAction_OutputIsSilence, 0);
 +        assert!((device[0] - 1000.0 / 32768.0).abs() < 1e-4);
 +        assert_eq!(vr.host_read_play(&mut got), 0, "no region published");
 +
@@ -454,7 +463,8 @@ index 250e4dc..4a03d8d 100644
 +            .vr
 +            .store(Arc::as_ptr(&vr) as *mut VrAudio, Ordering::Release);
 +        feed(2000);
-+        let device = render_once(&shared);
++        let (device, flags) = render_once(&shared);
++        assert_eq!(flags & kAudioUnitRenderAction_OutputIsSilence, 0);
 +        assert!((device[1] + 2000.0 / 32768.0).abs() < 1e-4, "the Mac still plays");
 +        assert_eq!(vr.host_read_play(&mut got), 256);
 +        assert_eq!(&got[..4], &[2000, -2000, 2000, -2000]);
@@ -462,7 +472,8 @@ index 250e4dc..4a03d8d 100644
 +
 +        shared.vr_mute.store(true, Ordering::Release);
 +        feed(3000);
-+        let device = render_once(&shared);
++        let (device, flags) = render_once(&shared);
++        assert_ne!(flags & kAudioUnitRenderAction_OutputIsSilence, 0);
 +        assert!(device.iter().all(|v| *v == 0.0), "KRUN_SND_VR_MUTE_LOCAL");
 +        assert_eq!(vr.host_read_play(&mut got), 256);
 +        assert_eq!(&got[..2], &[3000, -3000]);

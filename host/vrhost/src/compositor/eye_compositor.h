@@ -64,6 +64,7 @@ public:
 		uint64_t signal_value[2] = {};
 	};
 	using AsyncDone = std::function<void(bool ok, int64_t gpu_ns)>;
+	using AsyncDoneFn = void (*)(void * ctx, bool ok, int64_t gpu_ns);
 
 	// Encodes both eyes and waits for the GPU (out[1] == nullptr writes side-by-side stereo 2*out_w x out_h into out[0]).
 	bool compose(const EyeSource src[2], const EyeFov fov[2], const float eye_x[2], CVPixelBufferRef out[2],
@@ -72,6 +73,9 @@ public:
 	                   FoveationParams params[2], const ComposeFence & fence, AsyncDone done);
 	void compose_async(const EyeSource src[2], const EyeFov fov[2], const float eye_x[2], CVPixelBufferRef out[2],
 	                   std::shared_ptr<const FoveationParams> params[2], const ComposeFence & fence, AsyncDone done);
+	void compose_async(const EyeSource src[2], const EyeFov fov[2], const float eye_x[2], CVPixelBufferRef out[2],
+	                   std::shared_ptr<const FoveationParams> params[2], const ComposeFence & fence,
+	                   AsyncDoneFn done_fn, void * done_ctx);
 	void drop_surfaces(std::span<const IOSurfaceID> sids);
 	void wait_idle();
 

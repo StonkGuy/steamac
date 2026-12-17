@@ -15,6 +15,7 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -332,6 +333,116 @@ static void vd_rx_tx_tracking(const char * name)
 	report(name, us);
 }
 
+static void wivrn_udp_recv_batch(const char * name)
+{
+	wivrn::UDP rx, tx;
+	sockaddr_in6 a{.sin6_family = AF_INET6, .sin6_addr = in6addr_loopback};
+	rx.bind(a);
+	rx.set_receive_buffer_size(8 << 20);
+	socklen_t len = sizeof a;
+	getsockname(rx.get_fd(), (sockaddr *)&a, &len);
+	tx.connect(a);
+	std::array<uint8_t, 16> key{1, 2, 3};
+	std::array<uint8_t, 8> rh{4}, sh{5};
+	rx.set_aes_key_and_ivs(key, sh, rh);
+	tx.set_aes_key_and_ivs(key, rh, sh);
+	constexpr size_t kBatch = 20;
+	Bytes src = eye_data(1400, 17);
+	std::vector<Bytes> bufs(kBatch, src);
+	std::vector<wivrn::serialization_packet> pkts(kBatch);
+	std::vector<double> us;
+	for (int f = 0; f < warmup + frames; ++f)
+	{
+		for (size_t i = 0; i < kBatch; ++i)
+		{
+			memcpy(bufs[i].data(), src.data(), src.size());
+			pkts[i].clear();
+			pkts[i].write(std::span<uint8_t>(bufs[i]));
+		}
+		tx.send_many_raw(pkts);
+		// Wait briefly for loopback delivery of all kBatch datagrams so receive_raw() pulls the full batch.
+		for (int spin = 0; spin < 50; ++spin)
+		{
+			int avail = 0;
+			if (ioctl(rx.get_fd(), FIONREAD, &avail) == 0 && avail >= int(kBatch * src.size()))
+				break;
+			std::this_thread::sleep_for(std::chrono::microseconds(20));
+		}
+		size_t got = 0;
+		auto t0 = Clock::now();
+		while (got < kBatch)
+		{
+			if (auto p = rx.receive_raw(); not p.empty())
+			{
+				++got;
+				while (not rx.receive_pending().empty())
+					++got;
+			}
+			else
+			{
+				pollfd pfd{rx.get_fd(), POLLIN, 0};
+				if (poll(&pfd, 1, 20) <= 0)
+					break;
+			}
+		}
+		auto t1 = Clock::now();
+		if (f >= warmup and got == kBatch)
+			us.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
+	}
+	report(name, us);
+}
+
+static void wivrn_tcp_recv_small(const char * name)
+{
+	wivrn::TCPListener listener(0);
+	sockaddr_in6 a{};
+	socklen_t len = sizeof a;
+	getsockname(listener.get_fd(), (sockaddr *)&a, &len);
+	a.sin6_addr = in6addr_loopback;
+	wivrn::TCP tx(a);
+	auto [rx, peer] = listener.accept();
+	std::array<uint8_t, 16> key{1, 2, 3};
+	std::array<uint8_t, 16> iv_a{4, 5}, iv_b{6, 7};
+	tx.set_aes_key_and_ivs(key, iv_a, iv_b);
+	rx.set_aes_key_and_ivs(key, iv_b, iv_a);
+	constexpr size_t kPkts = 64;
+	Bytes src = eye_data(128, 31);
+	std::vector<Bytes> bufs(kPkts, src);
+	std::vector<wivrn::serialization_packet> pkts(kPkts);
+	std::vector<double> us;
+	for (int f = 0; f < warmup + frames; ++f)
+	{
+		for (size_t i = 0; i < kPkts; ++i)
+		{
+			memcpy(bufs[i].data(), src.data(), src.size());
+			pkts[i].clear();
+			pkts[i].write(std::span<uint8_t>(bufs[i]));
+		}
+		tx.send_many_raw(pkts);
+		size_t got = 0;
+		auto t0 = Clock::now();
+		while (got < kPkts)
+		{
+			if (auto p = rx.receive_raw(); not p.empty())
+			{
+				++got;
+				while (got < kPkts and not rx.receive_pending().empty())
+					++got;
+			}
+			else
+			{
+				pollfd pfd{rx.get_fd(), POLLIN, 0};
+				if (poll(&pfd, 1, 20) <= 0)
+					break;
+			}
+		}
+		auto t1 = Clock::now();
+		if (f >= warmup and got == kPkts)
+			us.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
+	}
+	report(name, us);
+}
+
 int main(int argc, char ** argv)
 {
 	int rounds = 1;
@@ -363,6 +474,8 @@ int main(int argc, char ** argv)
 	        {"udp_send_floor_147x1416B", [](const char * n) { udp_floor(n); }},
 	        {"wivrn_two_eyes_2x100KB_aes_serialized", [](const char * n) { wivrn_two_eyes(n, true); }},
 	        {"wivrn_two_eyes_2x100KB_aes_concurrent", [](const char * n) { wivrn_two_eyes(n, false); }},
+	        {"wivrn_udp_recv_20x1400B_aes128ctr", [](const char * n) { wivrn_udp_recv_batch(n); }},
+	        {"wivrn_tcp_recv_64x128B_aes128ctr", [](const char * n) { wivrn_tcp_recv_small(n); }},
 	        {"vd_tcp_frame_200KB_aes256cbc", [](const char * n) { vd_frame(n, true); }},
 	        {"vd_tcp_frame_200KB_plain", [](const char * n) { vd_frame(n, false); }},
 	        {"vd_audio_batch_8x1152B_aes256cbc", [](const char * n) { vd_audio_batch(n); }},

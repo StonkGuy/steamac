@@ -470,6 +470,31 @@ int main()
 			CHECK(std::abs(int(yl) - 54) <= 3);
 			CHECK(std::abs(int(yr) - 182) <= 3);
 			CVPixelBufferUnlockBaseAddress(sbs_out[0], kCVPixelBufferLock_ReadOnly);
+
+			// Exercise distinct signal events and varying fov/eye_x under vd_foveation (H1 + H2)
+			id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+			id<MTLSharedEvent> ev_wait = [dev newSharedEvent];
+			id<MTLSharedEvent> ev_sig0 = [dev newSharedEvent];
+			id<MTLSharedEvent> ev_sig1 = [dev newSharedEvent];
+			EyeCompositor::ComposeFence fence{
+				.wait_event = (__bridge void *)ev_wait,
+				.wait_value = 1,
+				.signal_event = {(__bridge void *)ev_sig0, (__bridge void *)ev_sig1},
+				.signal_value = {7, 9},
+			};
+			EyeFov varied_fov[2] = {{-0.81f, 0.65f, 0.72f, -0.88f}, {-0.65f, 0.81f, 0.72f, -0.88f}};
+			float varied_ex[2] = {-0.029f, 0.031f};
+			done = false;
+			ok_flag = false;
+			comp.compose_async(src, varied_fov, varied_ex, sbs_out, params, fence, [&](bool ok, int64_t) {
+				ok_flag = ok;
+				done = true;
+			});
+			ev_wait.signaledValue = 1;
+			comp.wait_idle();
+			CHECK(done and ok_flag);
+			CHECK(ev_sig0.signaledValue == 7 and ev_sig1.signaledValue == 9);
+
 			CVPixelBufferRelease(sbs_out[0]);
 			CFRelease(surf);
 		}

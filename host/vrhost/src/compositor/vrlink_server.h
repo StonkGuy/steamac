@@ -4,7 +4,9 @@
 // returns the images with VRL_RELEASE when done.
 #pragma once
 #include "eye_compositor.h"
+#include <array>
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -95,11 +97,14 @@ public:
 class CompositorBridge
 {
 public:
+	using AsyncDoneFn = void (*)(void * ctx, const LinkFrame & frame, bool ok, int64_t gpu_ns, bool superseded);
 	CompositorBridge(uint32_t out_w, uint32_t out_h, EyeEncoderSink & encoder, CompositorOptions = {});
+	~CompositorBridge();
 	const char * last_upscaler() const { return compositor.last_upscaler(); }
 	EyeCompositor::OutCacheStats out_cache_stats() const { return compositor.out_cache_stats(); }
 	void operator()(const LinkFrame & frame);
 	void submit_async(const LinkFrame & frame, std::function<void(bool ok, int64_t gpu_ns, bool superseded)> on_done);
+	void submit_async(const LinkFrame & frame, AsyncDoneFn on_done, void * ctx);
 	void drop_surfaces(std::span<const IOSurfaceID> sids) { compositor.drop_surfaces(sids); }
 	void wait_idle() { compositor.wait_idle(); }
 	// timings of the last frame (host ns)
@@ -112,9 +117,32 @@ public:
 	static void eye_offsets(const LinkFrame & frame, float eye_x[2]);
 
 private:
+	struct InflightSubmit
+	{
+		CompositorBridge * bridge = nullptr;
+		int slot = -1;
+		CVPixelBufferRef out[2]{};
+		std::array<std::shared_ptr<const FoveationParams>, 2> params{};
+		LinkFrame frame{};
+		int64_t t0 = 0;
+		std::function<void(bool ok, int64_t gpu_ns, bool superseded)> on_done_std;
+		AsyncDoneFn on_done_fn = nullptr;
+		void * on_done_ctx = nullptr;
+	};
+	static constexpr size_t kSubmitPool = 8;
+	std::mutex submit_mutex;
+	std::condition_variable submit_cv;
+	std::array<InflightSubmit, kSubmitPool> submit_pool{};
+	uint8_t submit_in_use = 0;
 	EyeCompositor compositor;
 	EyeEncoderSink & encoder;
 	mutable std::mutex timing_mutex;
 	Timing timing{};
+	InflightSubmit * acquire_submit();
+	void release_submit(InflightSubmit * s);
+	void submit_async_impl(const LinkFrame & frame,
+	                       std::function<void(bool ok, int64_t gpu_ns, bool superseded)> on_done_std,
+	                       AsyncDoneFn on_done_fn, void * on_done_ctx);
+	static void on_compose_done(void * ctx, bool ok, int64_t gpu_ns);
 };
 } // namespace vrhost

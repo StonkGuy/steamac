@@ -403,5 +403,30 @@ int main()
 		CHECK(f.idr);
 		CVPixelBufferRelease(buf);
 	}
+	// [H4] VtEncoder::encode(..., reuse_buf) overload preserves recycled buffer capacity
+	{
+		VtEncoder enc({.codec = EncoderConfig::Codec::hevc, .width = 640, .height = 704, .fps = 72, .bitrate_bps = 10'000'000});
+		CVPixelBufferRef buf = make_nv12(640, 704);
+		REQUIRE(buf);
+		TestPattern pattern;
+		std::vector<uint8_t> reuse;
+		reuse.reserve(256 * 1024);
+		const size_t cap0 = reuse.capacity();
+		const uint8_t * ptr0 = reuse.data();
+		pattern.render(buf, Pose{}, Fov{}, 101);
+		EncodedFrame f1 = enc.encode(buf, 0, true, VtEncoder::BitstreamFormat::annexb, std::move(reuse));
+		CHECK(not f1.annexb.empty());
+		CHECK(f1.annexb.capacity() >= cap0);
+		CHECK(f1.annexb.data() == ptr0);
+		CHECK(not annexb::split(f1.annexb).empty());
+
+		std::vector<uint8_t> recycled = std::move(f1.annexb);
+		pattern.render(buf, Pose{}, Fov{}, 102);
+		EncodedFrame f2 = enc.encode(buf, 13'888'888, false, VtEncoder::BitstreamFormat::annexb, std::move(recycled));
+		CHECK(not f2.annexb.empty());
+		CHECK(f2.annexb.data() == ptr0);
+		CHECK(not annexb::split(f2.annexb).empty());
+		CVPixelBufferRelease(buf);
+	}
 	return test_result("encoder");
 }

@@ -371,5 +371,81 @@ int main()
 		wivrn::deserialization_error err(huge);
 		CHECK(strlen(err.what()) < 4096 and strstr(err.what(), "1048576 bytes total") != nullptr);
 	}
+	// [M2] UDP batch receive (recvmsg_x / recvmmsg > 20 datagrams) & TCP buffer reuse
+	{
+		wivrn::UDP rx;
+		sockaddr_in6 rx_addr{.sin6_family = AF_INET6, .sin6_addr = in6addr_loopback};
+		rx.bind(rx_addr);
+		rx.set_receive_buffer_size(4 << 20);
+		socklen_t alen = sizeof rx_addr;
+		REQUIRE(getsockname(rx.get_fd(), (sockaddr *)&rx_addr, &alen) == 0);
+
+		wivrn::UDP tx;
+		tx.connect(rx_addr);
+		rx.set_aes_key_and_ivs(aes_key, send_header, recv_header);
+		tx.set_aes_key_and_ivs(aes_key, recv_header, send_header);
+
+		constexpr size_t burst = 40;
+		std::vector<Bytes> payloads, tx_bufs;
+		std::vector<wivrn::serialization_packet> pkts(burst);
+		payloads.reserve(burst);
+		tx_bufs.reserve(burst);
+		for (size_t i = 0; i < burst; ++i)
+		{
+			payloads.push_back(eye_data(256 + i * 7, uint32_t(500 + i)));
+			tx_bufs.push_back(payloads.back());
+			pkts[i].write(std::span<uint8_t>(tx_bufs.back()));
+		}
+		size_t total = tx.send_many_raw(pkts);
+		REQUIRE(total > 0);
+		size_t got_n = 0;
+		for (int polls = 0; got_n < burst && polls < 20;)
+		{
+			auto pkt = rx.receive_raw();
+			if (pkt.initial_buffer.empty())
+			{
+				pollfd pfd{rx.get_fd(), POLLIN, 0};
+				poll(&pfd, 1, 500);
+				++polls;
+				continue;
+			}
+			Bytes got(pkt.initial_buffer.begin(), pkt.initial_buffer.end());
+			CHECK(got == payloads[got_n]);
+			++got_n;
+		}
+		CHECK(got_n == burst);
+		CHECK(rx.receive_raw().initial_buffer.empty());
+
+		int lfd = socket(AF_INET6, SOCK_STREAM, 0);
+		REQUIRE(lfd >= 0);
+		sockaddr_in6 ta{.sin6_family = AF_INET6, .sin6_addr = in6addr_loopback};
+		REQUIRE(bind(lfd, (sockaddr *)&ta, sizeof ta) == 0 and listen(lfd, 1) == 0);
+		socklen_t tlen = sizeof ta;
+		getsockname(lfd, (sockaddr *)&ta, &tlen);
+		wivrn::TCP tcp_tx{ta};
+		int arfd = accept(lfd, nullptr, nullptr);
+		REQUIRE(arfd >= 0);
+		close(lfd);
+		wivrn::TCP tcp_rx{arfd};
+		tcp_tx.set_aes_key_and_ivs(aes_key, tcp_recv_iv, tcp_send_iv);
+		tcp_rx.set_aes_key_and_ivs(aes_key, tcp_send_iv, tcp_recv_iv);
+
+		for (size_t i = 0; i < 4; ++i)
+		{
+			Bytes msg = eye_data(12 * 1024 + i * 17, uint32_t(900 + i));
+			Bytes wire = msg;
+			wivrn::serialization_packet sp;
+			sp.write(std::span<uint8_t>(wire));
+			tcp_tx.send_raw(std::move(sp));
+			Bytes got;
+			while (got.empty())
+			{
+				auto pkt = tcp_rx.receive_raw();
+				if (!pkt.initial_buffer.empty())
+					got.assign(pkt.initial_buffer.begin(), pkt.initial_buffer.end());
+			}
+			CHECK(got == msg);
+		}
+	}
 	return test_result("wivrn_shards");
 }

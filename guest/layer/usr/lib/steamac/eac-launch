@@ -43,11 +43,13 @@ if [[ $enabled == 1 ]]; then
     export EAC_LAUNCHERDIR="${EAC_LAUNCHERDIR:-$compat_root/pfx/drive_c/users/steamuser/AppData/Roaming/EasyAntiCheat}"
     export PROTON_EAC_RUNTIME="${PROTON_EAC_RUNTIME:-$runtime}"
     export PROTON_USE_XALIA="${PROTON_USE_XALIA:-0}"
+    cpus=$(getconf _NPROCESSORS_ONLN)
     if [[ -z ${WINE_CPU_TOPOLOGY:-} ]]; then
-        cpus=$(getconf _NPROCESSORS_ONLN)
         topology=16:
         for ((i=0; i<16; i++)); do topology+="$((i % cpus)),"; done
         export WINE_CPU_TOPOLOGY=${topology%,}
+    fi
+    if [[ ${DXMT_CONFIG:-} != *d3d11.compilerThreads* ]]; then
         # Leave one P-core head-room for VRChat's main/render/audio threads during shader compile bursts.
         export DXMT_CONFIG="d3d11.compilerThreads = $((cpus > 2 ? cpus - 1 : 2))${DXMT_CONFIG:+;$DXMT_CONFIG}"
     fi

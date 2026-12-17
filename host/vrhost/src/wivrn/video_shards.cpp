@@ -66,12 +66,13 @@ size_t send_video_shards(control_socket * control, stream_socket * stream, th::v
 				shard.timing_info = timing;
 			}
 			shard.payload = {&*begin, size_t(next - begin)};
-			batch_shards[n] = shard;
+			batch_shards[n] = std::move(shard);
 			stream_socket::serialize(batch[n], batch_shards[n]);
 			batch_bytes += size_t(next - begin);
 			++n;
 			++shard.shard_idx;
 			shard.view_info.reset();
+			shard.timing_info.reset();
 			begin = next;
 		}
 		try

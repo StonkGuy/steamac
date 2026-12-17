@@ -2304,9 +2304,11 @@ host_call(struct wmtr_host *h, uint16_t call, uint8_t *params, const struct wmtr
 
     struct cb_fx_ent fx_ent;
     int has_fx = 0;
-    os_unfair_lock_lock(&fx_lock);
-    has_fx = cb_fx_take_locked((uint64_t)(uintptr_t)cb, &fx_ent);
-    os_unfair_lock_unlock(&fx_lock);
+    if (atomic_load_explicit(&fx_active_cb_count, memory_order_acquire)) {
+      os_unfair_lock_lock(&fx_lock);
+      has_fx = cb_fx_take_locked((uint64_t)(uintptr_t)cb, &fx_ent);
+      os_unfair_lock_unlock(&fx_lock);
+    }
 
     if (has_fx) {
       id<CAMetalDrawable> d = (id<CAMetalDrawable>)drawable;
@@ -2499,9 +2501,11 @@ host_call(struct wmtr_host *h, uint16_t call, uint8_t *params, const struct wmtr
     uint64_t cb_val = ((struct unixcall_generic_obj_noret *)params)->handle;
     struct fx_pending_real pr;
     int has_pr = 0;
-    wmtr_u_lock(&fx_lock);
-    has_pr = fx_pop_pending_locked(cb_val, &pr);
-    wmtr_u_unlock(&fx_lock);
+    if (atomic_load_explicit(&fx_active_cb_count, memory_order_acquire)) {
+      wmtr_u_lock(&fx_lock);
+      has_pr = fx_pop_pending_locked(cb_val, &pr);
+      wmtr_u_unlock(&fx_lock);
+    }
     if (has_pr) {
       if (st == STATUS_SUCCESS) {
         CAMetalLayer *layer = pr.layer;

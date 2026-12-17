@@ -651,17 +651,96 @@ CompositorBridge::CompositorBridge(uint32_t out_w, uint32_t out_h, EyeEncoderSin
 {
 }
 
+CompositorBridge::~CompositorBridge()
+{
+	compositor.wait_idle();
+}
+
+CompositorBridge::InflightSubmit * CompositorBridge::acquire_submit()
+{
+	std::unique_lock l(submit_mutex);
+	submit_cv.wait(l, [&] { return submit_in_use != 0xFF; });
+	int slot = __builtin_ctz(uint8_t(~submit_in_use));
+	submit_in_use |= uint8_t(1u << slot);
+	InflightSubmit * s = &submit_pool[size_t(slot)];
+	s->bridge = this;
+	s->slot = slot;
+	return s;
+}
+
+void CompositorBridge::release_submit(InflightSubmit * s)
+{
+	{
+		std::lock_guard l(submit_mutex);
+		if (s->slot >= 0)
+			submit_in_use &= uint8_t(~(1u << s->slot));
+		s->slot = -1;
+	}
+	submit_cv.notify_one();
+}
+
+void CompositorBridge::on_compose_done(void * ctx, bool ok, int64_t gpu_ns)
+{
+	auto * s = static_cast<InflightSubmit *>(ctx);
+	CompositorBridge * self = s->bridge;
+	int64_t t1 = now_ns();
+	if (!s->frame.ready_time)
+		s->frame.ready_time = std::max<int64_t>(s->frame.app_submit_time, t1 - std::max<int64_t>(gpu_ns, 0));
+	bool sup = false;
+	if (ok)
+		sup = self->encoder.encode_frame(s->out, s->frame, s->params.data());
+	int64_t t2 = now_ns();
+	{
+		std::lock_guard tl(self->timing_mutex);
+		self->timing = {t1 - s->t0, gpu_ns, t2 - t1};
+	}
+	for (auto & b: s->out)
+	{
+		if (b)
+		{
+			CVPixelBufferRelease(b);
+			b = nullptr;
+		}
+	}
+	s->params[0].reset();
+	s->params[1].reset();
+	auto done_std = std::move(s->on_done_std);
+	auto done_fn = s->on_done_fn;
+	void * done_ctx = s->on_done_ctx;
+	LinkFrame frame_copy = s->frame;
+	s->on_done_fn = nullptr;
+	s->on_done_ctx = nullptr;
+	s->bridge = nullptr;
+	self->release_submit(s);
+	if (done_fn)
+		done_fn(done_ctx, frame_copy, ok, gpu_ns, sup);
+	else if (done_std)
+		done_std(ok, gpu_ns, sup);
+}
+
 void CompositorBridge::eye_offsets(const LinkFrame & f, float eye_x[2])
 {
 	float d2 = 0;
 	for (int i = 4; i < 7; i++)
 		d2 += (f.pose[1][i] - f.pose[0][i]) * (f.pose[1][i] - f.pose[0][i]);
-	float half = std::sqrt(d2) / 2;
+	float half = float(std::lround(std::sqrt(d2) * 5e3f)) * 1e-4f;
 	eye_x[0] = -half;
 	eye_x[1] = half;
 }
 
 void CompositorBridge::submit_async(const LinkFrame & f, std::function<void(bool ok, int64_t gpu_ns, bool superseded)> on_done)
+{
+	submit_async_impl(f, std::move(on_done), nullptr, nullptr);
+}
+
+void CompositorBridge::submit_async(const LinkFrame & f, AsyncDoneFn on_done, void * ctx)
+{
+	submit_async_impl(f, {}, on_done, ctx);
+}
+
+void CompositorBridge::submit_async_impl(const LinkFrame & f,
+                                         std::function<void(bool ok, int64_t gpu_ns, bool superseded)> on_done_std,
+                                         AsyncDoneFn on_done_fn, void * on_done_ctx)
 {
 	const bool sbs = encoder.is_sbs();
 	CVPixelBufferRef out[2] = {encoder.acquire(0), sbs ? nullptr : encoder.acquire(1)};
@@ -670,11 +749,20 @@ void CompositorBridge::submit_async(const LinkFrame & f, std::function<void(bool
 		for (auto b: out)
 			if (b)
 				CVPixelBufferRelease(b);
-		if (on_done)
-			on_done(false, 0, false);
+		if (on_done_fn)
+			on_done_fn(on_done_ctx, f, false, 0, false);
+		else if (on_done_std)
+			on_done_std(false, 0, false);
 		return;
 	}
-	auto params = std::make_shared<std::array<std::shared_ptr<const FoveationParams>, 2>>();
+	InflightSubmit * s = acquire_submit();
+	s->out[0] = out[0];
+	s->out[1] = out[1];
+	s->params[0].reset();
+	s->params[1].reset();
+	s->frame = f;
+	for (auto & e: s->frame.eye)
+		e.surface = nullptr;
 	float eye_x[2];
 	eye_offsets(f, eye_x);
 	EyeCompositor::ComposeFence fence{
@@ -683,30 +771,11 @@ void CompositorBridge::submit_async(const LinkFrame & f, std::function<void(bool
 		{f.signal_event[0], f.signal_event[1]},
 		{f.signal_value[0], f.signal_value[1]},
 	};
-	LinkFrame f_copy = f;
-	for (auto & e: f_copy.eye)
-		e.surface = nullptr;
-	int64_t t0 = now_ns();
-	compositor.compose_async(f.eye, f.fov, eye_x, out, params->data(), fence,
-	                         [this, out, params, f_copy = std::move(f_copy), t0,
-	                          on_done = std::move(on_done)](bool ok, int64_t gpu_ns) mutable {
-		int64_t t1 = now_ns();
-		if (!f_copy.ready_time)
-			f_copy.ready_time = std::max<int64_t>(f_copy.app_submit_time, t1 - std::max<int64_t>(gpu_ns, 0));
-		bool sup = false;
-		if (ok)
-			sup = encoder.encode_frame(out, f_copy, params->data());
-		int64_t t2 = now_ns();
-		{
-			std::lock_guard tl(timing_mutex);
-			timing = {t1 - t0, gpu_ns, t2 - t1};
-		}
-		for (auto b: out)
-			if (b)
-				CVPixelBufferRelease(b);
-		if (on_done)
-			on_done(ok, gpu_ns, sup);
-	});
+	s->t0 = now_ns();
+	s->on_done_std = std::move(on_done_std);
+	s->on_done_fn = on_done_fn;
+	s->on_done_ctx = on_done_ctx;
+	compositor.compose_async(f.eye, f.fov, eye_x, s->out, s->params.data(), fence, &CompositorBridge::on_compose_done, s);
 }
 
 void CompositorBridge::operator()(const LinkFrame & f)

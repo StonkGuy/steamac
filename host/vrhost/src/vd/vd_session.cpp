@@ -439,10 +439,32 @@ struct VdSession::impl
 	std::mutex send_mutex;
 	std::condition_variable send_cv;
 	std::deque<Outgoing> send_queue;
+	std::mutex buf_pool_mutex;
+	std::vector<std::vector<uint8_t>> buf_pool;
 	bool sending = false;
 	ns last_drop_log = 0;
 	std::thread sender;
 	static constexpr size_t send_queue_max = 2; // frames waiting for the network before older ones are dropped
+	static constexpr size_t max_recycle_bufs = 4;
+	static constexpr size_t max_recycle_bytes = 4u << 20;
+	std::vector<uint8_t> take_buf()
+	{
+		std::lock_guard pl(buf_pool_mutex);
+		if (buf_pool.empty())
+			return {};
+		auto b = std::move(buf_pool.back());
+		buf_pool.pop_back();
+		return b;
+	}
+	void recycle_buf(std::vector<uint8_t> buf)
+	{
+		if (buf.capacity() == 0 or buf.capacity() > max_recycle_bytes)
+			return;
+		buf.clear();
+		std::lock_guard pl(buf_pool_mutex);
+		if (buf_pool.size() < max_recycle_bufs)
+			buf_pool.push_back(std::move(buf));
+	}
 	void sender_loop()
 	{
 		set_encode_thread_qos();
@@ -467,6 +489,8 @@ struct VdSession::impl
 					stats.idr_sent++;
 				stats.bytes_sent += n;
 			}
+			recycle_buf(std::move(o.bits[0]));
+			recycle_buf(std::move(o.bits[1]));
 			lock.lock();
 			sending = false;
 			send_cv.notify_all();
@@ -482,10 +506,12 @@ struct VdSession::impl
 		std::lock_guard lock(send_mutex);
 		// Drop stale queued video frames before sending the new VideoFormat header.
 		size_t dropped = 0;
-		std::erase_if(send_queue, [&](const Outgoing & item) {
+		std::erase_if(send_queue, [&](Outgoing & item) {
 			if (not item.fmt)
 			{
 				++dropped;
+				recycle_buf(std::move(item.bits[0]));
+				recycle_buf(std::move(item.bits[1]));
 				return true;
 			}
 			return false;
@@ -503,7 +529,11 @@ struct VdSession::impl
 	{
 		std::lock_guard lock(send_mutex);
 		if (o.gen != format_gen.load(std::memory_order_acquire))
+		{
+			recycle_buf(std::move(o.bits[0]));
+			recycle_buf(std::move(o.bits[1]));
 			return true; // encoded for a superseded format: discard cleanly
+		}
 		size_t video_queued = 0;
 		for (const auto & item: send_queue)
 			if (not item.fmt)
@@ -511,10 +541,12 @@ struct VdSession::impl
 		if (video_queued >= send_queue_max)
 		{
 			size_t dropped = 0;
-			std::erase_if(send_queue, [&](const Outgoing & item) {
+			std::erase_if(send_queue, [&](Outgoing & item) {
 				if (not item.fmt)
 				{
 					++dropped;
+					recycle_buf(std::move(item.bits[0]));
+					recycle_buf(std::move(item.bits[1]));
 					return true;
 				}
 				return false;
@@ -523,6 +555,8 @@ struct VdSession::impl
 			if (not o.idr)
 			{
 				stats.frames_dropped++;
+				recycle_buf(std::move(o.bits[0]));
+				recycle_buf(std::move(o.bits[1]));
 				return false;
 			}
 		}
@@ -1336,6 +1370,10 @@ void VdSession::stop()
 		p->send_queue.clear();
 		p->send_cv.notify_all();
 	}
+	{
+		std::lock_guard pl(p->buf_pool_mutex);
+		p->buf_pool.clear();
+	}
 	if (p->sender.joinable())
 		p->sender.join();
 	std::vector<std::unique_ptr<impl::Task>> readers;
@@ -1502,7 +1540,8 @@ void VdSession::submit(const Frame & f)
 	{
 		try
 		{
-			out[0] = p->encoders[0]->encode(buf[0], pts, idr, fmt);
+			auto reuse0 = p->take_buf();
+			out[0] = p->encoders[0]->encode(buf[0], pts, idr, fmt, std::move(reuse0));
 		}
 		catch (...)
 		{
@@ -1511,9 +1550,11 @@ void VdSession::submit(const Frame & f)
 	}
 	else
 	{
+		auto reuse0 = p->take_buf();
+		auto reuse1 = p->take_buf();
 		err = p->eye_worker.run_parallel(
-		        [&] { out[1] = p->encoders[1]->encode(buf[1], pts, idr, fmt); },
-		        [&] { out[0] = p->encoders[0]->encode(buf[0], pts, idr, fmt); });
+		        [&] { out[1] = p->encoders[1]->encode(buf[1], pts, idr, fmt, std::move(reuse1)); },
+		        [&] { out[0] = p->encoders[0]->encode(buf[0], pts, idr, fmt, std::move(reuse0)); });
 	}
 	for (auto b: buf)
 		if (b)
@@ -1525,6 +1566,8 @@ void VdSession::submit(const Frame & f)
 	}
 	if (out[0].annexb.empty() or (not sbs and out[1].annexb.empty()))
 	{
+		p->recycle_buf(std::move(out[0].annexb));
+		p->recycle_buf(std::move(out[1].annexb));
 		p->idr_pending = true;
 		return;
 	}

@@ -454,10 +454,32 @@ struct WivrnSession::impl
 		std::mutex mutex;
 		std::condition_variable cv;
 		std::deque<SendJob> queue;
+		std::mutex pool_mutex;
+		std::vector<std::vector<uint8_t>> recycle_pool;
 		bool running = false;
 		std::thread thread;
 		static constexpr size_t max_queue = 4;
+		static constexpr size_t max_recycle_bufs = 4;
+		static constexpr size_t max_recycle_bytes = 4u << 20;
 
+		std::vector<uint8_t> take_buf()
+		{
+			std::lock_guard pl(pool_mutex);
+			if (recycle_pool.empty())
+				return {};
+			auto b = std::move(recycle_pool.back());
+			recycle_pool.pop_back();
+			return b;
+		}
+		void recycle_buf(std::vector<uint8_t> buf)
+		{
+			if (buf.capacity() == 0 or buf.capacity() > max_recycle_bytes)
+				return;
+			buf.clear();
+			std::lock_guard pl(pool_mutex);
+			if (recycle_pool.size() < max_recycle_bufs)
+				recycle_pool.push_back(std::move(buf));
+		}
 		void start(WivrnSession::impl * o)
 		{
 			std::lock_guard l(mutex);
@@ -476,17 +498,29 @@ struct WivrnSession::impl
 				running = false;
 				queue.clear();
 			}
+			{
+				std::lock_guard pl(pool_mutex);
+				recycle_pool.clear();
+			}
 			cv.notify_all();
 			if (thread.joinable())
 				thread.join();
 		}
 		void clear()
 		{
-			std::lock_guard l(mutex);
-			queue.clear();
+			{
+				std::lock_guard l(mutex);
+				queue.clear();
+			}
+			{
+				std::lock_guard pl(pool_mutex);
+				recycle_pool.clear();
+			}
 		}
 		void enqueue(SendJob job)
 		{
+			std::vector<uint8_t> drop_bits[2];
+			size_t n_drop = 0;
 			{
 				std::lock_guard l(mutex);
 				if (not running)
@@ -495,15 +529,19 @@ struct WivrnSession::impl
 				{
 					const uint64_t drop_idx = queue.front().shard.frame_idx;
 					owner->idr[queue.front().eye].request();
+					drop_bits[n_drop++] = std::move(queue.front().bits);
 					queue.pop_front();
 					if (not queue.empty() and queue.front().shard.frame_idx == drop_idx)
 					{
 						owner->idr[queue.front().eye].request();
+						drop_bits[n_drop++] = std::move(queue.front().bits);
 						queue.pop_front();
 					}
 				}
 				queue.push_back(std::move(job));
 			}
+			for (size_t i = 0; i < n_drop; ++i)
+				recycle_buf(std::move(drop_bits[i]));
 			cv.notify_one();
 		}
 		void loop()
@@ -520,24 +558,28 @@ struct WivrnSession::impl
 					job = std::move(queue.front());
 					queue.pop_front();
 				}
-				std::shared_lock sockets(owner->sockets_mutex);
-				control_socket * ctl;
-				stream_socket * strm;
 				{
-					std::lock_guard lock(owner->cnx_mutex);
-					ctl = owner->control.get();
-					strm = owner->stream.get();
+					std::shared_lock sockets(owner->sockets_mutex);
+					control_socket * ctl;
+					stream_socket * strm;
+					{
+						std::lock_guard lock(owner->cnx_mutex);
+						ctl = owner->control.get();
+						strm = owner->stream.get();
+					}
+					if (ctl)
+					{
+						bool on_control = not strm or owner->cfg.tcp_only;
+						job.timing.send_begin = owner->clock.to_headset(now_ns());
+						owner->stats.bytes_sent += send_video_shards(ctl, on_control ? nullptr : strm, job.shard, job.bits,
+						                                             job.timing, [this] { return owner->clock.to_headset(now_ns()); });
+						if (job.eye == 0)
+							owner->stats.frames_sent++;
+						if (job.idr)
+							owner->stats.idr_sent++;
+					}
 				}
-				if (not ctl)
-					continue;
-				bool on_control = not strm or owner->cfg.tcp_only;
-				job.timing.send_begin = owner->clock.to_headset(now_ns());
-				owner->stats.bytes_sent += send_video_shards(ctl, on_control ? nullptr : strm, job.shard, job.bits,
-				                                             job.timing, [this] { return owner->clock.to_headset(now_ns()); });
-				if (job.eye == 0)
-					owner->stats.frames_sent++;
-				if (job.idr)
-					owner->stats.idr_sent++;
+				recycle_buf(std::move(job.bits));
 			}
 		}
 	} video_sender;
@@ -1094,7 +1136,8 @@ void WivrnSession::impl::handle(fh::packets && packet)
 					        return v;
 				        return {0, 0, 0};
 			        };
-			        std::vector<TrackedPose> poses;
+			        std::array<TrackedPose, size_t(Device::count)> poses{};
+			        size_t n_poses = 0;
 			        for (auto & dp: pkt.device_poses)
 			        {
 				        bool ok;
@@ -1115,7 +1158,8 @@ void WivrnSession::impl::handle(fh::packets && packet)
 				        };
 				        if (tp.orientation_valid)
 					        history[size_t(d)].add(tp);
-				        poses.push_back(tp);
+				        if (n_poses < poses.size())
+					        poses[n_poses++] = tp;
 			        }
 			        {
 				        std::lock_guard lock(view_mutex);
@@ -1131,8 +1175,8 @@ void WivrnSession::impl::handle(fh::packets && packet)
 						        view_fov[i] = vf;
 				        }
 			        }
-			        if (listener and not poses.empty())
-				        listener->on_tracking(poses);
+			        if (listener and n_poses > 0)
+				        listener->on_tracking({poses.data(), n_poses});
 		        }
 		        else if constexpr (std::is_same_v<T, fh::feedback>)
 		        {
@@ -1155,7 +1199,8 @@ void WivrnSession::impl::handle(fh::packets && packet)
 		        {
 			        if (listener)
 			        {
-				        std::vector<InputValue> v;
+				        thread_local std::vector<InputValue> v;
+				        v.clear();
 				        for (auto & i: pkt.values)
 					        v.push_back({uint32_t(i.id), i.value, clock.from_headset(i.last_change_time)});
 				        listener->on_input(v);
@@ -1381,7 +1426,8 @@ void WivrnSession::impl::send_frame_eye(int eye, const Frame & f, uint64_t wire,
 			idr_frame = true;
 		try
 		{
-			out = enc->encode(buf, f.display_time, idr_frame);
+			auto reuse = video_sender.take_buf();
+			out = enc->encode(buf, f.display_time, idr_frame, std::move(reuse));
 		}
 		catch (...)
 		{
@@ -1394,6 +1440,7 @@ void WivrnSession::impl::send_frame_eye(int eye, const Frame & f, uint64_t wire,
 			last_idr_ns[eye] = now;
 		if (out.annexb.empty())
 		{
+			video_sender.recycle_buf(std::move(out.annexb));
 			idr[eye].request();
 			return; // dropped by the encoder
 		}
