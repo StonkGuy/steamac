@@ -45,7 +45,8 @@ else
 fi
 
 # Release Steam-mode build: no tests, thunks or FEXConfig, Apple Silicon CPU tuning + LTO, module scanning off for clang 19.
-cmake -S . -B build-steam -G Ninja \
+set -- \
+  -S . -B build-steam -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_C_COMPILER=clang \
   -DCMAKE_CXX_COMPILER=clang++ \
@@ -53,12 +54,34 @@ cmake -S . -B build-steam -G Ninja \
   -DBUILD_TESTING=OFF \
   -DBUILD_THUNKS=OFF \
   -DBUILD_FEXCONFIG=OFF \
-  -DENABLE_LTO=ON \
   -DUSE_LINKER=lld \
   -DENABLE_ASSERTIONS=OFF \
   -DTUNE_CPU=apple-m1 \
   -DCMAKE_CXX_SCAN_FOR_MODULES=OFF \
   -DCMAKE_INSTALL_PREFIX=/usr
+if command -v llvm-ar >/dev/null 2>&1 && command -v llvm-ranlib >/dev/null 2>&1; then
+  set -- "$@" -DENABLE_LTO=ON
+elif command -v ar >/dev/null 2>&1 && command -v ranlib >/dev/null 2>&1 &&
+     [ -e /usr/lib/bfd-plugins/LLVMgold.so ]; then
+  # SteamOS ships clang + lld + LLVMgold.so without llvm-ar/llvm-ranlib; CMake's IPO rule
+  # needs explicit ar/ranlib overrides so CMAKE_*_COMPILER_AR does not resolve to *-NOTFOUND.
+  AR_BIN=$(command -v ar)
+  RANLIB_BIN=$(command -v ranlib)
+  set -- "$@" \
+    -DENABLE_LTO=ON \
+    "-DCMAKE_C_COMPILER_AR=$AR_BIN" \
+    "-DCMAKE_CXX_COMPILER_AR=$AR_BIN" \
+    "-DCMAKE_ASM_COMPILER_AR=$AR_BIN" \
+    "-DCMAKE_C_COMPILER_RANLIB=$RANLIB_BIN" \
+    "-DCMAKE_CXX_COMPILER_RANLIB=$RANLIB_BIN" \
+    "-DCMAKE_ASM_COMPILER_RANLIB=$RANLIB_BIN"
+else
+  set -- "$@" -DENABLE_LTO=OFF
+fi
+if grep -q 'COMPILER_AR-NOTFOUND' build-steam/CMakeCache.txt 2>/dev/null; then
+  rm -f build-steam/CMakeCache.txt
+fi
+cmake "$@"
 
 # Build and stage only the Runtime tools Valve ships, stripping staged copies.
 cmake --build build-steam --target FEX FEXBash FEXGetConfig FEXOfflineCompiler FEXServer FEXServerManager FEXpidof FEXCompatTool \
