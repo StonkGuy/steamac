@@ -319,7 +319,7 @@ class GameSetupTests(unittest.TestCase):
         topology, config = result.stdout.splitlines()
         cpus = int(subprocess.run(["getconf", "_NPROCESSORS_ONLN"], text=True, capture_output=True).stdout)
         self.assertTrue(topology.startswith("16:"))
-        self.assertEqual(config, "d3d11.compilerThreads = %d;d3d11.metalSpatialUpscaleFactor = 1.5" % (cpus * 2))
+        self.assertEqual(config, "d3d11.compilerThreads = %d;d3d11.metalSpatialUpscaleFactor = 1.5" % max(2, cpus - 1))
         # a topology the user set is theirs: neither it nor DXMT's pool is touched
         env["WINE_CPU_TOPOLOGY"] = "4:0,1,2,3"
         result = subprocess.run(["bash", str(RUN), "438100", *show], env=env, text=True, capture_output=True)

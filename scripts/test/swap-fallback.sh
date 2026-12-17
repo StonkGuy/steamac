@@ -7,7 +7,7 @@
 #   reboot   file exists, not in use: enabled without a new mkswap
 #   space    less than 3x the size free on /home: no file, no swapon
 #   off      steamac.swap_fallback=0: an active file is turned off and removed
-#   units    the service is enabled and runs the script once; zram0 = RAM size with zstd, above the file's priority
+#   units    the service is enabled and runs the script once; zram0 = RAM size with lz4, above the file's priority
 # usage: scripts/test/swap-fallback.sh
 set -u
 R=$(cd "$(dirname "$0")/../.." && pwd)/guest/layer
@@ -67,7 +67,7 @@ grep -qx 'Type=oneshot' "$U/steamac-swap-fallback.service" && grep -qx 'ExecStar
     || fail units "service does not run the script once"
 grep -qx 'RequiresMountsFor=/home' "$U/steamac-swap-fallback.service" || fail units "service may run before /home is mounted"
 Z=$R/usr/lib/systemd/zram-generator.conf.d/50-steamac.conf
-grep -qx '\[zram0\]' "$Z" && grep -qx 'zram-size = ram' "$Z" && grep -qx 'compression-algorithm = zstd' "$Z" \
+grep -qx '\[zram0\]' "$Z" && grep -qx 'zram-size = ram' "$Z" && grep -qx 'compression-algorithm = lz4' "$Z" \
     || fail units "zram drop-in"
 grep -q 'swap-priority' "$Z" && fail units "zram drop-in changes the priority (must stay above the file's 10)"
 [ -x "$S" ] && bash -n "$S" || fail units "script not executable or invalid"

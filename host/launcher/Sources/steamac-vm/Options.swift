@@ -24,7 +24,7 @@ struct Options {
     /// virtio_snd.msg_timeout_ms: the CoreAudio backend starts a capture stream synchronously on the
     /// control queue; opening the Mac microphone can take longer than the guest driver's 1 s default,
     /// the guest then abandons PCM_START, PipeWire is killed by systemd and games freeze (VRChat).
-    var cmdline = "console=hvc0 loglevel=4 rootwait virtio_snd.msg_timeout_ms=10000"
+    var cmdline = "console=hvc0 loglevel=4 rootwait virtio_snd.msg_timeout_ms=10000 idle_poll_us=200 audit=0 zswap.enabled=0"
     var disks: [DiskSpec] = []
     /// --share DIR / Settings > Advanced "Shared folder": a Mac folder exposed to the guest as the
     /// virtio-fs device tagged `Options.shareTag` (VM.init). nil = no share.
