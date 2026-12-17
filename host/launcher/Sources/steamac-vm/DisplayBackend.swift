@@ -262,6 +262,19 @@ final class Scanout {
         }
     }
 
+    func takeLastPresented() -> TakenFrame? {
+        locked {
+            guard let i = lastPresented, buffers.indices.contains(i) else { return nil }
+            if ready == i {
+                ready = nil
+                damage = nil
+                fullDamage = false
+            }
+            displaying = i
+            return TakenFrame(buffer: buffers[i], damage: nil, generation: generation)
+        }
+    }
+
     func release(_ frame: TakenFrame) {
         locked {
             if frame.generation == generation { displaying = nil }

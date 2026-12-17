@@ -166,7 +166,19 @@ final class Presenter: DisplaySink {
     private weak var _view: VMView?
     var view: VMView? {
         get { lock.withLock { _view } }
-        set { lock.withLock { _view = newValue } }
+        set {
+            let previous = lock.withLock { () -> VMView? in
+                let old = _view
+                _view = newValue
+                return old
+            }
+            if previous !== newValue {
+                previous?.onUncoverScanout = nil
+                newValue?.onUncoverScanout = { [weak self] force in
+                    self?.reuploadLastPresented(force: force)
+                }
+            }
+        }
     }
     var onScanoutResize: ((Int, Int) -> Void)?
     private let lock = OSAllocatedUnfairLock()
@@ -233,6 +245,7 @@ final class Presenter: DisplaySink {
         guard let f = scanout.take() else { return }
         let skip = (targetView?.shouldSkipScanoutDraw ?? false) && streamCb == nil && !hasNextCb
         if skip {
+            renderer.markSkippedUpload()
             scanout.release(f)
             lock.withLock { _framesShown &+= 1 }
             return
@@ -265,6 +278,28 @@ final class Presenter: DisplaySink {
             DispatchQueue.main.async {
                 streamCb?()
                 nextCb?()
+            }
+        }
+    }
+
+    func reuploadLastPresented(force: Bool = false) {
+        renderQueue.async { [weak self] in
+            guard let self else { return }
+            guard force || self.renderer.needsReuploadOnUncover else { return }
+            let (targetView, streamCb) = self.lock.withLock { (_view, _onStreamFrame) }
+            if (targetView?.shouldSkipScanoutDraw ?? false) && streamCb == nil { return }
+            guard let f = self.scanout.take() ?? self.scanout.takeLastPresented() else { return }
+            self.renderer.upload(f)
+            self.scanout.release(f)
+            if let targetView, !targetView.shouldSkipScanoutDraw {
+                self.renderer.draw(to: targetView.metalLayer)
+            }
+            if let streamCb {
+                if Thread.isMainThread {
+                    streamCb()
+                } else {
+                    DispatchQueue.main.async { streamCb() }
+                }
             }
         }
     }
@@ -314,6 +349,7 @@ final class VMView: NSView {
     /// when not promoted into D2D Metal cursor mode.
     private let cursorLayer = CALayer()
     var onStreamChange: (() -> Void)?
+    var onUncoverScanout: ((Bool) -> Void)?
     private var streamLayerPolicies: [CAMetalLayer: Bool] = [:]
     private(set) var attachedGameLayers: [CAMetalLayer] = []
     private(set) var promotedGameLayer: CAMetalLayer?
@@ -334,8 +370,15 @@ final class VMView: NSView {
         let covered = promotedGameLayer != nil
             || (gameLayersVisible && !streamCaptureActive && activeGameLayer != nil)
         let skip = covered && !streamCaptureActive
-        skipScanoutLock.withLock { $0 = skip }
-        renderer.setCoveredByGameLayer(skip)
+        let wasSkipping = skipScanoutLock.withLock { state -> Bool in
+            let old = state
+            state = skip
+            return old
+        }
+        let needsReupload = renderer.setCoveredByGameLayer(skip)
+        if !skip && (wasSkipping || needsReupload) {
+            onUncoverScanout?(needsReupload)
+        }
     }
 
     /// All game CAMetalLayers currently associated with this view (promoted, attached, or sublayer).

@@ -44,13 +44,11 @@ else
   git submodule update --init --recursive --depth 1
 fi
 
-# Release Steam-mode build: no tests, thunks or FEXConfig, Apple Silicon CPU tuning + ThinLTO, module scanning off for clang 19.
+# Release Steam-mode build: no tests, thunks or FEXConfig, Apple Silicon CPU tuning + LTO, module scanning off for clang 19.
 cmake -S . -B build-steam -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_C_COMPILER=clang \
   -DCMAKE_CXX_COMPILER=clang++ \
-  -DCMAKE_C_FLAGS_RELEASE="-O3 -flto=thin" \
-  -DCMAKE_CXX_FLAGS_RELEASE="-O3 -flto=thin -fomit-frame-pointer" \
   -DBUILD_STEAM_SUPPORT=ON \
   -DBUILD_TESTING=OFF \
   -DBUILD_THUNKS=OFF \

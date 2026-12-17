@@ -375,7 +375,6 @@ struct builder {
   struct stage stages[MAX_STAGE]; int n_stage;
   int force_sync;
   int low_priority;
-  int no_batch;
   int error;
 };
 static __thread struct builder B;
@@ -407,7 +406,7 @@ b_grow(uint32_t need) {
 
 static void
 b_begin(const void *params, uint32_t size) {
-  B.len = 0; B.n_reloc = 0; B.n_out = 0; B.n_stage = 0; B.force_sync = 0; B.low_priority = 0; B.no_batch = 0; B.error = 0;
+  B.len = 0; B.n_reloc = 0; B.n_out = 0; B.n_stage = 0; B.force_sync = 0; B.low_priority = 0; B.error = 0;
   B.params_size = size;
   uint32_t o = b_grow(size ? size : 8);
   memset(B.buf + o, 0, WMTR_ALIGN8(size ? size : 8));
@@ -528,15 +527,14 @@ static __thread struct async_batch AB;
 
 static int
 is_batchable_async(uint16_t call, uint16_t extra_flags) {
-  if (!async_batch_on || (extra_flags & WMTR_F_CONTROL) || B.n_stage || B.no_batch) return 0;
+  if (!async_batch_on || (extra_flags & WMTR_F_CONTROL) || B.n_stage) return 0;
   switch (call) {
-  case 1:
-  case 10: case 11: case 17:
-  case 30: case 31: case 32: case 33:
+  case 30: case 31: case 32:
+    return client_handles && (extra_flags & WMTR_F_CLIENT_HANDLE);
+  case 33:
   case 36: case 37: case 38:
-  case 58: case 59: case 66:
-  case 86: case 87: case 102:
-  case 133: case 134: case 135:
+  case 58: case 59:
+  case 86: case 87:
     return 1;
   default:
     return 0;
@@ -1796,7 +1794,6 @@ entry_untraced(uint16_t call, void *params) {
       if (ready) atomic_fetch_add_explicit(&layer_gen, 1, memory_order_release);
     }
     b_begin(params, 8);
-    if (call == 1 && (ready || (h & WMTR_HANDLE_POOL))) B.no_batch = 1;
     NTSTATUS st = send_built(call, 0, params, 8);
     if (ready) atomic_fetch_add_explicit(&layer_gen, 1, memory_order_release);
     return st;

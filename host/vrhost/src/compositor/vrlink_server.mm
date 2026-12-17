@@ -208,7 +208,7 @@ struct VrLinkServer::impl
 			} raw;
 		} m{};
 		bool found_sc = (want_sc_id == 0);
-		int tries = want_sc_id ? 16 : 8;
+		int tries = want_sc_id ? 16 : 32;
 		while (tries-- > 0)
 		{
 			memset(&m, 0, sizeof m);
@@ -383,6 +383,8 @@ struct VrLinkServer::impl
 						fprintf(stderr, "vrhost: vrlink version %u, expected %u\n", u.hello.version, VRL_VERSION);
 						break;
 					}
+					drain_mach(0, nullptr);
+					events.clear();
 					send_hello();
 					if (other)
 						other(&u, size_t(n));

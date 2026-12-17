@@ -39,6 +39,9 @@ final class Renderer {
     private var linearCache: [ObjectIdentifier: MTLTexture] = [:]
     private var pinnedBuffer: FrameBuffer?
     private var coveredByGameLayer = false
+    private var needsFullUpload = false
+    var needsReuploadOnUncover: Bool { stateLock.withLock { needsFullUpload } }
+    func markSkippedUpload() { stateLock.withLock { needsFullUpload = true } }
     /// Slot the draw path samples: the one `upload` wrote most recently.
     private var currentSlot = 0
     /// Monotonic per-draw counter stamped into the slot a command buffer samples.
@@ -262,11 +265,12 @@ final class Renderer {
             setPinnedBufferLocked(b)
             slots[chosen].texture = linearTex
             slots[chosen].user = nil
+            needsFullUpload = false
             stateLock.unlock()
             return
         }
 
-        var full = frame.damage == nil
+        var full = frame.damage == nil || needsFullUpload
         let curTex = slots.indices.contains(currentSlot) ? slots[currentSlot].texture : nil
         var purged = false
         if let _ = curTex, slots.indices.contains(currentSlot), slots[currentSlot].isVolatile {
@@ -316,6 +320,7 @@ final class Renderer {
             }
         }
         slots[chosen].user = nil
+        needsFullUpload = false
         let targetTex = slots[chosen].texture
         stateLock.unlock()
 
@@ -338,9 +343,16 @@ final class Renderer {
         guard let cb = queue.makeCommandBuffer() else { return }
         stateLock.withLock {
             let idx = slots.indices.contains(currentSlot) ? currentSlot : -1
-            let tex = idx >= 0 ? slots[idx].texture : nil
+            var tex = idx >= 0 ? slots[idx].texture : nil
+            if idx >= 0, slots[idx].isVolatile {
+                slots[idx].isVolatile = false
+                if slots[idx].texture.setPurgeableState(.nonVolatile) == .empty {
+                    tex = nil
+                    needsFullUpload = true
+                }
+            }
             guard encode(cb, tex) else { return }
-            if idx >= 0 {
+            if idx >= 0, tex != nil {
                 slots[idx].user = cb
                 slots[idx].backingBuffer?.markGPUUse(cb)
                 useSeq += 1
@@ -363,6 +375,7 @@ final class Renderer {
             linearCache.removeAll()
             currentSlot = 0
             textureGeneration = -1
+            needsFullUpload = false
             releaseScaler()
         }
     }
@@ -380,16 +393,28 @@ final class Renderer {
         return CGRect(x: bounds.minX + (bounds.width - w) / 2, y: bounds.minY + (bounds.height - h) / 2, width: w, height: h)
     }
 
-    func setCoveredByGameLayer(_ covered: Bool) {
+    @discardableResult
+    func setCoveredByGameLayer(_ covered: Bool) -> Bool {
         stateLock.withLock {
-            guard covered != coveredByGameLayer else { return }
+            guard covered != coveredByGameLayer else { return false }
             coveredByGameLayer = covered
-            guard covered else { return }
-            releaseScaler()
-            for i in slots.indices where slots[i].backingBuffer == nil && !slots[i].busy && !slots[i].isVolatile {
-                _ = slots[i].texture.setPurgeableState(.volatile)
-                slots[i].isVolatile = true
+            if covered {
+                releaseScaler()
+                for i in slots.indices where slots[i].backingBuffer == nil && !slots[i].busy && !slots[i].isVolatile {
+                    _ = slots[i].texture.setPurgeableState(.volatile)
+                    slots[i].isVolatile = true
+                }
+                return false
             }
+            var purged = false
+            if slots.indices.contains(currentSlot), slots[currentSlot].isVolatile {
+                slots[currentSlot].isVolatile = false
+                if slots[currentSlot].texture.setPurgeableState(.nonVolatile) == .empty {
+                    purged = true
+                    needsFullUpload = true
+                }
+            }
+            return needsFullUpload || purged
         }
     }
 
@@ -445,6 +470,7 @@ final class Renderer {
             slots[currentSlot].isVolatile = false
             if slots[currentSlot].texture.setPurgeableState(.nonVolatile) == .empty {
                 srcTexture = nil
+                needsFullUpload = true
             }
         }
         var source = srcTexture, vp = MTLViewport(), nearestSampling = false

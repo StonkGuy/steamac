@@ -3287,9 +3287,7 @@ execute_opts(struct wmtr_host *h, uint8_t *rec, uint32_t len, int inline_exec, s
         if (rel && rel->release_before_slow_call && !(r->h.flags & WMTR_F_CLIENT_HANDLE))
           exec_release_once(h, rel);
         uint16_t scall = r->h.call;
-        int skip_jmp = (scall == 10 || scall == 75 || scall == 78 || scall == 80 ||
-                        ((scall == 0 || scall == 1) && is_vpool(h, *(const uint64_t *)payload)) ||
-                        (object_checks(h) && scall == 103));
+        int skip_jmp = (scall == 10 || (scall == 0 && is_vpool(h, *(const uint64_t *)payload)));
         sigjmp_buf jb;
         void * volatile arp = NULL;
         int jmp_rc = skip_jmp ? 0 : sigsetjmp(jb, 0);

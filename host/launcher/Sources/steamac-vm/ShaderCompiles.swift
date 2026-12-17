@@ -59,6 +59,10 @@ final class ShaderCompileMonitor {
         self.sample = sample
     }
 
+    deinit {
+        stop()
+    }
+
     /// The loaded driver's counters, nil without one that counts. virglrenderer opens the driver
     /// named by VKR_VULKAN_DRIVER (VM.start) RTLD_LOCAL with the first Venus context, after this
     /// starts, so RTLD_DEFAULT does not see it: take its handle (RTLD_NOLOAD) on every call. A

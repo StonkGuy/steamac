@@ -827,7 +827,7 @@ void EyeCompositor::compose_async(const EyeSource src_in[2], const EyeFov fov[2]
 		const MTLSize tg = MTLSizeMake(16, 8, 1);
 		const MTLSize grid_quad = MTLSizeMake(((p->out_w + 1u) / 2u + 15u) / 16u, ((p->out_h + 1u) / 2u + 7u) / 8u, 1);
 
-		auto encode_eye = [&](int e, id<MTLCommandBuffer> cb, id<MTLComputeCommandEncoder> shared_ce) {
+		auto encode_eye = [&](int e, id<MTLCommandBuffer> cb, id<MTLComputeCommandEncoder> shared_ce) -> bool {
 			id<MTLTexture> src_tex = in[e];
 			id<MTLTexture> src_raw_tex = in_raw[e];
 			bool is_srgb = input_is_srgb[e];
@@ -854,6 +854,8 @@ void EyeCompositor::compose_async(const EyeSource src_in[2], const EyeFov fov[2]
 						cd.usage = p->crop_usage[e];
 						cd.storageMode = MTLStorageModePrivate;
 						p->crop[e] = [p->dev newTextureWithDescriptor:cd];
+						if (!p->crop[e])
+							return false;
 					}
 					id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
 					[be copyFromTexture:src_tex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(es.x, es.y, 0)
@@ -947,6 +949,7 @@ void EyeCompositor::compose_async(const EyeSource src_in[2], const EyeFov fov[2]
 			[ce dispatchThreadgroups:grid_quad threadsPerThreadgroup:tg];
 			if (!shared_ce)
 				[ce endEncoding];
+			return true;
 		};
 
 		CVPixelBufferRef keep_out[2] = {
@@ -1021,12 +1024,20 @@ void EyeCompositor::compose_async(const EyeSource src_in[2], const EyeFov fov[2]
 				[cb0 encodeWaitForEvent:wait_ev value:fence.wait_value];
 				[cb1 encodeWaitForEvent:wait_ev value:fence.wait_value];
 			}
-			encode_eye(0, cb0, nil);
-			if (sig_ev[0] && fence.signal_value[0])
+			bool encoded = encode_eye(0, cb0, nil);
+			if (encoded && sig_ev[0] && fence.signal_value[0])
 				[cb0 encodeSignalEvent:sig_ev[0] value:fence.signal_value[0]];
-			encode_eye(1, cb1, nil);
-			if (sig_ev[1] && fence.signal_value[1])
+			encoded = encoded && encode_eye(1, cb1, nil);
+			if (encoded && sig_ev[1] && fence.signal_value[1])
 				[cb1 encodeSignalEvent:sig_ev[1] value:fence.signal_value[1]];
+			if (!encoded)
+			{
+				auto d = std::move(sc->done);
+				sc->release_resources();
+				if (d)
+					d(false, 0);
+				return;
+			}
 			p->used.store(used, std::memory_order_relaxed);
 			for (id<MTLCommandBuffer> cb: {cb0, cb1})
 			{
@@ -1068,17 +1079,24 @@ void EyeCompositor::compose_async(const EyeSource src_in[2], const EyeFov fov[2]
 			}
 			if (wait_ev && fence.wait_value)
 				[cb encodeWaitForEvent:wait_ev value:fence.wait_value];
+			bool encoded = true;
 			if (!upscaling[0] && !upscaling[1])
 			{
 				id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
-				encode_eye(0, cb, ce);
-				encode_eye(1, cb, ce);
+				encoded = encode_eye(0, cb, ce) && encode_eye(1, cb, ce);
 				[ce endEncoding];
 			}
 			else
 			{
-				encode_eye(0, cb, nil);
-				encode_eye(1, cb, nil);
+				encoded = encode_eye(0, cb, nil) && encode_eye(1, cb, nil);
+			}
+			if (!encoded)
+			{
+				auto d = std::move(sc->done);
+				sc->release_resources();
+				if (d)
+					d(false, 0);
+				return;
 			}
 			if (sig_ev[0])
 			{
