@@ -51,8 +51,13 @@ static const uint8_t call_class[WMTR_NCALLS] = {
 #undef X
 };
 /* the params struct each call's implementation reads and writes (the client sends exactly this) */
+#define WMTR_SIZEOF_A(t) sizeof(t)
+#define WMTR_SIZEOF_S(t) sizeof(t)
+#define WMTR_SIZEOF_B(t) sizeof(t)
+#define WMTR_SIZEOF_C(t) sizeof(t)
+#define WMTR_SIZEOF_N(t) 0
 static const uint32_t call_params_size[WMTR_NCALLS] = {
-#define X(i, n, t, c) [i] = sizeof(t),
+#define X(i, n, t, c) [i] = WMTR_SIZEOF_##c(t),
 #include "wmtr_calls.inc"
 #undef X
 };
@@ -141,12 +146,15 @@ static void stream_capture_layer_changed(uint16_t call, uint8_t *params) {
 }
 
 struct pool_state;
+#define WMTR_OBJ_IS_CB    (1u << 0)
+#define WMTR_OBJ_IN_PATHA (1u << 1)
+#define WMTR_OBJ_IN_FX    (1u << 2)
 /* open_encoder: an encoder (calls 30/31/32/129) whose endEncoding (33 or batched EndEncoding) has not run yet;
  * encoder_cb: owning command buffer while open_encoder != 0; cb_open_encoders: active open encoders on this command buffer; queue: from call 9 */
 struct object_entry {
   uint64_t value, encoder_cb, drawable_cid;
   uint32_t refs, pool_refs, cb_open_encoders;
-  uint8_t plain, open_encoder, queue, is_layer;
+  uint8_t plain, open_encoder, queue, is_layer, flags;
 };
 struct drawable_handle_ent { uint64_t id, obj; };
 struct pending_ref_ent { uint64_t key; uint32_t count; };
@@ -168,14 +176,15 @@ struct wmtr_host {
   /* the last calls (index, slot, first params after the call), dumped when a call faults */
   struct { uint16_t call, slot; uint32_t st; uint64_t q[4]; } trace[128];
   _Atomic uint32_t trace_n;
-  os_unfair_lock trace_lock;
   dispatch_queue_t compile_q, compile_low_q, block_q, present_q, fx_present_q;
   _Atomic uint32_t present_inflight;
   _Atomic uint32_t off_drop_inflight;
   _Atomic uint32_t slot_deferred[WMTR_SLOTS];
+  _Atomic uint64_t pending_bloom;
   os_unfair_lock pending_lock;
   struct pending_ref_ent *pending_refs;
   uint32_t pending_cap, pending_count, pending_tombs;
+  uint16_t pending_bloom_cnt[64];
   WMTRCallbackState *callbacks; /* the free and event rings' producers (Metal blocks), retired by destroy */
   struct wmtr_free_entry *free_ovf;
   uint32_t n_free_ovf, cap_free_ovf;
@@ -228,6 +237,9 @@ struct wmtr_host {
   /* spin budgets in host cycle/mach ticks */
   _Atomic uint64_t spin_ticks;
   _Atomic uint64_t spin_base_ns;
+  _Atomic uint64_t spin_burst_cap_ticks;
+  _Atomic uint64_t spin_floor_ticks;
+  _Atomic uint64_t spin_min_step_ticks;
   uint64_t cur_spin_ticks;
   int force_zero_spin_once;
   /* VR export (call 146); owned when created from the environment */
@@ -934,6 +946,7 @@ static int object_checks(struct wmtr_host *h);
 static id object_drop(struct wmtr_host *h, uint64_t obj, int pool);
 struct vpool {
   struct vpool *parent;
+  struct vpool *free_next;
   uint64_t cid; /* the client's handle for it (WMTR_HANDLE_POOL), 0 if the host's address is the handle */
   uint32_t slot;
   _Atomic uint32_t used;
@@ -943,7 +956,8 @@ struct vpool {
 #define VPOOLS 4096
 struct pool_state {
   struct vpool vpools[VPOOLS];
-  pthread_mutex_t lock;
+  os_unfair_lock lock;
+  struct vpool *free_head;
   struct vpool *top[WMTR_SLOTS];
 #define VPOOL_LOOSE 256
   id loose[WMTR_SLOTS][VPOOL_LOOSE];
@@ -960,16 +974,17 @@ is_vpool(struct wmtr_host *h, uint64_t v) {
 static uint64_t
 vpool_push(struct wmtr_host *h, uint32_t slot, uint64_t cid) {
   struct pool_state *s = h->pools;
-  pthread_mutex_lock(&s->lock);
-  struct vpool *p = NULL;
-  for (int i = 0; i < VPOOLS; i++) if (!atomic_load_explicit(&s->vpools[i].used, memory_order_relaxed)) { p = &s->vpools[i]; break; }
+  wmtr_u_lock(&s->lock);
+  struct vpool *p = s->free_head;
   if (p) {
+    s->free_head = p->free_next;
+    p->free_next = NULL;
     p->slot = slot; p->n = 0; p->cid = cid;
     p->parent = slot < WMTR_SLOTS ? s->top[slot] : NULL;
     atomic_store_explicit(&p->used, 1, memory_order_release);
     if (slot < WMTR_SLOTS) s->top[slot] = p;
   }
-  pthread_mutex_unlock(&s->lock);
+  wmtr_u_unlock(&s->lock);
   return (uint64_t)(uintptr_t)p;
 }
 
@@ -986,16 +1001,16 @@ vpool_pop(struct wmtr_host *h, struct vpool *target) {
   id inline_objs[128];
   id *drop_objs = inline_objs;
   uint32_t drop_n = 0, drop_cap = 128;
-  pthread_mutex_lock(&s->lock);
+  wmtr_u_lock(&s->lock);
   if (!atomic_load_explicit(&target->used, memory_order_relaxed)) {
-    pthread_mutex_unlock(&s->lock);
+    wmtr_u_unlock(&s->lock);
     return;
   }
   uint32_t slot = target->slot;
   if (slot < WMTR_SLOTS) {
     struct vpool *chk = s->top[slot];
     while (chk && chk != target) chk = chk->parent;
-    if (!chk) { pthread_mutex_unlock(&s->lock); return; }
+    if (!chk) { wmtr_u_unlock(&s->lock); return; }
   }
   struct vpool *p = slot < WMTR_SLOTS ? s->top[slot] : target;
   /* release `target` and every pool pushed after it (released out of order = drained with it) */
@@ -1026,11 +1041,13 @@ vpool_pop(struct wmtr_host *h, struct vpool *target) {
     p->parent = NULL;
     p->cid = 0;
     atomic_store_explicit(&p->used, 0, memory_order_release);
+    p->free_next = s->free_head;
+    s->free_head = p;
     if (p == target) { p = parent; break; }
     p = parent;
   }
   if (slot < WMTR_SLOTS) s->top[slot] = p;
-  pthread_mutex_unlock(&s->lock);
+  wmtr_u_unlock(&s->lock);
   for (uint32_t i = 0; i < drop_n; i++) {
     uint64_t dobj = (uint64_t)drop_objs[i];
     if (!object_checks(h)) {
@@ -1049,10 +1066,10 @@ vpool_find(struct wmtr_host *h, uint64_t cid) {
   uint32_t slot = (uint32_t)(cid >> 32) & 0x7fff;
   uint64_t r = 0;
   if (slot >= WMTR_SLOTS) return 0;
-  pthread_mutex_lock(&h->pools->lock);
+  wmtr_u_lock(&h->pools->lock);
   for (struct vpool *p = h->pools->top[slot]; p; p = p->parent)
     if (p->cid == cid) { r = (uint64_t)(uintptr_t)p; break; }
-  pthread_mutex_unlock(&h->pools->lock);
+  wmtr_u_unlock(&h->pools->lock);
   return r;
 }
 
@@ -1061,7 +1078,7 @@ vpool_keep(struct wmtr_host *h, uint32_t slot, uint64_t obj) {
   if (!obj || slot >= WMTR_SLOTS) return;
   struct pool_state *s = h->pools;
   id evicted = nil;
-  pthread_mutex_lock(&s->lock);
+  wmtr_u_lock(&s->lock);
   struct vpool *p = s->top[slot];
   if (p) {
     if (p->n == p->cap) { p->cap = p->cap ? p->cap * 2 : 64; p->objs = realloc(p->objs, p->cap * sizeof(id)); }
@@ -1075,7 +1092,7 @@ vpool_keep(struct wmtr_host *h, uint32_t slot, uint64_t obj) {
     evicted = ring[i];
     ring[i] = [(id)obj retain];
   }
-  pthread_mutex_unlock(&s->lock);
+  wmtr_u_unlock(&s->lock);
   if (evicted) {
     object_drop(h, (uint64_t)evicted, 1);
     [evicted release];
@@ -1756,9 +1773,18 @@ cb_qr_take(struct wmtr_host *h, uint64_t cb, id *client_out, id *serving_out) {
 
 static void cb_publish(WMTRCallbackState *state, uint64_t handle, uint64_t status);
 
+static inline void
+object_mark_flag(struct wmtr_host *h, uint64_t val, uint8_t flag) {
+  if (!val || !object_checks(h)) return;
+  wmtr_u_lock(&h->object_lock);
+  struct object_entry *e = object_find(h, val, 0);
+  if (e) e->flags |= flag;
+  wmtr_u_unlock(&h->object_lock);
+}
+
 static NTSTATUS
 host_call(struct wmtr_host *h, uint16_t call, uint8_t *params, const struct wmtr_req_ext *r, const uint32_t *relocs,
-          const uint64_t *orig, uint64_t w0_cb) {
+          const uint64_t *orig, uint64_t w0_cb, int cb_has_open) {
   /* A stale/reused command-buffer handle or an uncommitted encoder used to reach Metal's fatal assertions.
    * Refuse late/conflicting calls, end any dangling encoders safely, and lose the context instead of aborting the VM. */
   if (object_checks(h) && (call == 12 || call == 17 || call == 30 || call == 31 || call == 32 ||
@@ -1769,28 +1795,30 @@ host_call(struct wmtr_host *h, uint16_t call, uint8_t *params, const struct wmtr
     id<MTLCommandEncoder> inline_end[16];
     id<MTLCommandEncoder> *to_end = inline_end;
     uint32_t n_end = 0, cap_end = 16;
-    wmtr_u_lock(&h->object_lock);
-    struct object_entry *cbe = cb_val ? object_find(h, cb_val, 0) : NULL;
-    if (cbe && cbe->cb_open_encoders > 0) {
-      bad_open = 1;
-      for (uint32_t i = 0; i < h->object_capacity; i++) {
-        struct object_entry *e = &h->objects[i];
-        if (!e->open_encoder || e->encoder_cb != cb_val || !e->value || e->value == UINT64_MAX) continue;
-        if (n_end == cap_end) {
-          uint32_t nc = cap_end * 2;
-          id<MTLCommandEncoder> *p = to_end == inline_end ? malloc(nc * sizeof *p) : realloc(to_end, nc * sizeof *p);
-          if (!p) continue;
-          if (to_end == inline_end) memcpy(p, inline_end, n_end * sizeof *p);
-          to_end = p;
-          cap_end = nc;
+    if (cb_has_open && cb_val) {
+      wmtr_u_lock(&h->object_lock);
+      struct object_entry *cbe = object_find(h, cb_val, 0);
+      if (cbe && cbe->cb_open_encoders > 0) {
+        bad_open = 1;
+        for (uint32_t i = 0; i < h->object_capacity; i++) {
+          struct object_entry *e = &h->objects[i];
+          if (!e->open_encoder || e->encoder_cb != cb_val || !e->value || e->value == UINT64_MAX) continue;
+          if (n_end == cap_end) {
+            uint32_t nc = cap_end * 2;
+            id<MTLCommandEncoder> *p = to_end == inline_end ? malloc(nc * sizeof *p) : realloc(to_end, nc * sizeof *p);
+            if (!p) continue;
+            if (to_end == inline_end) memcpy(p, inline_end, n_end * sizeof *p);
+            to_end = p;
+            cap_end = nc;
+          }
+          e->open_encoder = 0;
+          e->encoder_cb = 0;
+          if (cbe->cb_open_encoders) cbe->cb_open_encoders--;
+          to_end[n_end++] = [(id<MTLCommandEncoder>)(uintptr_t)e->value retain];
         }
-        e->open_encoder = 0;
-        e->encoder_cb = 0;
-        if (cbe->cb_open_encoders) cbe->cb_open_encoders--;
-        to_end[n_end++] = [(id<MTLCommandEncoder>)(uintptr_t)e->value retain];
       }
+      wmtr_u_unlock(&h->object_lock);
     }
-    wmtr_u_unlock(&h->object_lock);
     for (uint32_t i = 0; i < n_end; i++) {
       @try { [to_end[i] endEncoding]; } @catch (NSException *exception) {}
       [to_end[i] release];
@@ -2200,6 +2228,7 @@ host_call(struct wmtr_host *h, uint16_t call, uint8_t *params, const struct wmtr
             wmtr_u_lock(&fx_lock);
             cb_fx_put_locked(rp->handle, drv_layer, drv, fl, cur_idx, drawable_matches_view);
             wmtr_u_unlock(&fx_lock);
+            object_mark_flag(h, rp->handle, WMTR_OBJ_IN_FX);
           } else {
             atomic_store_explicit(&fl->slot_busy[cur_idx], 0, memory_order_release);
           }
@@ -2422,6 +2451,7 @@ host_call(struct wmtr_host *h, uint16_t call, uint8_t *params, const struct wmtr
             wmtr_u_lock(&fx_lock);
             fx_push_pending_locked(pr);
             wmtr_u_unlock(&fx_lock);
+            object_mark_flag(h, (uint64_t)(uintptr_t)cb, WMTR_OBJ_IN_FX);
             release_slot_now = 0;
           }
           [d_depth release];
@@ -2529,6 +2559,10 @@ host_call(struct wmtr_host *h, uint16_t call, uint8_t *params, const struct wmtr
     struct unixcall_generic_obj_obj_ret *dp = (void *)params;
     if (st == STATUS_SUCCESS && dp->ret) {
       patha_record_drawable((id)(uintptr_t)dp->ret);
+      if (object_checks(h) && [(id)(uintptr_t)dp->ret respondsToSelector:@selector(texture)]) {
+        id<MTLTexture> ptex = [(id<CAMetalDrawable>)(uintptr_t)dp->ret texture];
+        if (ptex) object_mark_flag(h, (uint64_t)(uintptr_t)ptex, WMTR_OBJ_IN_PATHA);
+      }
       ready_layer_set(h, dp->handle);
     } else {
       ready_layer_clear(h, dp->handle);
@@ -2792,10 +2826,14 @@ track_sm50(struct wmtr_host *h, uint16_t call, uint8_t *params) {
   pthread_mutex_unlock(&h->sm50_lock);
 }
 
+static inline uint64_t
+pending_bloom_mask(uint64_t key) {
+  return 1ull << (dhandle_hash(key) & 63u);
+}
+
 static void
-pending_add_key(struct wmtr_host *h, uint64_t key) {
+pending_add_key_locked(struct wmtr_host *h, uint64_t key) {
   if (!key) return;
-  os_unfair_lock_lock(&h->pending_lock);
   if (!h->pending_cap || (h->pending_count + h->pending_tombs + 1) * 10 >= h->pending_cap * 7) {
     uint32_t nc = !h->pending_cap ? 256 : (h->pending_count * 2 >= h->pending_cap ? h->pending_cap * 2 : h->pending_cap);
     struct pending_ref_ent *ns = calloc(nc, sizeof *ns);
@@ -2818,12 +2856,13 @@ pending_add_key(struct wmtr_host *h, uint64_t key) {
   }
   uint32_t cap = h->pending_cap;
   if (cap) {
-    uint32_t pos = dhandle_hash(key) & (cap - 1);
+    uint32_t hval = dhandle_hash(key);
+    uint32_t pos = hval & (cap - 1);
     int32_t tomb = -1;
     int stored = 0;
     for (uint32_t c = 0; c < cap; c++, pos = (pos + 1) & (cap - 1)) {
       uint64_t cur = h->pending_refs[pos].key;
-      if (cur == key) { h->pending_refs[pos].count++; os_unfair_lock_unlock(&h->pending_lock); return; }
+      if (cur == key) { h->pending_refs[pos].count++; return; }
       if (cur == UINT64_MAX) { if (tomb < 0) tomb = (int32_t)pos; }
       else if (!cur) {
         uint32_t ins = tomb >= 0 ? (uint32_t)tomb : pos;
@@ -2838,18 +2877,23 @@ pending_add_key(struct wmtr_host *h, uint64_t key) {
       if (h->pending_tombs) h->pending_tombs--;
       h->pending_refs[tomb] = (struct pending_ref_ent){key, 1};
       h->pending_count++;
+      stored = 1;
+    }
+    if (stored) {
+      uint32_t b = hval & 63u;
+      if (!h->pending_bloom_cnt[b]++)
+        atomic_fetch_or_explicit(&h->pending_bloom, 1ull << b, memory_order_release);
     }
   }
-  os_unfair_lock_unlock(&h->pending_lock);
 }
 
 static void
-pending_del_key(struct wmtr_host *h, uint64_t key) {
+pending_del_key_locked(struct wmtr_host *h, uint64_t key) {
   if (!key) return;
-  os_unfair_lock_lock(&h->pending_lock);
   uint32_t cap = h->pending_cap;
   if (cap) {
-    uint32_t pos = dhandle_hash(key) & (cap - 1);
+    uint32_t hval = dhandle_hash(key);
+    uint32_t pos = hval & (cap - 1);
     for (uint32_t c = 0; c < cap; c++, pos = (pos + 1) & (cap - 1)) {
       uint64_t cur = h->pending_refs[pos].key;
       if (cur == key) {
@@ -2857,35 +2901,45 @@ pending_del_key(struct wmtr_host *h, uint64_t key) {
           h->pending_refs[pos] = (struct pending_ref_ent){UINT64_MAX, 0};
           if (h->pending_count) h->pending_count--;
           h->pending_tombs++;
+          uint32_t b = hval & 63u;
+          if (h->pending_bloom_cnt[b] && !--h->pending_bloom_cnt[b])
+            atomic_fetch_and_explicit(&h->pending_bloom, ~(1ull << b), memory_order_release);
         }
         break;
       }
       if (!cur) break;
     }
   }
-  os_unfair_lock_unlock(&h->pending_lock);
 }
 
 static int
-pending_has_key(struct wmtr_host *h, uint64_t key) {
+pending_has_key_locked(struct wmtr_host *h, uint64_t key) {
   if (!key) return 0;
-  int found = 0;
-  os_unfair_lock_lock(&h->pending_lock);
   uint32_t cap = h->pending_cap;
   if (cap && h->pending_count) {
     uint32_t pos = dhandle_hash(key) & (cap - 1);
     for (uint32_t c = 0; c < cap; c++, pos = (pos + 1) & (cap - 1)) {
       uint64_t cur = h->pending_refs[pos].key;
-      if (cur == key) { found = h->pending_refs[pos].count > 0; break; }
+      if (cur == key) return h->pending_refs[pos].count > 0;
       if (!cur) break;
     }
   }
+  return 0;
+}
+
+static int
+pending_has_key(struct wmtr_host *h, uint64_t key) {
+  if (!key) return 0;
+  uint64_t bloom = atomic_load_explicit(&h->pending_bloom, memory_order_acquire);
+  if (!(bloom & pending_bloom_mask(key))) return 0;
+  os_unfair_lock_lock(&h->pending_lock);
+  int found = pending_has_key_locked(h, key);
   os_unfair_lock_unlock(&h->pending_lock);
   return found;
 }
 
 static int
-vpool_hits_pending(struct wmtr_host *h, uint64_t w0) {
+vpool_hits_pending(struct wmtr_host *h, uint64_t w0, uint64_t bloom) {
   struct pool_state *s = h->pools;
   if (!s || !w0) return 0;
   int hit = 0;
@@ -2893,47 +2947,64 @@ vpool_hits_pending(struct wmtr_host *h, uint64_t w0) {
     uint32_t pslot = (uint32_t)(w0 >> 32) & 0x7fff;
     if (pslot >= WMTR_SLOTS) return 0;
     if (atomic_load_explicit(&h->slot_deferred[pslot], memory_order_acquire) > 0) return 1;
-    pthread_mutex_lock(&s->lock);
+    if (!bloom) return 0;
+    wmtr_u_lock(&s->lock);
     struct vpool *target = NULL;
     for (struct vpool *p = s->top[pslot]; p; p = p->parent)
       if (p->cid == w0) { target = p; break; }
     if (target) {
+      int locked_pending = 0;
       for (struct vpool *p = s->top[pslot]; p; p = p->parent) {
         for (uint32_t i = 0; i < p->n; i++) {
-          if (pending_has_key(h, (uint64_t)(uintptr_t)p->objs[i])) { hit = 1; break; }
+          uint64_t k = (uint64_t)(uintptr_t)p->objs[i];
+          if (!k || !(bloom & pending_bloom_mask(k))) continue;
+          if (!locked_pending) { os_unfair_lock_lock(&h->pending_lock); locked_pending = 1; }
+          if (pending_has_key_locked(h, k)) { hit = 1; break; }
         }
         if (hit || p == target) break;
       }
+      if (locked_pending) os_unfair_lock_unlock(&h->pending_lock);
     }
-    pthread_mutex_unlock(&s->lock);
+    wmtr_u_unlock(&s->lock);
     return hit;
   }
   if (is_vpool(h, w0)) {
     struct vpool *target = (struct vpool *)(uintptr_t)w0;
-    pthread_mutex_lock(&s->lock);
+    wmtr_u_lock(&s->lock);
     if (atomic_load_explicit(&target->used, memory_order_relaxed)) {
       uint32_t pslot = target->slot;
       if (pslot < WMTR_SLOTS && atomic_load_explicit(&h->slot_deferred[pslot], memory_order_acquire) > 0) {
         hit = 1;
-      } else {
+      } else if (bloom) {
         struct vpool *p = pslot < WMTR_SLOTS ? s->top[pslot] : target;
         struct vpool *chk = p;
         while (chk && chk != target) chk = chk->parent;
         if (chk) {
+          int locked_pending = 0;
           while (p) {
             for (uint32_t i = 0; i < p->n; i++) {
-              if (pending_has_key(h, (uint64_t)(uintptr_t)p->objs[i])) { hit = 1; break; }
+              uint64_t k = (uint64_t)(uintptr_t)p->objs[i];
+              if (!k || !(bloom & pending_bloom_mask(k))) continue;
+              if (!locked_pending) { os_unfair_lock_lock(&h->pending_lock); locked_pending = 1; }
+              if (pending_has_key_locked(h, k)) { hit = 1; break; }
             }
             if (hit || p == target) break;
             p = p->parent;
           }
+          if (locked_pending) os_unfair_lock_unlock(&h->pending_lock);
         }
       }
     }
-    pthread_mutex_unlock(&s->lock);
+    wmtr_u_unlock(&s->lock);
     return hit;
   }
   return 0;
+}
+
+static inline int
+pending_word_plausible(uint64_t w) {
+  if (w < 0x100000ull) return 0;
+  return (w & 7u) == 0 || (w & WMTR_REF_MASK) == WMTR_HANDLE_TAG;
 }
 
 static int
@@ -2941,15 +3012,18 @@ request_hits_pending(struct wmtr_host *h, const struct wmtr_req_ext *r, const ui
   if (r->h.flags & WMTR_F_CONTROL) return 0;
   uint16_t call = r->h.call;
   if (call == 73) return 1;
+  uint64_t bloom = atomic_load_explicit(&h->pending_bloom, memory_order_acquire);
+  if (!bloom && call != 1) return 0;
   uint32_t poff = wmtr_req_payload_offset(r);
   if (poff > len || r->payload_size > len - poff) return 0;
   const uint8_t *payload = rec + poff;
   uint32_t ps = r->h.params_size;
   if (ps >= 8) {
     uint64_t w0 = 0; memcpy(&w0, payload, 8);
-    if (pending_has_key(h, w0)) return 1;
-    if (call == 1 && vpool_hits_pending(h, w0)) return 1;
+    if (bloom && pending_has_key(h, w0)) return 1;
+    if (call == 1 && vpool_hits_pending(h, w0, bloom)) return 1;
   }
+  if (!bloom) return 0;
   if (ps >= 16) {
     uint64_t w1 = 0; memcpy(&w1, payload + 8, 8);
     if (pending_has_key(h, w1)) return 1;
@@ -2959,68 +3033,98 @@ request_hits_pending(struct wmtr_host *h, const struct wmtr_req_ext *r, const ui
   }
   if (call == 32 || call == 36 || call == 37 || call == 38 || call == 47 || call == 48 ||
       call == 58 || call == 59 || call == 133 || call == 134 || call == 146) {
+    int locked_pending = 0;
+    int hit = 0;
     for (uint32_t off = 0; off + 8 <= r->payload_size; off += 8) {
       uint64_t w = 0; memcpy(&w, payload + off, 8);
-      if (w && pending_has_key(h, w)) return 1;
+      if (!pending_word_plausible(w) || !(bloom & pending_bloom_mask(w))) continue;
+      if (!locked_pending) { os_unfair_lock_lock(&h->pending_lock); locked_pending = 1; }
+      if (pending_has_key_locked(h, w)) { hit = 1; break; }
     }
+    if (locked_pending) os_unfair_lock_unlock(&h->pending_lock);
+    if (hit) return 1;
   }
   return 0;
 }
 
+#define PRESENT_JOB_INLINE_KEYS 32
 struct present_job {
   struct wmtr_host *h;
   uint8_t *copy;
   uint32_t len, slot;
   uint8_t cls, is_async_drawable, dec_slot;
-  uint64_t pkeys[8];
+  uint64_t pkeys[PRESENT_JOB_INLINE_KEYS];
   uint64_t *extra_pkeys;
-  uint32_t n_pkeys;
+  uint32_t n_pkeys, cap_extra_pkeys;
+  _Alignas(16) uint8_t inline_copy[];
 };
 
 static struct present_job *
-present_job_alloc(void) {
-  return calloc(1, sizeof(struct present_job));
+present_job_alloc(uint32_t len) {
+  struct present_job *j = calloc(1, sizeof(struct present_job) + len + WMTR_COPY_SLACK);
+  if (!j) return NULL;
+  j->copy = j->inline_copy;
+  j->len = len;
+  return j;
 }
 
 static void
 present_job_free(struct present_job *j) {
   if (!j) return;
   free(j->extra_pkeys);
-  free(j->copy);
+  if (j->copy && j->copy != j->inline_copy) free(j->copy);
   free(j);
 }
 
 static void
-present_job_add_key(struct wmtr_host *h, struct present_job *j, uint64_t key) {
+present_job_collect_key(struct wmtr_host *h, struct present_job *j, uint64_t key) {
   if (!key) return;
-  for (uint32_t i = 0; i < j->n_pkeys && i < 8; i++)
+  uint32_t ninl = j->n_pkeys < PRESENT_JOB_INLINE_KEYS ? j->n_pkeys : PRESENT_JOB_INLINE_KEYS;
+  for (uint32_t i = 0; i < ninl; i++)
     if (j->pkeys[i] == key) return;
-  if (j->n_pkeys < 8) {
+  if (j->n_pkeys < PRESENT_JOB_INLINE_KEYS) {
     j->pkeys[j->n_pkeys++] = key;
   } else {
-    uint32_t en = j->n_pkeys - 8;
+    uint32_t en = j->n_pkeys - PRESENT_JOB_INLINE_KEYS;
     for (uint32_t i = 0; i < en; i++) if (j->extra_pkeys[i] == key) return;
-    uint64_t *np = realloc(j->extra_pkeys, (en + 1) * sizeof *np);
-    if (!np) return;
-    j->extra_pkeys = np;
+    if (en == j->cap_extra_pkeys) {
+      uint32_t ncap = j->cap_extra_pkeys ? j->cap_extra_pkeys * 2 : 32;
+      uint64_t *np = realloc(j->extra_pkeys, ncap * sizeof *np);
+      if (!np) return;
+      j->extra_pkeys = np;
+      j->cap_extra_pkeys = ncap;
+    }
     j->extra_pkeys[en] = key;
     j->n_pkeys++;
   }
-  pending_add_key(h, key);
   if ((key & WMTR_REF_MASK) == WMTR_HANDLE_TAG && !(key & WMTR_HANDLE_POOL)) {
     uint64_t host_obj = 0;
     int knil = 0;
     if (resolve_client_handle(h, key, &host_obj, &knil) && host_obj && host_obj != key)
-      present_job_add_key(h, j, host_obj);
+      present_job_collect_key(h, j, host_obj);
   }
 }
 
 static void
-present_job_clear_keys(struct wmtr_host *h, struct present_job *j) {
+present_job_commit_keys(struct wmtr_host *h, struct present_job *j) {
+  if (!j || !j->n_pkeys) return;
+  os_unfair_lock_lock(&h->pending_lock);
   for (uint32_t i = 0; i < j->n_pkeys; i++) {
-    uint64_t k = i < 8 ? j->pkeys[i] : j->extra_pkeys[i - 8];
-    pending_del_key(h, k);
+    uint64_t k = i < PRESENT_JOB_INLINE_KEYS ? j->pkeys[i] : j->extra_pkeys[i - PRESENT_JOB_INLINE_KEYS];
+    pending_add_key_locked(h, k);
   }
+  os_unfair_lock_unlock(&h->pending_lock);
+}
+
+static void
+present_job_clear_keys(struct wmtr_host *h, struct present_job *j) {
+  if (!j || !j->n_pkeys) return;
+  os_unfair_lock_lock(&h->pending_lock);
+  for (uint32_t i = 0; i < j->n_pkeys; i++) {
+    uint64_t k = i < PRESENT_JOB_INLINE_KEYS ? j->pkeys[i] : j->extra_pkeys[i - PRESENT_JOB_INLINE_KEYS];
+    pending_del_key_locked(h, k);
+  }
+  os_unfair_lock_unlock(&h->pending_lock);
   j->n_pkeys = 0;
 }
 
@@ -3076,7 +3180,6 @@ exec_release_once(struct wmtr_host *h, struct exec_release *rel) {
     present_job_clear_keys(h, pj);
     if (pj->dec_slot && pj->slot < WMTR_SLOTS)
       atomic_fetch_sub_explicit(&h->slot_deferred[pj->slot], 1, memory_order_release);
-    present_job_free(pj);
   }
   if (rel->dec_present) {
     rel->dec_present = 0;
@@ -3183,16 +3286,21 @@ execute_opts(struct wmtr_host *h, uint8_t *rec, uint32_t len, int inline_exec, s
         }
         if (rel && rel->release_before_slow_call && !(r->h.flags & WMTR_F_CLIENT_HANDLE))
           exec_release_once(h, rel);
+        uint16_t scall = r->h.call;
+        int skip_jmp = (scall == 10 || scall == 75 || scall == 78 || scall == 80 ||
+                        ((scall == 0 || scall == 1) && is_vpool(h, *(const uint64_t *)payload)) ||
+                        (object_checks(h) && scall == 103));
         sigjmp_buf jb;
         void * volatile arp = NULL;
-        if (sigsetjmp(jb, 0) == 0) {
-          fault_jmp = &jb;
+        int jmp_rc = skip_jmp ? 0 : sigsetjmp(jb, 0);
+        if (jmp_rc == 0) {
+          if (!skip_jmp) fault_jmp = &jb;
           int cs = callstats_on();
           uint64_t t0 = cs ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
-          arp = objc_autoreleasePoolPush();
+          if (!inline_exec) arp = objc_autoreleasePoolPush();
           @try {
             if (r->h.call == 75) track_sm50(h, 75, payload);
-            st = host_call(h, r->h.call, payload, r, relocs, orig, w0);
+            st = host_call(h, r->h.call, payload, r, relocs, orig, w0, walk.cb_has_open_encoders);
             if (w0 && r->h.call == 13) cb_watch(h, 13, w0, payload, 1);
             if ((r->h.call == 47 || r->h.call == 48) && st == STATUS_SUCCESS)
               display_publish(h, (id)(uintptr_t)((struct unixcall_generic_obj_obj_noret *)payload)->arg);
@@ -3224,7 +3332,7 @@ execute_opts(struct wmtr_host *h, uint8_t *rec, uint32_t len, int inline_exec, s
               object_encoder_ended(h, *(uint64_t *)payload);
               wmtr_u_unlock(&h->object_lock);
             }
-            if (dropped_val && (drop_res.dropped_last || !object_checks(h)) && !is_vpool(h, dropped_val))
+            if (!object_checks(h) && dropped_val && !is_vpool(h, dropped_val))
               patha_forget_obj(dropped_val);
             if (dropped_cached) {
               ready_layer_clear(h, dropped_val);
@@ -3274,11 +3382,9 @@ execute_opts(struct wmtr_host *h, uint8_t *rec, uint32_t len, int inline_exec, s
               }
             }
           }
-          os_unfair_lock_lock(&h->trace_lock);
-          uint32_t ti = atomic_fetch_add(&h->trace_n, 1) % 128;
+          uint32_t ti = atomic_fetch_add_explicit(&h->trace_n, 1, memory_order_relaxed) & 127u;
           h->trace[ti].call = r->h.call; h->trace[ti].slot = r->h.slot; h->trace[ti].st = (uint32_t)st;
           for (int k = 0; k < 4; k++) h->trace[ti].q[k] = r->h.params_size >= 8u * (k + 1) ? ((const uint64_t *)payload)[k] : 0;
-          os_unfair_lock_unlock(&h->trace_lock);
         } else {
           fault_jmp = NULL;
           if (arp) { void *p_arp = arp; arp = NULL; objc_autoreleasePoolPop(p_arp); }
@@ -3290,15 +3396,13 @@ execute_opts(struct wmtr_host *h, uint8_t *rec, uint32_t len, int inline_exec, s
                  "client's calls from now on\n", r->h.call, fault_addr, (unsigned long long)(r->h.params_size >= 8 ? q[0] : 0),
               (unsigned long long)(r->h.params_size >= 16 ? q[1] : 0), (unsigned long long)(r->h.params_size >= 24 ? q[2] : 0),
               (unsigned long long)(r->h.params_size >= 32 ? q[3] : 0));
-          os_unfair_lock_lock(&h->trace_lock);
-          uint32_t tn = atomic_load(&h->trace_n);
+          uint32_t tn = atomic_load_explicit(&h->trace_n, memory_order_relaxed);
           for (uint32_t k = tn > 128 ? tn - 128 : 0; k < tn; k++) {
-            uint32_t ti = k % 128;
+            uint32_t ti = k & 127u;
             LOG(0, "  before: call %u slot %u st %x: %llx %llx %llx %llx\n", h->trace[ti].call, h->trace[ti].slot, h->trace[ti].st,
                 (unsigned long long)h->trace[ti].q[0], (unsigned long long)h->trace[ti].q[1],
                 (unsigned long long)h->trace[ti].q[2], (unsigned long long)h->trace[ti].q[3]);
           }
-          os_unfair_lock_unlock(&h->trace_lock);
           /* a by-pointer argument struct (e.g. a pipeline info) lives in the payload: show its head */
           if (r->h.params_size >= 16 && q[1] >= (uint64_t)(uintptr_t)payload && q[1] + 32 <= (uint64_t)(uintptr_t)payload + r->payload_size) {
             const uint64_t *in = (const uint64_t *)(uintptr_t)q[1];
@@ -3350,7 +3454,8 @@ job_run(void *arg) {
   execute_opts(j->h, j->copy, j->len, 0, &rel);
   exec_release_once(j->h, &rel);
   if (j->compile) atomic_fetch_sub(&j->h->compile_inflight, 1);
-  free(j->copy);
+  if (j->pj) present_job_free(j->pj);
+  else free(j->copy);
   free(j);
 }
 
@@ -3384,19 +3489,15 @@ present_job_run(void *arg) {
     hj->dec_off_drop = 1;
     hj->dec_present = 1;
     hj->pj = j;
-    j->copy = NULL;
     if (hj->compile) { atomic_fetch_add(&h->n_compile, 1); atomic_fetch_add(&h->compile_inflight, 1); }
     if (hj->compile) dispatch_compile_job(h, hj, r->h.call, r->h.flags);
     else dispatch_async_f(h->block_q, hj, job_run);
     return;
   }
-  uint8_t *copy = j->copy;
-  uint32_t len = j->len;
-  j->copy = NULL;
   struct exec_release rel = {j, 1, 1, 0};
-  execute_opts(h, copy, len, 0, &rel);
+  execute_opts(h, j->copy, j->len, 0, &rel);
   exec_release_once(h, &rel);
-  free(copy);
+  present_job_free(j);
 }
 
 static uint64_t
@@ -3436,6 +3537,8 @@ executor(void *arg) {
   uint32_t dirty_hi = 0, clean_lo = 0, clean_hi = 0;
   uint64_t tail_pending_next = __atomic_load_n(&R->tail, __ATOMIC_RELAXED);
   uint32_t tail_batch = 0;
+  void *exec_arp = NULL;
+  uint32_t exec_arp_calls = 0;
   h->cur_spin_ticks = atomic_load_explicit(&h->spin_ticks, memory_order_relaxed);
   pthread_setname_np("wmtr-executor");
 
@@ -3446,6 +3549,7 @@ executor(void *arg) {
     uint64_t head = __atomic_load_n(&R->head, __ATOMIC_ACQUIRE);
     if (tail == head) {
       FLUSH_TAIL();
+      if (exec_arp) { objc_autoreleasePoolPop(exec_arp); exec_arp = NULL; exec_arp_calls = 0; }
       int got = 0;
       uint64_t fresh0 = atomic_load_explicit(&h->spin_ticks, memory_order_relaxed);
       if (!fresh0) h->cur_spin_ticks = 0;
@@ -3461,24 +3565,20 @@ executor(void *arg) {
         } while ((++iters & 63u) != 0 || (int64_t)(host_read_spin_clock() - end) < 0);
       }
       if (got) {
-        /* Active burst: grow spin budget toward 250-400 us unless base spin was set to 0 */
-        uint64_t base_ns = atomic_load_explicit(&h->spin_base_ns, memory_order_relaxed);
-        if (base_ns) {
-          uint64_t burst_cap_ns = base_ns > 400000ull ? base_ns : 400000ull;
-          uint64_t target = host_ns_to_spin_ticks(burst_cap_ns);
-          uint64_t cur = h->cur_spin_ticks ? h->cur_spin_ticks : host_ns_to_spin_ticks(15000ull);
+        /* Active burst: grow spin budget toward precomputed burst cap (default 100 us) */
+        uint64_t target = atomic_load_explicit(&h->spin_burst_cap_ticks, memory_order_relaxed);
+        if (target) {
+          uint64_t cur = h->cur_spin_ticks ? h->cur_spin_ticks : atomic_load_explicit(&h->spin_min_step_ticks, memory_order_relaxed);
           cur += cur >> 1;
           h->cur_spin_ticks = cur > target ? target : cur;
         }
         continue;
       }
-      /* Exponential decay down to 15 us idle floor when base_ns > 0 */
-      uint64_t base_ns = atomic_load_explicit(&h->spin_base_ns, memory_order_relaxed);
-      if (!base_ns) {
+      /* Exponential decay down to precomputed 15 us idle floor when base_ns > 0 */
+      uint64_t floor_ticks = atomic_load_explicit(&h->spin_floor_ticks, memory_order_relaxed);
+      if (!floor_ticks) {
         h->cur_spin_ticks = 0;
       } else {
-        uint64_t floor_ns = base_ns < 15000ull ? base_ns : 15000ull;
-        uint64_t floor_ticks = host_ns_to_spin_ticks(floor_ns);
         uint64_t decayed = h->cur_spin_ticks >> 1;
         h->cur_spin_ticks = decayed > floor_ticks ? decayed : floor_ticks;
       }
@@ -3568,11 +3668,10 @@ executor(void *arg) {
       defer_present = request_hits_pending(h, (const struct wmtr_req_ext *)scratch, scratch, hdr.size);
     if (defer_present) {
       FLUSH_TAIL();
-      struct present_job *j = present_job_alloc();
-      j->h = h; j->len = hdr.size; j->slot = hdr.slot;
+      struct present_job *j = present_job_alloc(hdr.size);
+      j->h = h; j->slot = hdr.slot;
       j->cls = cls; j->is_async_drawable = (uint8_t)is_async_drawable;
       j->dec_slot = 1;
-      j->copy = calloc(1, hdr.size + WMTR_COPY_SLACK);
       memcpy(j->copy, scratch, hdr.size);
       const struct wmtr_req_ext *re = (const void *)scratch;
       uint32_t rpoff = wmtr_req_payload_offset(re);
@@ -3581,7 +3680,7 @@ executor(void *arg) {
         int ro = handle_ret_off(hdr.call);
         if (ro >= 0 && (uint32_t)ro + 8 <= re->h.params_size) {
           uint64_t new_cid = 0; memcpy(&new_cid, rpay + ro, 8);
-          present_job_add_key(h, j, new_cid);
+          present_job_collect_key(h, j, new_cid);
         }
       }
       if (rpay && re->h.params_size >= 8 && !(hdr.flags & WMTR_F_CONTROL)) {
@@ -3592,12 +3691,12 @@ executor(void *arg) {
             hdr.call == 70 || hdr.call == 71 || hdr.call == 93 || hdr.call == 97 ||
             hdr.call == 102 || hdr.call == 129 ||
             hdr.call == 133 || hdr.call == 134 || hdr.call == 135 || hdr.call == 136 || hdr.call == 137)
-          present_job_add_key(h, j, pw0);
+          present_job_collect_key(h, j, pw0);
         if (hdr.call == 73 || hdr.call == 100)
-          present_job_add_key(h, j, PENDING_ALL_LAYERS);
+          present_job_collect_key(h, j, PENDING_ALL_LAYERS);
         if ((hdr.call == 47 || hdr.call == 48 || hdr.call == 137) && re->h.params_size >= 16) {
           uint64_t pw1 = 0; memcpy(&pw1, rpay + 8, 8);
-          present_job_add_key(h, j, pw1);
+          present_job_collect_key(h, j, pw1);
         }
         if (hdr.call == 17 || hdr.call == 30 || hdr.call == 31 || hdr.call == 32 ||
             hdr.call == 36 || hdr.call == 37 || hdr.call == 38 || hdr.call == 47 ||
@@ -3606,10 +3705,11 @@ executor(void *arg) {
           for (uint32_t off = 0; off + 8 <= re->payload_size; off += 8) {
             uint64_t w = 0; memcpy(&w, rpay + off, 8);
             if ((w & WMTR_REF_MASK) == WMTR_HANDLE_TAG || w >= 0x100000ull)
-              present_job_add_key(h, j, w);
+              present_job_collect_key(h, j, w);
           }
         }
       }
+      present_job_commit_keys(h, j);
       atomic_fetch_add(&h->n_worker, 1);
       atomic_fetch_add_explicit(&h->present_inflight, 1, memory_order_relaxed);
       atomic_fetch_add_explicit(&h->off_drop_inflight, 1, memory_order_relaxed);
@@ -3636,6 +3736,7 @@ executor(void *arg) {
 #ifdef WMTR_TESTING
     if (hdr.call == 65) dirtied_slack = 1;
 #endif
+    if (!exec_arp) exec_arp = objc_autoreleasePoolPush();
     if (h->frames_on && (hdr.flags & WMTR_F_SYNC)) {
       uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
       execute_opts(h, scratch, hdr.size, 1, NULL);
@@ -3644,6 +3745,11 @@ executor(void *arg) {
       while (dt > prev && !atomic_compare_exchange_weak_explicit(&h->fr_sync_max_ns, &prev, dt, memory_order_relaxed, memory_order_relaxed)) {}
     } else {
       execute_opts(h, scratch, hdr.size, 1, NULL);
+    }
+    if (++exec_arp_calls >= 32) {
+      objc_autoreleasePoolPop(exec_arp);
+      exec_arp = NULL;
+      exec_arp_calls = 0;
     }
     if (hdr.call == 47 || hdr.call == 48 || hdr.call == 13) h->force_zero_spin_once = 1;
     if (dirtied_slack) {
@@ -3655,6 +3761,7 @@ executor(void *arg) {
     }
   }
   FLUSH_TAIL();
+  if (exec_arp) objc_autoreleasePoolPop(exec_arp);
   #undef FLUSH_TAIL
   free(scratch);
   return NULL;
@@ -3725,12 +3832,14 @@ wmtr_host_create(void *ring, const struct wmtr_host_ops *ops, void *ctx) {
   h->object_capacity = WMTR_HANDLE_SLOTS;
   h->objects = calloc(h->object_capacity, sizeof *h->objects);
   h->pools = calloc(1, sizeof *h->pools);
-  pthread_mutex_init(&h->pools->lock, NULL);
+  h->pools->lock = OS_UNFAIR_LOCK_INIT;
+  for (uint32_t i = 0; i < VPOOLS - 1; i++)
+    h->pools->vpools[i].free_next = &h->pools->vpools[i + 1];
+  h->pools->free_head = &h->pools->vpools[0];
   h->object_lock = OS_UNFAIR_LOCK_INIT;
   h->pending_lock = OS_UNFAIR_LOCK_INIT;
   h->drawable_handle_lock = OS_UNFAIR_LOCK_INIT;
   h->cb_qr_lock = OS_UNFAIR_LOCK_INIT;
-  h->trace_lock = OS_UNFAIR_LOCK_INIT;
   h->frames_on = frames_out() != NULL;
 #ifdef WMTR_TESTING
   h->strict_objects = getenv("WMTR_TEST_STRICT_OBJECTS") != NULL;
@@ -3788,6 +3897,11 @@ void
 wmtr_host_set_spin(struct wmtr_host *h, uint64_t ns) {
   atomic_store_explicit(&h->spin_base_ns, ns, memory_order_relaxed);
   atomic_store_explicit(&h->spin_ticks, host_ns_to_spin_ticks(ns), memory_order_relaxed);
+  uint64_t burst_ns = ns ? (ns > 100000ull ? ns : 100000ull) : 0ull;
+  uint64_t floor_ns = ns ? (ns < 15000ull ? ns : 15000ull) : 0ull;
+  atomic_store_explicit(&h->spin_burst_cap_ticks, host_ns_to_spin_ticks(burst_ns), memory_order_relaxed);
+  atomic_store_explicit(&h->spin_floor_ticks, host_ns_to_spin_ticks(floor_ns), memory_order_relaxed);
+  atomic_store_explicit(&h->spin_min_step_ticks, host_ns_to_spin_ticks(15000ull), memory_order_relaxed);
 }
 
 void
@@ -3892,7 +4006,6 @@ wmtr_host_destroy(struct wmtr_host *h) {
     } else for (uint32_t n = 0; n < e->refs; n++) [(id)e->value release];
   }
   for (uint32_t i = 0; i < VPOOLS; i++) free(h->pools->vpools[i].objs);
-  pthread_mutex_destroy(&h->pools->lock);
   free(h->pools);
   free(h->objects);
   for (uint32_t i = 0; i < h->cb_qr_cap; i++) {

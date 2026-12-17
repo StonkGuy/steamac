@@ -132,13 +132,74 @@ wmtr_cursor_set_state(int visible, int suppressed, float norm_x, float norm_y, f
   os_unfair_lock_unlock(&cursor_lock);
 }
 
+static os_unfair_lock fx_caps_lock = OS_UNFAIR_LOCK_INIT;
+static struct {
+  void *dev;
+  uint8_t sp_ok;
+  uint8_t fi_ok;
+} fx_caps[8];
+static uint32_t fx_n_caps;
+static Class fx_sp_cls, fx_fi_cls;
+static dispatch_once_t fx_cls_once;
+
+static inline void
+fx_init_classes(void) {
+  dispatch_once(&fx_cls_once, ^{
+    fx_sp_cls = NSClassFromString(@"MTLFXSpatialScalerDescriptor");
+    fx_fi_cls = NSClassFromString(@"MTLFXFrameInterpolatorDescriptor");
+  });
+}
+
+static void
+fx_device_caps(id<MTLDevice> dev, int *sp_out, int *fi_out) {
+  fx_init_classes();
+  if (!dev) {
+    if (sp_out) *sp_out = (fx_sp_cls != Nil);
+    if (fi_out) *fi_out = (fx_fi_cls != Nil);
+    return;
+  }
+  os_unfair_lock_lock(&fx_caps_lock);
+  for (uint32_t i = 0; i < fx_n_caps; i++) {
+    if (fx_caps[i].dev == (void *)dev) {
+      if (sp_out) *sp_out = fx_caps[i].sp_ok;
+      if (fi_out) *fi_out = fx_caps[i].fi_ok;
+      os_unfair_lock_unlock(&fx_caps_lock);
+      return;
+    }
+  }
+  os_unfair_lock_unlock(&fx_caps_lock);
+  int sp_ok = (fx_sp_cls != Nil) &&
+              (![(id)fx_sp_cls respondsToSelector:@selector(supportsDevice:)] ||
+               ((BOOL (*)(id, SEL, id))objc_msgSend)((id)fx_sp_cls, @selector(supportsDevice:), dev) ? 1 : 0);
+  int fi_ok = (fx_fi_cls != Nil) &&
+              [(id)fx_fi_cls respondsToSelector:@selector(supportsDevice:)] &&
+              ((BOOL (*)(id, SEL, id))objc_msgSend)((id)fx_fi_cls, @selector(supportsDevice:), dev) ? 1 : 0;
+  os_unfair_lock_lock(&fx_caps_lock);
+  for (uint32_t i = 0; i < fx_n_caps; i++) {
+    if (fx_caps[i].dev == (void *)dev) {
+      if (sp_out) *sp_out = fx_caps[i].sp_ok;
+      if (fi_out) *fi_out = fx_caps[i].fi_ok;
+      os_unfair_lock_unlock(&fx_caps_lock);
+      return;
+    }
+  }
+  if (fx_n_caps < 8) {
+    fx_caps[fx_n_caps].dev = (void *)dev;
+    fx_caps[fx_n_caps].sp_ok = (uint8_t)sp_ok;
+    fx_caps[fx_n_caps].fi_ok = (uint8_t)fi_ok;
+    fx_n_caps++;
+  }
+  os_unfair_lock_unlock(&fx_caps_lock);
+  if (sp_out) *sp_out = sp_ok;
+  if (fi_out) *fi_out = fi_ok;
+}
+
 static int
 fx_fi_supported_on_device(id<MTLDevice> dev) {
   if (!dev) return 0;
-  Class cls = NSClassFromString(@"MTLFXFrameInterpolatorDescriptor");
-  if (!cls) return 0;
-  if (![(id)cls respondsToSelector:@selector(supportsDevice:)]) return 0;
-  return ((BOOL (*)(id, SEL, id))objc_msgSend)((id)cls, @selector(supportsDevice:), dev) ? 1 : 0;
+  int fi_ok = 0;
+  fx_device_caps(dev, NULL, &fi_ok);
+  return fi_ok;
 }
 
 __attribute__((visibility("default"))) int
@@ -601,6 +662,57 @@ struct active_enc_ent {
 };
 static struct active_drawable_ent patha_drawables[16];
 static struct active_enc_ent patha_encs[32];
+static _Atomic uint32_t patha_tex_count, patha_enc_count;
+static _Atomic uint64_t patha_tex_bloom, patha_drv_bloom, patha_enc_bloom;
+
+static inline uint64_t
+patha_bloom_bit(uint64_t k) {
+  return k ? (1ull << (((uint32_t)((k * 0x9e3779b97f4a7c15ull) >> 58)) & 63u)) : 0ull;
+}
+
+static void
+patha_sync_tex_meta_locked(void) {
+  uint32_t cnt = 0;
+  uint64_t tb = 0, db = 0;
+  for (int i = 0; i < 16; i++) {
+    if (patha_drawables[i].tex) {
+      cnt++;
+      tb |= patha_bloom_bit(patha_drawables[i].tex);
+      db |= patha_bloom_bit((uint64_t)(uintptr_t)patha_drawables[i].drawable);
+    }
+  }
+  atomic_store_explicit(&patha_tex_bloom, tb, memory_order_release);
+  atomic_store_explicit(&patha_drv_bloom, db, memory_order_release);
+  atomic_store_explicit(&patha_tex_count, cnt, memory_order_release);
+}
+
+static void
+patha_sync_enc_meta_locked(void) {
+  uint32_t cnt = 0;
+  uint64_t eb = 0;
+  for (int i = 0; i < 32; i++) {
+    if (patha_encs[i].enc) {
+      cnt++;
+      eb |= patha_bloom_bit(patha_encs[i].enc);
+    }
+  }
+  atomic_store_explicit(&patha_enc_bloom, eb, memory_order_release);
+  atomic_store_explicit(&patha_enc_count, cnt, memory_order_release);
+}
+
+static inline int
+patha_has_any_hint(uint64_t obj) {
+  if (!obj) return 0;
+  uint64_t b = patha_bloom_bit(obj);
+  if (atomic_load_explicit(&patha_enc_count, memory_order_acquire) &&
+      (atomic_load_explicit(&patha_enc_bloom, memory_order_acquire) & b))
+    return 1;
+  if (atomic_load_explicit(&patha_tex_count, memory_order_acquire) &&
+      ((atomic_load_explicit(&patha_tex_bloom, memory_order_acquire) & b) ||
+       (atomic_load_explicit(&patha_drv_bloom, memory_order_acquire) & b)))
+    return 1;
+  return 0;
+}
 
 static void
 patha_record_drawable(id drawable) {
@@ -622,11 +734,15 @@ patha_record_drawable(id drawable) {
       key, (uint64_t)(uintptr_t)layer, drawable,
       (uint32_t)tex.width, (uint32_t)tex.height, tex.pixelFormat, 0
   };
+  patha_sync_tex_meta_locked();
   os_unfair_lock_unlock(&cursor_lock);
 }
 
 static int
 patha_lookup_tex(uint64_t tex_key, CAMetalLayer **layer_out, id *drawable_out) {
+  if (!tex_key || !atomic_load_explicit(&patha_tex_count, memory_order_acquire) ||
+      !(atomic_load_explicit(&patha_tex_bloom, memory_order_acquire) & patha_bloom_bit(tex_key)))
+    return 0;
   int found = 0;
   os_unfair_lock_lock(&cursor_lock);
   for (int i = 0; i < 16; i++) {
@@ -648,9 +764,12 @@ patha_on_render_enc(id<MTLRenderCommandEncoder> enc, const struct WMTRenderPassI
   if (info->colors[0].level != 0 || info->colors[0].slice != 0) return;
   for (int i = 1; i < 8; i++)
     if (info->colors[i].texture) return;
+  uint64_t tkey = (uint64_t)info->colors[0].texture;
+  if (!atomic_load_explicit(&patha_tex_count, memory_order_acquire) ||
+      !(atomic_load_explicit(&patha_tex_bloom, memory_order_acquire) & patha_bloom_bit(tkey)))
+    return;
   id<MTLTexture> t0 = (id<MTLTexture>)(uintptr_t)info->colors[0].texture;
   if (t0.sampleCount > 1) return;
-  uint64_t tkey = (uint64_t)info->colors[0].texture;
   os_unfair_lock_lock(&cursor_lock);
   int is_drv = 0;
   uint32_t w = 0, h = 0; MTLPixelFormat pf = 0;
@@ -671,12 +790,16 @@ patha_on_render_enc(id<MTLRenderCommandEncoder> enc, const struct WMTRenderPassI
     }
     int slot = empty >= 0 ? empty : (int)((ekey >> 4) % 32);
     patha_encs[slot] = (struct active_enc_ent){ekey, tkey, w, h, pf};
+    patha_sync_enc_meta_locked();
   }
   os_unfair_lock_unlock(&cursor_lock);
 }
 
 static int
 patha_peek_enc(uint64_t enc, struct active_enc_ent *out) {
+  if (!enc || !atomic_load_explicit(&patha_enc_count, memory_order_acquire) ||
+      !(atomic_load_explicit(&patha_enc_bloom, memory_order_acquire) & patha_bloom_bit(enc)))
+    return 0;
   int found = 0;
   os_unfair_lock_lock(&cursor_lock);
   for (int i = 0; i < 32; i++) {
@@ -692,12 +815,16 @@ patha_peek_enc(uint64_t enc, struct active_enc_ent *out) {
 
 static int
 patha_take_enc(uint64_t enc, struct active_enc_ent *out) {
+  if (!enc || !atomic_load_explicit(&patha_enc_count, memory_order_acquire) ||
+      !(atomic_load_explicit(&patha_enc_bloom, memory_order_acquire) & patha_bloom_bit(enc)))
+    return 0;
   int found = 0;
   os_unfair_lock_lock(&cursor_lock);
   for (int i = 0; i < 32; i++) {
     if (patha_encs[i].enc == enc) {
       *out = patha_encs[i];
       patha_encs[i].enc = 0;
+      patha_sync_enc_meta_locked();
       found = 1;
       break;
     }
@@ -708,6 +835,9 @@ patha_take_enc(uint64_t enc, struct active_enc_ent *out) {
 
 static void
 patha_mark_cursor_drawn(uint64_t tex_key) {
+  if (!tex_key || !atomic_load_explicit(&patha_tex_count, memory_order_acquire) ||
+      !(atomic_load_explicit(&patha_tex_bloom, memory_order_acquire) & patha_bloom_bit(tex_key)))
+    return;
   os_unfair_lock_lock(&cursor_lock);
   for (int i = 0; i < 16; i++)
     if (patha_drawables[i].tex == tex_key) patha_drawables[i].cursor_drawn = 1;
@@ -716,7 +846,10 @@ patha_mark_cursor_drawn(uint64_t tex_key) {
 
 static int
 patha_consume_present(id drawable) {
-  if (!drawable || ![drawable respondsToSelector:@selector(texture)]) return 0;
+  if (!drawable || !atomic_load_explicit(&patha_tex_count, memory_order_acquire)) return 0;
+  if (!(atomic_load_explicit(&patha_drv_bloom, memory_order_acquire) & patha_bloom_bit((uint64_t)(uintptr_t)drawable)))
+    return 0;
+  if (![drawable respondsToSelector:@selector(texture)]) return 0;
   id<MTLTexture> t = [(id<CAMetalDrawable>)drawable texture];
   if (!t) return 0;
   uint64_t tkey = (uint64_t)(uintptr_t)t;
@@ -727,6 +860,7 @@ patha_consume_present(id drawable) {
       drawn = patha_drawables[i].cursor_drawn;
       patha_drawables[i].tex = 0;
       patha_drawables[i].drawable = nil;
+      patha_sync_tex_meta_locked();
       break;
     }
   }
@@ -736,16 +870,20 @@ patha_consume_present(id drawable) {
 
 static void
 patha_forget_obj(uint64_t obj) {
-  if (!obj) return;
+  if (!patha_has_any_hint(obj)) return;
   os_unfair_lock_lock(&cursor_lock);
+  int enc_dirty = 0, tex_dirty = 0;
   for (int i = 0; i < 32; i++)
-    if (patha_encs[i].enc == obj) patha_encs[i].enc = 0;
+    if (patha_encs[i].enc == obj) { patha_encs[i].enc = 0; enc_dirty = 1; }
   for (int i = 0; i < 16; i++) {
     if (patha_drawables[i].tex == obj || (uint64_t)(uintptr_t)patha_drawables[i].drawable == obj) {
       patha_drawables[i].tex = 0;
       patha_drawables[i].drawable = nil;
+      tex_dirty = 1;
     }
   }
+  if (enc_dirty) patha_sync_enc_meta_locked();
+  if (tex_dirty) patha_sync_tex_meta_locked();
   os_unfair_lock_unlock(&cursor_lock);
 }
 
@@ -805,6 +943,14 @@ struct fx_pending_real {
 };
 static struct fx_pending_real *fx_pending;
 static uint32_t fx_n_pending, fx_cap_pending;
+static _Atomic uint32_t fx_active_cb_count;
+
+static inline void
+fx_sync_active_cb_count_locked(void) {
+  uint32_t c = fx_n_pending;
+  for (int i = 0; i < 64; i++) if (cb_fx_map[i].cb) c++;
+  atomic_store_explicit(&fx_active_cb_count, c, memory_order_release);
+}
 
 static struct fx_layer_state *
 fx_layer_retain(struct fx_layer_state *fl) {
@@ -893,6 +1039,7 @@ fx_layer_destroy(CAMetalLayer *layer) {
         }
       }
     }
+    fx_sync_active_cb_count_locked();
     os_unfair_lock_unlock(&fx_lock);
     for (uint32_t i = 0; i < n_rel; i++) [rel_objs[i] release];
     for (uint32_t i = 0; i < n_drop; i++) fx_layer_release(to_drop[i]);
@@ -928,6 +1075,7 @@ fx_cleanup_if_idle(void) {
     }
     fx_n_devs = 0;
   }
+  fx_sync_active_cb_count_locked();
   os_unfair_lock_unlock(&fx_lock);
 }
 
@@ -967,6 +1115,7 @@ fx_cleanup_all_layers(void) {
     [fx_devs[i].dev release];
   }
   fx_n_devs = 0;
+  fx_sync_active_cb_count_locked();
   os_unfair_lock_unlock(&fx_lock);
 }
 
@@ -989,17 +1138,15 @@ fx_compute_target_locked(id<MTLDevice> dev, uint32_t gw, uint32_t gh, uint32_t *
   float sx = gw ? (float)tw / (float)gw : 1.0f;
   float sy = gh ? (float)th / (float)gh : 1.0f;
   int under_cap = fx_cfg.upscale_cap <= 0.0f || fmaxf(sx, sy) <= fx_cfg.upscale_cap;
-  Class spCls = NSClassFromString(@"MTLFXSpatialScalerDescriptor");
-  int sp_ok = (spCls != Nil) &&
-              (!dev || ![(id)spCls respondsToSelector:@selector(supportsDevice:)] ||
-               ((BOOL (*)(id, SEL, id))objc_msgSend)((id)spCls, @selector(supportsDevice:), dev));
+  Class spCls = fx_sp_cls;
+  int sp_ok = 0, fi_ok = 0;
+  fx_device_caps(dev, &sp_ok, &fi_ok);
   /* Prevent double-upscaling if DXMT's own SpatialScaler already upscaled guest_w/h to target. */
   int can_sp = spatial_cfg && under_cap && sp_ok &&
                gw >= 64 && gh >= 64 && tw >= gw && th >= gh && (tw > gw || th > gh);
-  int fi_ok = dev ? fx_fi_supported_on_device(dev)
-                  : (NSClassFromString(@"MTLFXFrameInterpolatorDescriptor") != Nil);
   int can_fi = fx_cfg.frame_interp && fi_ok &&
                gw >= 64 && gh >= 64;
+  (void)spCls;
   *tw_out = can_sp ? tw : gw;
   *th_out = can_sp ? th : gh;
   *spatial_out = can_sp;
@@ -1033,12 +1180,12 @@ fx_rebuild_layer_locked(struct fx_layer_state *fl, id<MTLDevice> dev, uint32_t g
   MTLTextureUsage color_usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
   MTLTextureUsage mid_usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
 
+  int sp_cap_ok = 0, fi_cap_ok = 0;
+  fx_device_caps(dev, &sp_cap_ok, &fi_cap_ok);
   id<MTLFXSpatialScaler> sp = nil;
-  if (want_sp) {
-    Class spCls = NSClassFromString(@"MTLFXSpatialScalerDescriptor");
-    if (spCls && (![(id)spCls respondsToSelector:@selector(supportsDevice:)] ||
-                  ((BOOL (*)(id, SEL, id))objc_msgSend)((id)spCls, @selector(supportsDevice:), dev))) {
-      id desc = [[spCls alloc] init];
+  if (want_sp && sp_cap_ok && fx_sp_cls) {
+    Class spCls = fx_sp_cls;
+    id desc = [[spCls alloc] init];
       ((void (*)(id, SEL, MTLPixelFormat))objc_msgSend)(desc, @selector(setColorTextureFormat:), pf);
       ((void (*)(id, SEL, MTLPixelFormat))objc_msgSend)(desc, @selector(setOutputTextureFormat:), pf);
       ((void (*)(id, SEL, NSUInteger))objc_msgSend)(desc, @selector(setInputWidth:), gw);
@@ -1055,7 +1202,6 @@ fx_rebuild_layer_locked(struct fx_layer_state *fl, id<MTLDevice> dev, uint32_t g
         fl->scaler = sp;
         fl->spatial_active = 1;
       }
-    }
   }
 
   uint32_t fi_w = fl->spatial_active ? out_w : gw;
@@ -1064,9 +1210,8 @@ fx_rebuild_layer_locked(struct fx_layer_state *fl, id<MTLDevice> dev, uint32_t g
   fl->fi_h = fi_h;
 
   id fi = nil;
-  if (want_fi && fx_fi_supported_on_device(dev)) {
-    Class fiCls = NSClassFromString(@"MTLFXFrameInterpolatorDescriptor");
-    if (fiCls) {
+  if (want_fi && fi_cap_ok && fx_fi_cls) {
+    Class fiCls = fx_fi_cls;
       id desc = [[fiCls alloc] init];
       ((void (*)(id, SEL, MTLPixelFormat))objc_msgSend)(desc, @selector(setColorTextureFormat:), pf);
       ((void (*)(id, SEL, MTLPixelFormat))objc_msgSend)(desc, @selector(setOutputTextureFormat:), pf);
@@ -1090,7 +1235,6 @@ fx_rebuild_layer_locked(struct fx_layer_state *fl, id<MTLDevice> dev, uint32_t g
         struct fx_dev_cache *dc = fx_dev_for_locked(dev);
         fx_ensure_dummies_locked(dc, nil, [fi depthTextureUsage], [fi motionTextureUsage], dummy_cb_out);
       }
-    }
   }
   int need_interp_tmp = (fl->fi_active && fl->fi) &&
                         (fi_w != drawable_w || fi_h != drawable_h ||
@@ -1142,6 +1286,7 @@ cb_fx_put_locked(uint64_t cb, CAMetalLayer *layer, id drawable, struct fx_layer_
   cb_fx_map[slot] = (struct cb_fx_ent){
       cb, [layer retain], [drawable retain], fx_layer_retain(fl), cur_idx, drawable_matches_view
   };
+  fx_sync_active_cb_count_locked();
   [old_layer release];
   [old_drv release];
   fx_layer_release(old_fl);
@@ -1164,6 +1309,7 @@ cb_fx_take_locked(uint64_t cb, struct cb_fx_ent *out) {
     if (cb_fx_map[i].cb == cb) {
       *out = cb_fx_map[i];
       memset(&cb_fx_map[i], 0, sizeof cb_fx_map[i]);
+      fx_sync_active_cb_count_locked();
       return 1;
     }
   }
@@ -1187,6 +1333,7 @@ fx_push_pending_locked(struct fx_pending_real ent) {
     fx_cap_pending = nc;
   }
   fx_pending[fx_n_pending++] = ent;
+  fx_sync_active_cb_count_locked();
 }
 
 static int
@@ -1195,6 +1342,7 @@ fx_pop_pending_locked(uint64_t cb, struct fx_pending_real *out) {
     if (fx_pending[i].cb == cb) {
       *out = fx_pending[i];
       fx_pending[i] = fx_pending[--fx_n_pending];
+      fx_sync_active_cb_count_locked();
       return 1;
     }
   }
@@ -1203,7 +1351,7 @@ fx_pop_pending_locked(uint64_t cb, struct fx_pending_real *out) {
 
 static void
 fx_drop_cb(uint64_t cb) {
-  if (!cb) return;
+  if (!cb || !atomic_load_explicit(&fx_active_cb_count, memory_order_acquire)) return;
   struct cb_fx_ent cbe = {0};
   struct fx_pending_real pr = {0};
   os_unfair_lock_lock(&fx_lock);

@@ -75,11 +75,13 @@ static struct arena_free blob_free[WMTR_MAX_BLOBS];
 static uint32_t nblobs = 1; /* blob 0 is the ring */
 static pthread_mutex_t arena_lock = PTHREAD_MUTEX_INITIALIZER;
 /* Trim after a peak: a blob with no live range is "idle". Idle blobs beyond a warm reserve
- * (WMTR_ARENA_KEEP_MB, default 128) that stay idle for WMTR_ARENA_TRIM_MS (default 1000) go back
- * to the host (transport release_blob), so the Mac stops paying for them. The steady-state cost
- * is one compare per sync call; the clock is read only while idle bytes exceed the reserve. */
+ * (WMTR_ARENA_KEEP_MB, default 48) that stay idle for WMTR_ARENA_TRIM_MS (default 1000) go back
+ * to the host (transport release_blob), so the Mac stops paying for them. Idle staging blobs
+ * above 16 MiB trim after 500 ms. The steady-state cost is one compare per sync call; the clock
+ * is read only while idle bytes exceed the reserve. */
 static uint64_t blob_idle_since[WMTR_MAX_BLOBS]; /* CLOCK_MONOTONIC ns; 0 = in use */
 static _Atomic uint64_t arena_idle_bytes;
+static _Atomic uint64_t arena_idle_stage_bytes;
 static uint64_t arena_keep_bytes = UINT64_MAX; /* UINT64_MAX: never release (no transport support) */
 static uint64_t arena_trim_ns = 1000000000ull;
 uint64_t wmtr_arena_released_blobs, wmtr_arena_released_bytes; /* tests */
@@ -141,7 +143,7 @@ wmtr_init(void) {
   blobs[0].base = base; blobs[0].size = WMTR_RING_BLOB_BYTES; blobs[0].id = 0;
   if (T->release_blob) {
     const char *k = getenv("WMTR_ARENA_KEEP_MB"), *tm = getenv("WMTR_ARENA_TRIM_MS");
-    int keep_mb = k && *k ? env_int(k) : 128, trim_ms = tm && *tm ? env_int(tm) : 1000;
+    int keep_mb = k && *k ? env_int(k) : 48, trim_ms = tm && *tm ? env_int(tm) : 1000;
     if (keep_mb >= 0) arena_keep_bytes = (uint64_t)keep_mb << 20;
     if (trim_ms >= 0) arena_trim_ns = (uint64_t)trim_ms * 1000000ull;
   }
@@ -201,7 +203,7 @@ static uint64_t now_ns(void);
 
 static void
 arena_advise_free(void *addr, uint64_t size) {
-  if (!addr || size < (256u << 10)) return;
+  if (!addr || size < (64u << 10)) return;
 #ifdef __APPLE__
   madvise(addr, (size_t)size, MADV_FREE);
 #elif defined(MADV_REMOVE)
@@ -216,16 +218,18 @@ arena_put_locked(uint32_t b, uint64_t off, uint64_t size) {
   struct arena_free *f = &blob_free[b];
   uint64_t prev_max = 0;
   int idx = range_add(f, off, size, &prev_max);
-  if (blobs[b].base && f->r[idx].size >= (256u << 10)) {
-    /* Advise contiguous freed >= 256 KiB subranges once upon crossing the threshold, or for newly freed large chunks */
-    if (prev_max < (256u << 10))
+  if (blobs[b].base && f->r[idx].size >= (64u << 10)) {
+    /* Advise contiguous freed >= 64 KiB subranges once upon crossing the threshold, or for newly freed large chunks */
+    if (prev_max < (64u << 10))
       arena_advise_free(blobs[b].base + f->r[idx].off, f->r[idx].size);
-    else if (size >= (256u << 10))
+    else if (size >= (64u << 10))
       arena_advise_free(blobs[b].base + off, size);
   }
   if (!blob_idle_since[b] && f->n == 1 && f->r[0].off == 0 && f->r[0].size == blobs[b].size) {
     blob_idle_since[b] = arena_keep_bytes == UINT64_MAX ? 1 : now_ns();
     atomic_fetch_add_explicit(&arena_idle_bytes, blobs[b].size, memory_order_relaxed);
+    if (blob_kind[b] == BLOB_KIND_STAGE)
+      atomic_fetch_add_explicit(&arena_idle_stage_bytes, blobs[b].size, memory_order_relaxed);
   }
 }
 
@@ -246,21 +250,43 @@ now_ns(void) {
   return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
 }
 
+static inline uint64_t
+arena_stage_keep_bytes(void) {
+  uint64_t cap = 16ull << 20;
+  return arena_keep_bytes < cap ? arena_keep_bytes : cap;
+}
+
 /* releases blobs that have been idle for arena_trim_ns while idle bytes exceed the reserve,
  * highest blob number first (low blobs stay as the warm pool) */
 static void
 arena_trim_locked(void) {
-  if (atomic_load_explicit(&arena_idle_bytes, memory_order_relaxed) <= arena_keep_bytes) return;
+  if (arena_keep_bytes == UINT64_MAX) return;
+  uint64_t stage_keep = arena_stage_keep_bytes();
+  uint64_t stage_trim_ns = arena_trim_ns < 500000000ull ? arena_trim_ns : 500000000ull;
+  uint64_t idle_all = atomic_load_explicit(&arena_idle_bytes, memory_order_relaxed);
+  uint64_t idle_stage = atomic_load_explicit(&arena_idle_stage_bytes, memory_order_relaxed);
+  if (idle_all <= arena_keep_bytes && idle_stage <= stage_keep) return;
   uint64_t now = now_ns();
   for (uint32_t b = nblobs - 1; b >= 1; b--) {
-    if (atomic_load_explicit(&arena_idle_bytes, memory_order_relaxed) <= arena_keep_bytes) break;
-    if (!blob_idle_since[b] || now - blob_idle_since[b] < arena_trim_ns) continue;
+    idle_all = atomic_load_explicit(&arena_idle_bytes, memory_order_relaxed);
+    idle_stage = atomic_load_explicit(&arena_idle_stage_bytes, memory_order_relaxed);
+    int over_total = idle_all > arena_keep_bytes;
+    int is_stage = blob_kind[b] == BLOB_KIND_STAGE;
+    int over_stage = is_stage && idle_stage > stage_keep;
+    if (!over_total && !over_stage) {
+      if (idle_all <= arena_keep_bytes && idle_stage <= stage_keep) break;
+      continue;
+    }
+    if (!blob_idle_since[b]) continue;
+    uint64_t age = now - blob_idle_since[b];
+    if (!((over_stage && age >= stage_trim_ns) || (over_total && age >= arena_trim_ns))) continue;
     uint64_t size = blobs[b].size;
     T->release_blob(T, b, blobs[b].base, size);
     blobs[b].base = NULL; blobs[b].size = 0; blob_kind[b] = 0;
     blob_free[b].n = 0;
     blob_idle_since[b] = 0;
     atomic_fetch_sub_explicit(&arena_idle_bytes, size, memory_order_relaxed);
+    if (is_stage) atomic_fetch_sub_explicit(&arena_idle_stage_bytes, size, memory_order_relaxed);
     wmtr_arena_released_blobs++; wmtr_arena_released_bytes += size;
     LOG(2, "arena blob %u released: %llu MiB\n", b, (unsigned long long)(size >> 20));
   }
@@ -282,6 +308,8 @@ arena_alloc(uint64_t size, uint32_t *blob_out, uint32_t *off_out, int zero, uint
         if (blob_idle_since[b]) {
           blob_idle_since[b] = 0;
           atomic_fetch_sub_explicit(&arena_idle_bytes, blobs[b].size, memory_order_relaxed);
+          if (blob_kind[b] == BLOB_KIND_STAGE)
+            atomic_fetch_sub_explicit(&arena_idle_stage_bytes, blobs[b].size, memory_order_relaxed);
         }
         uint64_t off = f->r[i].off;
         f->r[i].off += size; f->r[i].size -= size;
@@ -324,7 +352,8 @@ arena_free(uint32_t blob, uint32_t off, uint64_t size) {
 static void
 arena_maintain(void) {
   if (__atomic_load_n(&R->free_head, __ATOMIC_RELAXED) == __atomic_load_n(&R->free_tail, __ATOMIC_RELAXED) &&
-      atomic_load_explicit(&arena_idle_bytes, memory_order_relaxed) <= arena_keep_bytes)
+      atomic_load_explicit(&arena_idle_bytes, memory_order_relaxed) <= arena_keep_bytes &&
+      atomic_load_explicit(&arena_idle_stage_bytes, memory_order_relaxed) <= arena_stage_keep_bytes())
     return;
   pthread_mutex_lock(&arena_lock);
   drain_host_frees_locked();
@@ -346,7 +375,7 @@ struct builder {
   struct stage stages[MAX_STAGE]; int n_stage;
   int force_sync;
   int low_priority;
-  int has_end_encoding;
+  int no_batch;
   int error;
 };
 static __thread struct builder B;
@@ -378,7 +407,7 @@ b_grow(uint32_t need) {
 
 static void
 b_begin(const void *params, uint32_t size) {
-  B.len = 0; B.n_reloc = 0; B.n_out = 0; B.n_stage = 0; B.force_sync = 0; B.low_priority = 0; B.has_end_encoding = 0; B.error = 0;
+  B.len = 0; B.n_reloc = 0; B.n_out = 0; B.n_stage = 0; B.force_sync = 0; B.low_priority = 0; B.no_batch = 0; B.error = 0;
   B.params_size = size;
   uint32_t o = b_grow(size ? size : 8);
   memset(B.buf + o, 0, WMTR_ALIGN8(size ? size : 8));
@@ -493,15 +522,21 @@ send_built_flags(uint16_t call, uint16_t extra_flags, void *params, uint32_t par
 }
 
 #define ASYNC_BATCH_CAP 65536u
+#define ASYNC_BATCH_WATERMARK 20480u
 struct async_batch { uint8_t buf[ASYNC_BATCH_CAP]; uint32_t len; };
 static __thread struct async_batch AB;
 
 static int
 is_batchable_async(uint16_t call, uint16_t extra_flags) {
-  if (!async_batch_on || (extra_flags & WMTR_F_CONTROL) || B.n_stage || B.has_end_encoding) return 0;
+  if (!async_batch_on || (extra_flags & WMTR_F_CONTROL) || B.n_stage || B.no_batch) return 0;
   switch (call) {
-  case 36: case 37: case 38: case 58: case 59:
+  case 1:
+  case 10: case 11: case 17:
+  case 30: case 31: case 32: case 33:
+  case 36: case 37: case 38:
+  case 58: case 59: case 66:
   case 86: case 87: case 102:
+  case 133: case 134: case 135:
     return 1;
   default:
     return 0;
@@ -603,6 +638,7 @@ send_built_flags_aux(uint16_t call, uint16_t extra_flags, void *params, uint32_t
     if (B.n_out) memcpy(bdst + sizeof hdr + 4u * B.n_reloc, B.outs, sizeof(struct wmtr_out) * B.n_out);
     memcpy(bdst + poff, B.buf, B.len);
     AB.len += total;
+    if (AB.len >= ASYNC_BATCH_WATERMARK) batch_flush();
     return STATUS_SUCCESS;
   }
 
@@ -1133,10 +1169,6 @@ marshal_cmds(int kind, uint32_t head_field_off, const struct wmtcmd_base *c) {
     b_reloc(link, WMTR_REF_EXTRA | o);
     link = o + OFF(struct wmtcmd_base, next);
     uint64_t z = 0; memcpy(B.buf + link, &z, 8);
-    if ((kind == 0 && c->type == WMTBlitCommandEndEncoding) ||
-        (kind == 1 && c->type == WMTComputeCommandEndEncoding) ||
-        (kind == 2 && c->type == WMTRenderCommandEndEncoding))
-      B.has_end_encoding = 1;
     if (kind == 1 && c->type == WMTComputeCommandSetBytes) {
       const struct wmtcmd_compute_setbytes *b = (const void *)c;
       b_in(o + OFF(struct wmtcmd_compute_setbytes, bytes), b->bytes.ptr, b->length);
@@ -1749,6 +1781,13 @@ static const uint32_t call_size[WMTR_NCALLS] = {
 
 static NTSTATUS
 entry_untraced(uint16_t call, void *params) {
+  if (call == 83 && params) { /* WMTSetLowPriorityCompile: client-local TLS flag */
+    const struct unixcall_generic_obj_uint64_noret *p = params;
+    if (p->handle == 0x574D544C5052494Full) {
+      wmtr_set_low_priority(p->arg != 0);
+      return STATUS_SUCCESS;
+    }
+  }
   if (call == 0 || call == 1) { /* retain / release take the handle itself */
     obj_handle_t h = *(obj_handle_t *)params;
     int ready = call == 1 && published_on && async_drawable && layer_is_ready(h);
@@ -1757,6 +1796,7 @@ entry_untraced(uint16_t call, void *params) {
       if (ready) atomic_fetch_add_explicit(&layer_gen, 1, memory_order_release);
     }
     b_begin(params, 8);
+    if (call == 1 && (ready || (h & WMTR_HANDLE_POOL))) B.no_batch = 1;
     NTSTATUS st = send_built(call, 0, params, 8);
     if (ready) atomic_fetch_add_explicit(&layer_gen, 1, memory_order_release);
     return st;

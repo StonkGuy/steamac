@@ -48,6 +48,7 @@ struct drop_out {
   uint64_t drop_drawable_cid;
   uint8_t was_layer;
   uint8_t dropped_last;
+  uint8_t flags;
 };
 static void object_encoder_ended(struct wmtr_host *h, uint64_t value);
 static void end_dropped_encoder(id end_enc);
@@ -72,8 +73,9 @@ static void object_drop_locked(struct wmtr_host *h, uint64_t obj, int pool, stru
     out->was_layer = e->is_layer;
     out->drop_drawable_cid = e->drawable_cid;
     out->dropped_last = 1;
+    out->flags = e->flags;
     e->value = UINT64_MAX; e->encoder_cb = 0; e->cb_open_encoders = 0;
-    e->is_layer = 0; e->drawable_cid = 0;
+    e->is_layer = 0; e->drawable_cid = 0; e->flags = 0;
     h->object_count--;
   }
 }
@@ -95,8 +97,8 @@ static void object_drop_finish(struct wmtr_host *h, uint64_t obj, const struct d
     }
   }
   if (out->dropped_last) {
-    patha_forget_obj(obj);
-    fx_drop_cb(obj);
+    if (out->flags & WMTR_OBJ_IN_PATHA) patha_forget_obj(obj);
+    if (out->flags & WMTR_OBJ_IN_FX) fx_drop_cb(obj);
   }
   if (out->was_layer && out->dropped_last) {
     ready_layer_clear(h, obj);
@@ -118,6 +120,7 @@ struct object_walk {
   struct wmtr_host *h; uint8_t *base; uint32_t size; int mode; uint16_t call;
   id *leased; uint32_t n_leased, cap_leased; uint64_t last_leased;
   uint64_t bad_handle; int saw_nil, saw_live, saw_end_encoding;
+  uint8_t cb_has_open_encoders;
   uint64_t lease_seen[128];
 };
 enum {
@@ -215,6 +218,7 @@ static int object_field(struct object_walk *w, obj_handle_t *field) {
       LOG(0, "call 1: release of borrowed object %llx without retain; refusing call\n", (unsigned long long)value);
       return 0;
     }
+    if (field == (obj_handle_t *)w->base && e->cb_open_encoders > 0) w->cb_has_open_encoders = 1;
     return e->plain ? 1 : object_lease_push(w, value);
   }
   if (w->mode == OBJECT_UNLEASE) {
@@ -240,10 +244,13 @@ static int object_field(struct object_walk *w, obj_handle_t *field) {
       e->value = value; e->refs = e->pool_refs = e->cb_open_encoders = 0;
       e->plain = w->call == 108; e->queue = w->call == 9;
       e->is_layer = (w->call == 72 && field != (obj_handle_t *)w->base) ? 1 : 0;
-      e->open_encoder = 0; e->encoder_cb = 0; e->drawable_cid = 0;
+      e->open_encoder = 0; e->encoder_cb = 0; e->drawable_cid = 0; e->flags = 0;
     } else if (w->call == 72 && field != (obj_handle_t *)w->base) {
       e->is_layer = 1;
     }
+    if (w->call == 11) e->flags |= WMTR_OBJ_IS_CB;
+    if ((w->call == 32 || w->call == 66 || w->call == 67) && patha_has_any_hint(value))
+      e->flags |= WMTR_OBJ_IN_PATHA;
     if (is_enc && (!e->open_encoder || e->encoder_cb != cb)) {
       if (e->open_encoder && e->encoder_cb) {
         struct object_entry *old_cbe = object_find(w->h, e->encoder_cb, 0);
@@ -271,6 +278,7 @@ static int object_field(struct object_walk *w, obj_handle_t *field) {
     if (!object_plain_field(w, field)) [(id)value retain];
     return 1;
   }
+  if (field == (obj_handle_t *)w->base && e->cb_open_encoders > 0) w->cb_has_open_encoders = 1;
   if ((w->mode == OBJECT_VALIDATE || w->mode == OBJECT_RESOLVE_AND_VALIDATE) &&
       w->call == 1 && e->refs == e->pool_refs) {
     LOG(0, "call 1: release of borrowed object %llx without retain; refusing call\n", (unsigned long long)value);
