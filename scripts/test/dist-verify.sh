@@ -55,6 +55,9 @@ while IFS= read -r -d '' f; do
         grep -q '^Timestamp=' <<<"$info" || bad "${f#"$APP/"}: no secure timestamp"
         teams+=$(sed -n 's/^TeamIdentifier=//p' <<<"$info")$'\n'
     fi
+    if [[ $(basename "$f") == steamac-vrhost ]]; then
+        grep -qx 'Identifier=com.steamac.vrhost' <<<"$info" || bad "${f#"$APP/"}: expected Identifier=com.steamac.vrhost"
+    fi
 done < <(find "$APP/Contents" -type f -print0)
 if [[ $MODE == developer-id ]]; then
     n=$(sort -u <<<"$teams" | grep -c . || true)

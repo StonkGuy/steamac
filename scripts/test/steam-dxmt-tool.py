@@ -146,7 +146,7 @@ class ToolTests:
         self.assertTrue((tool / "steam-dxmt-env").is_file())
         self.assertFalse((tool / "steam-dxmt-env").is_symlink())
         self.assertNotEqual((tool / "steam-dxmt-env").stat().st_mode & 0o111, 0)
-        self.assertEqual(json.loads((self.dest / tool_builder.RECEIPT).read_text())["v"], 7)
+        self.assertEqual(json.loads((self.dest / tool_builder.RECEIPT).read_text())["v"], 8)
         self.assertIn('"/run %verb%"', (tool / "toolmanifest.vdf").read_text())
         self.assertIn('"' + self.variant.name + '"', (self.dest / "compatibilitytool.vdf").read_text())
         for name in ("steampipe_fixups.json", "dist.lock", "user_settings.py"):
@@ -353,14 +353,14 @@ class ToolTests:
         self.assertFalse(self.available())
         self.assertTrue(self.install())
         self.assertTrue(self.available())
-        # Old receipt version (6) triggers rebuild to 7
+        # Old receipt version (7) triggers rebuild to 8
         receipt_path = self.dest / tool_builder.RECEIPT
         old = json.loads(receipt_path.read_text())
-        old["v"] = 6
+        old["v"] = 7
         receipt_path.write_text(json.dumps(old))
         self.assertFalse(self.available())
         self.assertTrue(self.install())
-        self.assertEqual(json.loads(receipt_path.read_text())["v"], 7)
+        self.assertEqual(json.loads(receipt_path.read_text())["v"], 8)
         # Updating steam-dxmt-env triggers rebuild
         alt_env = self.root / "alt-dxmt-env"
         alt_env.write_text(tool_builder.env_helper().read_text() + "\n# updated\n")
@@ -418,6 +418,61 @@ class X86_64ToolTests(ToolTests, unittest.TestCase):
         self.assertEqual(legacy_mark.read_text(), "legacy mark")
         # 32-bit games keep DXVK: DXMT has no i386 build
         self.assertEqual((wine / "dxvk/i386-windows").readlink(), self.source / "files/lib/wine/dxvk/i386-windows")
+
+    def test_vr_toggle_installs_and_restores_stock_vrclient_without_modifying_stock(self):
+        stock_win = self.source / "files/lib/wine/x86_64-windows/vrclient_x64.dll"
+        stock_unix = self.source / "files/lib/wine/x86_64-unix/vrclient_x64.so"
+        stock_unix.parent.mkdir(parents=True, exist_ok=True)
+        stock_win.write_bytes(b"stock vrclient win")
+        stock_unix.write_bytes(b"stock vrclient unix")
+        before = self.snapshot()
+
+        winemetal_so = self.payload / "x86_64-unix/winemetal.so"
+        raw_so = winemetal_so.read_bytes()
+        winemetal_so.write_bytes(raw_so + b"\0wmtr_vr_call\0")
+
+        vr = self.root / "vr"
+        (vr / "x86_64-windows").mkdir(parents=True)
+        (vr / "x86_64-unix").mkdir(parents=True)
+        (vr / "x86_64-windows/vrclient_x64.dll").write_bytes(b"steamac vr win")
+        (vr / "x86_64-unix/vrclient_x64.so").write_bytes(b"steamac vr unix")
+        cmdline = self.root / "cmdline"
+        wine = self.dest / "tool/files/lib/wine"
+        tool_win = wine / "x86_64-windows/vrclient_x64.dll"
+        tool_unix = wine / "x86_64-unix/vrclient_x64.so"
+
+        cmdline.write_text("quiet steamac.vr=1")
+        with patch.dict(os.environ, {"STEAMAC_CMDLINE": str(cmdline), "STEAMAC_VR_DIR": str(vr)}):
+            self.assertTrue(self.install())
+            self.assertFalse(tool_win.is_symlink())
+            self.assertFalse(tool_unix.is_symlink())
+            self.assertEqual(tool_win.read_bytes(), b"steamac vr win")
+            self.assertEqual(tool_unix.read_bytes(), b"steamac vr unix")
+            receipt = json.loads((self.dest / tool_builder.RECEIPT).read_text())
+            self.assertIsInstance(receipt["vr"], dict)
+            self.assertEqual(set(receipt["vr"]), set(tool_builder.VR_FILES))
+            self.assertTrue(self.available())
+            self.assertFalse(self.install())
+            self.assertEqual(before, self.snapshot())
+
+            # Toggling steamac.vr=0 triggers rebuild and restores stock Proton 10.0 symlinks
+            cmdline.write_text("quiet steamac.vr=0")
+            self.assertFalse(self.available())
+            self.assertTrue(self.install())
+            self.assertTrue(tool_win.is_symlink())
+            self.assertTrue(tool_unix.is_symlink())
+            self.assertEqual(tool_win.readlink(), stock_win)
+            self.assertEqual(tool_unix.readlink(), stock_unix)
+            self.assertIsNone(json.loads((self.dest / tool_builder.RECEIPT).read_text())["vr"])
+            self.assertTrue(self.available())
+
+            # Without wmtr_vr_call in winemetal.so, VR stays off even with steamac.vr=1
+            winemetal_so.write_bytes(raw_so)
+            cmdline.write_text("steamac.vr=1")
+            self.assertTrue(self.install())
+            self.assertTrue(tool_win.is_symlink())
+            self.assertTrue(tool_unix.is_symlink())
+            self.assertIsNone(json.loads((self.dest / tool_builder.RECEIPT).read_text())["vr"])
 
 
 class MainTests(unittest.TestCase):

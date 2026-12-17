@@ -1181,8 +1181,64 @@ static void test_runtime_and_interfaces(const std::string &dir) {
   else unsetenv("STEAMAC_VR_TRACKERS");
 }
 
+extern "C" void *VRClientCoreFactory(const char *name, int *ret);
+
+static void test_registry_probe_and_background_rejection() {
+  Runtime &rt = Runtime::get();
+  rt.shutdown();
+  input_reset();
+
+  const char *old_sock = getenv("STEAMAC_VR_SOCKET");
+  std::string saved_sock = old_sock ? old_sock : "";
+  unsetenv("STEAMAC_VR_SOCKET");
+  const char *old_trk = getenv("STEAMAC_VR_TRACKERS");
+  std::string saved_trk = old_trk ? old_trk : "";
+  setenv("STEAMAC_VR_TRACKERS", "/tmp/nonexistent-svr-trk-probe-check", 1);
+
+  int err = -1;
+  auto *core = static_cast<IVRClientCore *>(VRClientCoreFactory("IVRClientCore_003", &err));
+  CHECK(core != nullptr && err == vr::VRInitError_None);
+
+  // Without a scene app running, VRApplication_Background must be rejected with Init_NoServerForBackgroundApp.
+  CHECK(core->Init(vr::VRApplication_Background, nullptr) == vr::VRInitError_Init_NoServerForBackgroundApp);
+  CHECK(!strcmp(core->GetIDForVRInitError(vr::VRInitError_Init_NoServerForBackgroundApp),
+                "VRInitError_Init_NoServerForBackgroundApp"));
+  CHECK(!rt.probe_only() && !rt.ready());
+
+  // Registry init utility probe succeeds quickly with no host transport and no 250 ms mirror poll.
+  int64_t t0 = now_ns();
+  CHECK(core->Init(vr::VRApplication_Utility, "{\"steamac_registry_init\":true}") == vr::VRInitError_None);
+  int64_t dt_ms = (now_ns() - t0) / 1000000LL;
+  CHECK(dt_ms < 50);
+  CHECK(rt.probe_only() && !rt.ready());
+  CHECK(core->BIsHmdPresent());
+
+  vr::EVRInitError comp_err = vr::VRInitError_Init_InterfaceNotFound;
+  auto *comp = static_cast<vr::IVRCompositor *>(core->GetGenericInterface(vr::IVRCompositor_Version, &comp_err));
+  CHECK(comp != nullptr && comp_err == vr::VRInitError_None);
+  char ext_buf[8] = {'X', 'Y', 0};
+  uint32_t inst_len = comp->GetVulkanInstanceExtensionsRequired(nullptr, 0);
+  CHECK(inst_len >= 1);
+  CHECK(comp->GetVulkanInstanceExtensionsRequired(ext_buf, sizeof(ext_buf)) == inst_len && ext_buf[0] == '\0');
+  ext_buf[0] = 'X';
+  uint32_t dev_len = comp->GetVulkanDeviceExtensionsRequired(nullptr, nullptr, 0);
+  CHECK(dev_len >= 1);
+  CHECK(comp->GetVulkanDeviceExtensionsRequired(nullptr, ext_buf, sizeof(ext_buf)) == dev_len && ext_buf[0] == '\0');
+
+  CHECK(core->IsInterfaceVersionValid("IVRUnknown_999") == vr::VRInitError_Init_InterfaceNotFound);
+
+  core->Cleanup();
+  CHECK(!rt.probe_only() && !rt.ready());
+
+  if (old_sock) setenv("STEAMAC_VR_SOCKET", saved_sock.c_str(), 1);
+  else unsetenv("STEAMAC_VR_SOCKET");
+  if (old_trk) setenv("STEAMAC_VR_TRACKERS", saved_trk.c_str(), 1);
+  else unsetenv("STEAMAC_VR_TRACKERS");
+}
+
 int main(int argc, char **argv) {
   std::string data_dir = argc > 1 ? argv[1] : "tests/data/vrchat";
+  test_registry_probe_and_background_rejection();
   test_trackers();
   test_runtime_and_interfaces(data_dir);
   test_title_bindings(data_dir);

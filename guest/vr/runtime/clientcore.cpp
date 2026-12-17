@@ -14,18 +14,6 @@
 #include "runtime.h"
 
 namespace svr {
-// IVRClientCore_003 (OpenVR's internal client-core interface; layout from openvr's ivrclientcore.h)
-class IVRClientCore {
- public:
-  virtual vr::EVRInitError Init(vr::EVRApplicationType type, const char *startup_info) = 0;
-  virtual void Cleanup() = 0;
-  virtual vr::EVRInitError IsInterfaceVersionValid(const char *version) = 0;
-  virtual void *GetGenericInterface(const char *name_and_version, vr::EVRInitError *err) = 0;
-  virtual bool BIsHmdPresent() = 0;
-  virtual const char *GetEnglishStringForHmdError(vr::EVRInitError err) = 0;
-  virtual const char *GetIDForVRInitError(vr::EVRInitError err) = 0;
-};
-
 namespace {
 struct IfaceEntry {
   const char *version;
@@ -54,13 +42,17 @@ class ClientCore : public IVRClientCore {
     if (type == vr::VRApplication_Utility || type == vr::VRApplication_Background) {
       // tools may run without a headset; they still get the interfaces
     }
-    vr::EVRInitError e = Runtime::get().init(type);
-    if (e == vr::VRInitError_None) input_startup_info(startup);  // after the hello: the controller type picks the bindings
+    vr::EVRInitError e = Runtime::get().init(type, startup);
+    if (e == vr::VRInitError_None && !Runtime::get().probe_only()) {
+      input_startup_info(startup);  // after the hello: the controller type picks the bindings
+    }
     return e;
   }
   void Cleanup() override { Runtime::get().shutdown(); }
   vr::EVRInitError IsInterfaceVersionValid(const char *v) override {
-    return find(v) || find_legacy(v) ? vr::VRInitError_None : vr::VRInitError_Init_InterfaceNotFound;
+    if (find(v) || find_legacy(v)) return vr::VRInitError_None;
+    SVR_INFO("unknown interface version %s", v ? v : "(null)");
+    return vr::VRInitError_Init_InterfaceNotFound;
   }
   void *GetGenericInterface(const char *v, vr::EVRInitError *err) override {
     void *p = lookup(v);
@@ -78,6 +70,7 @@ class ClientCore : public IVRClientCore {
       case vr::VRInitError_None: return "VRInitError_None";
       case vr::VRInitError_Init_HmdNotFound: return "VRInitError_Init_HmdNotFound";
       case vr::VRInitError_Init_InterfaceNotFound: return "VRInitError_Init_InterfaceNotFound";
+      case vr::VRInitError_Init_NoServerForBackgroundApp: return "VRInitError_Init_NoServerForBackgroundApp";
       default: return "VRInitError_Unknown";
     }
   }

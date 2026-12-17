@@ -1450,12 +1450,24 @@ void WivrnSession::start(SessionListener * l)
 		char host[256] = {};
 		gethostname(host, sizeof host - 1);
 		p->advertised_name = host;
-		p->publisher = std::make_unique<DnssdPublisher>(host, "_wivrn._tcp", p->bound_port,
-		                                                std::map<std::string, std::string>{
-		                                                        {"protocol", proto},
-		                                                        {"version", "steamac-vrhost (WiVRn v26.9 protocol)"},
-		                                                        {"cookie", p->cookie},
-		                                                });
+		try
+		{
+			p->publisher = std::make_unique<DnssdPublisher>(host, p->cfg.bonjour_service_type, p->bound_port,
+			                                                std::map<std::string, std::string>{
+			                                                        {"protocol", proto},
+			                                                        {"version", "steamac-vrhost (WiVRn v26.9 protocol)"},
+			                                                        {"cookie", p->cookie},
+			                                                });
+		}
+		catch (const std::exception & e)
+		{
+			p->publisher.reset();
+			p->advertised_name.clear();
+			std::string msg = "Bonjour advertise (" + p->cfg.bonjour_service_type + ") disabled: " + e.what() +
+			                  "; connect directly by IP on TCP/UDP port " + std::to_string(p->bound_port);
+			fprintf(stderr, "warning: %s\n", msg.c_str());
+			p->log("warning: " + msg);
+		}
 	}
 	p->quit = false;
 	p->eye_worker.start();

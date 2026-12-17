@@ -25,6 +25,7 @@ struct WivrnConfig
 {
 	int port = 9757;      // WiVRn default_port (TCP control + UDP stream)
 	bool advertise = true; // Bonjour _wivrn._tcp
+	std::string bonjour_service_type = "_wivrn._tcp";
 	bool tcp_only = false;
 	// WiVRn's encryption_state: disabled (plain LAN), enabled (paired headsets only), pairing (paired headsets, or a
 	// new one that proves the PIN with SMP). Encryption is X448 + PBKDF2(PIN) + AES-128-CTR (WiVRn common/ code).

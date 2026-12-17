@@ -56,25 +56,28 @@ ours() {
 
 apply() {
     local W=$PROTON/files/lib/wine B=$STATE/orig f changed=0
-    [[ -d $W/x86_64-windows ]] || { log "no Proton Experimental in $STEAM"; return 0; }
-    mkdir -p "$B/x86_64-windows" "$B/x86_64-unix" || return 1
-    # a new Proton version: a kept original is stale where Proton rewrote the file; where ours is still there (an
-    # update that did not touch vrclient_x64) it is still Proton's and stays
-    if [[ -f $B/version && $(sum "$PROTON/version") != "$(cat "$B/version")" ]]; then
-        for f in $FILES; do ours "$f" || rm -f "$B/$f"; done
-    fi
-    for f in $FILES; do
-        cmp -s "$PAYLOAD/$f" "$W/$f" && continue
-        # keep Proton's file unless it is one this script installed (an earlier payload)
-        if ! ours "$f"; then
-            [[ -f $W/$f ]] && { cp -f "$W/$f" "$B/$f" || return 1; }
+    if [[ -d $W/x86_64-windows ]]; then
+        mkdir -p "$B/x86_64-windows" "$B/x86_64-unix" || return 1
+        # a new Proton version: a kept original is stale where Proton rewrote the file; where ours is still there (an
+        # update that did not touch vrclient_x64) it is still Proton's and stays
+        if [[ -f $B/version && $(sum "$PROTON/version") != "$(cat "$B/version")" ]]; then
+            for f in $FILES; do ours "$f" || rm -f "$B/$f"; done
         fi
-        cp -f "$PAYLOAD/$f" "$W/$f.steamac-tmp" && mv -f "$W/$f.steamac-tmp" "$W/$f" || return 1
-        sum "$W/$f" >> "$B/installed"
-        changed=1
-    done
-    sum "$PROTON/version" > "$B/version"
-    (( changed )) && log "patched vrclient_x64 in $PROTON"
+        for f in $FILES; do
+            cmp -s "$PAYLOAD/$f" "$W/$f" && continue
+            # keep Proton's file unless it is one this script installed (an earlier payload)
+            if ! ours "$f"; then
+                [[ -f $W/$f ]] && { cp -f "$W/$f" "$B/$f" || return 1; }
+            fi
+            cp -f "$PAYLOAD/$f" "$W/$f.steamac-tmp" && mv -f "$W/$f.steamac-tmp" "$W/$f" || return 1
+            sum "$W/$f" >> "$B/installed"
+            changed=1
+        done
+        sum "$PROTON/version" > "$B/version"
+        (( changed )) && log "patched vrclient_x64 in $PROTON"
+    else
+        log "no Proton Experimental in $STEAM; skipping vrclient_x64 patch"
+    fi
 
     # the runtime, where the container sees it (home is shared, the guest's /usr is not)
     local R=$STATE/runtime/bin/linux64

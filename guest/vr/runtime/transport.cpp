@@ -92,19 +92,38 @@ class WmtrTransport : public Transport {
 
 struct PhdrSearch {
   std::string winemetal;
-  std::string unixlib_dir;
+  std::string vrclient_dir;
+  std::string ntdll_dir;
 };
 
 int find_phdr(struct dl_phdr_info *info, size_t, void *out) {
   const char *n = info->dlpi_name;
   size_t len = n ? strlen(n) : 0;
   auto *s = (PhdrSearch *)out;
-  if (len >= 13 && !strcmp(n + len - 13, "/winemetal.so")) {
+  if (s->winemetal.empty() && len >= 13 && !strcmp(n + len - 13, "/winemetal.so"))
     s->winemetal = n;
-    return 1;
-  }
-  if (s->unixlib_dir.empty() && len >= 9 && !strcmp(n + len - 9, "/ntdll.so")) s->unixlib_dir.assign(n, len - 8);
+  if (s->vrclient_dir.empty() && len >= 16 && !strcmp(n + len - 16, "/vrclient_x64.so"))
+    s->vrclient_dir.assign(n, len - 15);
+  if (s->ntdll_dir.empty() && len >= 9 && !strcmp(n + len - 9, "/ntdll.so"))
+    s->ntdll_dir.assign(n, len - 8);
   return 0;
+}
+
+std::unique_ptr<Transport> try_open_winemetal(const std::string &path, int flags) {
+  if (path.empty()) return nullptr;
+  void *h = dlopen(path.c_str(), flags);
+  if (!h) {
+    if (!(flags & RTLD_NOLOAD)) SVR_ERR("cannot load %s: %s", path.c_str(), dlerror());
+    return nullptr;
+  }
+  auto fn = (wmtr_vr_call_fn)dlsym(h, "wmtr_vr_call");
+  auto table = (const void *const *)dlsym(h, "__wine_unix_call_funcs");
+  if (!fn || !table) {
+    SVR_ERR("%s has no wmtr_vr_call (wmtr client too old)", path.c_str());
+    if (!(flags & RTLD_NOLOAD)) dlclose(h);
+    return nullptr;
+  }
+  return std::unique_ptr<Transport>(new WmtrTransport(fn, (unix_call_fn)table[SVR_WMTVR_SUBMIT_CALL]));
 }
 }  // namespace
 
@@ -128,25 +147,31 @@ std::unique_ptr<Transport> Transport::open_socket(const char *path) {
 std::unique_ptr<Transport> Transport::open_wmtr() {
   PhdrSearch s;
   dl_iterate_phdr(find_phdr, &s);
-  std::string path = s.winemetal;
-  void *h = path.empty() ? nullptr : dlopen(path.c_str(), RTLD_NOW | RTLD_NOLOAD);
-  if (!h) {
-    // DXMT not loaded in this process (Proton's steam.exe runs VR_Init for the registry before any game
-    // renders): load Wine's winemetal.so ourselves for its own wmtr context. Only reached on VR init.
-    if (s.unixlib_dir.empty() || s.unixlib_dir.back() != '/') return nullptr;
-    path = s.unixlib_dir + "winemetal.so";
-    if (!(h = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL))) {
-      SVR_ERR("cannot load %s: %s", path.c_str(), dlerror());
-      return nullptr;
+  if (!s.winemetal.empty()) {
+    if (auto t = try_open_winemetal(s.winemetal, RTLD_NOW | RTLD_NOLOAD | RTLD_LOCAL)) return t;
+  }
+  if (!s.vrclient_dir.empty()) {
+    if (auto t = try_open_winemetal(s.vrclient_dir + "winemetal.so", RTLD_NOW | RTLD_LOCAL)) return t;
+  }
+  if (const char *winedllpath = getenv("WINEDLLPATH"); winedllpath && *winedllpath) {
+    const char *cur = winedllpath;
+    while (*cur) {
+      const char *sep = strchr(cur, ':');
+      size_t n = sep ? (size_t)(sep - cur) : strlen(cur);
+      while (n > 0 && cur[n - 1] == '/') n--;
+      if (n > 0) {
+        std::string candidate(cur, n);
+        candidate += "/x86_64-unix/winemetal.so";
+        if (auto t = try_open_winemetal(candidate, RTLD_NOW | RTLD_LOCAL)) return t;
+      }
+      if (!sep) break;
+      cur = sep + 1;
     }
   }
-  auto fn = (wmtr_vr_call_fn)dlsym(h, "wmtr_vr_call");
-  auto table = (const void *const *)dlsym(h, "__wine_unix_call_funcs");
-  if (!fn || !table) {
-    SVR_ERR("%s has no wmtr_vr_call (wmtr client too old)", path.c_str());
-    return nullptr;
+  if (!s.ntdll_dir.empty()) {
+    if (auto t = try_open_winemetal(s.ntdll_dir + "winemetal.so", RTLD_NOW | RTLD_LOCAL)) return t;
   }
-  return std::unique_ptr<Transport>(new WmtrTransport(fn, (unix_call_fn)table[SVR_WMTVR_SUBMIT_CALL]));
+  return nullptr;
 }
 
 std::unique_ptr<Transport> Transport::open_default() {

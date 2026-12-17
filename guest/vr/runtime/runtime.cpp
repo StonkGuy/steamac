@@ -92,9 +92,34 @@ vr::EVRInitError Runtime::finish_init_locked(std::shared_ptr<Transport> t, vr::E
   return vr::VRInitError_None;
 }
 
-vr::EVRInitError Runtime::init(vr::EVRApplicationType type) {
+static bool is_registry_init_probe(const char *startup) {
+  if (!startup) return false;
+  const char *k = strstr(startup, "\"steamac_registry_init\"");
+  if (!k) return false;
+  k += sizeof("\"steamac_registry_init\"") - 1;
+  while (*k == ' ' || *k == '\t' || *k == '\r' || *k == '\n') k++;
+  if (*k != ':') return false;
+  k++;
+  while (*k == ' ' || *k == '\t' || *k == '\r' || *k == '\n') k++;
+  if (strncmp(k, "true", 4) != 0) return false;
+  char next = k[4];
+  return !(next >= 'a' && next <= 'z') && !(next >= 'A' && next <= 'Z') && next != '_';
+}
+
+vr::EVRInitError Runtime::init(vr::EVRApplicationType type, const char *startup) {
   std::lock_guard<std::mutex> g(m_);
-  if (transport_ || secondary_) return vr::VRInitError_None;
+  if (transport_ || secondary_.load(std::memory_order_acquire)) return vr::VRInitError_None;
+  if (type == vr::VRApplication_Utility && is_registry_init_probe(startup)) {
+    probe_only_.store(true, std::memory_order_release);
+    hello_ = svr_hello_rep{};
+    hello_.h = {SVR_HELLO, sizeof(hello_)};
+    hello_.version = SVR_VERSION;
+    hello_.connected = 1;
+    snprintf(hello_.name, sizeof(hello_.name), "steamac HMD");
+    SVR_INFO("init registry probe (no host link)");
+    return vr::VRInitError_None;
+  }
+  probe_only_.store(false, std::memory_order_release);
   // Only a scene app owns the host link. A companion (background, overlay, utility) that can reach it too, such as a
   // D3D11 program on the DXMT path, whose device loads wmtr, would otherwise take it from the game: it uses the scene
   // app's mirror instead. A background app does not start a VR session of its own, as on SteamVR.
@@ -167,6 +192,7 @@ void Runtime::shutdown() {
     trk_.close();
     trk_view_ = TrackerView{};
     secondary_.store(false, std::memory_order_release);
+    probe_only_.store(false, std::memory_order_release);
     hello_ = {};
     hello_view_ = false;
     latest_ = {};

@@ -1,0 +1,29 @@
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Subject: [PATCH] vrclient: Fall back to utility probe during registry init
+
+When no OpenVR scene application is running yet, a background init
+(VRApplication_Background) returns VRInitError_Init_NoServerForBackgroundApp.
+Retry once with VRApplication_Utility and startup info
+{"steamac_registry_init":true} so vrclient_init_registry can read static
+HMD/Vulkan extension capability info without claiming a host session link.
+---
+ vrclient_x64/unixlib.cpp | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/vrclient_x64/unixlib.cpp b/vrclient_x64/unixlib.cpp
+--- a/vrclient_x64/unixlib.cpp
++++ b/vrclient_x64/unixlib.cpp
+@@ -189,6 +189,11 @@ static NTSTATUS vrclient_init_registry( void *args )
+     /* Without overriding the app_key vrclient waits 2 seconds for a valid appkey before returning. */
+     if ((error = client_core->Init( VRApplication_Background, NULL )))
+     {
++        if (error == VRInitError_Init_NoServerForBackgroundApp)
++            error = client_core->Init( VRApplication_Utility, "{\"steamac_registry_init\":true}" );
++    }
++    if (error)
++    {
+         if (error == VRInitError_Init_NoServerForBackgroundApp) TRACE( "VR server is not available.\n" );
+         else ERR( "VR init failed, error %u.\n", error );
+         client_core = NULL;
+-- 
+2.47.1

@@ -384,6 +384,37 @@ int main()
 		CHECK(dt_ms < 500);
 		close(fd);
 	}
+	{
+		// DnssdPublisher failure must degrade gracefully without killing TCP/UDP transport
+		std::vector<std::string> logs;
+		std::mutex log_m;
+		Server srv(Server::RawConfig{},
+		           {.port = 0,
+		            .advertise = true,
+		            .bonjour_service_type = "invalid",
+		            .encryption = WivrnConfig::Encryption::disabled,
+		            .known_keys_file = keys_file,
+		            .log = [&](const std::string & s) {
+			            std::lock_guard l(log_m);
+			            logs.push_back(s);
+		            }});
+		WivrnControl wc(srv.session);
+		ControlServer ctl(sock, wc);
+		CHECK(srv.session.advertised_name().empty());
+		auto st = ask(sock, "status");
+		CHECK(field(st, "bonjour").empty() and has(st, "\"port\":" + std::to_string(srv.session.port())));
+		bool logged_fallback = false;
+		{
+			std::lock_guard l(log_m);
+			for (const auto & line : logs)
+				if (has(line, "port " + std::to_string(srv.session.port())))
+					logged_fallback = true;
+		}
+		CHECK(logged_fallback);
+		auto r = run_fake_headset({.port = srv.session.port(), .frames = 15});
+		CHECK(r.error.empty() and r.decoded[0] >= 15);
+		srv.wait_disconnect();
+	}
 	std::filesystem::remove_all(dir);
 	return test_result("control");
 }

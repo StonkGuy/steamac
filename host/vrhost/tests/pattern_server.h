@@ -49,8 +49,12 @@ struct Server
 		cfg.log = [](const std::string & s) { printf("[server] %s\n", s.c_str()); };
 		return cfg;
 	}
+	struct RawConfig {};
 	explicit Server(WivrnConfig cfg, vra_region * audio_region = nullptr) :
-	        session(local(std::move(cfg)))
+	        Server(RawConfig{}, local(std::move(cfg)), audio_region)
+	{}
+	explicit Server(RawConfig, WivrnConfig cfg, vra_region * audio_region = nullptr) :
+	        session(std::move(cfg))
 	{
 		if (audio_region)
 			audio = std::make_unique<AudioBridge>(audio_region, session, nullptr);

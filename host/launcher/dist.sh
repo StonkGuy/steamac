@@ -190,7 +190,11 @@ while IFS= read -r -d '' f; do
     for e in ${bundle_exes[@]+"${bundle_exes[@]}"}; do [[ $f == "$e" ]] && continue 2; done
     file -b "$f" | grep -q '^Mach-O' && nested+=("$f")
 done < <(find "$APP/Contents" -type f -print0)
-for f in "${nested[@]}"; do sign "$f"; done
+for f in "${nested[@]}"; do
+    id_args=()
+    if [[ $(basename "$f") == steamac-vrhost ]]; then id_args=(--identifier com.steamac.vrhost); fi
+    sign ${id_args[@]+"${id_args[@]}"} "$f"
+done
 for b in ${bundles[@]+"${bundles[@]}"}; do sign "$b"; done
 sign --entitlements "$ENTITLEMENTS" "$APP"
 
@@ -203,6 +207,9 @@ for f in "$main_exe" "${nested[@]}" ${bundles[@]+"${bundles[@]}"}; do
         grep -q "TeamIdentifier=$team" <<<"$info" || die "${f#"$APP/"}: not signed by team $team"
         grep -q 'flags=0x10000(runtime)' <<<"$info" || die "${f#"$APP/"}: hardened runtime flag missing"
         grep -q '^Timestamp=' <<<"$info" || die "${f#"$APP/"}: no secure timestamp"
+    fi
+    if [[ $(basename "$f") == steamac-vrhost ]]; then
+        grep -qx 'Identifier=com.steamac.vrhost' <<<"$info" || die "${f#"$APP/"}: expected Identifier=com.steamac.vrhost"
     fi
     echo "  ok ${f#"$APP/"}"
 done

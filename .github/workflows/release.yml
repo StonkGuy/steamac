@@ -98,6 +98,8 @@ jobs:
           persist-credentials: false
       - run: |
           python3 scripts/test/steam-fex-eac.py
+          python3 scripts/test/steam-dxmt-tool.py
+          bash scripts/test/steam-vr-path.sh
           python3 scripts/test/mac-clock-format.py
           python3 scripts/test/steam-shader-precache.py
           sh scripts/test/install-fex-tool.sh

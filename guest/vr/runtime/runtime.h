@@ -32,9 +32,10 @@ class Runtime {
  public:
   static Runtime &get();
 
-  vr::EVRInitError init(vr::EVRApplicationType type);
+  vr::EVRInitError init(vr::EVRApplicationType type, const char *startup = nullptr);
   void shutdown();
   bool ready() const;
+  bool probe_only() const { return probe_only_.load(std::memory_order_acquire); }
 
   // headset description (from SVR_HELLO, refreshed by SVR_FRAME)
   svr_hello_rep hello() const;
@@ -175,6 +176,7 @@ class Runtime {
   TrackerView trk_view_;
   int64_t trk_retry_ = 0;
   std::atomic<bool> secondary_{false};
+  std::atomic<bool> probe_only_{false};
   uint64_t secondary_frame_ = 0;
 };
 }  // namespace svr

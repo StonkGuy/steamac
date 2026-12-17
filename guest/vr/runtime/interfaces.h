@@ -6,6 +6,18 @@
 #include "openvr.h"
 
 namespace svr {
+// IVRClientCore_003 (OpenVR's internal client-core interface; layout from openvr's ivrclientcore.h)
+class IVRClientCore {
+ public:
+  virtual vr::EVRInitError Init(vr::EVRApplicationType type, const char *startup_info) = 0;
+  virtual void Cleanup() = 0;
+  virtual vr::EVRInitError IsInterfaceVersionValid(const char *version) = 0;
+  virtual void *GetGenericInterface(const char *name_and_version, vr::EVRInitError *err) = 0;
+  virtual bool BIsHmdPresent() = 0;
+  virtual const char *GetEnglishStringForHmdError(vr::EVRInitError err) = 0;
+  virtual const char *GetIDForVRInitError(vr::EVRInitError err) = 0;
+};
+
 void *system_iface();
 void *compositor_iface();
 void *input_iface();

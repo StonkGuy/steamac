@@ -97,4 +97,20 @@ cmp -s "$W/x86_64-windows/vrclient_x64.dll" "$XB/x86_64-windows/vrclient_x64.dll
 grep -q "WARNING: no original of vrclient_x64.dll kept.*Verify integrity" "$T/log" || fail noorig "no warning: $(cat "$T/log")"
 grep -q "vrclient_x64 and openvrpaths.vrpath back" "$T/log" && fail noorig "claims Proton's files back"
 
+# no Proton Experimental present: vrclient.so and openvrpaths.vrpath must still be installed (Bug #2 fix)
+ST_NOPE=$T/steam-noproton; CFG_NOPE=$T/cfg-noproton; STATE_NOPE=$T/state-noproton
+mkdir -p "$ST_NOPE/steamapps/common" "$CFG_NOPE/openvr"
+echo "steamac.vr=1" > "$T/cmdline"
+STEAMAC_CMDLINE=$T/cmdline STEAMAC_STEAM_ROOT=$ST_NOPE STEAMAC_VR_DIR=$X STEAMAC_DXMT_DIR=$G \
+  STEAMAC_VR_STATE=$STATE_NOPE XDG_CONFIG_HOME=$CFG_NOPE HOME=$T bash "$S" 2>>"$T/log"
+cmp -s "$STATE_NOPE/runtime/bin/linux64/vrclient.so" "$X/runtime/bin/linux64/vrclient.so" \
+  || fail noproton "runtime vrclient.so not installed without Proton Experimental"
+noproton_rt=$(python3 -c 'import json,sys; c=json.load(open(sys.argv[1])); print(c["runtime"][0] if c.get("runtime") else "")' "$CFG_NOPE/openvr/openvrpaths.vrpath" 2>/dev/null)
+[ "$noproton_rt" = "$STATE_NOPE/runtime" ] || fail noproton "openvrpaths.vrpath not written without Proton Experimental: '$noproton_rt'"
+echo "steamac.vr=0" > "$T/cmdline"
+STEAMAC_CMDLINE=$T/cmdline STEAMAC_STEAM_ROOT=$ST_NOPE STEAMAC_VR_DIR=$X STEAMAC_DXMT_DIR=$G \
+  STEAMAC_VR_STATE=$STATE_NOPE XDG_CONFIG_HOME=$CFG_NOPE HOME=$T bash "$S" 2>>"$T/log"
+[ ! -e "$CFG_NOPE/openvr/openvrpaths.vrpath" ] && [ ! -e "$STATE_NOPE" ] \
+  || fail noproton "restore without Proton Experimental left files behind"
+
 if [ $fails -eq 0 ]; then echo "PASS steam-vr-path"; else cat "$T/log"; exit 1; fi
