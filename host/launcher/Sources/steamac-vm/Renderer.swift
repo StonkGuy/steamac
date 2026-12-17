@@ -33,6 +33,7 @@ final class Renderer {
         /// Commit order of `user`, to pick the oldest slot when all of them are still in flight.
         var seq = 0
         var isVolatile = false
+        var uploading = false
         var busy: Bool { user.map { $0.status.rawValue < MTLCommandBufferStatus.completed.rawValue } ?? false }
     }
     private var slots: [FrameSlot] = []
@@ -319,18 +320,33 @@ final class Renderer {
                 full = true
             }
         }
-        slots[chosen].user = nil
-        needsFullUpload = false
-        let targetTex = slots[chosen].texture
-        stateLock.unlock()
-
         let rect: DamageRect
         if full {
             rect = DamageRect(x0: 0, y0: 0, x1: b.width, y1: b.height)
         } else if let r = frame.damage!.clamped(width: b.width, height: b.height) {
             rect = r
         } else {
+            stateLock.unlock()
             return
+        }
+        slots[chosen].user = nil
+        needsFullUpload = false
+        slots[chosen].uploading = true
+        let uploadGen = textureGeneration
+        let targetTex = slots[chosen].texture
+        stateLock.unlock()
+        defer {
+            stateLock.withLock {
+                guard textureGeneration == uploadGen,
+                      slots.indices.contains(chosen),
+                      slots[chosen].texture === targetTex else { return }
+                slots[chosen].uploading = false
+                if coveredByGameLayer && slots[chosen].backingBuffer == nil
+                    && !slots[chosen].busy && !slots[chosen].isVolatile {
+                    _ = slots[chosen].texture.setPurgeableState(.volatile)
+                    slots[chosen].isVolatile = true
+                }
+            }
         }
         let srcPtr = b.ptr.advanced(by: rect.y0 * b.stride + rect.x0 * 4)
         targetTex.replace(region: MTLRegionMake2D(rect.x0, rect.y0, rect.x1 - rect.x0, rect.y1 - rect.y0),
@@ -400,7 +416,7 @@ final class Renderer {
             coveredByGameLayer = covered
             if covered {
                 releaseScaler()
-                for i in slots.indices where slots[i].backingBuffer == nil && !slots[i].busy && !slots[i].isVolatile {
+                for i in slots.indices where slots[i].backingBuffer == nil && !slots[i].busy && !slots[i].uploading && !slots[i].isVolatile {
                     _ = slots[i].texture.setPurgeableState(.volatile)
                     slots[i].isVolatile = true
                 }

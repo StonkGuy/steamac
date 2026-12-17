@@ -285,16 +285,19 @@ final class Presenter: DisplaySink {
     func reuploadLastPresented(force: Bool = false) {
         renderQueue.async { [weak self] in
             guard let self else { return }
-            guard force || self.renderer.needsReuploadOnUncover else { return }
-            let (targetView, streamCb) = self.lock.withLock { (_view, _onStreamFrame) }
+            let (targetView, streamCb) = self.lock.withLock { (self._view, self._onStreamFrame) }
             if (targetView?.shouldSkipScanoutDraw ?? false) && streamCb == nil { return }
-            guard let f = self.scanout.take() ?? self.scanout.takeLastPresented() else { return }
-            self.renderer.upload(f)
-            self.scanout.release(f)
+            let needUpload = force || self.renderer.needsReuploadOnUncover
+            var uploaded = false
+            if needUpload, let f = self.scanout.take() ?? self.scanout.takeLastPresented() {
+                self.renderer.upload(f)
+                self.scanout.release(f)
+                uploaded = true
+            }
             if let targetView, !targetView.shouldSkipScanoutDraw {
                 self.renderer.draw(to: targetView.metalLayer)
             }
-            if let streamCb {
+            if uploaded, let streamCb {
                 if Thread.isMainThread {
                     streamCb()
                 } else {
@@ -377,7 +380,11 @@ final class VMView: NSView {
         }
         let needsReupload = renderer.setCoveredByGameLayer(skip)
         if !skip && (wasSkipping || needsReupload) {
-            onUncoverScanout?(needsReupload)
+            if let onUncoverScanout {
+                onUncoverScanout(needsReupload)
+            } else {
+                redraw()
+            }
         }
     }
 
@@ -886,7 +893,6 @@ final class VMView: NSView {
         }
         CATransaction.commit()
         updateCursorLayer()
-        if scanoutView.isHidden == false { redraw() }
     }
 
     /// gamescope's GetDesiredSize clamps 36 * floor(H / 720) to 36...256. getTexture
