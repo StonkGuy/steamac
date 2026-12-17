@@ -486,6 +486,62 @@ class X86_64ToolTests(ToolTests, unittest.TestCase):
             self.assertTrue(tool_unix.is_symlink())
             self.assertIsNone(json.loads((self.dest / tool_builder.RECEIPT).read_text())["vr"])
 
+    def test_vr_prefers_proton_experimental_and_checks_elf_ntdll_abi(self):
+        (self.source / "files/lib/wine/x86_64-windows/vrclient_x64.dll").write_bytes(b"stock vrclient win")
+        (self.source / "files/lib/wine/x86_64-unix/vrclient_x64.so").write_bytes(b"stock vrclient unix")
+        exp = self.steam / "steamapps/common/Proton - Experimental"
+        shutil.copytree(self.source, exp)
+        elf10 = b"\x7fELF\x02\x01" + bytes(58) + b"\0wine_other\0"
+        elf11 = b"\x7fELF\x02\x01" + bytes(58) + b"\0ntdll_get_dos_file_name\0ntdll_get_unix_file_name\0"
+        (self.source / "files/lib/wine/x86_64-unix/ntdll.so").write_bytes(elf10)
+        (exp / "files/lib/wine/x86_64-unix/ntdll.so").write_bytes(elf11)
+
+        winemetal_so = self.payload / "x86_64-unix/winemetal.so"
+        winemetal_so.write_bytes(winemetal_so.read_bytes() + b"\0wmtr_vr_call\0")
+        vr = self.root / "vr"
+        (vr / "x86_64-windows").mkdir(parents=True)
+        (vr / "x86_64-unix").mkdir(parents=True)
+        (vr / "x86_64-windows/vrclient_x64.dll").write_bytes(b"steamac vr win")
+        (vr / "x86_64-unix/vrclient_x64.so").write_bytes(b"steamac vr unix")
+        cmdline = self.root / "cmdline"
+
+        # 1. steamac.vr=1 with both Proton 10 ELF and Proton Experimental ELF -> selects Experimental & installs VR
+        cmdline.write_text("quiet steamac.vr=1")
+        env = dict(os.environ, STEAMAC_STEAM_ROOT=str(self.steam), STEAMAC_DXMT_DIR=str(self.payload),
+                   STEAMAC_CMDLINE=str(cmdline), STEAMAC_VR_DIR=str(vr))
+        with patch.dict(os.environ, env):
+            selected, _ = tool_builder.paths(self.variant)
+            self.assertEqual(selected.resolve(), exp.resolve())
+            res = subprocess.run([sys.executable, str(SCRIPT)], env=env, capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(subprocess.run([sys.executable, str(SCRIPT), "--check", "x86_64"], env=env).returncode, 0)
+        receipt = json.loads((self.dest / tool_builder.RECEIPT).read_text())
+        self.assertEqual(Path(receipt["source"]).resolve(), exp.resolve())
+        self.assertEqual(set(receipt["vr"]), set(tool_builder.VR_FILES))
+
+        # 2. steamac.vr=0 with both installed -> selects Proton 10.0 and disables VR
+        cmdline.write_text("quiet steamac.vr=0")
+        with patch.dict(os.environ, env):
+            selected, _ = tool_builder.paths(self.variant)
+            self.assertEqual(selected.resolve(), self.source.resolve())
+            res = subprocess.run([sys.executable, str(SCRIPT)], env=env, capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stderr)
+        receipt = json.loads((self.dest / tool_builder.RECEIPT).read_text())
+        self.assertEqual(Path(receipt["source"]).resolve(), self.source.resolve())
+        self.assertIsNone(receipt["vr"])
+
+        # 3. steamac.vr=1 with ONLY Proton 10 ELF (no Proton Experimental) -> stays on Proton 10 and never injects VR
+        shutil.rmtree(exp)
+        cmdline.write_text("quiet steamac.vr=1")
+        with patch.dict(os.environ, env):
+            selected, _ = tool_builder.paths(self.variant)
+            self.assertEqual(selected.resolve(), self.source.resolve())
+            res = subprocess.run([sys.executable, str(SCRIPT)], env=env, capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertTrue((self.dest / "tool/files/lib/wine/x86_64-unix/vrclient_x64.so").is_symlink())
+        receipt = json.loads((self.dest / tool_builder.RECEIPT).read_text())
+        self.assertIsNone(receipt["vr"])
+
 
 class MainTests(unittest.TestCase):
     def test_builds_each_tool_whose_payload_the_layer_carries(self):

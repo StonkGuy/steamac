@@ -15,6 +15,8 @@ int main(int argc, char **argv) {
   int (*f)(void *, void *) = (int (*)(void *, void *))find();
   if (!f) { fprintf(stderr, "FAIL: NtSetEvent not found\n"); return 1; }
   if (f(NULL, NULL) != 0x1234) { fprintf(stderr, "FAIL: wrong NtSetEvent\n"); return 1; }
+  if (dlclose(cl) != 0) { fprintf(stderr, "FAIL: dlclose failed: %s\n", dlerror()); return 1; }
+  if (!dlopen(argv[2], RTLD_NOW | RTLD_NOLOAD)) { fprintf(stderr, "FAIL: winemetal.so unmapped after dlclose\n"); return 1; }
   printf("wmtr_ntdll_test: passed\n");
   return 0;
 }

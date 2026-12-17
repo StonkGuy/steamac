@@ -186,7 +186,7 @@ def in_use(target):
 def source_receipt(variant, source):
     for relative in variant.required:
         if not (source / relative).is_file():
-            raise ValueError("incomplete " + variant.source + ": " + str(source / relative))
+            raise ValueError("incomplete " + source.name + ": " + str(source / relative))
     if ARGV0_BASE not in (source / "proton").read_text():
         raise ValueError("this Proton does not take its directory from argv[0]: " + str(source))
     if COMMANDLINE not in (source / "toolmanifest.vdf").read_text():
@@ -220,8 +220,29 @@ def vr_enabled():
     return enabled
 
 
-def vr_payload(variant, winemetal_so):
+def ntdll_has_vr_abi(source):
+    ntdll = source / "files/lib/wine/x86_64-unix/ntdll.so"
+    try:
+        data = ntdll.read_bytes()
+    except OSError:
+        return False
+    if data[:4] != b"\x7fELF":
+        return True
+    return b"ntdll_get_dos_file_name" in data and b"ntdll_get_unix_file_name" in data
+
+
+def source_for(variant, steam):
+    if variant.arch == "x86_64" and vr_enabled():
+        exp = steam / "steamapps/common" / "Proton - Experimental"
+        if all((exp / rel).is_file() for rel in variant.required) and ntdll_has_vr_abi(exp):
+            return exp
+    return steam / "steamapps/common" / variant.source
+
+
+def vr_payload(variant, winemetal_so, source=None):
     if variant.arch != "x86_64" or not vr_enabled():
+        return None
+    if source is not None and not ntdll_has_vr_abi(source):
         return None
     vr = vr_dir()
     if not all((vr / rel).is_file() for rel in VR_FILES):
@@ -245,7 +266,7 @@ def available(variant, source, destination, payload=None):
         tool = destination / "tool"
         winemetal_so = (payload / (variant.arch + "-unix/winemetal.so")) if payload is not None \
             else (tool / variant.winemetal / (variant.arch + "-unix/winemetal.so"))
-        want_vr = vr_payload(variant, winemetal_so)
+        want_vr = vr_payload(variant, winemetal_so, source.resolve())
         if receipt.get("vr") != want_vr:
             return False
         paths = variant.required + ("run", ENV_HELPER, MARK) + variant.winemetal_files()
@@ -332,7 +353,7 @@ def install(variant, source, payload, destination):
         raise ValueError("missing DXMT env helper: " + str(helper))
     files = payload_files(variant, payload)
     winemetal_so = payload / (variant.arch + "-unix/winemetal.so")
-    vr_digests = vr_payload(variant, winemetal_so)
+    vr_digests = vr_payload(variant, winemetal_so, source)
     receipt = {"v": RECEIPT_VERSION, "variant": variant.name, **stock,
                "payload": {str(f.relative_to(payload)): digest(f) for f in files},
                "env": digest(helper),
@@ -422,7 +443,7 @@ def install(variant, source, payload, destination):
 
 def paths(variant):
     steam = Path(os.environ.get("STEAMAC_STEAM_ROOT", str(Path.home() / ".local/share/Steam")))
-    return steam / "steamapps/common" / variant.source, steam / "compatibilitytools.d" / variant.directory
+    return source_for(variant, steam), steam / "compatibilitytools.d" / variant.directory
 
 
 def main():

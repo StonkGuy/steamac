@@ -106,7 +106,7 @@ LINUX_CFLAGS = -O2 -g -Wall -Wno-unused-function -mtls-dialect=$(LINUX_TLS) $(IN
 client-linux: $(LINUX_OUT)/winemetal.so
 $(LINUX_OUT)/winemetal.so: src/wmtr_client.c src/transport_virtgpu.c include/*.h src/*.inc
 	mkdir -p $(LINUX_OUT)
-	$(CC) $(LINUX_CFLAGS) -shared -fPIC -o $@ src/wmtr_client.c src/transport_virtgpu.c -lpthread -ldl
+	$(CC) $(LINUX_CFLAGS) -shared -fPIC -Wl,-z,nodelete -o $@ src/wmtr_client.c src/transport_virtgpu.c -lpthread -ldl
 # guest-only test programs (static, x86-64 only: run in the VM under FEX, they need the wmtr virtio-gpu context)
 guest-tests: $(OUT)/x86_64-linux/wmtr_ping_static $(OUT)/x86_64-linux/wmtr_wait_test
 $(OUT)/x86_64-linux/wmtr_%: tests/wmtr_%.c src/wmtr_client.c src/transport_virtgpu.c include/*.h src/*.inc
@@ -119,6 +119,7 @@ test-linux: $(LINUX_OUT)/winemetal.so
 	./$(LINUX_OUT)/wmtr_ntdll_test $(abspath $(LINUX_OUT))/standin/ntdll.so $(abspath $(LINUX_OUT))/winemetal.so
 	@# loads in the Steam Runtime (sniper, glibc 2.31): no newer glibc version, no TLS-descriptor ABI requirement
 	@if readelf -V $< | grep -E 'GLIBC_ABI_|GLIBC_2\.(3[2-9]|[4-9][0-9])'; then echo "FAIL: glibc requirement too new"; exit 1; fi
+	@readelf -d $< | grep -q 'NODELETE' || { echo "FAIL: winemetal.so missing DF_1_NODELETE"; exit 1; }
 	@echo "glibc requirements: ok"
 
 # guest payload for the steamac layer (scripts/steps/30-layer.sh): DXMT's PE dlls (DXMT_PE=, Wine builtins from

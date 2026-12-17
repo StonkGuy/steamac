@@ -440,7 +440,7 @@ def dxmt_tool(steam, variants=None):
         if variants is not None and variant_key not in variants:
             continue
         v = mod.VARIANTS[variant_key]
-        if mod.available(v, steam / "steamapps/common" / v.source, steam / "compatibilitytools.d" / v.directory):
+        if mod.available(v, mod.source_for(v, steam), steam / "compatibilitytools.d" / v.directory):
             return name
     payload = Path(os.environ.get("STEAMAC_DXMT_DIR") or "/usr/lib/steamac/dxmt")
     if (payload / "x86_64-unix/winemetal.so").is_file() and not (steam / "steamapps/common" / BOOTSTRAP_DIR / "proton").is_file():
