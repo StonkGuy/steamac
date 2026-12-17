@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
 Date: Wed, 16 Dec 2026 21:37:15 +0100
-Subject: [PATCH 75/92] dxmt,d3d11: fix pooled TransientUpload/cross-queue
+Subject: [PATCH 75/93] dxmt,d3d11: fix pooled TransientUpload/cross-queue
  residency, static buffer bloat, catalog shutdown spin and PSO
  canonicalization
 

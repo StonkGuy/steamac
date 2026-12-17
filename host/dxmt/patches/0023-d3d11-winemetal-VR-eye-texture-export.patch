@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
 Date: Sun, 11 Oct 2026 21:11:54 +0300
-Subject: [PATCH 23/92] d3d11, winemetal: VR eye-texture export
+Subject: [PATCH 23/93] d3d11, winemetal: VR eye-texture export
 
 IMTLD3D11ExportableTexture (private, Texture2D resources) returns the
 winemetal handle of the resource's MTLTexture and the immediate

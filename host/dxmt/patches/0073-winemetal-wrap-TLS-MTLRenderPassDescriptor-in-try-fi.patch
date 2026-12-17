@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
 Date: Wed, 16 Dec 2026 21:35:09 +0100
-Subject: [PATCH 73/92] winemetal: wrap TLS MTLRenderPassDescriptor in
+Subject: [PATCH 73/93] winemetal: wrap TLS MTLRenderPassDescriptor in
  @try/@finally and reset attachment fields
 
 ---

@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
 Date: Tue, 15 Dec 2026 23:00:38 +0100
-Subject: [PATCH 48/92] airconv: speed up DXBC->AIR temp allocas, pass
+Subject: [PATCH 48/93] airconv: speed up DXBC->AIR temp allocas, pass
  pipeline, metadata, and SHA-256
 
 - Replace flat [4*N x i32] temp array alloca with per-component scalar i32 allocas

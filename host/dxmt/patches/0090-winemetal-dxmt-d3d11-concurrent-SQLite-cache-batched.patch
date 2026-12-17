@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
 Date: Thu, 17 Dec 2026 15:27:04 +0100
-Subject: [PATCH 90/92] winemetal,dxmt,d3d11: concurrent SQLite cache, batched
+Subject: [PATCH 90/93] winemetal,dxmt,d3d11: concurrent SQLite cache, batched
  init clears, GS/TS catalog, and deferred VR export
 
 ---
