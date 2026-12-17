@@ -165,7 +165,7 @@ final class Scanout {
     private(set) var enabled = false
     private(set) var presented: UInt64 = 0
 
-    static let bufferCount = 6
+    static let bufferCount = 4
 
     init(id: UInt32) { self.id = id }
 

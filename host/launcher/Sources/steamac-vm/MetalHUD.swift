@@ -28,6 +28,7 @@ enum MetalHUD {
 
     static let kosmicKrispNote = String(localized: "Apple's Metal HUD can crash the VM with KosmicKrisp (Metal 4), even when the overlay is hidden. As an alternative, use Settings > General > Log frame-pacing statistics (guest display timing, not game FPS). Restart the VM after turning the HUD off to unload Apple's HUD library.")
     static let restartNote = String(localized: "Enabling requires a VM restart. Turning it off hides the overlay now; restart to unload Apple's HUD library.")
+    static let dxmtCpuNote = String(localized: "Even on DXMT, Apple's Metal HUD intercepts every encoder and commit, adding measurable CPU overhead (turn it off when benchmarking).")
 
     static func enableWarning(current: Bool, requested: Bool, nextDriver: LauncherSettings.VulkanDriver? = nil) -> String? {
         (driver == .kosmickrisp || nextDriver == .kosmickrisp) && !current && requested ? kosmicKrispNote : nil

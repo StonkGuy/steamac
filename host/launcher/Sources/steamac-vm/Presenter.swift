@@ -20,15 +20,21 @@ enum WmtrHostBridge {
     private typealias FXConfigureFn = @convention(c) (Int32, Int32, Float, Float) -> Void
     private typealias FISupportedFn = @convention(c) () -> Int32
 
-    private static func resolveSym(_ name: String) -> UnsafeMutableRawPointer? {
-        let rtldDefault = UnsafeMutableRawPointer(bitPattern: -2)
-        if let s = dlsym(rtldDefault, name) { return s }
-        return lock.withLock { () -> UnsafeMutableRawPointer? in
-            if let h = cachedHandle, let s = dlsym(h, name) { return s }
-            var paths: [String] = []
-            if let env = getenv("STEAMAC_WMTR_LIB") { paths.append(String(cString: env)) }
-            paths.append("libwmtr_host.dylib")
-            paths.append("@rpath/libwmtr_host.dylib")
+    private static var lastDiscoverAttempt: CFTimeInterval = -.infinity
+    private static var allResolved = false
+    private static var cachedSetBacking: SetBackingFn?
+    private static var cachedCursorImage: CursorImageFn?
+    private static var cachedCursorState: CursorStateFn?
+    private static var cachedFXConfigure: FXConfigureFn?
+    private static var cachedFISupported: FISupportedFn?
+
+    private static func resolveHandleLocked(allowDyldScan: Bool) -> UnsafeMutableRawPointer? {
+        if let h = cachedHandle { return h }
+        var paths: [String] = []
+        if let env = getenv("STEAMAC_WMTR_LIB") { paths.append(String(cString: env)) }
+        paths.append("libwmtr_host.dylib")
+        paths.append("@rpath/libwmtr_host.dylib")
+        if allowDyldScan {
             let count = _dyld_image_count()
             for i in 0..<count {
                 if let cName = _dyld_get_image_name(i) {
@@ -36,86 +42,118 @@ enum WmtrHostBridge {
                     if s.hasSuffix("/libwmtr_host.dylib") { paths.append(s) }
                 }
             }
-            for p in paths {
-                if let h = dlopen(p, RTLD_NOLOAD | RTLD_LAZY) {
-                    if let s = dlsym(h, name) {
-                        if cachedHandle == nil {
-                            cachedHandle = h
-                        } else if cachedHandle != h {
-                            dlclose(h)
-                        }
-                        return s
-                    }
-                    dlclose(h)
-                }
+        }
+        for p in paths {
+            if let h = dlopen(p, RTLD_NOLOAD | RTLD_LAZY) {
+                cachedHandle = h
+                return h
             }
-            return nil
+        }
+        return nil
+    }
+
+    private static func cacheSymbolsLocked(from handle: UnsafeMutableRawPointer) {
+        if cachedSetBacking == nil, let s = dlsym(handle, "wmtr_view_set_backing") {
+            cachedSetBacking = unsafeBitCast(s, to: SetBackingFn.self)
+        }
+        if cachedCursorImage == nil, let s = dlsym(handle, "wmtr_cursor_set_image") {
+            cachedCursorImage = unsafeBitCast(s, to: CursorImageFn.self)
+        }
+        if cachedCursorState == nil, let s = dlsym(handle, "wmtr_cursor_set_state") {
+            cachedCursorState = unsafeBitCast(s, to: CursorStateFn.self)
+        }
+        if cachedFXConfigure == nil, let s = dlsym(handle, "wmtr_fx_configure") {
+            cachedFXConfigure = unsafeBitCast(s, to: FXConfigureFn.self)
+        }
+        if cachedFISupported == nil, let s = dlsym(handle, "wmtr_fx_frame_interpolation_supported") {
+            cachedFISupported = unsafeBitCast(s, to: FISupportedFn.self)
+        }
+        allResolved = cachedSetBacking != nil && cachedCursorImage != nil && cachedCursorState != nil
+            && cachedFXConfigure != nil && cachedFISupported != nil
+    }
+
+    private static func ensureResolved(forceDiscovery: Bool = false) {
+        lock.withLock {
+            if allResolved { return }
+            if cachedHandle != nil && !forceDiscovery { return }
+            let now = CACurrentMediaTime()
+            if !forceDiscovery && now - lastDiscoverAttempt < 2.0 { return }
+            lastDiscoverAttempt = now
+            let rtldDefault = UnsafeMutableRawPointer(bitPattern: -2)!
+            cacheSymbolsLocked(from: rtldDefault)
+            if !allResolved, let h = resolveHandleLocked(allowDyldScan: forceDiscovery || cachedHandle == nil) {
+                cacheSymbolsLocked(from: h)
+            }
         }
     }
 
     static var hasCursorBridge: Bool {
-        resolveSym("wmtr_cursor_set_state") != nil && resolveSym("wmtr_cursor_set_image") != nil
+        ensureResolved()
+        return lock.withLock { cachedCursorState != nil && cachedCursorImage != nil }
     }
 
     static func setViewBacking(widthPx: UInt32, heightPx: UInt32, scale: Float, viewW: Float, viewH: Float) {
-        lock.withLock { lastBacking = (widthPx, heightPx, scale, viewW, viewH) }
-        guard let sym = resolveSym("wmtr_view_set_backing") else { return }
-        unsafeBitCast(sym, to: SetBackingFn.self)(widthPx, heightPx, scale, viewW, viewH)
+        ensureResolved()
+        let fn = lock.withLock { () -> SetBackingFn? in
+            lastBacking = (widthPx, heightPx, scale, viewW, viewH)
+            return cachedSetBacking
+        }
+        fn?(widthPx, heightPx, scale, viewW, viewH)
     }
 
     static func setCursorImage(_ bgra: Data, width: Int, height: Int, bytesPerRow: Int, generation: UInt64) {
-        lock.withLock { lastCursorImage = (bgra, width, height, bytesPerRow, generation) }
-        guard let sym = resolveSym("wmtr_cursor_set_image") else { return }
+        ensureResolved()
+        let fn = lock.withLock { () -> CursorImageFn? in
+            lastCursorImage = (bgra, width, height, bytesPerRow, generation)
+            return cachedCursorImage
+        }
+        guard let fn else { return }
         bgra.withUnsafeBytes { ptr in
-            unsafeBitCast(sym, to: CursorImageFn.self)(
-                ptr.baseAddress, UInt32(width), UInt32(height), UInt32(bytesPerRow), generation
-            )
+            fn(ptr.baseAddress, UInt32(width), UInt32(height), UInt32(bytesPerRow), generation)
         }
     }
 
     @discardableResult
     static func setCursorState(visible: Bool, suppressed: Bool,
                                normX: Float, normY: Float, normW: Float, normH: Float) -> Bool {
-        guard let sym = resolveSym("wmtr_cursor_set_state") else { return false }
-        unsafeBitCast(sym, to: CursorStateFn.self)(
-            visible ? 1 : 0, suppressed ? 1 : 0, normX, normY, normW, normH
-        )
+        ensureResolved()
+        guard let fn = lock.withLock({ cachedCursorState }) else { return false }
+        fn(visible ? 1 : 0, suppressed ? 1 : 0, normX, normY, normW, normH)
         return true
     }
 
     static func configureFX(spatial: Bool, frameInterp: Bool, upscaleCap: Double?, renderScale: Double) {
-        lock.withLock { lastFX = (spatial, frameInterp, upscaleCap, renderScale) }
-        guard let sym = resolveSym("wmtr_fx_configure") else { return }
-        unsafeBitCast(sym, to: FXConfigureFn.self)(
-            spatial ? 1 : 0, frameInterp ? 1 : 0, Float(upscaleCap ?? 0), Float(renderScale)
-        )
+        ensureResolved()
+        let fn = lock.withLock { () -> FXConfigureFn? in
+            lastFX = (spatial, frameInterp, upscaleCap, renderScale)
+            return cachedFXConfigure
+        }
+        fn?(spatial ? 1 : 0, frameInterp ? 1 : 0, Float(upscaleCap ?? 0), Float(renderScale))
     }
 
     static func replayCached() {
-        let (fx, backing, cursor) = lock.withLock { (lastFX, lastBacking, lastCursorImage) }
-        if let fx, let sym = resolveSym("wmtr_fx_configure") {
-            unsafeBitCast(sym, to: FXConfigureFn.self)(
-                fx.spatial ? 1 : 0, fx.frameInterp ? 1 : 0, Float(fx.upscaleCap ?? 0), Float(fx.renderScale)
-            )
+        ensureResolved(forceDiscovery: true)
+        let (fx, backing, cursor, fxFn, backingFn, cursorFn) = lock.withLock {
+            (lastFX, lastBacking, lastCursorImage, cachedFXConfigure, cachedSetBacking, cachedCursorImage)
         }
-        if let backing, let sym = resolveSym("wmtr_view_set_backing") {
-            unsafeBitCast(sym, to: SetBackingFn.self)(
-                backing.widthPx, backing.heightPx, backing.scale, backing.viewW, backing.viewH
-            )
+        if let fx, let fxFn {
+            fxFn(fx.spatial ? 1 : 0, fx.frameInterp ? 1 : 0, Float(fx.upscaleCap ?? 0), Float(fx.renderScale))
         }
-        if let cursor, let sym = resolveSym("wmtr_cursor_set_image") {
+        if let backing, let backingFn {
+            backingFn(backing.widthPx, backing.heightPx, backing.scale, backing.viewW, backing.viewH)
+        }
+        if let cursor, let cursorFn {
             cursor.data.withUnsafeBytes { ptr in
-                unsafeBitCast(sym, to: CursorImageFn.self)(
-                    ptr.baseAddress, UInt32(cursor.width), UInt32(cursor.height),
-                    UInt32(cursor.bytesPerRow), cursor.generation
-                )
+                cursorFn(ptr.baseAddress, UInt32(cursor.width), UInt32(cursor.height),
+                         UInt32(cursor.bytesPerRow), cursor.generation)
             }
         }
     }
 
     static func frameInterpolationSupported() -> Bool? {
-        guard let sym = resolveSym("wmtr_fx_frame_interpolation_supported") else { return nil }
-        return unsafeBitCast(sym, to: FISupportedFn.self)() != 0
+        ensureResolved()
+        guard let fn = lock.withLock({ cachedFISupported }) else { return nil }
+        return fn() != 0
     }
 }
 
@@ -187,12 +225,18 @@ final class Presenter: DisplaySink {
 
     /// Runs on `renderQueue` (or main thread if invoked directly by tests).
     func consume() {
-        let (targetView, streamCb) = lock.withLock { () -> (VMView?, (() -> Void)?) in
+        let (targetView, streamCb, hasNextCb) = lock.withLock { () -> (VMView?, (() -> Void)?, Bool) in
             pending = false
-            return (_view, _onStreamFrame)
+            return (_view, _onStreamFrame, _onNextFrame != nil)
         }
 
         guard let f = scanout.take() else { return }
+        let skip = (targetView?.shouldSkipScanoutDraw ?? false) && streamCb == nil && !hasNextCb
+        if skip {
+            scanout.release(f)
+            lock.withLock { _framesShown &+= 1 }
+            return
+        }
         let perf = PerfStats.shared
         var stamp = perf?.frameTaken() ?? PerfStats.FrameStamp()
         let t0 = perf != nil ? CACurrentMediaTime() : 0
@@ -291,6 +335,7 @@ final class VMView: NSView {
             || (gameLayersVisible && !streamCaptureActive && activeGameLayer != nil)
         let skip = covered && !streamCaptureActive
         skipScanoutLock.withLock { $0 = skip }
+        renderer.setCoveredByGameLayer(skip)
     }
 
     /// All game CAMetalLayers currently associated with this view (promoted, attached, or sublayer).

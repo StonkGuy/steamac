@@ -493,8 +493,14 @@ struct WivrnSession::impl
 					return;
 				if (queue.size() >= max_queue)
 				{
+					const uint64_t drop_idx = queue.front().shard.frame_idx;
 					owner->idr[queue.front().eye].request();
 					queue.pop_front();
+					if (not queue.empty() and queue.front().shard.frame_idx == drop_idx)
+					{
+						owner->idr[queue.front().eye].request();
+						queue.pop_front();
+					}
 				}
 				queue.push_back(std::move(job));
 			}
@@ -525,6 +531,7 @@ struct WivrnSession::impl
 				if (not ctl)
 					continue;
 				bool on_control = not strm or owner->cfg.tcp_only;
+				job.timing.send_begin = owner->clock.to_headset(now_ns());
 				owner->stats.bytes_sent += send_video_shards(ctl, on_control ? nullptr : strm, job.shard, job.bits,
 				                                             job.timing, [this] { return owner->clock.to_headset(now_ns()); });
 				if (job.eye == 0)
@@ -1277,8 +1284,12 @@ void WivrnSession::impl::run_connection(wivrn::TCP && tcp)
 				}
 			}
 		}
+		auto next_due = std::min(next_sync, next_m2p);
+		int timeout_ms = int(std::clamp<int64_t>(
+		        std::chrono::duration_cast<std::chrono::milliseconds>(next_due - std::chrono::steady_clock::now()).count(),
+		        1, 50));
 		pollfd fds[2] = {{.fd = control->get_fd(), .events = POLLIN}, {.fd = stream ? stream->get_fd() : -1, .events = POLLIN}};
-		int r = ::poll(fds, 2, 5);
+		int r = ::poll(fds, 2, timeout_ms);
 		if (r < 0 and errno != EINTR)
 			throw std::system_error(errno, std::system_category());
 		if ((fds[0].revents & (POLLHUP | POLLERR)) and not(fds[0].revents & POLLIN))
@@ -1393,8 +1404,16 @@ void WivrnSession::impl::send_frame_eye(int eye, const Frame & f, uint64_t wire,
 		{
 			vi.pose[i] = to_xr(f.pose[i]);
 			vi.fov[i] = to_xr(f.fov[i]);
-			vi.foveation[i].x = f.foveation[i].x.empty() ? default_foveation[i].x : f.foveation[i].x;
-			vi.foveation[i].y = f.foveation[i].y.empty() ? default_foveation[i].y : f.foveation[i].y;
+			if (f.foveation_shared[i] and not f.foveation_shared[i]->x.empty())
+			{
+				vi.foveation[i].x = f.foveation_shared[i]->x;
+				vi.foveation[i].y = f.foveation_shared[i]->y;
+			}
+			else
+			{
+				vi.foveation[i].x = f.foveation[i].x.empty() ? default_foveation[i].x : f.foveation[i].x;
+				vi.foveation[i].y = f.foveation[i].y.empty() ? default_foveation[i].y : f.foveation[i].y;
+			}
 		}
 		vi.alpha = false;
 	}
@@ -1403,7 +1422,7 @@ void WivrnSession::impl::send_frame_eye(int eye, const Frame & f, uint64_t wire,
 	th::video_stream_data_shard::timing_info_t timing{
 	        .encode_begin = clock.to_headset(out.encode_begin),
 	        .encode_end = clock.to_headset(out.encode_end),
-	        .send_begin = clock.to_headset(now_ns()),
+	        .send_begin = 0,
 	        .send_end = 0,
 	};
 	video_sender.enqueue(SendJob{eye, out.idr, std::move(shard), std::move(out.annexb), timing});

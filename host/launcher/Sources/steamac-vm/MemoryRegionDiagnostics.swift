@@ -8,14 +8,25 @@ final class MemoryRegionDiagnostics {
     private var lastSample: TimeInterval?
     private var lastGrowthSample: TimeInterval?
     private var lastFootprint: UInt64?
+    private var lastSamplePressure: String?
+    private var lastSampleFootprint: UInt64?
     private var recent: [(time: TimeInterval, footprint: UInt64)] = []
 
     init() { recent.reserveCapacity(4) }
 
     static func shouldSample(footprint: UInt64, physical: UInt64, pressure: String,
-                             now: TimeInterval, last: TimeInterval?) -> Bool {
-        (footprint > physical || pressure == "warning" || pressure == "critical")
-            && (last == nil || now - last! >= 60)
+                             now: TimeInterval, last: TimeInterval?,
+                             lastPressure: String? = nil, sampleFootprint: UInt64? = nil) -> Bool {
+        guard footprint > physical || pressure == "warning" || pressure == "critical" else { return false }
+        guard let last else { return true }
+        if pressure == "critical" && lastPressure == "warning" { return true }
+        if footprint > physical || pressure == "critical" {
+            return now - last >= 60
+        }
+        if let sampleFootprint, footprint >= sampleFootprint, footprint - sampleFootprint >= (256 << 20) {
+            return now - last >= 60
+        }
+        return now - last >= 300
     }
 
     func sample(footprint: UInt64, hostPressure: String, guestMemMiB: Int) -> String? {
@@ -42,9 +53,13 @@ final class MemoryRegionDiagnostics {
         recent.append((now, footprint))
         let rapid = growth > 8 << 30
         guard crossing || Self.shouldSample(footprint: footprint, physical: physical, pressure: pressure,
-                                            now: now, last: lastSample)
+                                            now: now, last: lastSample,
+                                            lastPressure: lastSamplePressure,
+                                            sampleFootprint: lastSampleFootprint)
             || (rapid && (lastGrowthSample == nil || now - lastGrowthSample! >= 60)) else { return nil }
         lastSample = now
+        lastSamplePressure = pressure
+        lastSampleFootprint = footprint
         if rapid { lastGrowthSample = now }
         return "vm-tags-trigger=\(crossing ? "physical-RAM-crossing" : rapid ? "rapid-growth" : "host-pressure/footprint") growth-30s-mib=\(growth >> 20)"
     }
@@ -55,6 +70,10 @@ final class MemoryRegionDiagnostics {
             || shouldSample(footprint: 17, physical: 16, pressure: "normal", now: 159, last: 100)
             || !shouldSample(footprint: 17, physical: 16, pressure: "normal", now: 160, last: 100)
             || !shouldSample(footprint: 6, physical: 8, pressure: "warning", now: 100, last: nil)
+            || shouldSample(footprint: 6, physical: 8, pressure: "warning", now: 399, last: 100, lastPressure: "warning", sampleFootprint: 6)
+            || !shouldSample(footprint: 6, physical: 8, pressure: "warning", now: 400, last: 100, lastPressure: "warning", sampleFootprint: 6)
+            || !shouldSample(footprint: 6 + (256 << 20), physical: 8 << 30, pressure: "warning", now: 160, last: 100, lastPressure: "warning", sampleFootprint: 6)
+            || !shouldSample(footprint: 6, physical: 8, pressure: "critical", now: 120, last: 100, lastPressure: "warning", sampleFootprint: 6)
             || !shouldSample(footprint: 31, physical: 36, pressure: "critical", now: 100, last: nil)
             || shouldSample(footprint: 6, physical: 8, pressure: "critical", now: 159, last: 100) {
             failures.append("memory-region threshold/rate gate")

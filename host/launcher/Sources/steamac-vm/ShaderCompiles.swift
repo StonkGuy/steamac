@@ -1,5 +1,6 @@
 import AppKit
 import Darwin
+import QuartzCore
 
 /// "Compiling shaders" indicator (Settings > Shaders): a card in the upper left (the Metal HUD
 /// takes the upper right) while the Vulkan driver compiles Metal programs for SteamOS: "37/203 ·
@@ -24,6 +25,7 @@ final class ShaderCompileMonitor {
     let view: StallIndicatorView
     private let sample: (_ includeBackground: Bool) -> Activity?
     private var timer: DispatchSourceTimer?
+    private var timerSuspended = false
     /// When the queue last became non-empty / empty (nil while it is the other way).
     private var busySince: CFTimeInterval?
     private var idleSince: CFTimeInterval?
@@ -61,15 +63,39 @@ final class ShaderCompileMonitor {
     /// named by VKR_VULKAN_DRIVER (VM.start) RTLD_LOCAL with the first Venus context, after this
     /// starts, so RTLD_DEFAULT does not see it: take its handle (RTLD_NOLOAD) on every call. A
     /// driver without the on-screen counter counts everything.
+    private static let driverLock = NSLock()
+    private static var driverHandle: UnsafeMutableRawPointer?
+    private static var resolvedDriver = false
+    private static var lastProbeAt: CFTimeInterval = -.infinity
+    private static var compileActivityFn: (@convention(c) (UnsafeMutablePointer<UInt32>, UnsafeMutablePointer<UInt64>) -> Void)?
+    private static var compileActivityOnScreenFn: (@convention(c) (UnsafeMutablePointer<UInt32>, UnsafeMutablePointer<UInt64>) -> Void)?
+
+    /// The loaded driver's counters, nil without one that counts. Cache both symbols once
+    /// `VKR_VULKAN_DRIVER` is loaded into the process instead of calling `dlopen`/`dlsym`/`dlclose`
+    /// at 4 Hz on the main thread.
     static func driverActivity(includeBackground: Bool) -> Activity? {
         typealias Counts = @convention(c) (UnsafeMutablePointer<UInt32>, UnsafeMutablePointer<UInt64>) -> Void
-        guard let path = getenv("VKR_VULKAN_DRIVER"),
-              let handle = dlopen(path, RTLD_NOLOAD | RTLD_LAZY | RTLD_LOCAL) else { return nil }
-        defer { dlclose(handle) }
-        guard let symbol = (includeBackground ? nil : dlsym(handle, "steamac_kk_compile_activity_on_screen"))
-                ?? dlsym(handle, "steamac_kk_compile_activity") else { return nil }
+        let fn: Counts? = driverLock.withLock {
+            if !resolvedDriver {
+                let now = CACurrentMediaTime()
+                guard now - lastProbeAt >= 2.0 else { return nil }
+                lastProbeAt = now
+                guard let path = getenv("VKR_VULKAN_DRIVER"),
+                      let handle = dlopen(path, RTLD_NOLOAD | RTLD_LAZY | RTLD_LOCAL) else { return nil }
+                driverHandle = handle
+                if let sym = dlsym(handle, "steamac_kk_compile_activity") {
+                    compileActivityFn = unsafeBitCast(sym, to: Counts.self)
+                }
+                if let symOnScreen = dlsym(handle, "steamac_kk_compile_activity_on_screen") {
+                    compileActivityOnScreenFn = unsafeBitCast(symOnScreen, to: Counts.self)
+                }
+                resolvedDriver = true
+            }
+            return (includeBackground ? nil : compileActivityOnScreenFn) ?? compileActivityFn
+        }
+        guard let fn else { return nil }
         var pending: UInt32 = 0, done: UInt64 = 0
-        unsafeBitCast(symbol, to: Counts.self)(&pending, &done)
+        fn(&pending, &done)
         return (pending, done)
     }
 
@@ -80,9 +106,12 @@ final class ShaderCompileMonitor {
         t.setEventHandler { [weak self] in self?.poll() }
         t.resume()
         timer = t
+        timerSuspended = false
+        updateTimerState()
     }
 
     func stop() {
+        if timerSuspended { timer?.resume(); timerSuspended = false }
         timer?.cancel()
         timer = nil
         busySince = nil
@@ -92,16 +121,23 @@ final class ShaderCompileMonitor {
 
     private var gateOpen: Bool { enabled && !suppressed && !gamePaused && !vmPaused }
 
+    private func updateTimerState() {
+        guard let timer, gateOpen == timerSuspended else { return }
+        timerSuspended = !gateOpen
+        if gateOpen { timer.resume() } else { timer.suspend() }
+    }
+
     private func gateChanged() {
         busySince = nil
         idleSince = nil
         if !gateOpen { hide(now: CACurrentMediaTime()) }
+        updateTimerState()
     }
 
     private func poll() {
+        guard gateOpen else { return }
         guard let activity = sample(includeBackground) else { return }
         lastDone = activity.done
-        guard gateOpen else { return }
         let now = CACurrentMediaTime()
         if activity.pending > 0 {
             idleSince = nil

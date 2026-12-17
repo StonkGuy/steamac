@@ -81,6 +81,15 @@ public:
 			encode(1, buf[1], frame, params[1]);
 		return false;
 	}
+	virtual bool encode_frame(CVPixelBufferRef buf[2], const LinkFrame & frame,
+	                          const std::shared_ptr<const FoveationParams> params[2])
+	{
+		FoveationParams copy[2] = {
+			params[0] ? *params[0] : FoveationParams{},
+			params[1] ? *params[1] : FoveationParams{},
+		};
+		return encode_frame(buf, frame, copy);
+	}
 };
 
 class CompositorBridge

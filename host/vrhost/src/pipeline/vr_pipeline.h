@@ -50,6 +50,8 @@ public:
 	CVPixelBufferRef acquire(int eye) override;
 	void encode(int eye, CVPixelBufferRef buffer, const LinkFrame & frame, const FoveationParams & params) override;
 	bool encode_frame(CVPixelBufferRef buf[2], const LinkFrame & frame, const FoveationParams params[2]) override;
+	bool encode_frame(CVPixelBufferRef buf[2], const LinkFrame & frame,
+	                  const std::shared_ptr<const FoveationParams> params[2]) override;
 	// blocks until no frame waits or encodes (tests, shutdown)
 	void drain();
 	uint64_t superseded() const { return n_superseded; }
@@ -62,7 +64,7 @@ private:
 	struct Job
 	{
 		CVPixelBufferRef buf[2] = {};
-		FoveationParams params[2];
+		std::shared_ptr<const FoveationParams> params[2];
 		LinkFrame frame{};
 	};
 	static void clear(Job & j);

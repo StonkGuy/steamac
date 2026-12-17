@@ -674,6 +674,8 @@ final class VMMemoryDiagnostics: @unchecked Sendable {
     private let lock = NSLock()
     private var timer: DispatchSourceTimer?
     private var samples: [String] = []
+    private var cachedHistory = ""
+    private var cachedMallocSummary = "malloc-in-use=0 malloc-allocated=0"
     private let device = MTLCreateSystemDefaultDevice()
     private let regionDiagnostics = MemoryRegionDiagnostics()
     /// Guest RAM, which sizes the region walk (MemoryRegionDiagnostics.regionLimit). Set by VM.init.
@@ -703,13 +705,30 @@ final class VMMemoryDiagnostics: @unchecked Sendable {
         timer.resume()
     }
 
-    func history() -> String {
-        var malloc = malloc_statistics_t()
-        malloc_zone_statistics(nil, &malloc)
-        let mallocSummary = "malloc-in-use=\(malloc.size_in_use >> 20) malloc-allocated=\(malloc.size_allocated >> 20)"
-        lock.lock(); defer { lock.unlock() }
-        let body = samples.joined(separator: "\n")
-        return "VM memory snapshots (MiB; overlapping logical categories, not additive; \(mallocSummary)):\n" + body
+    func history(refreshMalloc: Bool = false) -> String {
+        if refreshMalloc {
+            var malloc = malloc_statistics_t()
+            malloc_zone_statistics(nil, &malloc)
+            let mallocSummary = "malloc-in-use=\(malloc.size_in_use >> 20) malloc-allocated=\(malloc.size_allocated >> 20)"
+            lock.lock(); defer { lock.unlock() }
+            cachedMallocSummary = mallocSummary
+            let text = Self.formatHistory(mallocSummary: mallocSummary, samples: samples)
+            cachedHistory = text
+            return text
+        }
+        lock.lock()
+        let cached = cachedHistory
+        let empty = cached.isEmpty
+        let summary = cachedMallocSummary
+        let body = samples
+        lock.unlock()
+        if !empty { return cached }
+        return Self.formatHistory(mallocSummary: summary, samples: body)
+    }
+
+    private static func formatHistory(mallocSummary: String, samples: [String]) -> String {
+        "VM memory snapshots (MiB; overlapping logical categories, not additive; \(mallocSummary)):\n"
+            + samples.joined(separator: "\n")
     }
 
     fileprivate func sample() {
@@ -756,9 +775,14 @@ final class VMMemoryDiagnostics: @unchecked Sendable {
         if PerfStats.shared != nil {
             line += " " + PerfStats.HostTelemetry.current().formatted
         }
+        var malloc = malloc_statistics_t()
+        malloc_zone_statistics(nil, &malloc)
+        let mallocSummary = "malloc-in-use=\(malloc.size_in_use >> 20) malloc-allocated=\(malloc.size_allocated >> 20)"
         lock.lock()
         if samples.count == 12 { samples.removeFirst() }
         samples.append(line)
+        cachedMallocSummary = mallocSummary
+        cachedHistory = Self.formatHistory(mallocSummary: mallocSummary, samples: samples)
         lock.unlock()
         log("memory: " + line + " (MiB; overlapping categories)")
     }

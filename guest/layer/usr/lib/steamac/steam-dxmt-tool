@@ -63,6 +63,8 @@ RUN = """#!/bin/sh
 # directory from the path it is started as.
 here=${0%/*}
 case "${1:-}" in ""|getcompatpath|getnativepath) exec "$here/proton" "$@" ;; esac
+export DISABLE_VK_LAYER_VALVE_steam_overlay_1=1
+export DISABLE_VK_LAYER_VALVE_steam_fossilize_1=1
 @DLLPATH@if [ -n "${STEAM_COMPAT_DATA_PATH:-}" ]; then
     s=$STEAM_COMPAT_DATA_PATH/pfx/drive_c/windows/system32
     # proton creates a new prefix and rebuilds or upgrades one of another Proton version, removing

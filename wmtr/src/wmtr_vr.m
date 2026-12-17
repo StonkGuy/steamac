@@ -46,11 +46,20 @@ _Static_assert(sizeof(struct svr_wmtvr_submit) == sizeof(struct WMTVRSubmitInfo)
 #define VR_SIGNALS 64 /* DXMT signals its queue event once per command chunk: several frames' worth */
 #define VR_EVENT_CACHE 32
 
+#define VR_POOL_SLOTS 8
+
 struct vr_active_blit {
   uint64_t seq;
   id<MTLSharedEvent> ev[2];
   uint64_t val[2];
   struct vr_active_blit *next;
+  int pool_idx;
+};
+
+struct vr_eager_state {
+  _Atomic int refs;
+  int send_done, send_ok, cb_done;
+  int pool_idx;
 };
 
 struct vr_gate {
@@ -59,7 +68,67 @@ struct vr_gate {
   struct wmtr_vr *vr;
   _Atomic int refs;
   _Atomic int cb_active;
+  struct vr_active_blit blit_pool[VR_POOL_SLOTS];
+  uint8_t blit_used[VR_POOL_SLOTS];
+  struct vr_eager_state es_pool[VR_POOL_SLOTS];
+  uint8_t es_used[VR_POOL_SLOTS];
 };
+
+static struct vr_active_blit *
+blit_alloc_locked(struct vr_gate *gate) {
+  if (gate) {
+    for (int i = 0; i < VR_POOL_SLOTS; i++) {
+      if (!gate->blit_used[i]) {
+        gate->blit_used[i] = 1;
+        struct vr_active_blit *b = &gate->blit_pool[i];
+        memset(b, 0, sizeof *b);
+        b->pool_idx = i;
+        return b;
+      }
+    }
+  }
+  struct vr_active_blit *b = calloc(1, sizeof *b);
+  if (b) b->pool_idx = -1;
+  return b;
+}
+
+static void
+blit_free_locked(struct vr_gate *gate, struct vr_active_blit *b) {
+  if (!b) return;
+  if (gate && b->pool_idx >= 0 && b->pool_idx < VR_POOL_SLOTS) {
+    gate->blit_used[b->pool_idx] = 0;
+  } else {
+    free(b);
+  }
+}
+
+static struct vr_eager_state *
+es_alloc_locked(struct vr_gate *gate) {
+  if (gate) {
+    for (int i = 0; i < VR_POOL_SLOTS; i++) {
+      if (!gate->es_used[i]) {
+        gate->es_used[i] = 1;
+        struct vr_eager_state *es = &gate->es_pool[i];
+        memset(es, 0, sizeof *es);
+        es->pool_idx = i;
+        return es;
+      }
+    }
+  }
+  struct vr_eager_state *es = calloc(1, sizeof *es);
+  if (es) es->pool_idx = -1;
+  return es;
+}
+
+static void
+es_free_locked(struct vr_gate *gate, struct vr_eager_state *es) {
+  if (!es) return;
+  if (gate && es->pool_idx >= 0 && es->pool_idx < VR_POOL_SLOTS) {
+    gate->es_used[es->pool_idx] = 0;
+  } else {
+    free(es);
+  }
+}
 
 struct vr_swapchain {
   _Atomic uint32_t id;
@@ -877,14 +946,20 @@ try_direct_submit_locked(struct wmtr_vr *vr, const struct WMTVRSubmitInfo *info,
   }
 
   int claimed[2] = {-1, -1};
-  for (int e = 0; e < 2; e++) {
-    int expect = 0;
-    if (atomic_compare_exchange_strong(&vr->direct_sc[e].busy[img[e]], &expect, 1))
-      claimed[e] = img[e];
+  for (int attempt = 0; attempt < 2; attempt++) {
+    for (int e = 0; e < 2; e++) {
+      int expect = 0;
+      if (atomic_compare_exchange_strong(&vr->direct_sc[e].busy[img[e]], &expect, 1))
+        claimed[e] = img[e];
+    }
+    if (claimed[0] >= 0 && claimed[1] >= 0) break;
+    for (int e = 0; e < 2; e++) {
+      if (claimed[e] >= 0) atomic_store(&vr->direct_sc[e].busy[claimed[e]], 0);
+      claimed[e] = -1;
+    }
+    if (attempt == 0) drain_releases(vr);
   }
   if (claimed[0] < 0 || claimed[1] < 0) {
-    for (int e = 0; e < 2; e++)
-      if (claimed[e] >= 0) atomic_store(&vr->direct_sc[e].busy[claimed[e]], 0);
     atomic_fetch_add(&vr->dropped, 1);
     enqueue_signal_or_cpu(vr, wait_ev, wait_val, sig_ev, sig_val);
     *out_rc = STATUS_SUCCESS;
@@ -1021,7 +1096,6 @@ wmtr_vr_submit(struct wmtr_vr *vr, const struct WMTVRSubmitInfo *info) {
   int64_t t_submit = now_ns();
   atomic_fetch_add(&vr->submits, 1);
   pthread_mutex_lock(&vr->submit_lock);
-  drain_releases(vr);
   if (info->flags & WMTVR_SUBMIT_SIGNAL_ONLY) {
     enqueue_signal_or_cpu(vr, wait_ev, wait_val, sig_ev, sig_val);
     pthread_mutex_unlock(&vr->submit_lock);
@@ -1080,16 +1154,23 @@ wmtr_vr_submit(struct wmtr_vr *vr, const struct WMTVRSubmitInfo *info) {
     }
   }
 
-  int img[2];
-  for (int e = 0; e < 2; e++) {
-    img[e] = -1;
-    for (int i = 0; i < VR_IMAGES && img[e] < 0; i++) {
-      int expect = 0;
-      if (atomic_compare_exchange_strong(&vr->sc[e].busy[i], &expect, 1)) img[e] = i;
+  int img[2] = {-1, -1};
+  for (int attempt = 0; attempt < 2; attempt++) {
+    for (int e = 0; e < 2; e++) {
+      img[e] = -1;
+      for (int i = 0; i < VR_IMAGES && img[e] < 0; i++) {
+        int expect = 0;
+        if (atomic_compare_exchange_strong(&vr->sc[e].busy[i], &expect, 1)) img[e] = i;
+      }
     }
+    if (img[0] >= 0 && img[1] >= 0) break;
+    for (int e = 0; e < 2; e++) {
+      if (img[e] >= 0) atomic_store(&vr->sc[e].busy[img[e]], 0);
+      img[e] = -1;
+    }
+    if (attempt == 0) drain_releases(vr);
   }
   if (img[0] < 0 || img[1] < 0) {
-    for (int e = 0; e < 2; e++) if (img[e] >= 0) atomic_store(&vr->sc[e].busy[img[e]], 0);
     atomic_fetch_add(&vr->dropped, 1);
     enqueue_signal_or_cpu(vr, wait_ev, wait_val, sig_ev, sig_val);
     pthread_mutex_unlock(&vr->submit_lock);
@@ -1134,10 +1215,14 @@ wmtr_vr_submit(struct wmtr_vr *vr, const struct WMTVRSubmitInfo *info) {
   }
   [be endEncoding];
 
+  struct vr_gate *gate = gate_ref(vr->gate);
   struct vr_active_blit *blit = NULL;
   if (sig_ev[0] || sig_ev[1]) {
-    blit = calloc(1, sizeof *blit);
+    os_unfair_lock_lock(&gate->lock);
+    blit = blit_alloc_locked(gate);
+    os_unfair_lock_unlock(&gate->lock);
     if (!blit) {
+      gate_unref(gate);
       for (int e = 0; e < 2; e++) atomic_store(&vr->sc[e].busy[img[e]], 0);
       atomic_fetch_add(&vr->errors, 1);
       enqueue_signal_or_cpu(vr, wait_ev, wait_val, sig_ev, sig_val);
@@ -1158,10 +1243,7 @@ wmtr_vr_submit(struct wmtr_vr *vr, const struct WMTVRSubmitInfo *info) {
   BOOL eager_send = NO;
   id<MTLSharedEvent> eager_copy_ev = nil;
   uint64_t eager_copy_val = 0;
-  struct {
-    _Atomic int refs;
-    int send_done, send_ok, cb_done;
-  } *es = NULL;
+  struct vr_eager_state *es = NULL;
   if ((atomic_load(&vr->host_caps) & VRL_CAP_SHARED_EVENT) && [vr->device respondsToSelector:@selector(newSharedEvent)]) {
     if (!vr->copy_ev) vr->copy_ev = [vr->device newSharedEvent];
     if (vr->copy_ev) vr->copy_ev_id = export_shared_event_locked(vr, vr->copy_ev);
@@ -1171,7 +1253,9 @@ wmtr_vr_submit(struct wmtr_vr *vr, const struct WMTVRSubmitInfo *info) {
       p.wait_event_id = vr->copy_ev_id;
       p.wait_value = eager_copy_val;
       p.ready_time = 0;
-      es = calloc(1, sizeof *es);
+      os_unfair_lock_lock(&gate->lock);
+      es = es_alloc_locked(gate);
+      os_unfair_lock_unlock(&gate->lock);
       if (es) {
         atomic_init(&es->refs, 2);
         eager_copy_ev = [vr->copy_ev retain];
@@ -1180,7 +1264,6 @@ wmtr_vr_submit(struct wmtr_vr *vr, const struct WMTVRSubmitInfo *info) {
     }
   }
 
-  struct vr_gate *gate = gate_ref(vr->gate);
   uint64_t blit_seq = 0;
   os_unfair_lock_lock(&gate->lock);
   if (blit) {
@@ -1202,8 +1285,8 @@ wmtr_vr_submit(struct wmtr_vr *vr, const struct WMTVRSubmitInfo *info) {
     os_unfair_lock_lock(&gate->lock);
     struct wmtr_vr *v = gate->vr;
     if (!v) {
+      if (es && atomic_fetch_sub(&es->refs, 1) == 1) es_free_locked(gate, es);
       os_unfair_lock_unlock(&gate->lock);
-      if (es && atomic_fetch_sub(&es->refs, 1) == 1) free(es);
       gate_unref(gate);
       return;
     }
@@ -1218,7 +1301,7 @@ wmtr_vr_submit(struct wmtr_vr *vr, const struct WMTVRSubmitInfo *info) {
           ev[e] = cur->ev[e];
           val[e] = cur->val[e];
         }
-        free(cur);
+        blit_free_locked(gate, cur);
       }
     }
     if (es) es->cb_done = 1;
@@ -1251,6 +1334,8 @@ wmtr_vr_submit(struct wmtr_vr *vr, const struct WMTVRSubmitInfo *info) {
         }
       }
     }
+    if (es && atomic_fetch_sub(&es->refs, 1) == 1) es_free_locked(gate, es);
+    atomic_fetch_sub(&v->inflight, 1);
     os_unfair_lock_unlock(&gate->lock);
     if (need_signal_copy_ev && eager_copy_ev)
       signal_cpu_event(gate, eager_copy_ev, eager_copy_val);
@@ -1260,10 +1345,6 @@ wmtr_vr_submit(struct wmtr_vr *vr, const struct WMTVRSubmitInfo *info) {
         [ev[e] release];
       }
     }
-    if (es && atomic_fetch_sub(&es->refs, 1) == 1) free(es);
-    os_unfair_lock_lock(&gate->lock);
-    if (gate->vr) atomic_fetch_sub(&gate->vr->inflight, 1);
-    os_unfair_lock_unlock(&gate->lock);
     gate_unref(gate);
   }];
   if (vr->last_cb != cb) { [vr->last_cb release]; vr->last_cb = [cb retain]; }
@@ -1286,9 +1367,9 @@ wmtr_vr_submit(struct wmtr_vr *vr, const struct WMTVRSubmitInfo *info) {
         for (int e = 0; e < 2; e++)
           if (atomic_load(&vr->sc[e].id) == p.eye[e].swapchain) atomic_store(&vr->sc[e].busy[img[e]], 0);
       }
+      if (atomic_fetch_sub(&es->refs, 1) == 1) es_free_locked(gate, es);
     }
     os_unfair_lock_unlock(&gate->lock);
-    if (es && atomic_fetch_sub(&es->refs, 1) == 1) free(es);
     [eager_copy_ev release];
   }
   pthread_mutex_unlock(&vr->submit_lock);
@@ -1376,7 +1457,13 @@ wmtr_vr_destroy(struct wmtr_vr *vr) {
         [orphans->ev[e] release];
       }
     }
-    free(orphans);
+    if (gate) {
+      os_unfair_lock_lock(&gate->lock);
+      blit_free_locked(gate, orphans);
+      os_unfair_lock_unlock(&gate->lock);
+    } else {
+      free(orphans);
+    }
     orphans = next;
   }
   for (int e = 0; e < 2; e++) direct_swapchain_reset(&vr->direct_sc[e], &vr->lock, gate);

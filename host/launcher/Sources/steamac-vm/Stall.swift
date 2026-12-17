@@ -82,6 +82,8 @@ final class StallMonitor {
     private var shownSince: (idleStart: CFTimeInterval, cpu: Double)?
     private var notRespondingReported = false
     private var longStallLogged = false
+    private var lastCrashHistoryAt: CFTimeInterval = -.infinity
+    private var lastCrashState: (game: Bool, gate: Bool, window: String)?
     // perf stats window
     private var perfStart: CFTimeInterval = 0
     private var perfCounters: Counters?
@@ -229,7 +231,7 @@ final class StallMonitor {
             log("stall: guest not responding (no heartbeat for \(Int(heartbeatAge(at: now) ?? 0)) s, gpu idle \(Int(now - lastActivity)) s)")
             onNotResponding?(Diagnostic(idle: now - lastActivity, heartbeatAge: heartbeatAge(at: now) ?? 0,
                                        history: diagnosticHistory(now: now),
-                                       memoryHistory: VMMemoryDiagnostics.shared.history(),
+                                       memoryHistory: VMMemoryDiagnostics.shared.history(refreshMalloc: true),
                                        threadSnapshot: StallThreadDiagnostics.snapshot()))
         }
         if !longStallLogged && now - max(lastActivity, gateOpenedAt) >= 10 {
@@ -361,7 +363,15 @@ final class StallMonitor {
             readings[nextReading] = reading
         }
         nextReading = (nextReading + 1) % 32
-        CrashReporting.updateGPUHistory(diagnosticHistory(now: now) + "\n" + VMMemoryDiagnostics.shared.history())
+        let state = (game: gameFocused, gate: gateOpen, window: windowState)
+        let stateChanged = lastCrashState.map {
+            $0.game != state.game || $0.gate != state.gate || $0.window != state.window
+        } ?? true
+        if stateChanged || now - lastCrashHistoryAt >= 10 {
+            lastCrashHistoryAt = now
+            lastCrashState = state
+            CrashReporting.updateGPUHistory(diagnosticHistory(now: now) + "\n" + VMMemoryDiagnostics.shared.history())
+        }
     }
 
     // Unlabelled neighbouring counters can resemble a payment-card number to

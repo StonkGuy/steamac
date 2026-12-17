@@ -348,6 +348,18 @@ class ToolTests:
             [str(self.dest / "tool/proton"), dllpath, "getcompatpath /", "", ""],
             [str(self.dest / "tool/proton"), dllpath, "waitforexitandrun game.exe", "1", "d3d11.metalSpatialUpscaleFactor=1.5;d3d11.preferredMaxFrameRate=60"],
         ])
+        (self.source / "proton").write_text(
+            PROTON.replace(
+                'printf \'%s|%s|%s\\n\' "$0" "$WINEDLLPATH" "$*" >> "$PROTON_CALLS"',
+                'printf \'%s|%s|%s|%s\\n\' "$*" "${DISABLE_VK_LAYER_VALVE_steam_overlay_1:-}" "${DISABLE_VK_LAYER_VALVE_steam_fossilize_1:-}" "$0" >> "$PROTON_CALLS"',
+            )
+        )
+        (self.source / "proton").chmod(0o755)
+        self.install()
+        vk_calls = self.run_tool(compatdata, "waitforexitandrun", "game.exe")
+        self.assertEqual(vk_calls, [
+            ["waitforexitandrun game.exe", "1", "1", str(self.dest / "tool/proton")],
+        ])
         # Missing helper marks tool unavailable and rebuild restores it
         (self.dest / "tool/steam-dxmt-env").unlink()
         self.assertFalse(self.available())

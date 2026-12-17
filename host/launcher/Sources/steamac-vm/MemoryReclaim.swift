@@ -15,6 +15,7 @@ import QuartzCore
 final class MemoryReclaim {
     static let afterGame: TimeInterval = 15
     static let cooldown: TimeInterval = 120
+    static let nonGameCooldown: TimeInterval = 30
     static let timeout: TimeInterval = 150
 
     private let send: (String) -> Bool
@@ -118,36 +119,37 @@ final class MemoryReclaim {
         }
     }
 
-    /// macOS's memory pressure level: reclaim while no game runs, so that a running game never has
-    /// to read its assets again.
+    /// macOS's memory pressure level: drop the full cache when no game runs, or ask SteamOS to
+    /// reclaim non-game cgroups (`ng-*`) while a game is running.
     func hostPressure(_ level: String) {
-        guard automatic, Self.underPressure(level), games.isEmpty else { return }
-        request("host memory pressure \(level)")
+        guard automatic, Self.underPressure(level) else { return }
+        request("host memory pressure \(level)", nonGame: !games.isEmpty)
     }
 
-    func request(_ reason: String, force: Bool = false) {
+    func request(_ reason: String, force: Bool = false, nonGame: Bool = false) {
         let now = now()
         guard pending == nil, agentRunning else { return }
-        guard force || now - lastRequest >= Self.cooldown else {
-            // Inside the cooldown: ask once it ends if no game runs and the Mac is still short of memory.
+        let effectiveCooldown = nonGame ? Self.nonGameCooldown : Self.cooldown
+        guard force || now - lastRequest >= effectiveCooldown else {
+            // Inside the cooldown: ask once it ends if the Mac is still short of memory.
             guard retryWork == nil else { return }
             let work = DispatchWorkItem { [weak self] in
                 guard let self else { return }
                 self.retryWork = nil
                 let level = self.currentPressure()
-                guard self.automatic, self.games.isEmpty, Self.underPressure(level) else { return }
-                self.request("\(reason), retried after the cooldown")
+                guard self.automatic, Self.underPressure(level) else { return }
+                self.request("\(reason), retried after the cooldown", nonGame: !self.games.isEmpty)
             }
             retryWork = work
-            schedule(lastRequest + Self.cooldown - now, work)
+            schedule(lastRequest + effectiveCooldown - now, work)
             return
         }
-        let id = String(format: "%08x", arc4random())
+        let id = nonGame ? String(format: "ng-%08x", arc4random()) : String(format: "%08x", arc4random())
         guard send("reclaim-memory \(id)") else { return }
         lastRequest = now
         let footprint = SuspendController.footprint()
         pending = (id, reason, footprint)
-        log("memory: asked SteamOS to reclaim memory (request \(id), \(reason), launcher footprint \(Self.mib(footprint)))")
+        log("memory: asked SteamOS to \(nonGame ? "reclaim non-game cgroups" : "reclaim memory") (request \(id), \(reason), launcher footprint \(Self.mib(footprint)))")
         schedule(Self.timeout, DispatchWorkItem { [weak self] in
             guard let self, self.pending?.id == id else { return }
             self.pending = nil
@@ -235,6 +237,31 @@ final class MemoryReclaim {
         level = "normal"
         r.hostPressure("warning")
         if sent.count != 1 { failures.append("memory reclaim: sent during a game or within the cooldown: \(sent)") }
+        var ngClock: CFTimeInterval = 2000
+        var ngPressure = "normal"
+        var ngSent: [String] = []
+        let ng = MemoryReclaim(send: { ngSent.append($0); return true }, currentPressure: { ngPressure },
+                               now: { ngClock }, schedule: { _, _ in })
+        _ = ng.handle("alive 1")
+        ng.gameEvent(.start(appid: 438100))
+        ngPressure = "warning"
+        ng.hostPressure("warning")
+        if ngSent.count != 1 || !ngSent[0].hasPrefix("reclaim-memory ng-") {
+            failures.append("memory reclaim: non-game cgroup reclaim not sent during game under pressure: \(ngSent)")
+        }
+        ngClock += 10
+        _ = ng.handle("alive 1")
+        if let id = ngSent.first?.split(separator: " ").last { _ = ng.handle("reclaim-memory-ok \(id) test") }
+        ng.hostPressure("warning")
+        if ngSent.count != 1 { failures.append("memory reclaim: non-game reclaim bypassed 30s cooldown: \(ngSent)") }
+        ngClock += nonGameCooldown
+        ngPressure = "normal"
+        _ = ng.handle("alive 1")
+        ngPressure = "warning"
+        ng.hostPressure("warning")
+        if ngSent.count != 2 || !ngSent[1].hasPrefix("reclaim-memory ng-") {
+            failures.append("memory reclaim: non-game reclaim did not fire after 30s cooldown: \(ngSent)")
+        }
         failures += timingCheck()
         // --no-memory-reclaim: the first heartbeat under a warning sends nothing; the control FIFO still does.
         var offSent: [String] = []

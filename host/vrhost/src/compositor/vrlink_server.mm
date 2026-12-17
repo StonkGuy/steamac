@@ -408,7 +408,6 @@ struct VrLinkServer::impl
 				case VRL_SUBMIT: {
 					if (n != sizeof u.sub)
 						break;
-					drain_mach(0, nullptr);
 					LinkFrame f{};
 					f.frame_id = u.sub.frame_id;
 					f.display_time = u.sub.display_time;
@@ -436,9 +435,16 @@ struct VrLinkServer::impl
 						                     ve.x, ve.y, ve.w, ve.h, (ve.flags & VRL_EYE_FLIP_Y) != 0};
 						f.fov[e] = fov_ok ? EyeFov{u.sub.fov[e][0], u.sub.fov[e][1], u.sub.fov[e][2], u.sub.fov[e][3]} : EyeFov{};
 					}
+					bool drained_mach = false;
 					if (u.sub.wait_event_id && u.sub.wait_value)
 					{
 						id<MTLSharedEvent> ev = lookup_event(u.sub.wait_event_id);
+						if (!ev && !drained_mach)
+						{
+							drain_mach(0, nullptr);
+							drained_mach = true;
+							ev = lookup_event(u.sub.wait_event_id);
+						}
 						if (ev)
 						{
 							f.wait_event = (__bridge void *)ev;
@@ -450,6 +456,12 @@ struct VrLinkServer::impl
 						if (u.sub.signal_event_id[e] && u.sub.signal_value[e])
 						{
 							id<MTLSharedEvent> ev = lookup_event(u.sub.signal_event_id[e]);
+							if (!ev && !drained_mach)
+							{
+								drain_mach(0, nullptr);
+								drained_mach = true;
+								ev = lookup_event(u.sub.signal_event_id[e]);
+							}
 							if (ev)
 							{
 								f.signal_event[e] = (__bridge void *)ev;
@@ -660,7 +672,7 @@ void CompositorBridge::submit_async(const LinkFrame & f, std::function<void(bool
 			on_done(false, 0, false);
 		return;
 	}
-	auto params = std::make_shared<std::array<FoveationParams, 2>>();
+	auto params = std::make_shared<std::array<std::shared_ptr<const FoveationParams>, 2>>();
 	float eye_x[2];
 	eye_offsets(f, eye_x);
 	EyeCompositor::ComposeFence fence{
@@ -677,6 +689,8 @@ void CompositorBridge::submit_async(const LinkFrame & f, std::function<void(bool
 	                         [this, out, params, f_copy = std::move(f_copy), t0,
 	                          on_done = std::move(on_done)](bool ok, int64_t gpu_ns) mutable {
 		int64_t t1 = now_ns();
+		if (!f_copy.ready_time)
+			f_copy.ready_time = std::max<int64_t>(f_copy.app_submit_time, t1 - std::max<int64_t>(gpu_ns, 0));
 		bool sup = false;
 		if (ok)
 			sup = encoder.encode_frame(out, f_copy, params->data());

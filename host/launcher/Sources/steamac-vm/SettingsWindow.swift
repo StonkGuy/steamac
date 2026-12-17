@@ -733,6 +733,7 @@ private struct DisplayTab: View {
                     Label2(title: "Metal Performance HUD",
                            detail: String(localized: "Apple's frame-rate overlay in the top-right corner of the window: FPS, frame interval, GPU time, memory (Ctrl+Cmd+P, View menu).")
                                + " " + MetalHUD.restartNote
+                               + " " + MetalHUD.dxmtCpuNote
                                + (MetalHUD.driver == .kosmickrisp || settings.vulkanDriver == .kosmickrisp ? " " + MetalHUD.kosmicKrispNote : ""),
                            now: false, key: .metalHUD)
                 }

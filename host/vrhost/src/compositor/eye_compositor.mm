@@ -346,7 +346,7 @@ struct EyeCompositor::impl
 		bool operator==(const Key &) const = default;
 	} key[2]{};
 	bool key_valid[2]{};
-	FoveationParams params[2];
+	std::shared_ptr<const FoveationParams> params[2];
 	std::vector<uint32_t> cached_bx[2], cached_by[2];
 	uint64_t key_gen[2]{};
 	uint64_t bounds_gen[kBoundsRing][2]{};
@@ -360,6 +360,7 @@ struct EyeCompositor::impl
 	MTLPixelFormat crop_fmt[2] = {MTLPixelFormatInvalid, MTLPixelFormatInvalid};
 	MTLPixelFormat up_fmt[2] = {MTLPixelFormatInvalid, MTLPixelFormatInvalid};
 	uint32_t crop_w[2]{}, crop_h[2]{};
+	MTLTextureUsage crop_usage[2]{};
 	bool metalfx_supported = false;
 	std::atomic<const char *> used{""};
 
@@ -375,7 +376,7 @@ struct EyeCompositor::impl
 	};
 	std::array<InEntry, 24> in_cache{};
 	static constexpr uint64_t kInputIdleFrames = 16;
-	static constexpr uint64_t kOutputIdleFrames = 128;
+	static constexpr uint64_t kOutputIdleFrames = 32;
 	uint64_t frames = 0;
 
 	struct OutEntry
@@ -387,7 +388,7 @@ struct EyeCompositor::impl
 		id<MTLTexture> luma;
 		id<MTLTexture> chroma;
 	};
-	std::array<OutEntry, 16> out_cache{};
+	std::array<OutEntry, 8> out_cache{};
 	uint64_t cache_stamp = 0;
 	OutCacheStats out_stats;
 
@@ -541,7 +542,7 @@ bool EyeCompositor::impl::acquire_output_textures(CVPixelBufferRef out, id<MTLTe
 
 bool EyeCompositor::impl::prepare_upscale(int e, MTLPixelFormat fmt, uint32_t w, uint32_t h)
 {
-	if (crop[e] && crop_fmt[e] == fmt && crop_w[e] == w && crop_h[e] == h)
+	if (up[e] && crop_fmt[e] == fmt && crop_w[e] == w && crop_h[e] == h)
 		return true;
 	wait_idle();
 	fx[e] = nil;
@@ -549,9 +550,7 @@ bool EyeCompositor::impl::prepare_upscale(int e, MTLPixelFormat fmt, uint32_t w,
 	up[e] = nil;
 	up_raw[e] = nil;
 
-	MTLTextureDescriptor * d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt width:w height:h mipmapped:NO];
-	d.usage = MTLTextureUsageShaderRead;
-	d.storageMode = MTLStorageModePrivate;
+	crop_usage[e] = MTLTextureUsageShaderRead;
 	bool srgb_in = is_8bit_srgb(fmt);
 	bool use_fx = opt.upscaler == CompositorOptions::Upscaler::metalfx && metalfx_supported;
 	MTLPixelFormat out_fmt = (use_fx && srgb_in) ? fmt : MTLPixelFormatRGBA16Float;
@@ -581,7 +580,7 @@ bool EyeCompositor::impl::prepare_upscale(int e, MTLPixelFormat fmt, uint32_t w,
 		}
 		if (fx[e])
 		{
-			d.usage |= fx[e].colorTextureUsage;
+			crop_usage[e] |= fx[e].colorTextureUsage;
 			up_usage |= fx[e].outputTextureUsage;
 		}
 	}
@@ -595,9 +594,6 @@ bool EyeCompositor::impl::prepare_upscale(int e, MTLPixelFormat fmt, uint32_t w,
 	MTLTextureDescriptor * u = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:out_fmt width:opt.upscale_w
 	                                                                             height:opt.upscale_h mipmapped:NO];
 	u.storageMode = MTLStorageModePrivate;
-	crop[e] = [dev newTextureWithDescriptor:d];
-	if (!crop[e])
-		return false;
 
 	if (is_8bit_srgb(out_fmt))
 	{
@@ -735,6 +731,19 @@ void EyeCompositor::compose_async(const EyeSource src_in[2], const EyeFov fov[2]
                                   CVPixelBufferRef out[2], FoveationParams params[2], const ComposeFence & fence,
                                   AsyncDone done)
 {
+	std::shared_ptr<const FoveationParams> shared[2];
+	compose_async(src_in, fov, eye_x, out, params ? shared : nullptr, fence, std::move(done));
+	if (params)
+	{
+		for (int e = 0; e < 2; e++)
+			params[e] = shared[e] ? *shared[e] : FoveationParams{};
+	}
+}
+
+void EyeCompositor::compose_async(const EyeSource src_in[2], const EyeFov fov[2], const float eye_x[2],
+                                  CVPixelBufferRef out[2], std::shared_ptr<const FoveationParams> params[2],
+                                  const ComposeFence & fence, AsyncDone done)
+{
 	@autoreleasepool
 	{
 		if (!out || !out[0])
@@ -818,7 +827,7 @@ void EyeCompositor::compose_async(const EyeSource src_in[2], const EyeFov fov[2]
 		const MTLSize tg = MTLSizeMake(16, 8, 1);
 		const MTLSize grid_quad = MTLSizeMake(((p->out_w + 1u) / 2u + 15u) / 16u, ((p->out_h + 1u) / 2u + 7u) / 8u, 1);
 
-		auto encode_eye = [&](int e, id<MTLCommandBuffer> cb) {
+		auto encode_eye = [&](int e, id<MTLCommandBuffer> cb, id<MTLComputeCommandEncoder> shared_ce) {
 			id<MTLTexture> src_tex = in[e];
 			id<MTLTexture> src_raw_tex = in_raw[e];
 			bool is_srgb = input_is_srgb[e];
@@ -836,6 +845,16 @@ void EyeCompositor::compose_async(const EyeSource src_in[2], const EyeFov fov[2]
 				}
 				else
 				{
+					if (!p->crop[e])
+					{
+						MTLTextureDescriptor * cd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:p->crop_fmt[e]
+						                                                                         width:p->crop_w[e]
+						                                                                        height:p->crop_h[e]
+						                                                                     mipmapped:NO];
+						cd.usage = p->crop_usage[e];
+						cd.storageMode = MTLStorageModePrivate;
+						p->crop[e] = [p->dev newTextureWithDescriptor:cd];
+					}
 					id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
 					[be copyFromTexture:src_tex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(es.x, es.y, 0)
 					         sourceSize:MTLSizeMake(es.w, es.h, 1) toTexture:p->crop[e] destinationSlice:0
@@ -870,15 +889,17 @@ void EyeCompositor::compose_async(const EyeSource src_in[2], const EyeFov fov[2]
 			{
 				if (p->opt.vd_foveation)
 				{
-					p->params[e] = {};
+					p->params[e] = std::make_shared<FoveationParams>();
 					p->cached_bx[e] = vd_foveation_boundaries(false, es.x, es.w, p->out_w);
 					p->cached_by[e] = vd_foveation_boundaries(es.flip_y, es.y, es.h, p->out_h);
 				}
 				else
 				{
-					p->params[e] = compute_foveation(fov[e], eye_x[e], es.w, es.h, p->out_w, p->out_h);
-					p->cached_bx[e] = foveation_boundaries(p->params[e].x, false, es.x, es.w, p->out_w);
-					p->cached_by[e] = foveation_boundaries(p->params[e].y, es.flip_y, es.y, es.h, p->out_h);
+					auto computed = std::make_shared<FoveationParams>(
+						compute_foveation(fov[e], eye_x[e], es.w, es.h, p->out_w, p->out_h));
+					p->cached_bx[e] = foveation_boundaries(computed->x, false, es.x, es.w, p->out_w);
+					p->cached_by[e] = foveation_boundaries(computed->y, es.flip_y, es.y, es.h, p->out_h);
+					p->params[e] = std::move(computed);
 				}
 				p->key[e] = k;
 				p->key_valid[e] = true;
@@ -892,11 +913,12 @@ void EyeCompositor::compose_async(const EyeSource src_in[2], const EyeFov fov[2]
 					memcpy(p->bounds[ring_slot][e][1].contents, p->cached_by[e].data(), p->cached_by[e].size() * 4);
 				p->bounds_gen[ring_slot][e] = p->key_gen[e];
 			}
-			params[e] = p->params[e];
+			if (params)
+				params[e] = p->params[e];
 
-			id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+			id<MTLComputeCommandEncoder> ce = shared_ce ? shared_ce : [cb computeCommandEncoder];
 			bool identity = sharp <= 0.0f && !p->opt.vd_foveation && es.w == p->out_w && es.h == p->out_h &&
-			                params[e].x.size() == 1 && params[e].y.size() == 1;
+			                p->params[e] && p->params[e]->x.size() == 1 && p->params[e]->y.size() == 1;
 			int srgb_idx = is_srgb ? 1 : 0;
 			[ce setComputePipelineState:identity ? p->pso_identity[srgb_idx] : p->pso[srgb_idx]];
 			uint32_t x_off = (sbs && e == 1) ? p->out_w : 0u;
@@ -923,7 +945,8 @@ void EyeCompositor::compose_async(const EyeSource src_in[2], const EyeFov fov[2]
 			}
 			[ce setBytes:&args length:sizeof args atIndex:2];
 			[ce dispatchThreadgroups:grid_quad threadsPerThreadgroup:tg];
-			[ce endEncoding];
+			if (!shared_ce)
+				[ce endEncoding];
 		};
 
 		CVPixelBufferRef keep_out[2] = {
@@ -998,10 +1021,10 @@ void EyeCompositor::compose_async(const EyeSource src_in[2], const EyeFov fov[2]
 				[cb0 encodeWaitForEvent:wait_ev value:fence.wait_value];
 				[cb1 encodeWaitForEvent:wait_ev value:fence.wait_value];
 			}
-			encode_eye(0, cb0);
+			encode_eye(0, cb0, nil);
 			if (sig_ev[0] && fence.signal_value[0])
 				[cb0 encodeSignalEvent:sig_ev[0] value:fence.signal_value[0]];
-			encode_eye(1, cb1);
+			encode_eye(1, cb1, nil);
 			if (sig_ev[1] && fence.signal_value[1])
 				[cb1 encodeSignalEvent:sig_ev[1] value:fence.signal_value[1]];
 			p->used.store(used, std::memory_order_relaxed);
@@ -1045,8 +1068,18 @@ void EyeCompositor::compose_async(const EyeSource src_in[2], const EyeFov fov[2]
 			}
 			if (wait_ev && fence.wait_value)
 				[cb encodeWaitForEvent:wait_ev value:fence.wait_value];
-			encode_eye(0, cb);
-			encode_eye(1, cb);
+			if (!upscaling[0] && !upscaling[1])
+			{
+				id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+				encode_eye(0, cb, ce);
+				encode_eye(1, cb, ce);
+				[ce endEncoding];
+			}
+			else
+			{
+				encode_eye(0, cb, nil);
+				encode_eye(1, cb, nil);
+			}
 			if (sig_ev[0])
 			{
 				uint64_t val = std::max(fence.signal_value[0], fence.signal_value[1]);

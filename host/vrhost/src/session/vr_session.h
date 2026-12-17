@@ -3,8 +3,10 @@
 // Nothing here includes WiVRn headers; adapters (WiVRn now, ALVR later) implement VrSession.
 #pragma once
 
+#include "compositor/foveation_params.h"
 #include <array>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -145,6 +147,7 @@ struct Frame
 	std::array<Fov, 2> fov;
 	std::array<EyeImage, 2> eye;
 	std::array<Foveation, 2> foveation; // what the compositor applied; sent with the stream so the client undoes it
+	std::array<std::shared_ptr<const FoveationParams>, 2> foveation_shared;
 };
 
 class SessionListener

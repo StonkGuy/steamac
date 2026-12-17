@@ -19,6 +19,7 @@ struct VtEncoder::impl
 {
 	EncoderConfig cfg;
 	VTCompressionSessionRef session = nullptr;
+	CVPixelBufferPoolRef lazy_pool = nullptr;
 	bool hw = false;
 	bool lowlat = false;
 	std::vector<std::string> rejected;
@@ -213,19 +214,11 @@ void VtEncoder::impl::open()
 	const void * spec_values[] = {kCFBooleanTrue, cfg.low_latency_rc ? kCFBooleanTrue : kCFBooleanFalse};
 	CFDictionaryRef spec = CFDictionaryCreate(nullptr, spec_keys, spec_values, 2, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
 
-	int32_t pixfmt = kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;
-	CFNumberRef pf = CFNumberCreate(nullptr, kCFNumberSInt32Type, &pixfmt);
-	CFDictionaryRef empty = CFDictionaryCreate(nullptr, nullptr, nullptr, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-	const void * src_keys[] = {kCVPixelBufferPixelFormatTypeKey, kCVPixelBufferIOSurfacePropertiesKey, kCVPixelBufferMetalCompatibilityKey};
-	const void * src_values[] = {pf, empty, kCFBooleanTrue};
-	CFDictionaryRef src = CFDictionaryCreate(nullptr, src_keys, src_values, 3, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-
 	CMVideoCodecType codec = cfg.codec == EncoderConfig::Codec::hevc ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264;
-	OSStatus st = VTCompressionSessionCreate(nullptr, cfg.width, cfg.height, codec, spec, src, nullptr, nullptr, nullptr, &session);
+	// Callers supply IOSurface-backed '420f' CVPixelBuffers from SessionEncoderSink, so omit
+	// source attributes here to avoid allocating a duplicate internal VT pixel buffer pool.
+	OSStatus st = VTCompressionSessionCreate(nullptr, cfg.width, cfg.height, codec, spec, nullptr, nullptr, nullptr, nullptr, &session);
 	CFRelease(spec);
-	CFRelease(src);
-	CFRelease(empty);
-	CFRelease(pf);
 	if (st != noErr)
 		throw std::runtime_error("no hardware low-latency " + std::string(cfg.codec == EncoderConfig::Codec::hevc ? "HEVC" : "H.264") + " encoder for " + std::to_string(cfg.width) + "x" + std::to_string(cfg.height) + " (VTCompressionSessionCreate " + std::to_string(st) + ")");
 
@@ -305,6 +298,11 @@ VtEncoder::~VtEncoder() = default;
 
 VtEncoder::impl::~impl()
 {
+	if (lazy_pool)
+	{
+		CVPixelBufferPoolRelease(lazy_pool);
+		lazy_pool = nullptr;
+	}
 	if (session)
 	{
 		VTCompressionSessionInvalidate(session);
@@ -421,7 +419,32 @@ bool VtEncoder::hardware() const { return p->hw; }
 bool VtEncoder::low_latency() const { return p->lowlat; }
 const std::vector<std::string> & VtEncoder::rejected() const { return p->rejected; }
 const EncoderConfig & VtEncoder::config() const { return p->cfg; }
-CVPixelBufferPoolRef VtEncoder::pool() const { return p->session ? VTCompressionSessionGetPixelBufferPool(p->session) : nullptr; }
+CVPixelBufferPoolRef VtEncoder::pool() const
+{
+	if (not p->session)
+		return nullptr;
+	if (CVPixelBufferPoolRef vt_pool = VTCompressionSessionGetPixelBufferPool(p->session))
+		return vt_pool;
+	if (not p->lazy_pool)
+	{
+		int32_t pixfmt = kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;
+		CFNumberRef pf = CFNumberCreate(nullptr, kCFNumberSInt32Type, &pixfmt);
+		CFNumberRef w = CFNumberCreate(nullptr, kCFNumberSInt32Type, &p->cfg.width);
+		CFNumberRef h = CFNumberCreate(nullptr, kCFNumberSInt32Type, &p->cfg.height);
+		CFDictionaryRef empty = CFDictionaryCreate(nullptr, nullptr, nullptr, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+		const void * keys[] = {kCVPixelBufferPixelFormatTypeKey, kCVPixelBufferWidthKey, kCVPixelBufferHeightKey,
+		                       kCVPixelBufferIOSurfacePropertiesKey, kCVPixelBufferMetalCompatibilityKey};
+		const void * values[] = {pf, w, h, empty, kCFBooleanTrue};
+		CFDictionaryRef attrs = CFDictionaryCreate(nullptr, keys, values, 5, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+		CVPixelBufferPoolCreate(nullptr, nullptr, attrs, &p->lazy_pool);
+		CFRelease(attrs);
+		CFRelease(empty);
+		CFRelease(h);
+		CFRelease(w);
+		CFRelease(pf);
+	}
+	return p->lazy_pool;
+}
 uint64_t VtEncoder::stalls() const { return p->n_stalls; }
 void VtEncoder::test_delay_outputs(int frames, uint32_t ms)
 {

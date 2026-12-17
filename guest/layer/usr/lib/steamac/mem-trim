@@ -28,7 +28,7 @@ cmdline=${STEAMAC_CMDLINE:-/proc/cmdline}
 drop=${STEAMAC_DROP_CACHES:-/proc/sys/vm/drop_caches}
 compact=${STEAMAC_COMPACT:-/proc/sys/vm/compact_memory}
 meminfo=${STEAMAC_MEMINFO:-/proc/meminfo}
-apps=${STEAMAC_APPS:-/sys/fs/cgroup/user.slice/user-*.slice/user@*.service/app.slice}
+apps=${STEAMAC_APPS:-/sys/fs/cgroup/user.slice/user-*.slice/user@*.service}
 state=${STEAMAC_TRIM_STATE:-/run/steamac-mem-trim.games}
 
 for w in $(cat "$cmdline" 2>/dev/null); do
@@ -37,8 +37,38 @@ done
 
 free_kib() { awk '/^MemFree:/ { print $2 }' "$meminfo"; }
 
+game_running_in() {
+    local dir name id procs depth=$2
+    for dir in "$1"/*; do
+        [ -d "$dir" ] && [ ! -L "$dir" ] || continue
+        name=${dir##*/}
+        if [[ $name =~ ^app-steam-app0*([1-9][0-9]*)-.+\.scope$ ]]; then
+            id=${BASH_REMATCH[1]}
+            [[ $id == 769 || ${#id} -gt 10 || $id -gt 4294967295 ]] && continue
+            procs=$(cat "$dir/cgroup.procs" 2>/dev/null) || continue
+            [ -n "$procs" ] && return 0
+        elif [ "$depth" -lt 4 ] && [[ $name == *.slice || $name == *.service ]]; then
+            game_running_in "$dir" "$((depth + 1))" && return 0
+        fi
+    done
+    return 1
+}
+
+game_running() {
+    local base
+    for base in $apps; do
+        [ -d "$base" ] || continue
+        game_running_in "$base" 0 && return 0
+    done
+    return 1
+}
+
 case ${1:-boot} in
 boot)
+    if game_running; then
+        echo "mem-trim: game running, skipping boot cache drop"
+        exit 0
+    fi
     before=$(free_kib)
     # 1 = clean page cache only: dirty pages, anonymous memory and slab stay untouched.
     echo 1 > "$drop"
@@ -50,7 +80,7 @@ games)
     while :; do
         # the state file keeps "a game was running" across restarts of the service
         was=$(cat "$state" 2>/dev/null || echo 0)
-        if compgen -G "$apps/app-steam-app*.scope" > /dev/null; then
+        if game_running; then
             [ "$was" = 1 ] || echo 1 > "$state"
         elif [ "$was" = 1 ]; then
             before=$(free_kib)

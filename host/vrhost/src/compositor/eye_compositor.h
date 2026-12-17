@@ -70,6 +70,8 @@ public:
 	             FoveationParams params[2]);
 	void compose_async(const EyeSource src[2], const EyeFov fov[2], const float eye_x[2], CVPixelBufferRef out[2],
 	                   FoveationParams params[2], const ComposeFence & fence, AsyncDone done);
+	void compose_async(const EyeSource src[2], const EyeFov fov[2], const float eye_x[2], CVPixelBufferRef out[2],
+	                   std::shared_ptr<const FoveationParams> params[2], const ComposeFence & fence, AsyncDone done);
 	void drop_surfaces(std::span<const IOSurfaceID> sids);
 	void wait_idle();
 

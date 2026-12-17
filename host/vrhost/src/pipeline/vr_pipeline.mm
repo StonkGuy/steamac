@@ -70,6 +70,16 @@ CVPixelBufferRef SessionEncoderSink::acquire(int)
 
 bool SessionEncoderSink::encode_frame(CVPixelBufferRef buf[2], const LinkFrame & lf, const FoveationParams params[2])
 {
+	std::shared_ptr<const FoveationParams> shared[2] = {
+		std::make_shared<const FoveationParams>(params[0]),
+		std::make_shared<const FoveationParams>(params[1]),
+	};
+	return encode_frame(buf, lf, shared);
+}
+
+bool SessionEncoderSink::encode_frame(CVPixelBufferRef buf[2], const LinkFrame & lf,
+                                      const std::shared_ptr<const FoveationParams> params[2])
+{
 	Job next;
 	next.buf[0] = buf[0] ? CVPixelBufferRetain(buf[0]) : nullptr;
 	next.buf[1] = buf[1] ? CVPixelBufferRetain(buf[1]) : nullptr;
@@ -104,7 +114,7 @@ void SessionEncoderSink::encode(int eye, CVPixelBufferRef buffer, const LinkFram
 		if (building.buf[eye])
 			CVPixelBufferRelease(building.buf[eye]);
 		building.buf[eye] = CVPixelBufferRetain(buffer);
-		building.params[eye] = p;
+		building.params[eye] = std::make_shared<const FoveationParams>(p);
 		if ((sbs and eye == 0) or (eye == 1 and building.buf[0]))
 		{
 			building.frame = lf;
@@ -161,7 +171,7 @@ void SessionEncoderSink::run()
 				f.fov[e] = {lf.fov[e].left, lf.fov[e].right, lf.fov[e].up, lf.fov[e].down};
 				f.eye[e].pixel_buffer = j.buf[e];
 				f.eye[e].surface = j.buf[e] ? CVPixelBufferGetIOSurface(j.buf[e]) : nullptr;
-				f.foveation[e] = {j.params[e].x, j.params[e].y};
+				f.foveation_shared[e] = j.params[e];
 			}
 			try
 			{
@@ -542,9 +552,10 @@ void VrPipeline::on_sent(const LinkFrame & f, int64_t sent)
 	if (lat.total.size() < 100'000)
 	{
 		int64_t ready = f.ready_time ? f.ready_time : f.app_submit_time;
+		int64_t host_start = std::max(f.received_time, ready);
 		lat.submit_to_copied.push_back((ready - f.app_submit_time) / 1e6);
-		lat.copied_to_received.push_back((f.received_time - ready) / 1e6);
-		lat.received_to_sent.push_back((sent - f.received_time) / 1e6);
+		lat.copied_to_received.push_back(std::max<int64_t>(0, f.received_time - ready) / 1e6);
+		lat.received_to_sent.push_back((sent - host_start) / 1e6);
 		lat.total.push_back((sent - f.app_submit_time) / 1e6);
 		lat.compose_gpu.push_back(gpu / 1e6);
 	}

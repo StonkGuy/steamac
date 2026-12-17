@@ -3441,6 +3441,22 @@
         }
       }
     },
+    "Even on DXMT, Apple's Metal HUD intercepts every encoder and commit, adding measurable CPU overhead (turn it off when benchmarking)." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Даже в режиме DXMT HUD Metal от Apple перехватывает каждый кодировщик и коммит, создавая заметную нагрузку на ЦП (отключайте его при замерах производительности)."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "即使在 DXMT 下，Apple 的 Metal HUD 也会拦截每个编码器和提交操作，带来明显的 CPU 开销（进行性能测试时请关闭）。"
+          }
+        }
+      }
+    },
     "Every %lld s" : {
       "localizations" : {
         "ru" : {

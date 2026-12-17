@@ -32,11 +32,13 @@ final class Renderer {
         var user: MTLCommandBuffer?
         /// Commit order of `user`, to pick the oldest slot when all of them are still in flight.
         var seq = 0
+        var isVolatile = false
         var busy: Bool { user.map { $0.status.rawValue < MTLCommandBufferStatus.completed.rawValue } ?? false }
     }
     private var slots: [FrameSlot] = []
     private var linearCache: [ObjectIdentifier: MTLTexture] = [:]
     private var pinnedBuffer: FrameBuffer?
+    private var coveredByGameLayer = false
     /// Slot the draw path samples: the one `upload` wrote most recently.
     private var currentSlot = 0
     /// Monotonic per-draw counter stamped into the slot a command buffer samples.
@@ -266,7 +268,12 @@ final class Renderer {
 
         var full = frame.damage == nil
         let curTex = slots.indices.contains(currentSlot) ? slots[currentSlot].texture : nil
-        if curTex == nil || textureGeneration != frame.generation
+        var purged = false
+        if let _ = curTex, slots.indices.contains(currentSlot), slots[currentSlot].isVolatile {
+            slots[currentSlot].isVolatile = false
+            purged = slots[currentSlot].texture.setPurgeableState(.nonVolatile) == .empty
+        }
+        if curTex == nil || purged || textureGeneration != frame.generation
             || curTex!.width != b.width || curTex!.height != b.height
             || slots[0].backingBuffer != nil {
             setPinnedBufferLocked(nil)
@@ -301,6 +308,12 @@ final class Renderer {
             }
             full = true
             currentSlot = chosen
+        }
+        if slots[chosen].isVolatile {
+            slots[chosen].isVolatile = false
+            if slots[chosen].texture.setPurgeableState(.nonVolatile) == .empty {
+                full = true
+            }
         }
         slots[chosen].user = nil
         let targetTex = slots[chosen].texture
@@ -367,6 +380,19 @@ final class Renderer {
         return CGRect(x: bounds.minX + (bounds.width - w) / 2, y: bounds.minY + (bounds.height - h) / 2, width: w, height: h)
     }
 
+    func setCoveredByGameLayer(_ covered: Bool) {
+        stateLock.withLock {
+            guard covered != coveredByGameLayer else { return }
+            coveredByGameLayer = covered
+            guard covered else { return }
+            releaseScaler()
+            for i in slots.indices where slots[i].backingBuffer == nil && !slots[i].busy && !slots[i].isVolatile {
+                _ = slots[i].texture.setPurgeableState(.volatile)
+                slots[i].isVolatile = true
+            }
+        }
+    }
+
     private func releaseScaler() {
         scaler = nil
         upscaled = nil
@@ -414,7 +440,13 @@ final class Renderer {
 
     private func encodeLocked(into target: MTLTexture, commandBuffer cb: MTLCommandBuffer) {
         // Caller holds stateLock.
-        let srcTexture = slots.indices.contains(currentSlot) ? slots[currentSlot].texture : nil
+        var srcTexture = slots.indices.contains(currentSlot) ? slots[currentSlot].texture : nil
+        if slots.indices.contains(currentSlot), slots[currentSlot].isVolatile {
+            slots[currentSlot].isVolatile = false
+            if slots[currentSlot].texture.setPurgeableState(.nonVolatile) == .empty {
+                srcTexture = nil
+            }
+        }
         var source = srcTexture, vp = MTLViewport(), nearestSampling = false
         if let srcTexture {
             let fit = Renderer.fit(content: CGSize(width: srcTexture.width, height: srcTexture.height),
