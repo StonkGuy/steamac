@@ -5,17 +5,18 @@ Subject: [PATCH] kk: fix compile pool races, store TLS leak, cache OOM,
  minmax, and residency
 
 ---
- src/kosmickrisp/bridge/mtl_residency_set.h    |   4 +-
- src/kosmickrisp/bridge/mtl_residency_set.m    |  10 +-
- .../bridge/stubs/mtl_residency_set.c          |   6 +-
- src/kosmickrisp/vulkan/kk_compile_queue.c     |  14 +-
- src/kosmickrisp/vulkan/kk_compile_queue.h     |   3 +
- src/kosmickrisp/vulkan/kk_device.c            |  27 +-
- src/kosmickrisp/vulkan/kk_shader.c            | 465 +++++++++++-------
- src/kosmickrisp/vulkan/kk_shader.h            |   9 +-
- src/kosmickrisp/vulkan/kk_shader_store.c      |  99 +++-
- src/util/disk_cache.c                         |  12 +-
- 10 files changed, 424 insertions(+), 225 deletions(-)
+ src/kosmickrisp/bridge/mtl_residency_set.h       |   4 +-
+ src/kosmickrisp/bridge/mtl_residency_set.m       |  10 +-
+ src/kosmickrisp/bridge/stubs/mtl_residency_set.c |   6 +-
+ src/kosmickrisp/vulkan/kk_compile_queue.c        |  14 +-
+ src/kosmickrisp/vulkan/kk_compile_queue.h        |   3 +
+ src/kosmickrisp/vulkan/kk_device.c               |  27 +-
+ src/kosmickrisp/vulkan/kk_device.h               |   2 +
+ src/kosmickrisp/vulkan/kk_shader.c               | 498 +++++++++++++++--------
+ src/kosmickrisp/vulkan/kk_shader.h               |   9 +-
+ src/kosmickrisp/vulkan/kk_shader_store.c         | 106 ++++-
+ src/util/disk_cache.c                            |  18 +-
+ 11 files changed, 470 insertions(+), 227 deletions(-)
 
 diff --git a/src/kosmickrisp/bridge/mtl_residency_set.h b/src/kosmickrisp/bridge/mtl_residency_set.h
 index 6875dae14e2..17b6a7207d7 100644
@@ -1339,13 +1340,16 @@ diff --git a/src/util/disk_cache.c b/src/util/disk_cache.c
 index 53f04bc17db..5b73b0e4cdf 100644
 --- a/src/util/disk_cache.c
 +++ b/src/util/disk_cache.c
-@@ -537,14 +537,20 @@ blob_get_compressed(struct disk_cache *cache, const cache_key key,
+@@ -537,16 +537,20 @@ blob_get_compressed(struct disk_cache *cache, const cache_key key,
        MESA_TRACE_SCOPE("blob_get");
        entry_size = cache->blob_get_cb(key, CACHE_KEY_SIZE, entry, max_blob_size);
        if (entry_size > max_blob_size) {
 -         struct blob_cache_entry *larger = realloc(entry, entry_size);
 -         if (!larger) {
 -            free(entry);
+-            return NULL;
+-         }
+-         entry = larger;
 +         free(entry);
 +         entry = malloc(entry_size);
 +         if (!entry) {
@@ -1354,7 +1358,6 @@ index 53f04bc17db..5b73b0e4cdf 100644
 +            cache->blob_get_cb(key, CACHE_KEY_SIZE, NULL, 0);
 +            return NULL;
 +         }
--         entry = larger;
           max_blob_size = entry_size;
           entry_size = cache->blob_get_cb(key, CACHE_KEY_SIZE, entry, max_blob_size);
 -         if (entry_size > max_blob_size)

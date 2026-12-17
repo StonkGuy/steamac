@@ -6,18 +6,18 @@ Subject: [PATCH] vkr: fix concurrency, shm bounds, release batching, and ring
 
 ---
  src/venus/vkr_context.h       |   6 +-
- src/venus/vkr_cs.c            |  87 +++++++++++++++++++++---
- src/venus/vkr_cs.h            |  73 +++++---------------
+ src/venus/vkr_cs.c            |  95 ++++++++++++++++++++++++----
+ src/venus/vkr_cs.h            |  77 +++++++----------------
  src/venus/vkr_device.c        |   4 ++
  src/venus/vkr_device.h        |   3 +
- src/venus/vkr_device_memory.c |  74 +++++++++++++++------
- src/venus/vkr_device_memory.h |  14 ++--
- src/venus/vkr_queue.c         | 122 ++++++++++++++++++----------------
- src/venus/vkr_queue.h         |   9 +--
- src/venus/vkr_ring.c          |  52 ++++++++++++---
+ src/venus/vkr_device_memory.c | 126 ++++++++++++++++++++++++++++++-------
+ src/venus/vkr_device_memory.h |  20 ++++--
+ src/venus/vkr_queue.c         | 143 +++++++++++++++++++++++-------------------
+ src/venus/vkr_queue.h         |  12 ++--
+ src/venus/vkr_ring.c          |  54 +++++++++++++---
  src/venus/vkr_ring.h          |   1 +
- src/venus/vkr_transport.c     |  15 ++++-
- 12 files changed, 289 insertions(+), 171 deletions(-)
+ src/venus/vkr_transport.c     |   5 +-
+ 12 files changed, 368 insertions(+), 178 deletions(-)
 
 diff --git a/src/venus/vkr_context.h b/src/venus/vkr_context.h
 index 2359c6da..0311be19 100644
@@ -50,7 +50,7 @@ index 2359c6da..0311be19 100644
  
  static inline bool
 diff --git a/src/venus/vkr_cs.c b/src/venus/vkr_cs.c
-index 5ba73aa8..55c1eb10 100644
+index 5ba73aa8..650866b0 100644
 --- a/src/venus/vkr_cs.c
 +++ b/src/venus/vkr_cs.c
 @@ -7,17 +7,32 @@
@@ -185,7 +185,7 @@ index 5ba73aa8..55c1eb10 100644
  
  int
 diff --git a/src/venus/vkr_cs.h b/src/venus/vkr_cs.h
-index 5eba1b0d..c315298c 100644
+index 5eba1b0d..4b7ed8f2 100644
 --- a/src/venus/vkr_cs.h
 +++ b/src/venus/vkr_cs.h
 @@ -16,13 +16,13 @@
@@ -222,7 +222,7 @@ index 5eba1b0d..c315298c 100644
  {
     memset(enc, 0, sizeof(*enc));
     enc->fatal_error = fatal_error;
-@@ -103,68 +103,34 @@ vkr_cs_encoder_init(struct vkr_cs_encoder *enc, bool *fatal_error)
+@@ -103,69 +103,33 @@ vkr_cs_encoder_init(struct vkr_cs_encoder *enc, bool *fatal_error)
     return mtx_init(&enc->mutex, mtx_plain);
  }
  
@@ -242,30 +242,28 @@ index 5eba1b0d..c315298c 100644
     vkr_fatal_raised_here = true;
  }
  
- void
+-void
 -vkr_cs_encoder_set_stream_locked(struct vkr_cs_encoder *enc,
 -                                 const struct vkr_resource *res,
 -                                 size_t offset,
 -                                 size_t size);
--
--void
--vkr_cs_encoder_seek_stream_locked(struct vkr_cs_encoder *enc, size_t pos);
--
 +struct vkr_resource *
 +vkr_cs_encoder_set_stream_swap(struct vkr_cs_encoder *enc,
 +                               struct vkr_resource *res,
 +                               size_t offset,
 +                               size_t size);
-+
-+void
+ 
+ void
+-vkr_cs_encoder_seek_stream_locked(struct vkr_cs_encoder *enc, size_t pos);
+-
+-static inline void
  vkr_cs_encoder_set_stream(struct vkr_cs_encoder *enc,
 -                          const struct vkr_resource *res,
 +                          struct vkr_resource *res,
                            size_t offset,
 -                          size_t size)
 -{
-+                          size_t size);
- 
+-
 -   mtx_lock(&enc->mutex);
 -   vkr_cs_encoder_set_stream_locked(enc, res, offset, size);
 -   mtx_unlock(&enc->mutex);
@@ -278,7 +276,8 @@ index 5eba1b0d..c315298c 100644
 -   vkr_cs_encoder_seek_stream_locked(enc, pos);
 -   mtx_unlock(&enc->mutex);
 -}
--
++                          size_t size);
+ 
 -static inline bool
 -vkr_cs_encoder_check_stream(struct vkr_cs_encoder *enc, const struct vkr_resource *res)
 -{
@@ -307,7 +306,7 @@ index 5eba1b0d..c315298c 100644
  
  static inline bool
  vkr_cs_encoder_acquire(struct vkr_cs_encoder *enc)
-@@ -222,14 +188,15 @@ vkr_cs_decoder_reset(struct vkr_cs_decoder *dec);
+@@ -222,14 +186,15 @@ vkr_cs_decoder_reset(struct vkr_cs_decoder *dec);
  static inline void
  vkr_cs_decoder_set_fatal(const struct vkr_cs_decoder *dec)
  {
@@ -364,7 +363,7 @@ index 3cab999d..a26a9e41 100644
        int64_t last_flush_ns;
        /* set once the device is idle for destruction: unmap right away */
 diff --git a/src/venus/vkr_device_memory.c b/src/venus/vkr_device_memory.c
-index 0ccb22a4..67570ee7 100644
+index 0ccb22a4..6ba6fa09 100644
 --- a/src/venus/vkr_device_memory.c
 +++ b/src/venus/vkr_device_memory.c
 @@ -266,7 +266,9 @@ static VkResult
@@ -410,7 +409,9 @@ index 0ccb22a4..67570ee7 100644
  
  static int64_t
  vkr_shm_release_now_ns(void)
-@@ -909,71 +925,132 @@
+@@ -907,73 +923,134 @@ vkr_shm_free_list(struct list_head *shms)
+  * Unless forced, pending shm is batched for VKR_SHM_RELEASE_BATCH_NS or up to
+  * VKR_SHM_RELEASE_BATCH_SIZE.  Called after frees and submissions.
   */
 -void
 -vkr_device_flush_shm_releases(struct vkr_device *dev, bool force)
@@ -420,13 +421,13 @@ index 0ccb22a4..67570ee7 100644
 +                                   bool trylock)
  {
 -   mtx_lock(&dev->shm_release.mutex);
+-   if (list_is_empty(&dev->shm_release.pending)) {
 +   if (trylock) {
 +      if (mtx_trylock(&dev->shm_release.mutex) != thrd_success)
 +         return;
 +   } else {
 +      mtx_lock(&dev->shm_release.mutex);
 +   }
--   if (list_is_empty(&dev->shm_release.pending)) {
 +   if (dev->shm_release.immediate || list_is_empty(&dev->shm_release.pending)) {
        mtx_unlock(&dev->shm_release.mutex);
        return;
@@ -485,7 +486,7 @@ index 0ccb22a4..67570ee7 100644
     list_for_each_entry (struct vkr_queue, queue, &dev->queues, base.track_head) {
 -      if (!vkr_queue_submit_shm_release(queue, release))
 +      if (busy) {
-          vkr_shm_release_complete_queue(release);
++         vkr_shm_release_complete_queue(release);
 +         queue_idx++;
 +         continue;
 +      }
@@ -494,7 +495,7 @@ index 0ccb22a4..67570ee7 100644
 +      if (rc < 0) {
 +         release->requeue_on_complete = true;
 +         busy = true;
-+         vkr_shm_release_complete_queue(release);
+          vkr_shm_release_complete_queue(release);
 +      } else if (rc == 0) {
 +         vkr_shm_release_complete_queue(release);
 +      }
@@ -506,29 +507,28 @@ index 0ccb22a4..67570ee7 100644
 +      cnd_broadcast(&dev->shm_release.flush_done);
 +   mtx_unlock(&dev->shm_release.mutex);
  }
-+
-+void
+ 
+ void
+-vkr_shm_release_complete_queue(struct vkr_shm_release *release)
 +vkr_device_flush_shm_releases(struct vkr_device *dev, bool force)
-+{
+ {
+-   struct vkr_device *dev = release->device;
 +   vkr_device_flush_shm_releases_impl(dev, force, false);
 +}
-+
+ 
+-   mtx_lock(&dev->shm_release.mutex);
+-   const bool done = !--release->pending_queues;
+-   mtx_unlock(&dev->shm_release.mutex);
 +void
 +vkr_device_flush_shm_releases_trylock(struct vkr_device *dev, bool force)
 +{
 +   vkr_device_flush_shm_releases_impl(dev, force, true);
 +}
  
- void
- vkr_shm_release_complete_queue(struct vkr_shm_release *release)
- {
--   struct vkr_device *dev = release->device;
--
--   mtx_lock(&dev->shm_release.mutex);
--   const bool done = !--release->pending_queues;
--   mtx_unlock(&dev->shm_release.mutex);
--
 -   if (done) {
++void
++vkr_shm_release_complete_queue(struct vkr_shm_release *release)
++{
 +   if (atomic_fetch_sub_explicit(&release->pending_queues, 1, memory_order_acq_rel) == 1) {
 +      if (release->requeue_on_complete) {
 +         struct vkr_device *dev = release->device;
@@ -574,7 +574,7 @@ index 0ccb22a4..67570ee7 100644
        }
        mtx_unlock(&dev->shm_release.mutex);
 diff --git a/src/venus/vkr_device_memory.h b/src/venus/vkr_device_memory.h
-index 24a083c8..4239427d 100644
+index 24a083c8..092b21e8 100644
 --- a/src/venus/vkr_device_memory.h
 +++ b/src/venus/vkr_device_memory.h
 @@ -23,13 +23,22 @@ struct vkr_shm {
@@ -604,7 +604,8 @@ index 24a083c8..4239427d 100644
  };
  
  struct vkr_device_memory {
-@@ -67,5 +76,8 @@ void
+@@ -67,6 +76,9 @@ vkr_device_memory_release(struct vkr_device_memory *mem);
+ void
  vkr_device_flush_shm_releases(struct vkr_device *dev, bool force);
  
 +void
@@ -614,7 +615,7 @@ index 24a083c8..4239427d 100644
  vkr_shm_release_complete_queue(struct vkr_shm_release *release);
  
 diff --git a/src/venus/vkr_queue.c b/src/venus/vkr_queue.c
-index d9d76efb..5bbb2068 100644
+index d9d76efb..20728d94 100644
 --- a/src/venus/vkr_queue.c
 +++ b/src/venus/vkr_queue.c
 @@ -14,11 +14,6 @@
@@ -646,7 +647,8 @@ index d9d76efb..5bbb2068 100644
     mtx_lock(&queue->sync_thread.mutex);
     list_addtail(&sync->head, &queue->sync_thread.syncs);
     cnd_signal(&queue->sync_thread.cond);
-@@ -143,40 +137,43 @@ vkr_queue_sync_submit(struct vkr_queue *queue,
+@@ -143,67 +137,59 @@ vkr_queue_sync_submit(struct vkr_queue *queue,
+  * queues skip submission and work already bracketed by an unretired tail
   * fence piggybacks onto it.
   */
 -bool
@@ -661,17 +663,17 @@ index d9d76efb..5bbb2068 100644
 -   struct vkr_queue_shm_release *entry = NULL;
     struct vkr_queue_sync *sync = NULL;
  
-+   if (atomic_load_explicit(&queue->submit_seq, memory_order_acquire) <=
-+       atomic_load_explicit(&queue->sync_thread.retired_seq, memory_order_acquire))
-+      return 0;
-+
-    while (true) {
+-   while (true) {
 -      mtx_lock(&queue->vk_mutex);
 -      const uint64_t target_seq = queue->submit_seq;
 -      mtx_lock(&queue->sync_thread.mutex);
--
++   if (atomic_load_explicit(&queue->submit_seq, memory_order_acquire) <=
++       atomic_load_explicit(&queue->sync_thread.retired_seq, memory_order_acquire))
++      return 0;
+ 
 -      if (target_seq <= queue->sync_thread.retired_seq) {
 -         mtx_unlock(&queue->sync_thread.mutex);
++   while (true) {
 +      if (trylock) {
 +         if (mtx_trylock(&queue->vk_mutex) != thrd_success) {
 +            if (sync)
@@ -710,7 +712,8 @@ index d9d76efb..5bbb2068 100644
              list_addtail(&entry->head, &tail_sync->shm_releases);
              mtx_unlock(&queue->sync_thread.mutex);
              mtx_unlock(&queue->vk_mutex);
-@@ -186,24 +183,13 @@ vkr_queue_submit_shm_release(struct vkr_queue *queue, struct vkr_shm_release *re
+             if (sync)
+                vkr_device_free_queue_sync(dev, sync);
 -            return true;
 +            return 1;
           }
@@ -740,7 +743,7 @@ index d9d76efb..5bbb2068 100644
           continue;
        }
  
-@@ -214,7 +200,6 @@ vkr_queue_submit_shm_release(struct vkr_queue *queue, struct vkr_shm_release *re
+@@ -214,9 +200,8 @@ vkr_queue_submit_shm_release(struct vkr_queue *queue, struct vkr_shm_release *re
           mtx_unlock(&queue->vk_mutex);
           sync->needs_reset = true;
           vkr_device_free_queue_sync(dev, sync);
@@ -749,13 +752,17 @@ index d9d76efb..5bbb2068 100644
 -         return false;
 +         return 0;
        }
-@@ -228,5 +213,5 @@ vkr_queue_submit_shm_release(struct vkr_queue *queue, struct vkr_shm_release *re
+ 
+       sync->submit_seq = target_seq;
+@@ -228,7 +213,7 @@ vkr_queue_submit_shm_release(struct vkr_queue *queue, struct vkr_shm_release *re
        mtx_unlock(&queue->sync_thread.mutex);
        mtx_unlock(&queue->vk_mutex);
  
 -      return true;
 +      return 1;
     }
+ }
+ 
 @@ -319,15 +304,30 @@ vkr_queue_thread(void *arg)
        list_inithead(&retired);
        list_del(&sync->head);
@@ -882,7 +889,7 @@ index d9d76efb..5bbb2068 100644
  
     vkr_device_flush_shm_releases(queue->device, false);
 diff --git a/src/venus/vkr_queue.h b/src/venus/vkr_queue.h
-index 29b44655..0076b477 100644
+index 29b44655..b3700f44 100644
 --- a/src/venus/vkr_queue.h
 +++ b/src/venus/vkr_queue.h
 @@ -44,7 +44,7 @@ struct vkr_queue {
@@ -919,7 +926,7 @@ index 29b44655..0076b477 100644
  
  #endif /* VKR_QUEUE_H */
 diff --git a/src/venus/vkr_ring.c b/src/venus/vkr_ring.c
-index f572e95b..80669eef 100644
+index f572e95b..b959d149 100644
 --- a/src/venus/vkr_ring.c
 +++ b/src/venus/vkr_ring.c
 @@ -188,30 +188,59 @@ vkr_ring_now(void)
@@ -1039,10 +1046,10 @@ index 89d8159e..48a690c3 100644
  };
  
 diff --git a/src/venus/vkr_transport.c b/src/venus/vkr_transport.c
-index 6c1f881f..95f5ec8e 100644
+index 6c1f881f..51aa580a 100644
 --- a/src/venus/vkr_transport.c
 +++ b/src/venus/vkr_transport.c
-@@ -27,9 +27,13 @@ vkr_dispatch_vkSetReplyCommandStreamMESA(
+@@ -27,9 +27,12 @@ vkr_dispatch_vkSetReplyCommandStreamMESA(
     struct vkr_resource *res =
        vkr_context_get_resource_locked(ctx, args->pStream->resourceId);
     const int fd_type = res ? (int)res->fd_type : -1;
@@ -1053,7 +1060,6 @@ index 6c1f881f..95f5ec8e 100644
 +                                               args->pStream->size);
     mtx_unlock(&ctx->resource_mutex);
 +   vkr_resource_unref(old_res);
-+
+ 
     if (fd_type != VIRGL_RESOURCE_FD_SHM) {
        vkr_context_log_reply_resource(ctx, args->pStream->resourceId, fd_type,
-                                      args->pStream->offset, args->pStream->size);
