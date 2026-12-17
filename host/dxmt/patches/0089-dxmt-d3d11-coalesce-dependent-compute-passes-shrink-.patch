@@ -1,0 +1,503 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 15:25:04 +0100
+Subject: [PATCH 89/92] dxmt,d3d11: coalesce dependent compute passes, shrink
+ access tracker, optimize draw hot paths and event queries
+
+---
+ src/d3d11/d3d11_context_imm.cpp  | 11 ++--
+ src/d3d11/d3d11_context_impl.cpp | 18 +++----
+ src/dxmt/dxmt_binding_set.hpp    |  2 +-
+ src/dxmt/dxmt_command_queue.cpp  | 20 +++++--
+ src/dxmt/dxmt_command_queue.hpp  | 28 +++++++++-
+ src/dxmt/dxmt_context.cpp        | 34 +++++++-----
+ src/dxmt/dxmt_deptrack.hpp       | 89 ++++++++++++++++++++++----------
+ src/dxmt/dxmt_texture.cpp        |  6 +--
+ src/dxmt/dxmt_texture.hpp        | 16 +++++-
+ 9 files changed, 157 insertions(+), 67 deletions(-)
+
+diff --git a/src/d3d11/d3d11_context_imm.cpp b/src/d3d11/d3d11_context_imm.cpp
+index d4aa98bcf36bd34b6c34929e22450587a419e02a..91b2928ef410a0cee8274c9ff8b36c8803336574 100644
+--- a/src/d3d11/d3d11_context_imm.cpp
++++ b/src/d3d11/d3d11_context_imm.cpp
+@@ -406,12 +406,9 @@ public:
+     case D3D11_QUERY_TIMESTAMP_DISJOINT:
+     case D3D11_QUERY_EVENT: {
+       if (ctx_state.has_dirty_op_since_last_event) {
+-        auto event_id = cmd_queue.GetNextEventSeqId();
++        auto event_id = cmd_queue.GetCurrentChunkEventId();
+         static_cast<MTLD3D11EventQuery *>(pAsync)->Issue(event_id);
+-        InvalidateCurrentPass(true);
+-        EmitOP([event_id](ArgumentEncodingContext &enc) mutable {
+-          enc.signalEvent(event_id);
+-        });
++        promote_flush = true;
+         ctx_state.has_dirty_op_since_last_event = false;
+       } else {
+         static_cast<MTLD3D11EventQuery *>(pAsync)->Issue(cmd_queue.GetCurrentEventSeqId());
+@@ -607,7 +604,7 @@ public:
+     Com<MTLD3D11CommandList, false> cmdlist = static_cast<MTLD3D11CommandList *>(pCommandList);
+     auto seq_id = ctx_state.cmd_queue.CurrentSeqId();
+ 
+-    promote_flush = cmdlist->promote_flush;
++    promote_flush = promote_flush || cmdlist->promote_flush;
+ 
+     auto query_list = AllocateCommandData<Rc<VisibilityResultQuery>>(cmdlist->visibility_query_count);
+     if (unlikely(cmdlist->visibility_query_count && !query_list.data()))
+@@ -617,6 +614,8 @@ public:
+       query->DoDeferredQuery(query_list[index].ptr());
+     }
+ 
++    if (!cmdlist->issued_event_query.empty())
++      ctx_state.has_dirty_op_since_last_event = true;
+     for (const auto &query : cmdlist->issued_event_query) {
+       End(query.ptr());
+     }
+diff --git a/src/d3d11/d3d11_context_impl.cpp b/src/d3d11/d3d11_context_impl.cpp
+index 5ddf722a4191853abe8499c836705ffc99e2d62a..0c13fc8aa8ee9007f46a4d5d5c0d7888a94149ee 100644
+--- a/src/d3d11/d3d11_context_impl.cpp
++++ b/src/d3d11/d3d11_context_impl.cpp
+@@ -2053,7 +2053,12 @@ public:
+     if (ShouldSkipInputLayoutUpdate(state_.InputAssembler.InputLayout.ptr(), target.ptr(), optimize_state_updates_)) {
+       return;
+     }
++    const uint32_t old_slot_mask =
++        state_.InputAssembler.InputLayout ? state_.InputAssembler.InputLayout->GetManagedInputLayout()->input_slot_mask() : 0u;
++    const uint32_t new_slot_mask = target ? target->GetManagedInputLayout()->input_slot_mask() : 0u;
+     state_.InputAssembler.InputLayout = std::move(target);
++    if (old_slot_mask != new_slot_mask)
++      state_.InputAssembler.VertexBuffers.set_dirty();
+     InvalidateRenderPipeline();
+   }
+   void
+@@ -3576,9 +3581,6 @@ public:
+         ShaderStage.ConstantBuffers.set_dirty();
+         ShaderStage.SRVs.set_dirty();
+         ShaderStage.Samplers.set_dirty();
+-        if constexpr (stage == PipelineStage::Vertex) {
+-          state_.InputAssembler.VertexBuffers.set_dirty();
+-        }
+         if constexpr (stage == PipelineStage::Compute) {
+           state_.ComputeStageUAV.UAVs.set_dirty();
+         } else if constexpr (stage == PipelineStage::Pixel) {
+@@ -3659,14 +3661,12 @@ public:
+           continue;
+         }
+         entry.FirstConstant = pFirstConstant ? pFirstConstant[slot - StartSlot] : 0;
++        entry.Buffer = GetResourceCommon(pConstantBuffer);
+         if (pNumConstants) {
+           entry.NumConstants = pNumConstants[slot - StartSlot];
+         } else {
+-          D3D11_BUFFER_DESC desc;
+-          pConstantBuffer->GetDesc(&desc);
+-          entry.NumConstants = desc.ByteWidth >> 4;
++          entry.NumConstants = static_cast<UINT>(entry.Buffer->buffer()->length() >> 4);
+         }
+-        entry.Buffer = GetResourceCommon(pConstantBuffer);
+         EmitST([=, buffer = entry.Buffer->buffer(), offset = entry.FirstConstant << 4](ArgumentEncodingContext &enc
+              ) mutable { enc.bindConstantBuffer<Stage>(slot, offset, forward_rc(buffer)); });
+       } else {
+@@ -3956,8 +3956,6 @@ public:
+   SetVertexBuffers(
+       UINT StartSlot, UINT NumBuffers, ID3D11Buffer *const *ppVertexBuffers, const UINT *pStrides, const UINT *pOffsets
+   ) {
+-    std::lock_guard<mutex_t> lock(mutex);
+-
+     auto &VertexBuffers = state_.InputAssembler.VertexBuffers;
+     for (unsigned slot = StartSlot; slot < StartSlot + NumBuffers; slot++) {
+       auto pVertexBuffer = GetResourceCommon(ppVertexBuffers[slot - StartSlot]);
+@@ -4004,8 +4002,6 @@ public:
+ 
+   void
+   GetVertexBuffers(UINT StartSlot, UINT NumBuffers, ID3D11Buffer **ppVertexBuffers, UINT *pStrides, UINT *pOffsets) {
+-    std::lock_guard<mutex_t> lock(mutex);
+-
+     auto &VertexBuffers = state_.InputAssembler.VertexBuffers;
+     for (unsigned i = 0; i < NumBuffers; i++) {
+       if (!VertexBuffers.test_bound(i + StartSlot)) {
+diff --git a/src/dxmt/dxmt_binding_set.hpp b/src/dxmt/dxmt_binding_set.hpp
+index 998c153cd8a8a2f49868950ffc185e4bdc806aa0..152b4852c203b9e59b08a0dbc52c343301172b1f 100644
+--- a/src/dxmt/dxmt_binding_set.hpp
++++ b/src/dxmt/dxmt_binding_set.hpp
+@@ -141,8 +141,8 @@ public:
+       }
+     } else {
+       bound.set(slot, true);
+-      this->hazard.set(slot, hazard);
+     }
++    this->hazard.set(slot, hazard);
+     // new (storage.data() + slot) Element(std::forward<Element>(element));
+     // std::construct_at(storage.data() + slot, std::forward<Element>(element));
+     // idk why placement construction kills performance
+diff --git a/src/dxmt/dxmt_command_queue.cpp b/src/dxmt/dxmt_command_queue.cpp
+index b4bc639d532b778a8374c15aaa0efdc98bdba1ef..986aa04d5f49dcb86d1543548eb28794383d04bb 100644
+--- a/src/dxmt/dxmt_command_queue.cpp
++++ b/src/dxmt/dxmt_command_queue.cpp
+@@ -33,8 +33,21 @@
+ namespace dxmt {
+ 
+ void *
+-CommandChunk::allocate_cpu_heap(size_t size, size_t alignment) {
+-  return queue->AllocateCommandData(size, alignment);
++CommandChunk::allocate_cpu_heap_slow(size_t size, size_t alignment) {
++  constexpr size_t kChunkSliceSize = 65536;
++  constexpr size_t kChunkSliceAlign = 64;
++  if (unlikely(size > 32768 || alignment > kChunkSliceAlign))
++    return queue->AllocateCommandData(size, alignment);
++  void *slice = queue->AllocateCommandData(kChunkSliceSize, kChunkSliceAlign);
++  if (unlikely(!slice))
++    return nullptr;
++  cpu_cursor_ = static_cast<char *>(slice);
++  cpu_end_ = cpu_cursor_ + kChunkSliceSize;
++  const uintptr_t cur = reinterpret_cast<uintptr_t>(cpu_cursor_);
++  const uintptr_t mask = alignment - 1;
++  const uintptr_t aligned = (cur + mask) & ~mask;
++  cpu_cursor_ = reinterpret_cast<char *>(aligned + size);
++  return reinterpret_cast<void *>(aligned);
+ }
+ 
+ CommandQueue::CommandQueue(WMT::Device device) :
+@@ -180,7 +193,8 @@ CommandQueue::CommitCurrentChunk() {
+   auto chunk_id = ready_for_encode.load(std::memory_order_relaxed);
+   auto &chunk = chunks[chunk_id % kCommandChunkCount];
+   chunk.chunk_id = chunk_id;
+-  chunk.chunk_event_id = GetNextEventSeqId();
++  chunk.chunk_event_id = pending_chunk_event_id_ ? pending_chunk_event_id_ : GetNextEventSeqId();
++  pending_chunk_event_id_ = 0;
+   chunk.frame_ = frame_count;
+   chunk.resource_initializer_event_id = initializer.flushToWait();
+   statistics.command_buffer_count++;
+diff --git a/src/dxmt/dxmt_command_queue.hpp b/src/dxmt/dxmt_command_queue.hpp
+index 46ba4c23eed6c9129e2033ddb2a35c9695e2cec6..c95bdac01d5a7bc31d8d3ee2791b1ab7a19f9b03 100644
+--- a/src/dxmt/dxmt_command_queue.hpp
++++ b/src/dxmt/dxmt_command_queue.hpp
+@@ -98,8 +98,20 @@ class CommandChunk {
+ public:
+   CommandChunk(const CommandChunk &) = delete; // delete copy constructor
+ 
+-  void *
+-  allocate_cpu_heap(size_t size, size_t alignment);
++  inline void *
++  allocate_cpu_heap(size_t size, size_t alignment) {
++    const uintptr_t cur = reinterpret_cast<uintptr_t>(cpu_cursor_);
++    const uintptr_t end = reinterpret_cast<uintptr_t>(cpu_end_);
++    const uintptr_t mask = alignment - 1;
++    const uintptr_t aligned = (cur + mask) & ~mask;
++    if (likely(aligned >= cur && aligned <= end && size <= end - aligned)) {
++      cpu_cursor_ = reinterpret_cast<char *>(aligned + size);
++      return reinterpret_cast<void *>(aligned);
++    }
++    return allocate_cpu_heap_slow(size, alignment);
++  }
++
++  void *allocate_cpu_heap_slow(size_t size, size_t alignment);
+ 
+   template <CommandWithContext<ArgumentEncodingContext> F>
+   void
+@@ -134,6 +146,8 @@ public:
+ private:
+   CommandQueue *queue;
+   WMT::Reference<WMT::CommandBuffer> attached_cmdbuf;
++  char *cpu_cursor_ = nullptr;
++  char *cpu_end_ = nullptr;
+   
+   CommandList<ArgumentEncodingContext> list_enc;
+   AllocationRefTracking ref_tracker;
+@@ -150,6 +164,8 @@ public:
+     list_enc.reset();
+     ref_tracker.clear();
+     attached_cmdbuf = nullptr;
++    cpu_cursor_ = nullptr;
++    cpu_end_ = nullptr;
+   }
+ };
+ 
+@@ -165,6 +181,7 @@ private:
+   std::atomic_uint64_t ready_for_encode = 1; // we start from 1, so 0 is always coherent
+   std::atomic_uint64_t ready_for_commit = 1;
+   std::atomic_uint64_t chunk_ongoing = 0;
++  uint64_t pending_chunk_event_id_ = 0;
+   CpuFence cpu_coherent;
+   EventSeqMirror signaled_event_seq;
+   CpuFence frame_latency_fence_;
+@@ -241,6 +258,13 @@ public:
+     return current_event_seq_id;
+   };
+ 
++  uint64_t
++  GetCurrentChunkEventId() {
++    if (!pending_chunk_event_id_)
++      pending_chunk_event_id_ = GetNextEventSeqId();
++    return pending_chunk_event_id_;
++  };
++
+ 
+   /* what `event` has reached, as far as finished chunks show (never ahead of it, see EventSeqMirror) */
+   uint64_t
+diff --git a/src/dxmt/dxmt_context.cpp b/src/dxmt/dxmt_context.cpp
+index 1a2584bc14b2c65714328bbfe82df56e3012e04b..368d673d7388ee8eda56bd13005f96c434ef4611 100644
+--- a/src/dxmt/dxmt_context.cpp
++++ b/src/dxmt/dxmt_context.cpp
+@@ -505,7 +505,7 @@ ArgumentEncodingContext::encodeConstantBuffers(const MTL_SHADER_REFLECTION *refl
+           makeResident<stage, kind>(dummy_cbuffer_, GetResidencyMask<kind>(stage, true, false));
+         continue;
+       }
+-      auto argbuf = cbuf.buffer;
++      const auto &argbuf = cbuf.buffer;
+       auto valid_length = argbuf->length() > cbuf.offset ? argbuf->length() - cbuf.offset : 0;
+       auto [argbuf_alloc, argbuf_offset] = access<stage>(argbuf, cbuf.offset, valid_length, ResourceAccess::Read);
+       encoded_buffer[arg.StructurePtrOffset] = argbuf_alloc->gpuAddress() + argbuf_offset + cbuf.offset;
+@@ -1655,8 +1655,9 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
+       EncoderData *cur = encoders[idx];
+       if (cur->type == EncoderType::Null)
+         continue;
+-      if (prev && prev->type == cur->type && !hasDataDependency(cur, prev)) {
+-        if (cur->type == EncoderType::Blit) {
++      if (prev && prev->type == cur->type) {
++        const bool dep = hasDataDependency(cur, prev);
++        if (cur->type == EncoderType::Blit && !dep) {
+           auto b0 = static_cast<BlitEncoderData *>(prev);
+           auto b1 = static_cast<BlitEncoderData *>(cur);
+           PrependCommandList(b0->cmd_head, b0->cmd_tail, b1->cmd_head, b1->cmd_tail);
+@@ -1675,16 +1676,23 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
+           bool c0_has_cmds = c0->cmd_head.next.get() != nullptr;
+           bool c1_has_cmds = c1->cmd_head.next.get() != nullptr;
+           if (c0_has_cmds) {
+-            if (c1_has_cmds && c0->tail_argbuf != c1->allocated_argbuf) {
+-              auto splice_compute_buf = [&](uint8_t index) {
+-                auto &cmd = appendCommand<wmtcmd_compute_setbuffer>(c0);
+-                cmd.type = WMTComputeCommandSetBuffer;
+-                cmd.buffer = c1->allocated_argbuf;
+-                cmd.offset = 0;
+-                cmd.index = index;
+-              };
+-              splice_compute_buf(SM50_BINDING_INDEX_CONSTANT_BUFFER);
+-              splice_compute_buf(SM50_BINDING_INDEX_ARGUMENT_TABLE);
++            if (c1_has_cmds) {
++              if (dep) {
++                auto &barrier = appendCommand<wmtcmd_compute_memory_barrier>(c0);
++                barrier.type = WMTComputeCommandMemoryBarrier;
++                barrier.scope = WMTBarrierScopeBuffers | WMTBarrierScopeTextures;
++              }
++              if (c0->tail_argbuf != c1->allocated_argbuf) {
++                auto splice_compute_buf = [&](uint8_t index) {
++                  auto &cmd = appendCommand<wmtcmd_compute_setbuffer>(c0);
++                  cmd.type = WMTComputeCommandSetBuffer;
++                  cmd.buffer = c1->allocated_argbuf;
++                  cmd.offset = 0;
++                  cmd.index = index;
++                };
++                splice_compute_buf(SM50_BINDING_INDEX_CONSTANT_BUFFER);
++                splice_compute_buf(SM50_BINDING_INDEX_ARGUMENT_TABLE);
++              }
+             }
+             PrependCommandList(c0->cmd_head, c0->cmd_tail, c1->cmd_head, c1->cmd_tail);
+             c1->allocated_argbuf = c0->allocated_argbuf;
+diff --git a/src/dxmt/dxmt_deptrack.hpp b/src/dxmt/dxmt_deptrack.hpp
+index 153f380f7ea7e21e401db1a1b0748715f453edee..090c3a345de2f93396abf234676443df39925a36 100644
+--- a/src/dxmt/dxmt_deptrack.hpp
++++ b/src/dxmt/dxmt_deptrack.hpp
+@@ -199,64 +199,99 @@ private:
+ };
+ 
+ template <size_t Sz = kLane, size_t Forward = 1> class TrackingSet {
++  static_assert(Sz + Forward <= 128);
++
+ public:
+   TrackingSet() {
+-    cursor = 0;
+     clear();
+   };
+ 
+   bool
+   add(EncoderId id) {
+-    assert(storage_[cursor] <= id);
+-    if (storage_[cursor] == id)
++    assert(max_id_ <= id);
++    if (max_id_ == id)
+       return false;
+-    {
+-      cursor++;
+-      cursor = cursor % Sz;
++    if (max_id_ == 0) {
++      max_id_ = id;
++      mask_[0] = 1ull;
++      mask_[1] = 0ull;
++      return true;
++    }
++    const uint64_t shift = id - max_id_;
++    if (shift >= 128) {
++      mask_[0] = 1ull;
++      mask_[1] = 0ull;
++    } else if (shift >= 64) {
++      mask_[1] = mask_[0] << (shift - 64);
++      mask_[0] = 1ull;
++    } else {
++      mask_[1] = (mask_[1] << shift) | (mask_[0] >> (64 - shift));
++      mask_[0] = (mask_[0] << shift) | 1ull;
+     }
+-    storage_[cursor] = id;
++    max_id_ = id;
+     return true;
+   };
+ 
+   bool
+-  isLastAccess(EncoderId id) {
+-    return storage_[cursor] == id;
++  isLastAccess(EncoderId id) const noexcept {
++    return max_id_ == id;
+   }
+ 
+   EncoderId
+   lastAccess() const noexcept {
+-    return storage_[cursor];
++    return max_id_;
+   }
+ 
+   void
+-  clear() {
+-    storage_[cursor] = 0;
++  clear() noexcept {
++    max_id_ = 0;
++    mask_[0] = 0;
++    mask_[1] = 0;
+   };
+ 
+   template <typename Fn>
+   size_t
+-  enumerate(EncoderId id_before, Fn &&fn) {
+-    size_t count = 0;
++  enumerate(EncoderId id_before, Fn &&fn) const {
+     assert(id_before > Sz);
+-    for (size_t i = 0; i < Sz; i++) {
+-      auto c = storage_[(cursor + Sz - i) % Sz];
+-      if (c >= id_before) {
+-        assert(c - id_before <= Forward);
+-        continue;
+-      }
+-      if (c > (id_before - Sz)) {
+-        fn(c);
+-        count++;
++    if (max_id_ == 0)
++      return 0;
++    const EncoderId min_exclusive = id_before - Sz;
++    if (max_id_ <= min_exclusive)
++      return 0;
++    size_t k_min = 0;
++    if (max_id_ >= id_before) {
++      assert(max_id_ - id_before <= Forward);
++      k_min = static_cast<size_t>(max_id_ - id_before) + 1;
++    }
++    size_t k_end = static_cast<size_t>(max_id_ - min_exclusive);
++    if (k_end > 128)
++      k_end = 128;
++
++    size_t count = 0;
++    for (size_t w = 0; w < 2; ++w) {
++      const size_t base = w * 64;
++      if (k_end <= base || k_min >= base + 64)
+         continue;
++      const size_t lo = k_min > base ? (k_min - base) : 0;
++      const size_t hi = k_end < base + 64 ? (k_end - base) : 64;
++      uint64_t m = mask_[w];
++      if (lo > 0)
++        m &= (~0ull << lo);
++      if (hi < 64)
++        m &= ((1ull << hi) - 1ull);
++      while (m) {
++        unsigned b = bit::tzcnt(m);
++        fn(max_id_ - (base + b));
++        ++count;
++        m &= m - 1;
+       }
+-      break;
+     }
+     return count;
+   }
+ 
+ private:
+-  EncoderId storage_[Sz + Forward];
+-  uint32_t cursor;
++  EncoderId max_id_ = 0;
++  uint64_t mask_[2] = {0, 0};
+ };
+ 
+ constexpr auto kBarrierTypeRW = 1 << 0;
+@@ -321,6 +356,8 @@ private:
+   uint64_t discardedMask          : 2 = 0;
+ };
+ 
++static_assert(sizeof(GenericAccessTracker) <= 48);
++
+ class FenceLocalityCheck {
+ public:
+   FenceSet collectAndSimplifyWaits(FenceSet strong_fences, EncoderId id, bool implicit_pre_raster_wait = false);
+diff --git a/src/dxmt/dxmt_texture.cpp b/src/dxmt/dxmt_texture.cpp
+index 3293d41ee408373b62911602052df975d09cefc8..e974ef65fd6963a623ff85b0c0b86c2cd88c5248 100644
+--- a/src/dxmt/dxmt_texture.cpp
++++ b/src/dxmt/dxmt_texture.cpp
+@@ -502,12 +502,12 @@ Texture::view(TextureViewKey key, TextureAllocation* allocation) {
+   return v;
+ }
+ 
+-TextureViewKey Texture::checkViewUseArray(TextureViewKey key, bool isArray) {
++TextureViewKey
++Texture::checkViewUseArraySlow(TextureViewKey key, bool isArray) {
+   std::shared_lock<dxmt::shared_mutex> shared_lock(mutex_);
+   auto view = viewDescriptors_[key.index];
+   shared_lock = {};
+-  static constexpr uint32_t ARRAY_TYPE_MASK = 0b0101001010;
+-  if (unlikely(bool((1 << uint32_t(view.type)) & ARRAY_TYPE_MASK) != isArray)) {
++  if (unlikely(bool((1u << uint32_t(view.type)) & TextureViewKey::kArrayTypeMask) != isArray)) {
+     // TODO: this process can be cached
+     auto new_view_desc = view;
+     switch (view.type) {
+diff --git a/src/dxmt/dxmt_texture.hpp b/src/dxmt/dxmt_texture.hpp
+index 8ccde3427f8311e0ebc3dd0f0fdd132fa2a5adb3..8cc31f0ed0fc1ad79b399ae1126f3621511b8bfc 100644
+--- a/src/dxmt/dxmt_texture.hpp
++++ b/src/dxmt/dxmt_texture.hpp
+@@ -67,9 +67,12 @@ struct TextureViewDescriptor {
+ };
+ 
+ struct TextureViewKey {
++  static constexpr uint32_t kArrayTypeMask = 0b0101001010u;
++
+   union {
+     struct {
+-      uint64_t index       : 28;
++      uint64_t index       : 27;
++      uint64_t is_array    : 1;
+       uint64_t mip_count   : 4;
+       uint64_t mip_start   : 4;
+       uint64_t array_start : 12;
+@@ -83,12 +86,15 @@ struct TextureViewKey {
+     impl_ = 0;
+   }
+   TextureViewKey(const TextureViewDescriptor &descriptor, unsigned index, unsigned total_mip_count) {
++    impl_ = 0;
+     mip_start = descriptor.firstMiplevel;
+     array_start = descriptor.firstArraySlice;
+     mip_end = descriptor.firstMiplevel + descriptor.miplevelCount;
+     array_end = descriptor.firstArraySlice + descriptor.arraySize;
+     mip_count = total_mip_count;
+     this->index = index;
++    this->is_array =
++        (uint32_t(descriptor.type) < 32 && ((1u << uint32_t(descriptor.type)) & kArrayTypeMask)) ? 1u : 0u;
+   }
+   TextureViewKey(uint64_t impl) {
+     impl_ = impl;
+@@ -342,7 +348,13 @@ public:
+   TextureView &view(TextureViewKey key);
+   TextureView &view(TextureViewKey key, TextureAllocation *allocation);
+ 
+-  TextureViewKey checkViewUseArray(TextureViewKey key, bool isArray);
++  inline TextureViewKey
++  checkViewUseArray(TextureViewKey key, bool isArray) {
++    if (likely(bool(key.is_array) == isArray))
++      return key;
++    return checkViewUseArraySlow(key, isArray);
++  }
++  TextureViewKey checkViewUseArraySlow(TextureViewKey key, bool isArray);
+   TextureViewKey checkViewUseFormat(TextureViewKey key, WMTPixelFormat format);
+ 
+   Rc<TextureAllocation> rename(Rc<TextureAllocation> &&newAllocation);

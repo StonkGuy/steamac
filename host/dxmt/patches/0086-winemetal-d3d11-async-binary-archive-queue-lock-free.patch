@@ -1,0 +1,660 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 15:12:30 +0100
+Subject: [PATCH 86/92] winemetal,d3d11: async binary archive queue, lock-free
+ hit probe, and low-priority compile QoS
+
+---
+ src/d3d11/d3d11_pipeline_cache.cpp  |  32 ++-
+ src/winemetal/unix/winemetal_unix.c | 318 +++++++++++++++++++++++-----
+ 2 files changed, 296 insertions(+), 54 deletions(-)
+
+diff --git a/src/d3d11/d3d11_pipeline_cache.cpp b/src/d3d11/d3d11_pipeline_cache.cpp
+index 4b234405855eeab4ca5016e33ec510066f61d93e..c41284abecb27aca5bc944a7be2d436f4cd25026 100644
+--- a/src/d3d11/d3d11_pipeline_cache.cpp
++++ b/src/d3d11/d3d11_pipeline_cache.cpp
+@@ -13,6 +13,7 @@
+ #include "util_string.hpp"
+ #include "../d3d10/d3d10_shader.hpp"
+ #include "../d3d10/d3d10_input_layout.hpp"
++#include <chrono>
+ #include <cstring>
+ #include <shared_mutex>
+ 
+@@ -280,8 +281,7 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
+       WMT::Reference<WMT::Error> ser_err;
+       if (lookup_archive) {
+         serialize_archive = mtl_device.newBinaryArchive(path_.c_str(), ser_err);
+-      }
+-      if (!serialize_archive) {
++      } else {
+         WMT::Reference<WMT::Error> empty_err;
+         serialize_archive = mtl_device.newBinaryArchive(nullptr, empty_err);
+       }
+@@ -298,8 +298,15 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
+ 
+     void notifyCompiled() noexcept override {
+       uint32_t pending = pending_count_.fetch_add(1, std::memory_order_relaxed) + 1;
+-      if (pending >= kFlushBatch && serialize_archive) {
+-        std::lock_guard<dxmt::mutex> lock(mutex_);
++      if (!serialize_archive)
++        return;
++      std::lock_guard<dxmt::mutex> lock(mutex_);
++      last_notify_time_ = std::chrono::steady_clock::now();
++      bool urgent = pending >= kFlushBatch;
++      if (urgent)
++        flush_immediate_ = true;
++      if (!armed_ || urgent) {
++        armed_ = true;
+         flush_requested_ = true;
+         cv_.notify_one();
+       }
+@@ -312,6 +319,7 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
+       {
+         std::lock_guard<dxmt::mutex> lock(mutex_);
+         stop_ = true;
++        flush_immediate_ = true;
+         flush_requested_ = true;
+       }
+       cv_.notify_one();
+@@ -321,7 +329,8 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
+     }
+ 
+   private:
+-    static constexpr uint32_t kFlushBatch = 16;
++    static constexpr uint32_t kFlushBatch = 128;
++    static constexpr auto kFlushIdleDelay = std::chrono::seconds(5);
+ 
+     void flushNow() {
+       if (!serialize_archive || path_.empty())
+@@ -339,7 +348,17 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
+         {
+           std::unique_lock<dxmt::mutex> lock(mutex_);
+           cv_.wait(lock, [this]() { return stop_ || flush_requested_; });
++          if (stop_)
++            break;
++          while (!stop_ && !flush_immediate_) {
++            auto deadline = last_notify_time_ + kFlushIdleDelay;
++            if (std::chrono::steady_clock::now() >= deadline)
++              break;
++            cv_.wait_until(lock, deadline);
++          }
+           flush_requested_ = false;
++          flush_immediate_ = false;
++          armed_ = false;
+           if (stop_)
+             break;
+         }
+@@ -353,7 +372,10 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
+     dxmt::mutex mutex_;
+     dxmt::condition_variable cv_;
+     dxmt::thread writer_thread_;
++    std::chrono::steady_clock::time_point last_notify_time_{};
+     bool flush_requested_ = false;
++    bool flush_immediate_ = false;
++    bool armed_ = false;
+     bool stop_ = false;
+   };
+ 
+diff --git a/src/winemetal/unix/winemetal_unix.c b/src/winemetal/unix/winemetal_unix.c
+index e06ca8fb6d1e59c2cc1e77ecbe685a20f9b86b92..b7bd1dc5fdf9928072216cc4366e9a7bf9020349 100644
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -3,6 +3,7 @@
+ #include <errno.h>
+ #include <limits.h>
+ #include <pthread.h>
++#include <pthread/qos.h>
+ #include <stdlib.h>
+ #include <unistd.h>
+ #import <Cocoa/Cocoa.h>
+@@ -11,6 +12,7 @@
+ #import <Metal/Metal.h>
+ #import <MetalFX/MetalFX.h>
+ #import <QuartzCore/QuartzCore.h>
++#include <objc/runtime.h>
+ #include "objc/objc-runtime.h"
+ #include <bootstrap.h>
+ #include <mach/mach_port.h>
+@@ -22,13 +24,78 @@ typedef int NTSTATUS;
+ #define STATUS_SUCCESS 0
+ #define STATUS_UNSUCCESSFUL 0xC0000001
+ 
+-static pthread_mutex_t binary_archive_lock = PTHREAD_MUTEX_INITIALIZER;
++static dispatch_queue_t
++wmt_binary_archive_queue(void) {
++  static dispatch_queue_t queue = NULL;
++  static dispatch_once_t once;
++  dispatch_once(&once, ^{
++    dispatch_queue_attr_t attr =
++        dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0);
++    queue = dispatch_queue_create("dxmt.binary_archive", attr);
++  });
++  return queue;
++}
++
++static char kWmtBinaryArchiveDirtyKey;
++
++static inline void
++wmt_mark_binary_archive_dirty(id<MTLBinaryArchive> archive) {
++  objc_setAssociatedObject(archive, &kWmtBinaryArchiveDirtyKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++}
++
++static inline bool
++wmt_is_binary_archive_dirty(id<MTLBinaryArchive> archive) {
++  return objc_getAssociatedObject(archive, &kWmtBinaryArchiveDirtyKey) != nil;
++}
++
++static inline void
++wmt_clear_binary_archive_dirty(id<MTLBinaryArchive> archive) {
++  objc_setAssociatedObject(archive, &kWmtBinaryArchiveDirtyKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++}
++
++struct wmt_qos_scope {
++  qos_class_t prev_qos;
++  int prev_rel;
++  bool active;
++};
++
++static inline struct wmt_qos_scope
++wmt_qos_enter_low_priority(bool low_priority) {
++  struct wmt_qos_scope s = {QOS_CLASS_UNSPECIFIED, 0, false};
++  if (low_priority && pthread_get_qos_class_np(pthread_self(), &s.prev_qos, &s.prev_rel) == 0) {
++    if (pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0) == 0)
++      s.active = true;
++  }
++  return s;
++}
++
++static inline void
++wmt_qos_leave_low_priority(struct wmt_qos_scope s) {
++  if (s.active && s.prev_qos != QOS_CLASS_UNSPECIFIED)
++    pthread_set_qos_class_self_np(s.prev_qos, s.prev_rel);
++}
++
++static __thread int g_wmt_low_priority_compile = 0;
++
++static inline bool
++wmt_sm50_args_low_priority(const struct SM50_SHADER_COMPILATION_ARGUMENT_DATA *arg) {
++  if (g_wmt_low_priority_compile)
++    return true;
++  while (arg) {
++    if (arg->type == SM50_SHADER_COMMON) {
++      const struct SM50_SHADER_COMMON_DATA *common = (const struct SM50_SHADER_COMMON_DATA *)arg;
++      if (common->flags & SM50_SHADER_FLAG_LOW_PRIORITY)
++        return true;
++    }
++    arg = arg->next;
++  }
++  return false;
++}
+ 
+ #define WMT_LOW_PRIORITY_COMPILE_MAGIC 0x574D544C5052494Full
+ typedef void (*wmtr_set_low_priority_fn)(int);
+ static wmtr_set_low_priority_fn g_wmtr_set_low_priority = NULL;
+ static pthread_once_t g_wmtr_low_prio_once = PTHREAD_ONCE_INIT;
+-static __thread int g_wmt_low_priority_compile = 0;
+ 
+ static void
+ wmt_resolve_low_priority_fn(void) {
+@@ -443,22 +510,52 @@ _MTLDevice_newComputePipelineState(void *obj) {
+     }
+     bool low_priority =
+         g_wmt_low_priority_compile || ((info->immutable_buffers & WMT_IMMUTABLE_BUFFERS_LOW_PRIORITY) != 0);
+-    (void)low_priority;
+-    if (info->num_binary_archives_for_lookup && info->binary_archives_for_lookup.ptr)
++    struct wmt_qos_scope qos = wmt_qos_enter_low_priority(low_priority);
++    bool has_lookup_archives = info->num_binary_archives_for_lookup && info->binary_archives_for_lookup.ptr;
++    bool archive_hit = false;
++    if (has_lookup_archives)
+       descriptor.binaryArchives = [NSArray arrayWithObjects:(id<MTLBinaryArchive> *)info->binary_archives_for_lookup.ptr
+                                                       count:info->num_binary_archives_for_lookup];
++    if (has_lookup_archives && !info->fail_on_binary_archive_miss) {
++      id<MTLComputePipelineState> hit_pso = nil;
++      @autoreleasepool {
++        NSError *probe_err = nil;
++        hit_pso = [device newComputePipelineStateWithDescriptor:descriptor
++                                                        options:MTLPipelineOptionFailOnBinaryArchiveMiss
++                                                     reflection:nil
++                                                          error:&probe_err];
++      }
++      if (hit_pso) {
++        params->ret_pso = (obj_handle_t)hit_pso;
++        params->ret_error = 0;
++        wmt_qos_leave_low_priority(qos);
++        [descriptor release];
++        return STATUS_SUCCESS;
++      }
++      descriptor.binaryArchives = nil;
++    }
+     MTLPipelineOption options =
+         info->fail_on_binary_archive_miss ? MTLPipelineOptionFailOnBinaryArchiveMiss : MTLPipelineOptionNone;
+     params->ret_pso =
+         (obj_handle_t)[device newComputePipelineStateWithDescriptor:descriptor options:options reflection:nil error:&err];
+     params->ret_error = (obj_handle_t)[err retain];
+-    if (params->ret_pso && !err && info->binary_archive_for_serialization) {
+-      NSError *archive_err = NULL;
+-      pthread_mutex_lock(&binary_archive_lock);
+-      [(id<MTLBinaryArchive>)info->binary_archive_for_serialization addComputePipelineFunctionsWithDescriptor:descriptor
+-                                                                                                        error:&archive_err];
+-      pthread_mutex_unlock(&binary_archive_lock);
++    if (has_lookup_archives && info->fail_on_binary_archive_miss && params->ret_pso && !err)
++      archive_hit = true;
++    if (params->ret_pso && !err && info->binary_archive_for_serialization && !archive_hit) {
++      MTLComputePipelineDescriptor *desc_copy = [descriptor copy];
++      id<MTLBinaryArchive> archive = [(id<MTLBinaryArchive>)info->binary_archive_for_serialization retain];
++      dispatch_async(wmt_binary_archive_queue(), ^{
++        @autoreleasepool {
++          NSError *archive_err = nil;
++          if ([archive addComputePipelineFunctionsWithDescriptor:desc_copy error:&archive_err]) {
++            wmt_mark_binary_archive_dirty(archive);
++          }
++          [desc_copy release];
++          [archive release];
++        }
++      });
+     }
++    wmt_qos_leave_low_priority(qos);
+     [descriptor release];
+     return STATUS_SUCCESS;
+   }
+@@ -742,11 +839,32 @@ _MTLDevice_newRenderPipelineState(void *obj) {
+     descriptor.fragmentFunction = (id<MTLFunction>)info->fragment_function;
+     descriptor.supportIndirectCommandBuffers = info->support_indirect_command_buffers;
+     bool low_priority = g_wmt_low_priority_compile || ((info->compile_flags & WMT_COMPILE_FLAG_LOW_PRIORITY) != 0);
+-    (void)low_priority;
++    struct wmt_qos_scope qos = wmt_qos_enter_low_priority(low_priority);
++    bool has_lookup_archives = info->num_binary_archives_for_lookup && info->binary_archives_for_lookup.ptr;
++    bool archive_hit = false;
+ 
+-    if (info->num_binary_archives_for_lookup && info->binary_archives_for_lookup.ptr)
++    if (has_lookup_archives)
+       descriptor.binaryArchives = [NSArray arrayWithObjects:(id<MTLBinaryArchive> *)info->binary_archives_for_lookup.ptr
+                                                       count:info->num_binary_archives_for_lookup];
++    if (has_lookup_archives && !info->fail_on_binary_archive_miss) {
++      id<MTLRenderPipelineState> hit_pso = nil;
++      @autoreleasepool {
++        NSError *probe_err = nil;
++        hit_pso = [(id<MTLDevice>)params->device
++            newRenderPipelineStateWithDescriptor:descriptor
++                                         options:MTLPipelineOptionFailOnBinaryArchiveMiss
++                                      reflection:nil
++                                           error:&probe_err];
++      }
++      if (hit_pso) {
++        params->ret_pso = (obj_handle_t)hit_pso;
++        params->ret_error = 0;
++        wmt_qos_leave_low_priority(qos);
++        [descriptor release];
++        return STATUS_SUCCESS;
++      }
++      descriptor.binaryArchives = nil;
++    }
+     NSError *err = NULL;
+     MTLPipelineOption options =
+         info->fail_on_binary_archive_miss ? MTLPipelineOptionFailOnBinaryArchiveMiss : MTLPipelineOptionNone;
+@@ -755,13 +873,23 @@ _MTLDevice_newRenderPipelineState(void *obj) {
+                                                                                              reflection:nil
+                                                                                                   error:&err];
+     params->ret_error = (obj_handle_t)[err retain];
+-    if (params->ret_pso && !err && info->binary_archive_for_serialization) {
+-      NSError *archive_err = NULL;
+-      pthread_mutex_lock(&binary_archive_lock);
+-      [(id<MTLBinaryArchive>)info->binary_archive_for_serialization addRenderPipelineFunctionsWithDescriptor:descriptor
+-                                                                                                       error:&archive_err];
+-      pthread_mutex_unlock(&binary_archive_lock);
++    if (has_lookup_archives && info->fail_on_binary_archive_miss && params->ret_pso && !err)
++      archive_hit = true;
++    if (params->ret_pso && !err && info->binary_archive_for_serialization && !archive_hit) {
++      MTLRenderPipelineDescriptor *desc_copy = [descriptor copy];
++      id<MTLBinaryArchive> archive = [(id<MTLBinaryArchive>)info->binary_archive_for_serialization retain];
++      dispatch_async(wmt_binary_archive_queue(), ^{
++        @autoreleasepool {
++          NSError *archive_err = nil;
++          if ([archive addRenderPipelineFunctionsWithDescriptor:desc_copy error:&archive_err]) {
++            wmt_mark_binary_archive_dirty(archive);
++          }
++          [desc_copy release];
++          [archive release];
++        }
++      });
+     }
++    wmt_qos_leave_low_priority(qos);
+     [descriptor release];
+     return STATUS_SUCCESS;
+   }
+@@ -816,14 +944,36 @@ _MTLDevice_newMeshRenderPipelineState(void *obj) {
+     descriptor.objectThreadgroupSizeIsMultipleOfThreadExecutionWidth = info->object_tgsize_is_multiple_of_sgwidth;
+     descriptor.supportIndirectCommandBuffers = info->support_indirect_command_buffers;
+     bool low_priority = g_wmt_low_priority_compile || ((info->compile_flags & WMT_COMPILE_FLAG_LOW_PRIORITY) != 0);
+-    (void)low_priority;
++    struct wmt_qos_scope qos = wmt_qos_enter_low_priority(low_priority);
+ 
+     MTLPipelineOption options = MTLPipelineOptionNone;
++    bool has_lookup_archives = false;
++    bool archive_hit = false;
+ #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
+     if (@available(macOS 15, *)) {
+-      if (info->num_binary_archives_for_lookup && info->binary_archives_for_lookup.ptr)
++      has_lookup_archives = info->num_binary_archives_for_lookup && info->binary_archives_for_lookup.ptr;
++      if (has_lookup_archives)
+         descriptor.binaryArchives = [NSArray arrayWithObjects:(id<MTLBinaryArchive> *)info->binary_archives_for_lookup.ptr
+                                                         count:info->num_binary_archives_for_lookup];
++      if (has_lookup_archives && !info->fail_on_binary_archive_miss) {
++        id<MTLRenderPipelineState> hit_pso = nil;
++        @autoreleasepool {
++          NSError *probe_err = nil;
++          hit_pso = [(id<MTLDevice>)params->device
++              newRenderPipelineStateWithMeshDescriptor:descriptor
++                                               options:MTLPipelineOptionFailOnBinaryArchiveMiss
++                                            reflection:nil
++                                                 error:&probe_err];
++        }
++        if (hit_pso) {
++          params->ret_pso = (obj_handle_t)hit_pso;
++          params->ret_error = 0;
++          wmt_qos_leave_low_priority(qos);
++          [descriptor release];
++          return STATUS_SUCCESS;
++        }
++        descriptor.binaryArchives = nil;
++      }
+       options = info->fail_on_binary_archive_miss ? MTLPipelineOptionFailOnBinaryArchiveMiss : MTLPipelineOptionNone;
+     }
+ #endif
+@@ -835,16 +985,25 @@ _MTLDevice_newMeshRenderPipelineState(void *obj) {
+     params->ret_error = (obj_handle_t)[err retain];
+ #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
+     if (@available(macOS 15, *)) {
+-      if (params->ret_pso && !err && info->binary_archive_for_serialization) {
+-        NSError *archive_err = NULL;
+-        pthread_mutex_lock(&binary_archive_lock);
+-        [(id<MTLBinaryArchive>)info->binary_archive_for_serialization
+-            addMeshRenderPipelineFunctionsWithDescriptor:descriptor
+-                                                   error:&archive_err];
+-        pthread_mutex_unlock(&binary_archive_lock);
++      if (has_lookup_archives && info->fail_on_binary_archive_miss && params->ret_pso && !err)
++        archive_hit = true;
++      if (params->ret_pso && !err && info->binary_archive_for_serialization && !archive_hit) {
++        MTLMeshRenderPipelineDescriptor *desc_copy = [descriptor copy];
++        id<MTLBinaryArchive> archive = [(id<MTLBinaryArchive>)info->binary_archive_for_serialization retain];
++        dispatch_async(wmt_binary_archive_queue(), ^{
++          @autoreleasepool {
++            NSError *archive_err = nil;
++            if ([archive addMeshRenderPipelineFunctionsWithDescriptor:desc_copy error:&archive_err]) {
++              wmt_mark_binary_archive_dirty(archive);
++            }
++            [desc_copy release];
++            [archive release];
++          }
++        });
+       }
+     }
+ #endif
++    wmt_qos_leave_low_priority(qos);
+     [descriptor release];
+     return STATUS_SUCCESS;
+   }
+@@ -2019,9 +2178,11 @@ thunk_SM50Destroy(void *args) {
+ static NTSTATUS
+ thunk_SM50Compile(void *args) {
+   struct sm50_compile_params *params = args;
++  struct wmt_qos_scope qos = wmt_qos_enter_low_priority(wmt_sm50_args_low_priority(params->args));
+ 
+   params->ret = SM50Compile(params->shader, params->args, params->func_name, params->bitcode, params->error);
+ 
++  wmt_qos_leave_low_priority(qos);
+   return STATUS_SUCCESS;
+ }
+ 
+@@ -2068,44 +2229,52 @@ thunk_SM50FreeError(void *args) {
+ static NTSTATUS
+ thunk_SM50CompileTessellationPipelineHull(void *args) {
+   struct sm50_compile_tessellation_pipeline_hull_params *params = args;
++  struct wmt_qos_scope qos = wmt_qos_enter_low_priority(wmt_sm50_args_low_priority(params->hull_args));
+ 
+   params->ret = SM50CompileTessellationPipelineHull(
+       params->vertex, params->hull, params->hull_args, params->func_name, params->bitcode, params->error
+   );
+ 
++  wmt_qos_leave_low_priority(qos);
+   return STATUS_SUCCESS;
+ }
+ 
+ static NTSTATUS
+ thunk_SM50CompileTessellationPipelineDomain(void *args) {
+   struct sm50_compile_tessellation_pipeline_domain_params *params = args;
++  struct wmt_qos_scope qos = wmt_qos_enter_low_priority(wmt_sm50_args_low_priority(params->domain_args));
+ 
+   params->ret = SM50CompileTessellationPipelineDomain(
+       params->hull, params->domain, params->domain_args, params->func_name, params->bitcode, params->error
+   );
+ 
++  wmt_qos_leave_low_priority(qos);
+   return STATUS_SUCCESS;
+ }
+ 
+ static NTSTATUS
+ thunk_SM50CompileGeometryPipelineVertex(void *args) {
+   struct sm50_compile_geometry_pipeline_vertex_params *params = args;
++  struct wmt_qos_scope qos = wmt_qos_enter_low_priority(wmt_sm50_args_low_priority(params->vertex_args));
+ 
+   params->ret = SM50CompileGeometryPipelineVertex(
+       params->vertex, params->geometry, params->vertex_args, params->func_name, params->bitcode, params->error
+   );
+ 
++  wmt_qos_leave_low_priority(qos);
+   return STATUS_SUCCESS;
+ }
+ 
+ static NTSTATUS
+ thunk_SM50CompileGeometryPipelineGeometry(void *args) {
+   struct sm50_compile_geometry_pipeline_geometry_params *params = args;
++  struct wmt_qos_scope qos = wmt_qos_enter_low_priority(wmt_sm50_args_low_priority(params->geometry_args));
+ 
+   params->ret = SM50CompileGeometryPipelineGeometry(
+       params->vertex, params->geometry, params->geometry_args, params->func_name, params->bitcode, params->error
+   );
+ 
++  wmt_qos_leave_low_priority(qos);
+   return STATUS_SUCCESS;
+ }
+ 
+@@ -2352,12 +2521,14 @@ thunk32_SM50Compile(void *args) {
+   struct SM50_SHADER_COMPILATION_ARGUMENT_DATA first_arg;
+   struct SM50_SHADER_COMPILATION_ARGUMENT_DATA32 *args32 = UInt32ToPtr(params->args);
+   sm50_compilation_argument32_convert(&first_arg, args32);
++  struct wmt_qos_scope qos = wmt_qos_enter_low_priority(wmt_sm50_args_low_priority(&first_arg));
+ 
+   params->ret = SM50Compile(
+       params->shader, &first_arg, UInt32ToPtr(params->func_name), UInt32ToPtr(params->bitcode),
+       UInt32ToPtr(params->error)
+   );
+ 
++  wmt_qos_leave_low_priority(qos);
+   sm50_compilation_argument32_free(&first_arg);
+ 
+   return STATUS_SUCCESS;
+@@ -2391,12 +2562,14 @@ thunk32_SM50CompileTessellationPipelineHull(void *args) {
+   struct SM50_SHADER_COMPILATION_ARGUMENT_DATA first_arg;
+   struct SM50_SHADER_COMPILATION_ARGUMENT_DATA32 *args32 = UInt32ToPtr(params->hull_args);
+   sm50_compilation_argument32_convert(&first_arg, args32);
++  struct wmt_qos_scope qos = wmt_qos_enter_low_priority(wmt_sm50_args_low_priority(&first_arg));
+ 
+   params->ret = SM50CompileTessellationPipelineHull(
+       params->vertex, params->hull, &first_arg, UInt32ToPtr(params->func_name), UInt32ToPtr(params->bitcode),
+       UInt32ToPtr(params->error)
+   );
+ 
++  wmt_qos_leave_low_priority(qos);
+   sm50_compilation_argument32_free(&first_arg);
+ 
+   return STATUS_SUCCESS;
+@@ -2408,12 +2581,14 @@ thunk32_SM50CompileTessellationPipelineDomain(void *args) {
+   struct SM50_SHADER_COMPILATION_ARGUMENT_DATA first_arg;
+   struct SM50_SHADER_COMPILATION_ARGUMENT_DATA32 *args32 = UInt32ToPtr(params->domain_args);
+   sm50_compilation_argument32_convert(&first_arg, args32);
++  struct wmt_qos_scope qos = wmt_qos_enter_low_priority(wmt_sm50_args_low_priority(&first_arg));
+ 
+   params->ret = SM50CompileTessellationPipelineDomain(
+       params->hull, params->domain, &first_arg, UInt32ToPtr(params->func_name), UInt32ToPtr(params->bitcode),
+       UInt32ToPtr(params->error)
+   );
+ 
++  wmt_qos_leave_low_priority(qos);
+   sm50_compilation_argument32_free(&first_arg);
+ 
+   return STATUS_SUCCESS;
+@@ -2425,12 +2600,14 @@ thunk32_SM50CompileGeometryPipelineVertex(void *args) {
+   struct SM50_SHADER_COMPILATION_ARGUMENT_DATA first_arg;
+   struct SM50_SHADER_COMPILATION_ARGUMENT_DATA32 *args32 = UInt32ToPtr(params->vertex_args);
+   sm50_compilation_argument32_convert(&first_arg, args32);
++  struct wmt_qos_scope qos = wmt_qos_enter_low_priority(wmt_sm50_args_low_priority(&first_arg));
+ 
+   params->ret = SM50CompileGeometryPipelineVertex(
+       params->vertex, params->geometry, &first_arg, UInt32ToPtr(params->func_name), UInt32ToPtr(params->bitcode),
+       UInt32ToPtr(params->error)
+   );
+ 
++  wmt_qos_leave_low_priority(qos);
+   sm50_compilation_argument32_free(&first_arg);
+ 
+   return STATUS_SUCCESS;
+@@ -2442,12 +2619,14 @@ thunk32_SM50CompileGeometryPipelineGeometry(void *args) {
+   struct SM50_SHADER_COMPILATION_ARGUMENT_DATA first_arg;
+   struct SM50_SHADER_COMPILATION_ARGUMENT_DATA32 *args32 = UInt32ToPtr(params->geometry_args);
+   sm50_compilation_argument32_convert(&first_arg, args32);
++  struct wmt_qos_scope qos = wmt_qos_enter_low_priority(wmt_sm50_args_low_priority(&first_arg));
+ 
+   params->ret = SM50CompileGeometryPipelineGeometry(
+       params->vertex, params->geometry, &first_arg, UInt32ToPtr(params->func_name), UInt32ToPtr(params->bitcode),
+       UInt32ToPtr(params->error)
+   );
+ 
++  wmt_qos_leave_low_priority(qos);
+   sm50_compilation_argument32_free(&first_arg);
+ 
+   return STATUS_SUCCESS;
+@@ -3006,8 +3185,9 @@ static NTSTATUS
+ _MTLBinaryArchive_serialize(void *obj) {
+   @autoreleasepool {
+     struct unixcall_mtlbinaryarchive_serialize *params = obj;
++    id<MTLBinaryArchive> archive = (id<MTLBinaryArchive>)params->archive;
+     NSString *resolved = resolve_binary_archive_path(params->url.ptr);
+-    if (!resolved) {
++    if (!archive || !resolved) {
+       params->ret_error = 0;
+       return STATUS_SUCCESS;
+     }
+@@ -3015,20 +3195,28 @@ _MTLBinaryArchive_serialize(void *obj) {
+     uint64_t seq = atomic_fetch_add_explicit(&tmp_seq, 1, memory_order_relaxed);
+     NSString *tmp_path = [NSString stringWithFormat:@"%@.tmp.%d.%llu", resolved, (int)getpid(), (unsigned long long)seq];
+     NSURL *tmp_url = [[NSURL alloc] initFileURLWithPath:tmp_path];
+-    NSError *err = NULL;
+-    pthread_mutex_lock(&binary_archive_lock);
+-    BOOL ok = [(id<MTLBinaryArchive>)params->archive serializeToURL:tmp_url error:&err];
+-    if (ok) {
+-      if (rename([tmp_path fileSystemRepresentation], [resolved fileSystemRepresentation]) != 0) {
+-        int saved_errno = errno;
+-        unlink([tmp_path fileSystemRepresentation]);
+-        err = [NSError errorWithDomain:NSPOSIXErrorDomain code:saved_errno userInfo:nil];
++    __block NSError *retained_err = NULL;
++    dispatch_sync(wmt_binary_archive_queue(), ^{
++      @autoreleasepool {
++        if (!wmt_is_binary_archive_dirty(archive))
++          return;
++        NSError *err = NULL;
++        BOOL ok = [archive serializeToURL:tmp_url error:&err];
++        if (ok) {
++          if (rename([tmp_path fileSystemRepresentation], [resolved fileSystemRepresentation]) != 0) {
++            int saved_errno = errno;
++            unlink([tmp_path fileSystemRepresentation]);
++            err = [NSError errorWithDomain:NSPOSIXErrorDomain code:saved_errno userInfo:nil];
++          } else {
++            wmt_clear_binary_archive_dirty(archive);
++          }
++        } else {
++          unlink([tmp_path fileSystemRepresentation]);
++        }
++        retained_err = [err retain];
+       }
+-    } else {
+-      unlink([tmp_path fileSystemRepresentation]);
+-    }
+-    pthread_mutex_unlock(&binary_archive_lock);
+-    params->ret_error = (obj_handle_t)[err retain];
++    });
++    params->ret_error = (obj_handle_t)retained_err;
+     [tmp_url release];
+     return STATUS_SUCCESS;
+   }
+@@ -3263,12 +3451,35 @@ _MTLDevice_newTileRenderPipelineState(void *obj) {
+ 
+     descriptor.tileFunction = (id<MTLFunction>)info->tile_function;
+ 
++    struct wmt_qos_scope qos = wmt_qos_enter_low_priority(g_wmt_low_priority_compile != 0);
+     MTLPipelineOption options = MTLPipelineOptionNone;
++    bool has_lookup_archives = false;
++    bool archive_hit = false;
+ #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
+     if (@available(macOS 15, *)) {
+-      if (info->num_binary_archives_for_lookup && info->binary_archives_for_lookup.ptr)
++      has_lookup_archives = info->num_binary_archives_for_lookup && info->binary_archives_for_lookup.ptr;
++      if (has_lookup_archives)
+         descriptor.binaryArchives = [NSArray arrayWithObjects:(id<MTLBinaryArchive> *)info->binary_archives_for_lookup.ptr
+                                                         count:info->num_binary_archives_for_lookup];
++      if (has_lookup_archives && !info->fail_on_binary_archive_miss) {
++        id<MTLRenderPipelineState> hit_pso = nil;
++        @autoreleasepool {
++          NSError *probe_err = nil;
++          hit_pso = [(id<MTLDevice>)params->device
++              newRenderPipelineStateWithTileDescriptor:descriptor
++                                               options:MTLPipelineOptionFailOnBinaryArchiveMiss
++                                            reflection:nil
++                                                 error:&probe_err];
++        }
++        if (hit_pso) {
++          params->ret_pso = (obj_handle_t)hit_pso;
++          params->ret_error = 0;
++          wmt_qos_leave_low_priority(qos);
++          [descriptor release];
++          return STATUS_SUCCESS;
++        }
++        descriptor.binaryArchives = nil;
++      }
+       options = info->fail_on_binary_archive_miss ? MTLPipelineOptionFailOnBinaryArchiveMiss : MTLPipelineOptionNone;
+     }
+ #endif
+@@ -3280,16 +3491,25 @@ _MTLDevice_newTileRenderPipelineState(void *obj) {
+     params->ret_error = (obj_handle_t)[err retain];
+ #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
+     if (@available(macOS 15, *)) {
+-      if (params->ret_pso && !err && info->binary_archive_for_serialization) {
+-        NSError *archive_err = NULL;
+-        pthread_mutex_lock(&binary_archive_lock);
+-        [(id<MTLBinaryArchive>)info->binary_archive_for_serialization
+-            addTileRenderPipelineFunctionsWithDescriptor:descriptor
+-                                                   error:&archive_err];
+-        pthread_mutex_unlock(&binary_archive_lock);
++      if (has_lookup_archives && info->fail_on_binary_archive_miss && params->ret_pso && !err)
++        archive_hit = true;
++      if (params->ret_pso && !err && info->binary_archive_for_serialization && !archive_hit) {
++        MTLTileRenderPipelineDescriptor *desc_copy = [descriptor copy];
++        id<MTLBinaryArchive> archive = [(id<MTLBinaryArchive>)info->binary_archive_for_serialization retain];
++        dispatch_async(wmt_binary_archive_queue(), ^{
++          @autoreleasepool {
++            NSError *archive_err = nil;
++            if ([archive addTileRenderPipelineFunctionsWithDescriptor:desc_copy error:&archive_err]) {
++              wmt_mark_binary_archive_dirty(archive);
++            }
++            [desc_copy release];
++            [archive release];
++          }
++        });
+       }
+     }
+ #endif
++    wmt_qos_leave_low_priority(qos);
+     [descriptor release];
+     return STATUS_SUCCESS;
+   }

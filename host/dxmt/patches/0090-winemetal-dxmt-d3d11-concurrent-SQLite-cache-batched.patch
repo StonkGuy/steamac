@@ -1,0 +1,1161 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 15:27:04 +0100
+Subject: [PATCH 90/92] winemetal,dxmt,d3d11: concurrent SQLite cache, batched
+ init clears, GS/TS catalog, and deferred VR export
+
+---
+ src/d3d11/d3d11_context_def.cpp        |   4 +
+ src/d3d11/d3d11_context_imm.cpp        |  24 +-
+ src/d3d11/d3d11_device.hpp             |   1 +
+ src/d3d11/d3d11_interfaces.hpp         |  12 +
+ src/d3d11/d3d11_pipeline.hpp           |   6 +-
+ src/d3d11/d3d11_pipeline_cache.cpp     | 179 +++++++++++---
+ src/d3d11/d3d11_pipeline_gs.cpp        |  21 +-
+ src/d3d11/d3d11_pipeline_ts.cpp        |  19 +-
+ src/d3d11/d3d11_resource.hpp           |  13 +-
+ src/dxmt/dxmt_pipeline_catalog.hpp     |  55 ++++-
+ src/dxmt/dxmt_resource_initializer.cpp |   5 +-
+ src/winemetal/unix/cache.c             | 329 +++++++++++++++++++++----
+ 12 files changed, 565 insertions(+), 103 deletions(-)
+
+diff --git a/src/d3d11/d3d11_context_def.cpp b/src/d3d11/d3d11_context_def.cpp
+index e89b07a7b3c48406022e36601497cc37bb9ed46f..c9709eb943bbd3d76350e746ef8e5730c43c64d3 100644
+--- a/src/d3d11/d3d11_context_def.cpp
++++ b/src/d3d11/d3d11_context_def.cpp
+@@ -496,6 +496,10 @@ public:
+     return E_NOTIMPL;
+   };
+ 
++  HRESULT FlushForExportEx(UINT Flags, UINT64 *pSharedEvent, UINT64 *pSignalValue) override {
++    return E_NOTIMPL;
++  };
++
+   void Commit() override{
+       // nop
+   };
+diff --git a/src/d3d11/d3d11_context_imm.cpp b/src/d3d11/d3d11_context_imm.cpp
+index 91b2928ef410a0cee8274c9ff8b36c8803336574..5349111f02625990bbf750db0fccab859830ecac 100644
+--- a/src/d3d11/d3d11_context_imm.cpp
++++ b/src/d3d11/d3d11_context_imm.cpp
+@@ -575,13 +575,14 @@ public:
+ 
+   HRESULT
+   FlushForExport(UINT64 *pSharedEvent, UINT64 *pSignalValue) override {
++    return FlushForExportEx(D3D11_EXPORT_NONE, pSharedEvent, pSignalValue);
++  }
++
++  HRESULT
++  FlushForExportEx(UINT Flags, UINT64 *pSharedEvent, UINT64 *pSignalValue) override {
+     if (!pSharedEvent || !pSignalValue)
+       return E_POINTER;
+     std::lock_guard<d3d11_device_mutex> lock(mutex);
+-    if (ctx_state.has_dirty_op_since_last_event || promote_flush) {
+-      InvalidateCurrentPass(true);
+-      Commit();
+-    }
+     /* An exported frame is taken by its consumer when its rendering has completed. Frames the CPU queues ahead of
+        the GPU only age in that queue (and keep the consumer's images waiting), so from the first export on the
+        queue is bounded; the application's SetMaximumFrameLatency can lower it further, not raise it. */
+@@ -590,7 +591,20 @@ public:
+       export_max_frame_latency_ = 0;
+     }
+     *pSharedEvent = cmd_queue.event.handle;
+-    *pSignalValue = cmd_queue.GetCurrentEventSeqId();
++    if ((Flags & D3D11_EXPORT_NO_FLUSH) == 0) {
++      if (ctx_state.has_dirty_op_since_last_event || promote_flush) {
++        InvalidateCurrentPass(true);
++        Commit();
++      }
++      *pSignalValue = cmd_queue.GetCurrentEventSeqId();
++    } else {
++      if (ctx_state.has_dirty_op_since_last_event || promote_flush) {
++        *pSignalValue = cmd_queue.GetCurrentChunkEventId();
++        promote_flush = true;
++      } else {
++        *pSignalValue = cmd_queue.GetCurrentEventSeqId();
++      }
++    }
+     return S_OK;
+   }
+ 
+diff --git a/src/d3d11/d3d11_device.hpp b/src/d3d11/d3d11_device.hpp
+index b709ddff76b998197c1872bea50420bae6a35742..05870c90ae7232cdab5ce4c557c05c9fd6c43121 100644
+--- a/src/d3d11/d3d11_device.hpp
++++ b/src/d3d11/d3d11_device.hpp
+@@ -22,6 +22,7 @@ DEFINE_COM_INTERFACE("3a3f085a-d0fe-4324-b0ae-fe04de18571c",
+   virtual HRESULT ReleaseSync(ID3D11Resource *pResource, UINT64 Key) = 0;
+   /* commit pending work; *pSharedEvent reaches *pSignalValue when everything submitted so far completed */
+   virtual HRESULT FlushForExport(UINT64 *pSharedEvent, UINT64 *pSignalValue) = 0;
++  virtual HRESULT FlushForExportEx(UINT Flags, UINT64 *pSharedEvent, UINT64 *pSignalValue) = 0;
+ };
+ 
+ namespace dxmt {
+diff --git a/src/d3d11/d3d11_interfaces.hpp b/src/d3d11/d3d11_interfaces.hpp
+index 673b89769f2ff41ffa957d6f6f001bb4a1f9e6bd..b952a706eb04f313ae6666d02d1c8ead0d53c64b 100644
+--- a/src/d3d11/d3d11_interfaces.hpp
++++ b/src/d3d11/d3d11_interfaces.hpp
+@@ -56,6 +56,18 @@ DEFINE_COM_INTERFACE("ad6245d1-3a11-4dd6-87b7-7a58048b55d3", IMTLD3D11Exportable
+   virtual HRESULT STDMETHODCALLTYPE GetMetalTexture(UINT64 *pTexture, UINT64 *pSharedEvent, UINT64 *pSignalValue) = 0;
+ };
+ 
++enum D3D11_EXPORT_FLAGS : UINT {
++  D3D11_EXPORT_NONE = 0,
++  D3D11_EXPORT_NO_FLUSH = 1 << 0,
++};
++
++DEFINE_COM_INTERFACE("7f9d4c21-6e3a-4b88-9c52-1a4e7b8d2f10", IMTLD3D11ExportableTexture1)
++    : public IMTLD3D11ExportableTexture {
++  virtual HRESULT STDMETHODCALLTYPE GetMetalTextureEx(
++      UINT Flags, UINT64 *pTexture, UINT64 *pSharedEvent, UINT64 *pSignalValue
++  ) = 0;
++};
++
+ /* Export of a fence's Metal shared event to an out-of-process consumer (VR compositor). The handle is a
+    winemetal object handle (obj_handle_t) as seen by the unix side, i.e. an MTLSharedEvent id that the
+    winemetal unix implementation (or a remoting executor) can resolve. Not a D3D11 API. */
+diff --git a/src/d3d11/d3d11_pipeline.hpp b/src/d3d11/d3d11_pipeline.hpp
+index f620215ea879a629a50f95486cfd3bf2c62df23b..6ddd7637e2adc055c3281908d590dcd8d3356a18 100644
+--- a/src/d3d11/d3d11_pipeline.hpp
++++ b/src/d3d11/d3d11_pipeline.hpp
+@@ -130,11 +130,13 @@ public:
+ class MTLCompiledGeometryPipeline : public ThreadpoolWork {
+ public:
+   virtual void GetPipeline(MTL_COMPILED_GRAPHICS_PIPELINE *pGeometryPipeline) = 0;
++  virtual void CollectDependencies(std::vector<ThreadpoolWork *> &out) {}
+ };
+ 
+ class MTLCompiledTessellationMeshPipeline : public ThreadpoolWork {
+ public:
+   virtual void GetPipeline(MTL_COMPILED_TESSELLATION_MESH_PIPELINE *pTessellationPipeline) = 0;
++  virtual void CollectDependencies(std::vector<ThreadpoolWork *> &out) {}
+ };
+ 
+ class PipelineBinaryArchiveSink {
+@@ -176,13 +178,13 @@ CreateComputePipeline(
+ 
+ std::unique_ptr<MTLCompiledGeometryPipeline>
+ CreateGeometryPipeline(
+-    MTLD3D11Device *pDevice, MTL_GRAPHICS_PIPELINE_DESC *pDesc,
++    MTLD3D11Device *pDevice, MTL_GRAPHICS_PIPELINE_DESC *pDesc, bool low_priority = false,
+     PipelineBinaryArchiveSink *archive_sink = nullptr
+ );
+ 
+ std::unique_ptr<MTLCompiledTessellationMeshPipeline>
+ CreateTessellationMeshPipeline(
+-    MTLD3D11Device *pDevice, MTL_GRAPHICS_PIPELINE_DESC *pDesc,
++    MTLD3D11Device *pDevice, MTL_GRAPHICS_PIPELINE_DESC *pDesc, bool low_priority = false,
+     PipelineBinaryArchiveSink *archive_sink = nullptr
+ );
+ 
+diff --git a/src/d3d11/d3d11_pipeline_cache.cpp b/src/d3d11/d3d11_pipeline_cache.cpp
+index c41284abecb27aca5bc944a7be2d436f4cd25026..845d31373616c52a4f295b5f52dd23b83e601317 100644
+--- a/src/d3d11/d3d11_pipeline_cache.cpp
++++ b/src/d3d11/d3d11_pipeline_cache.cpp
+@@ -465,9 +465,14 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
+   static bool
+   buildRecipeFromDesc(const MTL_GRAPHICS_PIPELINE_DESC *pDesc, PipelineRecipe &r) {
+     if (!pDesc || !pDesc->VertexShader || !pDesc->BlendState || pDesc->SOLayout ||
+-        pDesc->HullShader || pDesc->DomainShader || pDesc->GeometryShader ||
+         pDesc->NumColorAttachments > 8 || pDesc->SampleCount == 0)
+       return false;
++    const bool has_gs = pDesc->GeometryShader != nullptr;
++    const bool has_ts = (pDesc->HullShader != nullptr || pDesc->DomainShader != nullptr);
++    if (has_gs && has_ts)
++      return false;
++    if (has_ts && (!pDesc->HullShader || !pDesc->DomainShader))
++      return false;
+     r = {};
+     r.vs_sha1 = pDesc->VertexShader->sha1();
+     if (pDesc->PixelShader) {
+@@ -478,6 +483,17 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
+       r.has_il = 1;
+       r.il_sha1 = pDesc->InputLayout->sha1();
+     }
++    if (has_gs) {
++      r.has_gs = 1;
++      r.gs_sha1 = pDesc->GeometryShader->sha1();
++      r.gs_strip_topology = pDesc->GSStripTopology ? 1 : 0;
++      r.index_buffer_format = static_cast<uint8_t>(pDesc->IndexBufferFormat);
++    } else if (has_ts) {
++      r.has_ts = 1;
++      r.hs_sha1 = pDesc->HullShader->sha1();
++      r.ds_sha1 = pDesc->DomainShader->sha1();
++      r.index_buffer_format = static_cast<uint8_t>(pDesc->IndexBufferFormat);
++    }
+     const unsigned num_color = std::min<unsigned>(pDesc->NumColorAttachments, 8u);
+     r.num_color_attachments = static_cast<uint8_t>(num_color);
+     r.sample_count = pDesc->SampleCount;
+@@ -524,6 +540,9 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
+         continue;
+       ManagedShader vs = nullptr;
+       ManagedShader ps = nullptr;
++      ManagedShader gs = nullptr;
++      ManagedShader hs = nullptr;
++      ManagedShader ds = nullptr;
+       ManagedInputLayout il = nullptr;
+       {
+         std::shared_lock<std::shared_mutex> lock(mutex_shares);
+@@ -537,6 +556,20 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
+             continue;
+           ps = it_ps->second.get();
+         }
++        if (r.has_gs) {
++          auto it_gs = shaders_.find(r.gs_sha1);
++          if (it_gs == shaders_.end())
++            continue;
++          gs = it_gs->second.get();
++        }
++        if (r.has_ts) {
++          auto it_hs = shaders_.find(r.hs_sha1);
++          auto it_ds = shaders_.find(r.ds_sha1);
++          if (it_hs == shaders_.end() || it_ds == shaders_.end())
++            continue;
++          hs = it_hs->second.get();
++          ds = it_ds->second.get();
++        }
+       }
+       if (r.has_il) {
+         std::shared_lock<dxmt::shared_mutex> lock(mutex_ia_);
+@@ -574,6 +607,9 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
+ 
+       MTL_GRAPHICS_PIPELINE_DESC desc{};
+       desc.VertexShader = vs;
++      desc.HullShader = hs;
++      desc.DomainShader = ds;
++      desc.GeometryShader = gs;
+       desc.PixelShader = ps;
+       desc.BlendState = bs.ptr();
+       desc.InputLayout = il;
+@@ -584,22 +620,52 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
+       desc.TopologyClass = static_cast<WMTPrimitiveTopologyClass>(r.topology_class);
+       desc.RasterizationEnabled = r.rasterization_enabled != 0;
+       desc.SampleCount = r.sample_count;
+-      desc.GSStripTopology = false;
+-      desc.IndexBufferFormat = SM50_INDEX_BUFFER_FORMAT_NONE;
++      desc.GSStripTopology = r.has_gs && (r.gs_strip_topology != 0);
++      desc.IndexBufferFormat = (r.has_gs || r.has_ts)
++                                   ? static_cast<SM50_INDEX_BUFFER_FORMAT>(r.index_buffer_format)
++                                   : SM50_INDEX_BUFFER_FORMAT_NONE;
+       desc.SampleMask = r.sample_mask;
+       desc.GSPassthrough = r.gs_passthrough;
+ 
+-      {
+-        std::shared_lock<dxmt::shared_mutex> shared_lock(mutex_);
++      if (r.has_gs) {
++        {
++          std::shared_lock<dxmt::shared_mutex> shared_lock(mutex_gs_);
++          if (pipelines_gs_.find(desc) != pipelines_gs_.end())
++            continue;
++        }
++        std::unique_lock<dxmt::shared_mutex> lock(mutex_gs_);
++        if (pipelines_gs_.find(desc) != pipelines_gs_.end())
++          continue;
++        auto [iter, inserted] =
++            pipelines_gs_.insert({desc, CreateGeometryPipeline(device, &desc, true, &archive_manager_)});
++        if (inserted)
++          scheduler_.submit_low_priority(iter->second.get());
++      } else if (r.has_ts) {
++        {
++          std::shared_lock<dxmt::shared_mutex> shared_lock(mutex_ts_);
++          if (pipelines_ts_.find(desc) != pipelines_ts_.end())
++            continue;
++        }
++        std::unique_lock<dxmt::shared_mutex> lock(mutex_ts_);
++        if (pipelines_ts_.find(desc) != pipelines_ts_.end())
++          continue;
++        auto [iter, inserted] =
++            pipelines_ts_.insert({desc, CreateTessellationMeshPipeline(device, &desc, true, &archive_manager_)});
++        if (inserted)
++          scheduler_.submit_low_priority(iter->second.get());
++      } else {
++        {
++          std::shared_lock<dxmt::shared_mutex> shared_lock(mutex_);
++          if (pipelines_.find(desc) != pipelines_.end())
++            continue;
++        }
++        std::unique_lock<dxmt::shared_mutex> lock(mutex_);
+         if (pipelines_.find(desc) != pipelines_.end())
+           continue;
++        auto [iter, inserted] = pipelines_.insert({desc, CreateGraphicsPipeline(device, &desc, true, &archive_manager_)});
++        if (inserted)
++          scheduler_.submit_low_priority(iter->second.get());
+       }
+-      std::unique_lock<dxmt::shared_mutex> lock(mutex_);
+-      if (pipelines_.find(desc) != pipelines_.end())
+-        continue;
+-      auto [iter, inserted] = pipelines_.insert({desc, CreateGraphicsPipeline(device, &desc, true, &archive_manager_)});
+-      if (inserted)
+-        scheduler_.submit_low_priority(iter->second.get());
+     }
+   }
+ 
+@@ -652,6 +718,8 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
+     if (!managed_shader) {
+       return E_FAIL;
+     }
++    if (prewarm_enabled_)
++      prewarmGraphicsRecipes(catalog_.onHullShaderLoaded(managed_shader->sha1()));
+     *ppShader = ref(new TShaderBase<ID3D11HullShader>(device, managed_shader));
+     return S_OK;
+   }
+@@ -663,6 +731,8 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
+     if (!managed_shader) {
+       return E_FAIL;
+     }
++    if (prewarm_enabled_)
++      prewarmGraphicsRecipes(catalog_.onDomainShaderLoaded(managed_shader->sha1()));
+     *ppShader =
+         ref(new TShaderBase<ID3D11DomainShader>(device, managed_shader));
+     return S_OK;
+@@ -675,6 +745,8 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
+     if (!managed_shader) {
+       return E_FAIL;
+     }
++    if (prewarm_enabled_)
++      prewarmGraphicsRecipes(catalog_.onGeometryShaderLoaded(managed_shader->sha1()));
+     *ppShader =
+         ref(new TShaderBase<ID3D11GeometryShader, MTLD3D10GeometryShader>(device, managed_shader));
+     return S_OK;
+@@ -824,25 +896,46 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
+       MTLCompiledGeometryPipeline **ppPipeline) override {
+     MTL_GRAPHICS_PIPELINE_DESC desc = *pDesc;
+     desc.NumColorAttachments = std::min<UINT>(desc.NumColorAttachments, 8u);
++    desc.HullShader = nullptr;
++    desc.DomainShader = nullptr;
++    MTLCompiledGeometryPipeline *hit = nullptr;
+     {
+       std::shared_lock<dxmt::shared_mutex> shared_lock(mutex_gs_);
+       if (auto iter = pipelines_gs_.find(desc); iter != pipelines_gs_.end()) {
+-        *ppPipeline = iter->second.get();
+-        return;
++        hit = iter->second.get();
+       }
+     }
+-    std::unique_lock<dxmt::shared_mutex> lock(mutex_gs_);
+-    if (auto iter = pipelines_gs_.find(desc); iter != pipelines_gs_.end()) {
+-      *ppPipeline = iter->second.get();
++    if (hit) {
++      promotePipeline(hit);
++      *ppPipeline = hit;
+       return;
+     }
+-    auto [iter, inserted] = pipelines_gs_.insert({desc, CreateGeometryPipeline(device, &desc, &archive_manager_)});
+-    if (!inserted) {
+-      D3D11_ASSERT(0 && "duplicated geometry pipeline");
+-    } else {
+-      scheduler_.submit(iter->second.get());
++    bool inserted = false;
++    bool promote_hit = false;
++    {
++      std::unique_lock<dxmt::shared_mutex> lock(mutex_gs_);
++      if (auto iter = pipelines_gs_.find(desc); iter != pipelines_gs_.end()) {
++        hit = iter->second.get();
++        promote_hit = true;
++      } else {
++        auto res = pipelines_gs_.insert({desc, CreateGeometryPipeline(device, &desc, false, &archive_manager_)});
++        inserted = res.second;
++        if (!inserted) {
++          D3D11_ASSERT(0 && "duplicated geometry pipeline");
++        } else {
++          scheduler_.submit(res.first->second.get());
++        }
++        hit = res.first->second.get();
++      }
++    }
++    if (promote_hit)
++      promotePipeline(hit);
++    *ppPipeline = hit;
++    if (inserted && prewarm_enabled_) {
++      PipelineRecipe recipe;
++      if (buildRecipeFromDesc(&desc, recipe))
++        catalog_.record(recipe);
+     }
+-    *ppPipeline = iter->second.get();
+   }
+ 
+   void GetTessellationPipeline(MTL_GRAPHICS_PIPELINE_DESC * pDesc,
+@@ -850,26 +943,46 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
+                                        *ppPipeline) override {
+     MTL_GRAPHICS_PIPELINE_DESC desc = *pDesc;
+     desc.NumColorAttachments = std::min<UINT>(desc.NumColorAttachments, 8u);
++    desc.GeometryShader = nullptr;
+     desc.GSStripTopology = false;
++    MTLCompiledTessellationMeshPipeline *hit = nullptr;
+     {
+       std::shared_lock<dxmt::shared_mutex> shared_lock(mutex_ts_);
+       if (auto iter = pipelines_ts_.find(desc); iter != pipelines_ts_.end()) {
+-        *ppPipeline = iter->second.get();
+-        return;
++        hit = iter->second.get();
+       }
+     }
+-    std::unique_lock<dxmt::shared_mutex> lock(mutex_ts_);
+-    if (auto iter = pipelines_ts_.find(desc); iter != pipelines_ts_.end()) {
+-      *ppPipeline = iter->second.get();
++    if (hit) {
++      promotePipeline(hit);
++      *ppPipeline = hit;
+       return;
+     }
+-    auto [iter, inserted] = pipelines_ts_.insert({desc, CreateTessellationMeshPipeline(device, &desc, &archive_manager_)});
+-    if (!inserted) {
+-      D3D11_ASSERT(0 && "duplicated tessellation pipeline");
+-    } else {
+-      scheduler_.submit(iter->second.get());
++    bool inserted = false;
++    bool promote_hit = false;
++    {
++      std::unique_lock<dxmt::shared_mutex> lock(mutex_ts_);
++      if (auto iter = pipelines_ts_.find(desc); iter != pipelines_ts_.end()) {
++        hit = iter->second.get();
++        promote_hit = true;
++      } else {
++        auto res = pipelines_ts_.insert({desc, CreateTessellationMeshPipeline(device, &desc, false, &archive_manager_)});
++        inserted = res.second;
++        if (!inserted) {
++          D3D11_ASSERT(0 && "duplicated tessellation pipeline");
++        } else {
++          scheduler_.submit(res.first->second.get());
++        }
++        hit = res.first->second.get();
++      }
++    }
++    if (promote_hit)
++      promotePipeline(hit);
++    *ppPipeline = hit;
++    if (inserted && prewarm_enabled_) {
++      PipelineRecipe recipe;
++      if (buildRecipeFromDesc(&desc, recipe))
++        catalog_.record(recipe);
+     }
+-    *ppPipeline = iter->second.get();
+   }
+ 
+   template <typename PipelineT>
+diff --git a/src/d3d11/d3d11_pipeline_gs.cpp b/src/d3d11/d3d11_pipeline_gs.cpp
+index 403fd9aa4678f080c594b6733e85f330ef7e7e01..0ef9d3861df15f0ad5060b7f2185f4515cf01369 100644
+--- a/src/d3d11/d3d11_pipeline_gs.cpp
++++ b/src/d3d11/d3d11_pipeline_gs.cpp
+@@ -30,6 +30,7 @@ class MTLCompiledGeometryPipelineImpl
+ public:
+   MTLCompiledGeometryPipelineImpl(MTLD3D11Device *pDevice,
+                               const MTL_GRAPHICS_PIPELINE_DESC *pDesc,
++                              bool low_priority = false,
+                               PipelineBinaryArchiveSink *archive_sink = nullptr)
+       : num_rtvs(pDesc->NumColorAttachments),
+         depth_stencil_format(pDesc->DepthStencilFormat), device_(pDevice),
+@@ -52,16 +53,16 @@ public:
+     VertexShader =
+         pDesc->VertexShader->get_shader(ShaderVariantGeometryVertex{
+             pDesc->InputLayout, pDesc->GeometryShader,
+-            pDesc->IndexBufferFormat, pDesc->GSStripTopology});
++            pDesc->IndexBufferFormat, pDesc->GSStripTopology}, low_priority);
+     GeometryShader = pDesc->GeometryShader->get_shader(
+-      ShaderVariantGeometry{pDesc->VertexShader, pDesc->GSStripTopology});
+-   
++      ShaderVariantGeometry{pDesc->VertexShader, pDesc->GSStripTopology}, low_priority);
++
+     if (pDesc->PixelShader) {
+       ps_variant.sample_mask = pDesc->SampleMask;
+       ps_variant.dual_source_blending = pDesc->BlendState->IsDualSourceBlending();
+       ps_variant.disable_depth_output = depth_stencil_format == WMTPixelFormatInvalid;
+       ps_variant.unorm_output_reg_mask = unorm_output_reg_mask;
+-      PixelShader = pDesc->PixelShader->get_shader(ps_variant);
++      PixelShader = pDesc->PixelShader->get_shader(ps_variant, low_priority);
+       ps_valid_render_targets = pDesc->PixelShader->reflection().PSValidRenderTargets;
+     } else {
+       PixelShader = nullptr;
+@@ -69,6 +70,15 @@ public:
+     }
+   }
+ 
++  void CollectDependencies(std::vector<ThreadpoolWork *> &out) final {
++    if (VertexShader)
++      out.push_back(VertexShader);
++    if (GeometryShader)
++      out.push_back(GeometryShader);
++    if (PixelShader)
++      out.push_back(PixelShader);
++  }
++
+   void GetPipeline(MTL_COMPILED_GRAPHICS_PIPELINE *pPipeline) final {
+     ready_.wait(false, std::memory_order_acquire);
+     *pPipeline = {state_mesh_};
+@@ -182,8 +192,9 @@ private:
+ std::unique_ptr<MTLCompiledGeometryPipeline>
+ CreateGeometryPipeline(MTLD3D11Device *pDevice,
+                        MTL_GRAPHICS_PIPELINE_DESC *pDesc,
++                       bool low_priority,
+                        PipelineBinaryArchiveSink *archive_sink) {
+-  return std::make_unique<MTLCompiledGeometryPipelineImpl>(pDevice, pDesc, archive_sink);
++  return std::make_unique<MTLCompiledGeometryPipelineImpl>(pDevice, pDesc, low_priority, archive_sink);
+ }
+ 
+ } // namespace dxmt
+\ No newline at end of file
+diff --git a/src/d3d11/d3d11_pipeline_ts.cpp b/src/d3d11/d3d11_pipeline_ts.cpp
+index ba91ff490a8c7289060243b747131422a07cd793..f34cb2da2b5b5c473e45a24073c0c74dff0e9f2f 100644
+--- a/src/d3d11/d3d11_pipeline_ts.cpp
++++ b/src/d3d11/d3d11_pipeline_ts.cpp
+@@ -34,6 +34,7 @@ class MTLCompiledTessellationPipelineImpl: public MTLCompiledTessellationMeshPip
+ public:
+   MTLCompiledTessellationPipelineImpl(MTLD3D11Device *pDevice,
+                                   const MTL_GRAPHICS_PIPELINE_DESC *pDesc,
++                                  bool low_priority = false,
+                                   PipelineBinaryArchiveSink *archive_sink = nullptr)
+       : num_rtvs(pDesc->NumColorAttachments),
+         depth_stencil_format(pDesc->DepthStencilFormat), device_(pDevice),
+@@ -79,17 +80,17 @@ public:
+         pDesc->HullShader->get_shader(ShaderVariantTessellationVertexHull{
+             pDesc->InputLayout,
+             pDesc->VertexShader, pDesc->IndexBufferFormat,
+-            max_potential_factor});
++            max_potential_factor}, low_priority);
+     DomainShader =
+         pDesc->DomainShader->get_shader(ShaderVariantTessellationDomain{
+             pDesc->HullShader, pDesc->GSPassthrough,
+-            max_potential_factor, !pDesc->RasterizationEnabled});
++            max_potential_factor, !pDesc->RasterizationEnabled}, low_priority);
+     if (pDesc->PixelShader) {
+       ps_variant.sample_mask = pDesc->SampleMask;
+       ps_variant.dual_source_blending = pDesc->BlendState->IsDualSourceBlending();
+       ps_variant.disable_depth_output = depth_stencil_format == WMTPixelFormatInvalid;
+       ps_variant.unorm_output_reg_mask = unorm_output_reg_mask;
+-      PixelShader = pDesc->PixelShader->get_shader(ps_variant);
++      PixelShader = pDesc->PixelShader->get_shader(ps_variant, low_priority);
+       ps_valid_render_targets = pDesc->PixelShader->reflection().PSValidRenderTargets;
+     } else {
+       PixelShader = nullptr;
+@@ -97,6 +98,15 @@ public:
+     }
+   }
+ 
++  void CollectDependencies(std::vector<ThreadpoolWork *> &out) final {
++    if (VertexHullShader)
++      out.push_back(VertexHullShader);
++    if (DomainShader)
++      out.push_back(DomainShader);
++    if (PixelShader)
++      out.push_back(PixelShader);
++  }
++
+   void GetPipeline(MTL_COMPILED_TESSELLATION_MESH_PIPELINE *pPipeline) final {
+     ready_.wait(false, std::memory_order_acquire);
+     *pPipeline = {state_rasterization_, hull_reflection.NumOutputElement,
+@@ -228,8 +238,9 @@ private:
+ std::unique_ptr<MTLCompiledTessellationMeshPipeline>
+ CreateTessellationMeshPipeline(MTLD3D11Device *pDevice,
+                                MTL_GRAPHICS_PIPELINE_DESC *pDesc,
++                               bool low_priority,
+                                PipelineBinaryArchiveSink *archive_sink) {
+-  return std::make_unique<MTLCompiledTessellationPipelineImpl>(pDevice, pDesc, archive_sink);
++  return std::make_unique<MTLCompiledTessellationPipelineImpl>(pDevice, pDesc, low_priority, archive_sink);
+ }
+ 
+ } // namespace dxmt
+\ No newline at end of file
+diff --git a/src/d3d11/d3d11_resource.hpp b/src/d3d11/d3d11_resource.hpp
+index e728509735113ca27ae92e72c87caa585aa05c41..124e441715c607774a75b7530b78146c57450179 100644
+--- a/src/d3d11/d3d11_resource.hpp
++++ b/src/d3d11/d3d11_resource.hpp
+@@ -198,7 +198,7 @@ GetTexture(ID3D11Resource *pResource) {
+ 
+ /* IMTLD3D11ExportableTexture, aggregated into a texture resource (same lifetime rules as MTLDXGIResource) */
+ template <typename IResource>
+-class MTLD3D11ExportableTexture : public IMTLD3D11ExportableTexture {
++class MTLD3D11ExportableTexture : public IMTLD3D11ExportableTexture1 {
+ public:
+   MTLD3D11ExportableTexture(IResource *pResource, IMTLD3D11DeviceContext *pContext)
+       : resource_(pResource), context_(pContext) {}
+@@ -211,6 +211,11 @@ public:
+ 
+   HRESULT STDMETHODCALLTYPE
+   GetMetalTexture(UINT64 *pTexture, UINT64 *pSharedEvent, UINT64 *pSignalValue) final {
++    return GetMetalTextureEx(D3D11_EXPORT_NONE, pTexture, pSharedEvent, pSignalValue);
++  }
++
++  HRESULT STDMETHODCALLTYPE
++  GetMetalTextureEx(UINT Flags, UINT64 *pTexture, UINT64 *pSharedEvent, UINT64 *pSignalValue) final {
+     if (!pTexture)
+       return E_POINTER;
+     auto &texture = resource_->texture();
+@@ -220,7 +225,7 @@ public:
+     // render targets only; no consumer takes those)
+     if (texture->defersPixelFormatView())
+       return E_INVALIDARG;
+-    HRESULT hr = context_->FlushForExport(pSharedEvent, pSignalValue);
++    HRESULT hr = context_->FlushForExportEx(Flags, pSharedEvent, pSignalValue);
+     if (FAILED(hr))
+       return hr;
+     *pTexture = texture->current()->texture().handle;
+@@ -303,9 +308,9 @@ public:
+       }
+     }
+ 
+-    if (riid == __uuidof(IMTLD3D11ExportableTexture)) {
++    if (riid == __uuidof(IMTLD3D11ExportableTexture) || riid == __uuidof(IMTLD3D11ExportableTexture1)) {
+       if constexpr (tag::dimension == D3D11_RESOURCE_DIMENSION_TEXTURE2D) {
+-        *ppvObject = ref(&exportable);
++        *ppvObject = ref_and_cast<IMTLD3D11ExportableTexture1>(&exportable);
+         return S_OK;
+       }
+       return E_NOINTERFACE;
+diff --git a/src/dxmt/dxmt_pipeline_catalog.hpp b/src/dxmt/dxmt_pipeline_catalog.hpp
+index b8881052386cea1153f873133c7606b12c737f18..02c0f6cb2696ea585447d1c544c6faf22a13cc28 100644
+--- a/src/dxmt/dxmt_pipeline_catalog.hpp
++++ b/src/dxmt/dxmt_pipeline_catalog.hpp
+@@ -51,13 +51,20 @@ struct PipelineRecipe {
+   Sha1Digest vs_sha1{};
+   Sha1Digest ps_sha1{};
+   Sha1Digest il_sha1{};
++  Sha1Digest gs_sha1{};
++  Sha1Digest hs_sha1{};
++  Sha1Digest ds_sha1{};
+   uint8_t has_ps = 0;
+   uint8_t has_il = 0;
++  uint8_t has_gs = 0;
++  uint8_t has_ts = 0;
+   uint8_t num_color_attachments = 0;
+   uint8_t sample_count = 1;
+   uint8_t rasterization_enabled = 1;
+   uint8_t independent_blend_enable = 0;
+   uint8_t alpha_to_coverage_enable = 0;
++  uint8_t gs_strip_topology = 0;
++  uint8_t index_buffer_format = 0;
+   uint8_t reserved0 = 0;
+   uint32_t color_formats[8] = {};
+   uint32_t depth_stencil_format = 0;
+@@ -71,6 +78,11 @@ struct PipelineRecipe {
+   }
+ };
+ 
++static_assert(
++    sizeof(PipelineRecipe) ==
++    6 * sizeof(Sha1Digest) + 12 + 12 * sizeof(uint32_t) + 8 * sizeof(BlendTargetRecipe)
++);
++
+ struct PipelineRecipeHash {
+   size_t operator()(const PipelineRecipe &r) const noexcept {
+     const auto *p = reinterpret_cast<const uint8_t *>(&r);
+@@ -86,7 +98,7 @@ struct PipelineRecipeHash {
+ class PipelineCatalog {
+ public:
+   static constexpr uint32_t kMagic = 0x314F5350u; // "PSO1"
+-  static constexpr uint32_t kFormatVersion = 1;
++  static constexpr uint32_t kFormatVersion = 2;
+   static constexpr uint32_t kMaxRecipes = 16384;
+   static constexpr uint32_t kFlushBatch = 32;
+ 
+@@ -104,6 +116,10 @@ public:
+   isValidRecipe(const PipelineRecipe &r) noexcept {
+     if (r.num_color_attachments > 8 || r.sample_count == 0)
+       return false;
++    if (r.has_gs && r.has_ts)
++      return false;
++    if (r.index_buffer_format > 3)
++      return false;
+     const unsigned n_rt = r.independent_blend_enable ? 8u : 1u;
+     for (unsigned i = 0; i < n_rt; ++i) {
+       const auto &bt = r.blend_targets[i];
+@@ -243,6 +259,27 @@ public:
+     return collectReadyLocked(by_il_, sha1);
+   }
+ 
++  std::vector<PipelineRecipe>
++  onGeometryShaderLoaded(const Sha1Digest &sha1) {
++    std::lock_guard<dxmt::mutex> lock(mutex_);
++    loaded_gs_.insert(sha1);
++    return collectReadyLocked(by_gs_, sha1);
++  }
++
++  std::vector<PipelineRecipe>
++  onHullShaderLoaded(const Sha1Digest &sha1) {
++    std::lock_guard<dxmt::mutex> lock(mutex_);
++    loaded_hs_.insert(sha1);
++    return collectReadyLocked(by_hs_, sha1);
++  }
++
++  std::vector<PipelineRecipe>
++  onDomainShaderLoaded(const Sha1Digest &sha1) {
++    std::lock_guard<dxmt::mutex> lock(mutex_);
++    loaded_ds_.insert(sha1);
++    return collectReadyLocked(by_ds_, sha1);
++  }
++
+   bool
+   flush() {
+     std::lock_guard<dxmt::mutex> write_lock(write_mutex_);
+@@ -384,6 +421,12 @@ private:
+         by_ps_[r.ps_sha1].push_back(idx);
+       if (r.has_il)
+         by_il_[r.il_sha1].push_back(idx);
++      if (r.has_gs)
++        by_gs_[r.gs_sha1].push_back(idx);
++      if (r.has_ts) {
++        by_hs_[r.hs_sha1].push_back(idx);
++        by_ds_[r.ds_sha1].push_back(idx);
++      }
+     }
+     return true;
+   }
+@@ -407,6 +450,10 @@ private:
+         continue;
+       if (r.has_il && !loaded_il_.contains(r.il_sha1))
+         continue;
++      if (r.has_gs && !loaded_gs_.contains(r.gs_sha1))
++        continue;
++      if (r.has_ts && (!loaded_hs_.contains(r.hs_sha1) || !loaded_ds_.contains(r.ds_sha1)))
++        continue;
+       triggered_[idx] = 1;
+       ready.push_back(r);
+     }
+@@ -423,9 +470,15 @@ private:
+   std::unordered_map<Sha1Digest, std::vector<size_t>> by_vs_;
+   std::unordered_map<Sha1Digest, std::vector<size_t>> by_ps_;
+   std::unordered_map<Sha1Digest, std::vector<size_t>> by_il_;
++  std::unordered_map<Sha1Digest, std::vector<size_t>> by_gs_;
++  std::unordered_map<Sha1Digest, std::vector<size_t>> by_hs_;
++  std::unordered_map<Sha1Digest, std::vector<size_t>> by_ds_;
+   std::unordered_set<Sha1Digest> loaded_vs_;
+   std::unordered_set<Sha1Digest> loaded_ps_;
+   std::unordered_set<Sha1Digest> loaded_il_;
++  std::unordered_set<Sha1Digest> loaded_gs_;
++  std::unordered_set<Sha1Digest> loaded_hs_;
++  std::unordered_set<Sha1Digest> loaded_ds_;
+   uint32_t dirty_count_ = 0;
+   dxmt::mutex write_mutex_;
+   dxmt::condition_variable writer_cv_;
+diff --git a/src/dxmt/dxmt_resource_initializer.cpp b/src/dxmt/dxmt_resource_initializer.cpp
+index e941b9f7d517f810d20e4dbf926af2eb1af06e96..dcf008c961b670f8546378d901eb32e22da5fd86 100644
+--- a/src/dxmt/dxmt_resource_initializer.cpp
++++ b/src/dxmt/dxmt_resource_initializer.cpp
+@@ -523,7 +523,10 @@ ResourceInitializer::encode(WMT::CommandBuffer cmdbuf) {
+   auto clear_pass = clear_render_pass_head.next;
+   while (clear_pass) {
+     auto r = cmdbuf.renderCommandEncoder(clear_pass->info);
+-    r.endEncoding();
++    wmtcmd_render_nop end{};
++    end.type = WMTRenderCommandEndEncoding;
++    end.next.set(nullptr);
++    r.encodeCommands(&end);
+     clear_pass = clear_pass->next;
+   }
+ 
+diff --git a/src/winemetal/unix/cache.c b/src/winemetal/unix/cache.c
+index bf5a36023ae6c7c77af0d158693489fcabadf8f9..ccab06158a34e93f5ab4d895f4cc2ac22d0f2e78 100644
+--- a/src/winemetal/unix/cache.c
++++ b/src/winemetal/unix/cache.c
+@@ -1,9 +1,17 @@
+ #import <Foundation/Foundation.h>
++#include <errno.h>
+ #include <pthread.h>
++#include <pthread/qos.h>
++#include <stdlib.h>
++#include <time.h>
+ #include "sqlite3.h"
+ #define WINEMETAL_API
+ #include "../winemetal_thunks.h"
+ 
++#define CACHE_READER_POOL_SIZE 16
++#define CACHE_WRITER_BATCH_SIZE 64
++#define CACHE_WRITER_COALESCE_NS (100LL * 1000LL * 1000LL)
++
+ @interface CacheReader : NSObject
+ - (instancetype)initWithPath:(NSString *)path version:(uint64_t)version;
+ - (dispatch_data_t)get:(NSData *)key;
+@@ -14,11 +22,20 @@
+ - (void)set:(NSData *)key value:(dispatch_data_t)value;
+ @end
+ 
++typedef struct CacheReaderSlot {
++  sqlite3 *db;
++  sqlite3_stmt *stmt;
++  bool in_use;
++} CacheReaderSlot;
++
+ @interface CacheReader () {
+-  sqlite3 *_db;
+-  sqlite3_stmt *_stmt;
+-  pthread_mutex_t _lock;
+-  bool _lock_init;
++  NSString *_dbPath;
++  NSString *_sqlGet;
++  CacheReaderSlot _pool[CACHE_READER_POOL_SIZE];
++  int _pool_count;
++  pthread_mutex_t _pool_lock;
++  pthread_cond_t _pool_cond;
++  bool _sync_init;
+ }
+ @end
+ 
+@@ -42,6 +59,28 @@ resolve_cache_dir(NSString *path, bool path_is_file) {
+   return path;
+ }
+ 
++static bool
++open_reader_slot(const char *db_path, const char *sql_get, CacheReaderSlot *slot) {
++  sqlite3 *db = NULL;
++  sqlite3_stmt *stmt = NULL;
++  if (sqlite3_open_v2(db_path, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, NULL) != SQLITE_OK) {
++    if (db) {
++      NSLog(@"[CacheReader] Failed to open DB: %s", sqlite3_errmsg(db));
++      sqlite3_close(db);
++    }
++    return false;
++  }
++  sqlite3_busy_timeout(db, 2000);
++  if (sqlite3_prepare_v2(db, sql_get, -1, &stmt, NULL) != SQLITE_OK) {
++    NSLog(@"[CacheReader] Failed to prepare SELECT: %s", sqlite3_errmsg(db));
++    sqlite3_close(db);
++    return false;
++  }
++  slot->db = db;
++  slot->stmt = stmt;
++  return true;
++}
++
+ @implementation CacheReader
+ 
+ - (instancetype)initWithPath:(NSString *)path version:(uint64_t)version {
+@@ -52,65 +91,145 @@ resolve_cache_dir(NSString *path, bool path_is_file) {
+       [self release];
+       return nil;
+     }
+-    NSString *tableName = [NSString stringWithFormat:@"cache_%llu", version];
+-    if (sqlite3_open_v2([dbPath fileSystemRepresentation], &_db, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, NULL) !=
+-        SQLITE_OK) {
+-      NSLog(@"[CacheReader] Failed to open DB: %s", sqlite3_errmsg(_db));
+-      sqlite3_close(_db);
+-      _db = NULL;
++    _dbPath = [dbPath retain];
++    _sqlGet = [[NSString alloc] initWithFormat:@"SELECT value FROM cache_%llu WHERE key = ?;", version];
++    if (!open_reader_slot([_dbPath fileSystemRepresentation], _sqlGet.UTF8String, &_pool[0])) {
+       [self release];
+       return nil;
+     }
+-
+-    NSString *sqlGet = [NSString stringWithFormat:@"SELECT value FROM %@ WHERE key = ?;", tableName];
+-    if (sqlite3_prepare_v2(_db, sqlGet.UTF8String, -1, &_stmt, NULL) != SQLITE_OK) {
+-      NSLog(@"[CacheReader] Failed to prepare SELECT: %s", sqlite3_errmsg(_db));
+-      sqlite3_close(_db);
+-      _db = NULL;
+-      [self release];
+-      return nil;
+-    }
+-    pthread_mutex_init(&_lock, NULL);
+-    _lock_init = true;
++    _pool[0].in_use = false;
++    _pool_count = 1;
++    pthread_mutex_init(&_pool_lock, NULL);
++    pthread_cond_init(&_pool_cond, NULL);
++    _sync_init = true;
+   }
+   return self;
+ }
+ 
+ - (dispatch_data_t)get:(NSData *)key {
+-  pthread_mutex_lock(&_lock);
+-  sqlite3_reset(_stmt);
+-  sqlite3_clear_bindings(_stmt);
+-  sqlite3_bind_blob64(_stmt, 1, key.bytes, key.length, SQLITE_STATIC);
++  int idx = -1;
++  pthread_mutex_lock(&_pool_lock);
++  for (;;) {
++    for (int i = 0; i < _pool_count; ++i) {
++      if (!_pool[i].in_use && _pool[i].stmt != NULL) {
++        _pool[i].in_use = true;
++        idx = i;
++        break;
++      }
++    }
++    if (idx >= 0)
++      break;
++    if (_pool_count < CACHE_READER_POOL_SIZE) {
++      int new_idx = _pool_count++;
++      _pool[new_idx].db = NULL;
++      _pool[new_idx].stmt = NULL;
++      _pool[new_idx].in_use = true;
++      pthread_mutex_unlock(&_pool_lock);
++
++      CacheReaderSlot opened = {NULL, NULL, false};
++      bool ok = open_reader_slot([_dbPath fileSystemRepresentation], _sqlGet.UTF8String, &opened);
++
++      pthread_mutex_lock(&_pool_lock);
++      if (ok) {
++        _pool[new_idx].db = opened.db;
++        _pool[new_idx].stmt = opened.stmt;
++        idx = new_idx;
++        break;
++      }
++      _pool[new_idx].in_use = false;
++      continue;
++    }
++    pthread_cond_wait(&_pool_cond, &_pool_lock);
++  }
++  sqlite3_stmt *stmt = _pool[idx].stmt;
++  pthread_mutex_unlock(&_pool_lock);
++
++  sqlite3_reset(stmt);
++  sqlite3_clear_bindings(stmt);
++  sqlite3_bind_blob64(stmt, 1, key.bytes, key.length, SQLITE_STATIC);
+ 
+   dispatch_data_t result = nil;
+-  if (sqlite3_step(_stmt) == SQLITE_ROW) {
+-    const void *bytes = sqlite3_column_blob(_stmt, 0);
+-    int len = sqlite3_column_bytes(_stmt, 0);
++  if (sqlite3_step(stmt) == SQLITE_ROW) {
++    const void *bytes = sqlite3_column_blob(stmt, 0);
++    int len = sqlite3_column_bytes(stmt, 0);
+     result = dispatch_data_create(bytes, len, nil, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+   }
+-  sqlite3_reset(_stmt);
+-  pthread_mutex_unlock(&_lock);
++  sqlite3_reset(stmt);
++
++  pthread_mutex_lock(&_pool_lock);
++  _pool[idx].in_use = false;
++  pthread_cond_signal(&_pool_cond);
++  pthread_mutex_unlock(&_pool_lock);
+   return result;
+ }
+ 
+ - (void)dealloc {
+-  if (_lock_init)
+-    pthread_mutex_destroy(&_lock);
+-  if (_stmt)
+-    sqlite3_finalize(_stmt);
+-  if (_db)
+-    sqlite3_close(_db);
++  for (int i = 0; i < _pool_count; ++i) {
++    if (_pool[i].stmt)
++      sqlite3_finalize(_pool[i].stmt);
++    if (_pool[i].db)
++      sqlite3_close(_pool[i].db);
++  }
++  [_sqlGet release];
++  [_dbPath release];
++  if (_sync_init) {
++    pthread_cond_destroy(&_pool_cond);
++    pthread_mutex_destroy(&_pool_lock);
++  }
+   [super dealloc];
+ }
+ 
+ @end
+ 
++typedef struct CacheWriteItem {
++  NSData *key;
++  dispatch_data_t value;
++  struct CacheWriteItem *next;
++} CacheWriteItem;
++
+ @interface CacheWriter () {
+   sqlite3 *_db;
+   sqlite3_stmt *_stmt;
++  pthread_mutex_t _queue_lock;
++  pthread_cond_t _queue_cond;
++  CacheWriteItem *_head;
++  CacheWriteItem *_tail;
++  size_t _pending_count;
++  bool _stop;
++  bool _sync_init;
++  bool _thread_started;
++  pthread_t _writer_thread;
+ }
++- (void)flushBatchLockedFromThread;
+ @end
+ 
++static void
++write_one_entry(sqlite3 *db, sqlite3_stmt *stmt, NSData *key, dispatch_data_t value) {
++  sqlite3_reset(stmt);
++  sqlite3_clear_bindings(stmt);
++  sqlite3_bind_blob64(stmt, 1, key.bytes, key.length, SQLITE_STATIC);
++
++  const void *bytes = NULL;
++  size_t length = 0;
++  dispatch_data_t flat = dispatch_data_create_map(value, &bytes, &length);
++  sqlite3_bind_blob64(stmt, 2, bytes, length, SQLITE_STATIC);
++
++  if (sqlite3_step(stmt) != SQLITE_DONE) {
++    NSLog(@"[CacheWriter] Failed to insert: %s", sqlite3_errmsg(db));
++  }
++
++  dispatch_release(flat);
++  sqlite3_reset(stmt);
++}
++
++static void *
++cache_writer_thread_main(void *arg) {
++  pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
++  CacheWriter *writer = (CacheWriter *)arg;
++  [writer flushBatchLockedFromThread];
++  return NULL;
++}
++
+ @implementation CacheWriter
+ 
+ - (instancetype)initWithPath:(NSString *)path version:(uint64_t)version {
+@@ -146,6 +265,7 @@ resolve_cache_dir(NSString *path, bool path_is_file) {
+ 
+     sqlite3_exec(_db, "PRAGMA journal_mode=WAL;", NULL, NULL, NULL);
+     sqlite3_exec(_db, "PRAGMA synchronous=NORMAL;", NULL, NULL, NULL);
++    sqlite3_busy_timeout(_db, 5000);
+ 
+     NSString *tableName = [NSString stringWithFormat:@"cache_%llu", version];
+     NSString *sqlCreate = [NSString stringWithFormat:@"CREATE TABLE IF NOT EXISTS %@ ("
+@@ -170,29 +290,142 @@ resolve_cache_dir(NSString *path, bool path_is_file) {
+       [self release];
+       return nil;
+     }
++
++    pthread_mutex_init(&_queue_lock, NULL);
++    pthread_cond_init(&_queue_cond, NULL);
++    _sync_init = true;
++    if (pthread_create(&_writer_thread, NULL, cache_writer_thread_main, self) == 0) {
++      _thread_started = true;
++    }
+   }
+   return self;
+ }
+ 
+-- (void)set:(NSData *)key value:(dispatch_data_t)value {
+-  sqlite3_reset(_stmt);
+-  sqlite3_clear_bindings(_stmt);
+-  sqlite3_bind_blob64(_stmt, 1, key.bytes, key.length, SQLITE_STATIC);
++- (void)flushBatchLockedFromThread {
++  for (;;) {
++    CacheWriteItem *batch_head = NULL;
++    CacheWriteItem *batch_tail = NULL;
++    bool stopping = false;
+ 
+-  const void *bytes = NULL;
+-  size_t length = 0;
+-  dispatch_data_t flat = dispatch_data_create_map(value, &bytes, &length);
+-  sqlite3_bind_blob64(_stmt, 2, bytes, length, SQLITE_STATIC);
++    pthread_mutex_lock(&_queue_lock);
++    while (!_stop && _pending_count == 0) {
++      pthread_cond_wait(&_queue_cond, &_queue_lock);
++    }
++    if (!_stop && _pending_count > 0 && _pending_count < CACHE_WRITER_BATCH_SIZE) {
++      struct timespec ts;
++      clock_gettime(CLOCK_REALTIME, &ts);
++      ts.tv_nsec += CACHE_WRITER_COALESCE_NS;
++      if (ts.tv_nsec >= 1000000000LL) {
++        ts.tv_sec += ts.tv_nsec / 1000000000LL;
++        ts.tv_nsec %= 1000000000LL;
++      }
++      while (!_stop && _pending_count < CACHE_WRITER_BATCH_SIZE) {
++        int rc = pthread_cond_timedwait(&_queue_cond, &_queue_lock, &ts);
++        if (rc == ETIMEDOUT)
++          break;
++      }
++    }
++    stopping = _stop;
++    size_t popped = 0;
++    size_t limit = stopping ? SIZE_MAX : CACHE_WRITER_BATCH_SIZE;
++    while (_head && popped < limit) {
++      CacheWriteItem *item = _head;
++      _head = item->next;
++      if (!_head)
++        _tail = NULL;
++      item->next = NULL;
++      if (!batch_tail) {
++        batch_head = item;
++        batch_tail = item;
++      } else {
++        batch_tail->next = item;
++        batch_tail = item;
++      }
++      ++popped;
++      --_pending_count;
++    }
++    pthread_mutex_unlock(&_queue_lock);
++
++    if (!batch_head) {
++      if (stopping)
++        break;
++      continue;
++    }
++
++    @autoreleasepool {
++      bool in_tx = (sqlite3_exec(_db, "BEGIN IMMEDIATE;", NULL, NULL, NULL) == SQLITE_OK);
++      for (CacheWriteItem *item = batch_head; item;) {
++        CacheWriteItem *next = item->next;
++        write_one_entry(_db, _stmt, item->key, item->value);
++        [item->key release];
++        dispatch_release(item->value);
++        free(item);
++        item = next;
++      }
++      if (in_tx)
++        sqlite3_exec(_db, "COMMIT;", NULL, NULL, NULL);
++    }
++
++    if (stopping) {
++      pthread_mutex_lock(&_queue_lock);
++      bool empty = (_head == NULL);
++      pthread_mutex_unlock(&_queue_lock);
++      if (empty)
++        break;
++    }
++  }
++}
+ 
+-  if (sqlite3_step(_stmt) != SQLITE_DONE) {
+-    NSLog(@"[CacheWriter] Failed to insert: %s", sqlite3_errmsg(_db));
++- (void)set:(NSData *)key value:(dispatch_data_t)value {
++  if (!_thread_started) {
++    pthread_mutex_lock(&_queue_lock);
++    write_one_entry(_db, _stmt, key, value);
++    pthread_mutex_unlock(&_queue_lock);
++    return;
+   }
+ 
+-  dispatch_release(flat);
+-  sqlite3_reset(_stmt);
++  CacheWriteItem *item = (CacheWriteItem *)malloc(sizeof(CacheWriteItem));
++  if (!item)
++    return;
++  // _CacheWriter_set wraps transient buffers via initWithBytesNoCopy:... freeWhenDone:false.
++  item->key = [[NSData alloc] initWithBytes:key.bytes length:key.length];
++  item->value = value;
++  dispatch_retain(item->value);
++  item->next = NULL;
++
++  pthread_mutex_lock(&_queue_lock);
++  if (_tail) {
++    _tail->next = item;
++    _tail = item;
++  } else {
++    _head = item;
++    _tail = item;
++  }
++  ++_pending_count;
++  if (_pending_count == 1 || _pending_count >= CACHE_WRITER_BATCH_SIZE)
++    pthread_cond_signal(&_queue_cond);
++  pthread_mutex_unlock(&_queue_lock);
+ }
+ 
+ - (void)dealloc {
++  if (_thread_started) {
++    pthread_mutex_lock(&_queue_lock);
++    _stop = true;
++    pthread_cond_signal(&_queue_cond);
++    pthread_mutex_unlock(&_queue_lock);
++    pthread_join(_writer_thread, NULL);
++  }
++  while (_head) {
++    CacheWriteItem *next = _head->next;
++    [_head->key release];
++    dispatch_release(_head->value);
++    free(_head);
++    _head = next;
++  }
++  if (_sync_init) {
++    pthread_cond_destroy(&_queue_cond);
++    pthread_mutex_destroy(&_queue_lock);
++  }
+   if (_stmt)
+     sqlite3_finalize(_stmt);
+   if (_db)

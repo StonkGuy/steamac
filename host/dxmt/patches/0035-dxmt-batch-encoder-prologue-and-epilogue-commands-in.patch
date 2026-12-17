@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
 Date: Mon, 14 Dec 2026 21:10:19 +0100
-Subject: [PATCH 35/85] dxmt: batch encoder prologue and epilogue commands into
+Subject: [PATCH 35/92] dxmt: batch encoder prologue and epilogue commands into
  one encodeCommands call
 
 flushCommands() previously called encoder.waitForFence(), setVertexBuffer(), setFragmentBuffer(), setObjectBuffer(), setMeshBuffer(), encodeCommands(&cmd_head), and updateFence() as separate encodeCommands calls: ~15 calls per render pass (~445/frame for ~29 passes in VRChat), plus ~9/pass for compute and ~6/pass for blit. Each call crosses wmtr's request ring, object validation/leasing, and autorelease pool.

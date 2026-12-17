@@ -1,0 +1,1063 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 16:01:10 +0100
+Subject: [PATCH 92/92] dxmt,winemetal: snapshot RingBumpState blocks, guard
+ DSV clear folding, harden SQLite cache, and track residency epoch seq
+
+---
+ src/dxmt/dxmt_command.cpp             |   2 +
+ src/dxmt/dxmt_command_queue.cpp       |   2 +-
+ src/dxmt/dxmt_context.cpp             |  40 ++---
+ src/dxmt/dxmt_render_pass_opt.hpp     |  61 +++++++
+ src/dxmt/dxmt_residency.hpp           |  17 +-
+ src/dxmt/dxmt_ring_bump_allocator.hpp |  81 +++++++--
+ src/winemetal/unix/cache.c            | 183 +++++++++++---------
+ tests/regression/meson.build          |   1 +
+ tests/regression/track_a_opt.cpp      | 230 +++++++++++++++++++++++---
+ 9 files changed, 472 insertions(+), 145 deletions(-)
+
+diff --git a/src/dxmt/dxmt_command.cpp b/src/dxmt/dxmt_command.cpp
+index 6052542406e73edbfc74429ffc3ad0fe659f0322..afa756ab8efa54bd280cefdca8b4e527b06f93cc 100644
+--- a/src/dxmt/dxmt_command.cpp
++++ b/src/dxmt/dxmt_command.cpp
+@@ -195,6 +195,8 @@ DepthStencilBlitContext::copyFromBuffer(
+   auto height = depth_stencil->height(view);
+   auto &pass_info = *ctx_.startRenderPass(0b11, 0, 0, 0);
+   pass_info.clobbers_argbuf_bindings = true;
++  pass_info.depth_written = true;
++  pass_info.stencil_written = true;
+   auto &depth = pass_info.depth;
+   depth.attachment = ctx_.access<PipelineStage::Pixel>(depth_stencil, view, ResourceAccess::Write);
+   depth.depth_plane = 0;
+diff --git a/src/dxmt/dxmt_command_queue.cpp b/src/dxmt/dxmt_command_queue.cpp
+index 986aa04d5f49dcb86d1543548eb28794383d04bb..541c7d1c57cb98ebbe46862d12a0ea83ae055ceb 100644
+--- a/src/dxmt/dxmt_command_queue.cpp
++++ b/src/dxmt/dxmt_command_queue.cpp
+@@ -255,7 +255,7 @@ CommandQueue::CommitChunkInternal(CommandChunk &chunk, uint64_t seq) {
+   chunk.encode(chunk.attached_cmdbuf, this->argument_encoding_ctx);
+   if (residency_set.ptr()) {
+     if ((seq % 300) == 0)
+-      residency_set->advanceEpochAndEvict(cpu_coherent.signaledValue());
++      residency_set->advanceEpochAndEvict(cpu_coherent.signaledValue(), seq);
+     residency_set->commitBeforeCommandBuffer();
+   }
+   cmdbuf.commit();
+diff --git a/src/dxmt/dxmt_context.cpp b/src/dxmt/dxmt_context.cpp
+index 368d673d7388ee8eda56bd13005f96c434ef4611..fd245202ff179320f4562280afb086da552427b6 100644
+--- a/src/dxmt/dxmt_context.cpp
++++ b/src/dxmt/dxmt_context.cpp
+@@ -1360,7 +1360,8 @@ ArgumentEncodingContext::invalidatePendingStoreOnAccess(
+     TextureAllocation *allocation, unsigned slice_start, unsigned slice_end, unsigned mip_start, unsigned mip_end,
+     unsigned plane_mask
+ ) {
+-  if (!allocation || allocation->pendingStores.empty() || !plane_mask)
++  if (!allocation || allocation->pendingStores.empty() || !plane_mask ||
++      allocation->descriptor->textureType() == WMTTextureType3D)
+     return;
+   const unsigned mip_count = allocation->descriptor->miplevelCount();
+   for (unsigned s = slice_start; s < slice_end; ++s) {
+@@ -1391,7 +1392,8 @@ void
+ ArgumentEncodingContext::markPendingStoreResolved(
+     TextureAllocation *allocation, TextureViewKey src_view, uint64_t resolve_id
+ ) {
+-  if (!allocation || allocation->pendingStores.empty())
++  if (!allocation || allocation->pendingStores.empty() ||
++      allocation->descriptor->textureType() == WMTTextureType3D)
+     return;
+   const unsigned mip_count = allocation->descriptor->miplevelCount();
+   for (unsigned s = src_view.array_start; s < src_view.array_end; ++s) {
+@@ -1423,7 +1425,8 @@ ArgumentEncodingContext::downgradePendingStoreOnOverwrite(
+     TextureAllocation *allocation, TextureViewKey ov_view, unsigned plane_mask, uint32_t ov_width,
+     uint32_t ov_height, uint32_t ov_array_length, bool check_dimensions
+ ) {
+-  if (!allocation || allocation->pendingStores.empty() || !plane_mask)
++  if (!allocation || allocation->pendingStores.empty() || !plane_mask ||
++      allocation->descriptor->textureType() == WMTTextureType3D)
+     return;
+   const unsigned mip_count = allocation->descriptor->miplevelCount();
+   for (unsigned s = ov_view.array_start; s < ov_view.array_end; ++s) {
+@@ -2279,29 +2282,10 @@ ArgumentEncodingContext::checkEncoderRelation(
+         break;
+ 
+       if (clear->clear_dsv) {
+-        if (auto depth_attachment = isClearDepthSignatureMatched(clear, render)) {
+-          if (depth_attachment->load_action == WMTLoadActionLoad) {
+-            depth_attachment->clear_depth = clear->depth_stencil.first;
+-            depth_attachment->load_action = WMTLoadActionClear;
+-          }
+-          if (!(render->dsv_readonly_flags & 1)) {
+-            depth_attachment->store_action = WMTStoreActionStore;
+-            render->depth_written = true;
+-          }
+-          clear->clear_dsv &= ~1;
+-        }
+-        if (auto stencil_attachment = isClearStencilSignatureMatched(clear, render)) {
+-          if (stencil_attachment->load_action == WMTLoadActionLoad) {
+-            stencil_attachment->clear_stencil = clear->depth_stencil.second;
+-            stencil_attachment->load_action = WMTLoadActionClear;
+-          }
+-          if (!(render->dsv_readonly_flags & 2)) {
+-            stencil_attachment->store_action = WMTStoreActionStore;
+-            render->stencil_written = true;
+-          }
+-          clear->clear_dsv &= ~2;
+-        }
+-        if (clear->clear_dsv == 0) {
++        if (TryFoldClearDepthStencilIntoRender(
++                clear, render,
++                [this](ClearEncoderData *c, RenderEncoderData *r) { return isClearDepthSignatureMatched(c, r); },
++                [this](ClearEncoderData *c, RenderEncoderData *r) { return isClearStencilSignatureMatched(c, r); })) {
+           render->fence_update.merge(clear->fence_update);
+           render->fence_wait.merge(clear->fence_wait);
+           render->fence_wait.subtract(clear->fence_update);
+@@ -2563,7 +2547,7 @@ ArgumentEncodingContext::isClearColorSignatureMatched(ClearEncoderData *clear, R
+ 
+ RenderEncoderDepthAttachmentData *
+ ArgumentEncodingContext::isClearDepthSignatureMatched(ClearEncoderData *clear, RenderEncoderData *render) {
+-  if ((clear->clear_dsv & 1) == 0)
++  if ((clear->clear_dsv & 1) == 0 || (render->dsv_readonly_flags & 1) != 0)
+     return nullptr;
+   if (render->depth.attachment != clear->attachment)
+     return nullptr;
+@@ -2572,7 +2556,7 @@ ArgumentEncodingContext::isClearDepthSignatureMatched(ClearEncoderData *clear, R
+ 
+ RenderEncoderStencilAttachmentData *
+ ArgumentEncodingContext::isClearStencilSignatureMatched(ClearEncoderData *clear, RenderEncoderData *render) {
+-  if ((clear->clear_dsv & 2) == 0)
++  if ((clear->clear_dsv & 2) == 0 || (render->dsv_readonly_flags & 2) != 0)
+     return nullptr;
+   if (render->stencil.attachment != clear->attachment)
+     return nullptr;
+diff --git a/src/dxmt/dxmt_render_pass_opt.hpp b/src/dxmt/dxmt_render_pass_opt.hpp
+index 9c59845133a1e577f206a70b54feffe9858fed15..9630c16f3788da9d2e69e2ee3664dd53d51679e9 100644
+--- a/src/dxmt/dxmt_render_pass_opt.hpp
++++ b/src/dxmt/dxmt_render_pass_opt.hpp
+@@ -182,6 +182,67 @@ OptimizeClearToDiscard(ClearData *clear, const DiscardData *discard) {
+   return false;
+ }
+ 
++/**
++ * Folds a Clear depth/stencil encoder into a subsequent Render encoder only when
++ * every cleared plane in `clear->clear_dsv` matches a writable DSV plane.
++ * Read-only planes are never folded (they use WMTStoreActionDontCare), and a
++ * combined `clear_dsv == 3` clear is never partially folded so `clear->fence_update`
++ * is never dropped.
++ */
++template <typename ClearData, typename RenderData, typename DepthMatchFn, typename StencilMatchFn>
++inline bool
++TryFoldClearDepthStencilIntoRender(
++    ClearData *clear, RenderData *render, DepthMatchFn &&match_depth, StencilMatchFn &&match_stencil
++) {
++  if (!clear->clear_dsv || render->render_target_array_length != clear->array_length)
++    return false;
++
++  const bool need_depth = (clear->clear_dsv & 1) != 0;
++  const bool need_stencil = (clear->clear_dsv & 2) != 0;
++
++  auto *depth_attachment =
++      (need_depth && !(render->dsv_readonly_flags & 1)) ? match_depth(clear, render) : nullptr;
++  auto *stencil_attachment =
++      (need_stencil && !(render->dsv_readonly_flags & 2)) ? match_stencil(clear, render) : nullptr;
++
++  if ((need_depth && !depth_attachment) || (need_stencil && !stencil_attachment))
++    return false;
++
++  if (depth_attachment) {
++    if (depth_attachment->load_action == WMTLoadActionLoad) {
++      depth_attachment->clear_depth = clear->depth_stencil.first;
++      depth_attachment->load_action = WMTLoadActionClear;
++    }
++    depth_attachment->store_action = WMTStoreActionStore;
++    render->depth_written = true;
++    clear->clear_dsv &= ~1;
++  }
++  if (stencil_attachment) {
++    if (stencil_attachment->load_action == WMTLoadActionLoad) {
++      stencil_attachment->clear_stencil = clear->depth_stencil.second;
++      stencil_attachment->load_action = WMTLoadActionClear;
++    }
++    stencil_attachment->store_action = WMTStoreActionStore;
++    render->stencil_written = true;
++    clear->clear_dsv &= ~2;
++  }
++  return clear->clear_dsv == 0;
++}
++
++template <typename ClearData, typename RenderData>
++inline bool
++TryFoldClearDepthStencilIntoRender(ClearData *clear, RenderData *render) {
++  return TryFoldClearDepthStencilIntoRender(
++      clear, render,
++      [](ClearData *c, RenderData *r) {
++        return (!(r->dsv_readonly_flags & 1) && r->depth.attachment == c->attachment) ? &r->depth : nullptr;
++      },
++      [](ClearData *c, RenderData *r) {
++        return (!(r->dsv_readonly_flags & 2) && r->stencil.attachment == c->attachment) ? &r->stencil : nullptr;
++      }
++  );
++}
++
+ /**
+  * Safely applies OptimizeClearToDiscard between encoders[clear_idx] and
+  * encoders[discard_idx] while preserving Metal fence invariants (including
+diff --git a/src/dxmt/dxmt_residency.hpp b/src/dxmt/dxmt_residency.hpp
+index de2178aae2f66d56685ad7a99bc8e76caf962ef7..d8eb1dff506134868ecc9f6229c69aac688af39a 100644
+--- a/src/dxmt/dxmt_residency.hpp
++++ b/src/dxmt/dxmt_residency.hpp
+@@ -42,6 +42,7 @@ public:
+       std::lock_guard<dxmt::mutex> lock(mutex_);
+       pending_add_.clear();
+       tracked_.clear();
++      epoch_closing_seq_.clear();
+       evicting_ = false;
+       pending_removals_ = 0;
+       pending_removal_bytes_ = 0;
+@@ -219,16 +220,21 @@ public:
+   }
+ 
+   size_t
+-  advanceEpochAndEvict(uint64_t coherent_seq) {
++  advanceEpochAndEvict(uint64_t coherent_seq, uint64_t current_seq) {
+     std::lock_guard<dxmt::mutex> commit_lock(commit_mutex_);
+     std::vector<WMT::Allocation> evict_list;
+     std::vector<WMT::Allocation> adds;
+     {
+       std::lock_guard<dxmt::mutex> lock(mutex_);
+-      uint64_t new_epoch = current_epoch_.fetch_add(1, std::memory_order_acq_rel) + 1;
++      uint64_t old_epoch = current_epoch_.fetch_add(1, std::memory_order_acq_rel);
++      uint64_t new_epoch = old_epoch + 1;
++      epoch_closing_seq_[old_epoch] = current_seq;
+       if (new_epoch < 3)
+         return 0;
+       uint64_t cutoff_epoch = new_epoch - 1;
++      auto closing_it = epoch_closing_seq_.find(cutoff_epoch - 1);
++      if (closing_it == epoch_closing_seq_.end() || closing_it->second > coherent_seq)
++        return 0;
+       auto is_pending_add = [this](obj_handle_t handle) {
+         for (const auto &pending : pending_add_) {
+           if (pending.handle == handle)
+@@ -248,6 +254,12 @@ public:
+         }
+       }
+       min_resident_epoch_.store(cutoff_epoch, std::memory_order_release);
++      for (auto eit = epoch_closing_seq_.begin(); eit != epoch_closing_seq_.end();) {
++        if (eit->first < cutoff_epoch - 1)
++          eit = epoch_closing_seq_.erase(eit);
++        else
++          ++eit;
++      }
+       if (evict_list.empty())
+         return 0;
+       evicting_ = true;
+@@ -379,6 +391,7 @@ private:
+   ResidencyBudget budget_{};
+   std::vector<WMT::Allocation> pending_add_;
+   std::unordered_map<obj_handle_t, TrackedEntry> tracked_;
++  std::unordered_map<uint64_t, uint64_t> epoch_closing_seq_;
+   std::atomic<uint64_t> current_epoch_{1};
+   std::atomic<uint64_t> min_resident_epoch_{1};
+   bool evicting_ = false;
+diff --git a/src/dxmt/dxmt_ring_bump_allocator.hpp b/src/dxmt/dxmt_ring_bump_allocator.hpp
+index 63e64e51bcf5324fda730ba9997242c0bb7f0fe2..53b6a1b126008409ad91143131b4c1cc52d9c29a 100644
+--- a/src/dxmt/dxmt_ring_bump_allocator.hpp
++++ b/src/dxmt/dxmt_ring_bump_allocator.hpp
+@@ -115,14 +115,24 @@ constexpr size_t kStagingBlockSizeForDeferredContext = 0x200000; // 2MB
+ constexpr size_t kStagingBlockLifetime = 60;
+ 
+ template <typename Allocator, size_t BlockSize = kStagingBlockSize, class mutex = dxmt::mutex> class RingBumpState {
++  template <typename B>
++  static auto
++  make_snapshot(const B &block) noexcept {
++    if constexpr (requires { block.snapshot(); }) {
++      return block.snapshot();
++    } else {
++      return block;
++    }
++  }
+ 
+ public:
++  using BlockResult = decltype(make_snapshot(std::declval<const typename Allocator::Block &>()));
+ 
+   static constexpr size_t block_size = BlockSize;
+ 
+   RingBumpState(Allocator &&allocator) : allocator_(std::move(allocator)) {}
+ 
+-  std::pair<typename Allocator::Block &, uint64_t>
++  std::pair<BlockResult, uint64_t>
+   allocate(uint64_t seq_id, uint64_t coherent_id, size_t size, size_t alignment);
+ 
+   void free_blocks(uint64_t coherent_id);
+@@ -161,17 +171,16 @@ private:
+ 
+   Allocation *allocate_or_reuse_block(uint64_t seq_id, uint64_t coherent_id, size_t block_size);
+ 
+-  std::pair<typename Allocator::Block &, uint64_t>
++  std::pair<BlockResult, uint64_t>
+   suballocate(Allocation &allocation, size_t size, size_t alignment) {
+     auto offset = align(allocation.allocated_size, alignment);
+     allocation.allocated_size = offset + size;
+-    return {allocation.block, offset};
++    return {make_snapshot(allocation.block), offset};
+   };
+ 
+   std::deque<Allocation> fifo;
+   mutex mutex_;
+   Allocator allocator_;
+-  typename Allocator::Block invalid_block_{};
+ };
+ 
+ class GpuPrivateBufferBlockAllocator {
+@@ -185,7 +194,17 @@ public:
+   class Block {
+   public:
+     WMT::Reference<WMT::Buffer> buffer;
+-    uint64_t gpu_address;
++    uint64_t gpu_address = 0;
++
++    struct BlockView {
++      WMT::Buffer buffer{};
++      uint64_t gpu_address = 0;
++
++      bool
++      is_valid() const noexcept {
++        return bool(buffer);
++      }
++    };
+ 
+     Block() = default;
+     Block(const Block &copy) = delete;
+@@ -193,6 +212,11 @@ public:
+     Block &operator=(const Block &) = delete;
+     Block &operator=(Block &&move) = default;
+ 
++    BlockView
++    snapshot() const noexcept {
++      return {buffer, gpu_address};
++    }
++
+     bool
+     is_valid() const noexcept {
+       return bool(buffer);
+@@ -224,11 +248,23 @@ public:
+   class Block {
+   public:
+     WMT::Reference<WMT::Buffer> buffer;
+-    uint64_t gpu_address;
+-    void *mapped_address;
++    uint64_t gpu_address = 0;
++    void *mapped_address = nullptr;
+     /* the memory placed under the buffer (freed with the block); mapped_address is what newBuffer
+        returned for CPU access, which a unix side may back with other memory than the placed one */
+-    void *placed_address;
++    void *placed_address = nullptr;
++
++    struct BlockView {
++      WMT::Buffer buffer{};
++      uint64_t gpu_address = 0;
++      void *mapped_address = nullptr;
++      void *placed_address = nullptr;
++
++      bool
++      is_valid() const noexcept {
++        return bool(buffer);
++      }
++    };
+ 
+     ~Block() {
+       buffer = nullptr;
+@@ -256,10 +292,12 @@ public:
+     operator=(Block &&move) noexcept {
+       if (this == &move)
+         return *this;
+-      buffer = std::move(move.buffer);
++      buffer = nullptr;
+       if (placed_address) {
+         wsi::aligned_free(placed_address);
++        placed_address = nullptr;
+       }
++      buffer = std::move(move.buffer);
+       gpu_address = move.gpu_address;
+       mapped_address = move.mapped_address;
+       placed_address = move.placed_address;
+@@ -269,6 +307,11 @@ public:
+       return *this;
+     };
+ 
++    BlockView
++    snapshot() const noexcept {
++      return {buffer, gpu_address, mapped_address, placed_address};
++    }
++
+     bool
+     is_valid() const noexcept {
+       return bool(buffer);
+@@ -321,7 +364,16 @@ class HostBufferBlockAllocator {
+ public:
+   class Block {
+   public:
+-    void *ptr;
++    void *ptr = nullptr;
++
++    struct BlockView {
++      void *ptr = nullptr;
++
++      bool
++      is_valid() const noexcept {
++        return ptr != nullptr;
++      }
++    };
+ 
+     Block() = default;
+ 
+@@ -349,6 +401,11 @@ public:
+       }
+     };
+ 
++    BlockView
++    snapshot() const noexcept {
++      return {ptr};
++    }
++
+     bool
+     is_valid() const noexcept {
+       return ptr != nullptr;
+@@ -364,7 +421,7 @@ public:
+ };
+ 
+ template <typename Allocator, size_t BlockSize, class mutex>
+-std::pair<typename Allocator::Block &, uint64_t>
++std::pair<typename RingBumpState<Allocator, BlockSize, mutex>::BlockResult, uint64_t>
+ RingBumpState<Allocator, BlockSize, mutex>::allocate(
+     uint64_t seq_id, uint64_t coherent_id, size_t size, size_t alignment
+ ) {
+@@ -382,7 +439,7 @@ RingBumpState<Allocator, BlockSize, mutex>::allocate(
+       )) {
+     return suballocate(*alloc, size, alignment);
+   }
+-  return {invalid_block_, 0};
++  return {BlockResult{}, 0};
+ };
+ 
+ template <typename Allocator, size_t BlockSize, class mutex>
+diff --git a/src/winemetal/unix/cache.c b/src/winemetal/unix/cache.c
+index ccab06158a34e93f5ab4d895f4cc2ac22d0f2e78..30bd5945a4f29b3a52cb41fe191dabc2023780e3 100644
+--- a/src/winemetal/unix/cache.c
++++ b/src/winemetal/unix/cache.c
+@@ -33,6 +33,7 @@ typedef struct CacheReaderSlot {
+   NSString *_sqlGet;
+   CacheReaderSlot _pool[CACHE_READER_POOL_SIZE];
+   int _pool_count;
++  int _opening_count;
+   pthread_mutex_t _pool_lock;
+   pthread_cond_t _pool_cond;
+   bool _sync_init;
+@@ -107,59 +108,69 @@ open_reader_slot(const char *db_path, const char *sql_get, CacheReaderSlot *slot
+ }
+ 
+ - (dispatch_data_t)get:(NSData *)key {
+-  int idx = -1;
+-  pthread_mutex_lock(&_pool_lock);
+-  for (;;) {
+-    for (int i = 0; i < _pool_count; ++i) {
+-      if (!_pool[i].in_use && _pool[i].stmt != NULL) {
+-        _pool[i].in_use = true;
+-        idx = i;
+-        break;
++  dispatch_data_t result = nil;
++  @autoreleasepool {
++    int idx = -1;
++    bool open_failed = false;
++    pthread_mutex_lock(&_pool_lock);
++    for (;;) {
++      for (int i = 0; i < _pool_count; ++i) {
++        if (!_pool[i].in_use && _pool[i].stmt != NULL) {
++          _pool[i].in_use = true;
++          idx = i;
++          break;
++        }
+       }
+-    }
+-    if (idx >= 0)
+-      break;
+-    if (_pool_count < CACHE_READER_POOL_SIZE) {
+-      int new_idx = _pool_count++;
+-      _pool[new_idx].db = NULL;
+-      _pool[new_idx].stmt = NULL;
+-      _pool[new_idx].in_use = true;
+-      pthread_mutex_unlock(&_pool_lock);
+-
+-      CacheReaderSlot opened = {NULL, NULL, false};
+-      bool ok = open_reader_slot([_dbPath fileSystemRepresentation], _sqlGet.UTF8String, &opened);
+-
+-      pthread_mutex_lock(&_pool_lock);
+-      if (ok) {
+-        _pool[new_idx].db = opened.db;
+-        _pool[new_idx].stmt = opened.stmt;
+-        idx = new_idx;
++      if (idx >= 0)
+         break;
++      if (!open_failed && (_pool_count + _opening_count) < CACHE_READER_POOL_SIZE) {
++        ++_opening_count;
++        pthread_mutex_unlock(&_pool_lock);
++
++        CacheReaderSlot opened = {NULL, NULL, false};
++        bool ok = open_reader_slot([_dbPath fileSystemRepresentation], _sqlGet.UTF8String, &opened);
++
++        pthread_mutex_lock(&_pool_lock);
++        --_opening_count;
++        if (ok && _pool_count < CACHE_READER_POOL_SIZE) {
++          idx = _pool_count++;
++          _pool[idx].db = opened.db;
++          _pool[idx].stmt = opened.stmt;
++          _pool[idx].in_use = true;
++          break;
++        }
++        if (ok) {
++          if (opened.stmt)
++            sqlite3_finalize(opened.stmt);
++          if (opened.db)
++            sqlite3_close(opened.db);
++        } else {
++          open_failed = true;
++        }
++        pthread_cond_broadcast(&_pool_cond);
++        continue;
+       }
+-      _pool[new_idx].in_use = false;
+-      continue;
++      pthread_cond_wait(&_pool_cond, &_pool_lock);
+     }
+-    pthread_cond_wait(&_pool_cond, &_pool_lock);
+-  }
+-  sqlite3_stmt *stmt = _pool[idx].stmt;
+-  pthread_mutex_unlock(&_pool_lock);
++    sqlite3_stmt *stmt = _pool[idx].stmt;
++    pthread_mutex_unlock(&_pool_lock);
+ 
+-  sqlite3_reset(stmt);
+-  sqlite3_clear_bindings(stmt);
+-  sqlite3_bind_blob64(stmt, 1, key.bytes, key.length, SQLITE_STATIC);
++    sqlite3_reset(stmt);
++    sqlite3_clear_bindings(stmt);
++    sqlite3_bind_blob64(stmt, 1, key.bytes, key.length, SQLITE_STATIC);
+ 
+-  dispatch_data_t result = nil;
+-  if (sqlite3_step(stmt) == SQLITE_ROW) {
+-    const void *bytes = sqlite3_column_blob(stmt, 0);
+-    int len = sqlite3_column_bytes(stmt, 0);
+-    result = dispatch_data_create(bytes, len, nil, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+-  }
+-  sqlite3_reset(stmt);
++    if (sqlite3_step(stmt) == SQLITE_ROW) {
++      const void *bytes = sqlite3_column_blob(stmt, 0);
++      int len = sqlite3_column_bytes(stmt, 0);
++      result = dispatch_data_create(bytes, len, nil, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
++    }
++    sqlite3_reset(stmt);
+ 
+-  pthread_mutex_lock(&_pool_lock);
+-  _pool[idx].in_use = false;
+-  pthread_cond_signal(&_pool_cond);
+-  pthread_mutex_unlock(&_pool_lock);
++    pthread_mutex_lock(&_pool_lock);
++    _pool[idx].in_use = false;
++    pthread_cond_signal(&_pool_cond);
++    pthread_mutex_unlock(&_pool_lock);
++  }
+   return result;
+ }
+ 
+@@ -362,8 +373,12 @@ cache_writer_thread_main(void *arg) {
+         free(item);
+         item = next;
+       }
+-      if (in_tx)
+-        sqlite3_exec(_db, "COMMIT;", NULL, NULL, NULL);
++      if (in_tx) {
++        if (sqlite3_exec(_db, "COMMIT;", NULL, NULL, NULL) != SQLITE_OK) {
++          NSLog(@"[CacheWriter] Failed to commit transaction: %s", sqlite3_errmsg(_db));
++          sqlite3_exec(_db, "ROLLBACK;", NULL, NULL, NULL);
++        }
++      }
+     }
+ 
+     if (stopping) {
+@@ -437,42 +452,50 @@ cache_writer_thread_main(void *arg) {
+ 
+ int
+ _CacheReader_alloc_init(void *obj) {
+-  struct unixcall_cache_alloc_init *params = obj;
+-  NSString *path = [[NSString alloc] initWithCString:params->path.ptr encoding:NSUTF8StringEncoding];
+-  params->ret_cache = (obj_handle_t)[[CacheReader alloc] initWithPath:path version:params->version];
+-  [path release];
+-  return 0;
++  @autoreleasepool {
++    struct unixcall_cache_alloc_init *params = obj;
++    NSString *path = [[NSString alloc] initWithCString:params->path.ptr encoding:NSUTF8StringEncoding];
++    params->ret_cache = (obj_handle_t)[[CacheReader alloc] initWithPath:path version:params->version];
++    [path release];
++    return 0;
++  }
+ }
+ 
+ int
+ _CacheReader_get(void *obj) {
+-  struct unixcall_cache_get *params = obj;
+-  NSData *key =
+-      [[NSData alloc] initWithBytesNoCopy:(void *)params->key.ptr length:params->key_length freeWhenDone:false];
+-  CacheReader *reader = (CacheReader *)params->cache;
+-  params->ret_data = (obj_handle_t)[reader get:key];
+-  [key release];
+-  return 0;
++  @autoreleasepool {
++    struct unixcall_cache_get *params = obj;
++    NSData *key =
++        [[NSData alloc] initWithBytesNoCopy:(void *)params->key.ptr length:params->key_length freeWhenDone:false];
++    CacheReader *reader = (CacheReader *)params->cache;
++    params->ret_data = (obj_handle_t)[reader get:key];
++    [key release];
++    return 0;
++  }
+ }
+ 
+ int
+ _CacheWriter_alloc_init(void *obj) {
+-  struct unixcall_cache_alloc_init *params = obj;
+-  NSString *path = [[NSString alloc] initWithCString:params->path.ptr encoding:NSUTF8StringEncoding];
+-  params->ret_cache = (obj_handle_t)[[CacheWriter alloc] initWithPath:path version:params->version];
+-  [path release];
+-  return 0;
++  @autoreleasepool {
++    struct unixcall_cache_alloc_init *params = obj;
++    NSString *path = [[NSString alloc] initWithCString:params->path.ptr encoding:NSUTF8StringEncoding];
++    params->ret_cache = (obj_handle_t)[[CacheWriter alloc] initWithPath:path version:params->version];
++    [path release];
++    return 0;
++  }
+ }
+ 
+ int
+ _CacheWriter_set(void *obj) {
+-  struct unixcall_cache_set *params = obj;
+-  NSData *key =
+-      [[NSData alloc] initWithBytesNoCopy:(void *)params->key.ptr length:params->key_length freeWhenDone:false];
+-  CacheWriter *writer = (CacheWriter *)params->cache;
+-  [writer set:key value:(dispatch_data_t)params->value_data];
+-  [key release];
+-  return 0;
++  @autoreleasepool {
++    struct unixcall_cache_set *params = obj;
++    NSData *key =
++        [[NSData alloc] initWithBytesNoCopy:(void *)params->key.ptr length:params->key_length freeWhenDone:false];
++    CacheWriter *writer = (CacheWriter *)params->cache;
++    [writer set:key value:(dispatch_data_t)params->value_data];
++    [key release];
++    return 0;
++  }
+ }
+ 
+ #ifndef DXMT_NO_PRIVATE_API
+@@ -482,13 +505,15 @@ extern NSString* MTLGetShaderCachePath();
+ 
+ int
+ _WMTSetMetalShaderCachePath(void *obj) {
+-  struct unixcall_setmetalcachepath *params = obj;
+-  NSString *path = [[NSString alloc] initWithCString:params->path.ptr encoding:NSUTF8StringEncoding];
+-  NSString *resolved_path = resolve_cache_dir(path, false);
+-  MTLSetShaderCachePath(resolved_path);
+-  params->ret_success = [MTLGetShaderCachePath() isEqualToString:resolved_path];
+-  [path release];
+-  return 0;
++  @autoreleasepool {
++    struct unixcall_setmetalcachepath *params = obj;
++    NSString *path = [[NSString alloc] initWithCString:params->path.ptr encoding:NSUTF8StringEncoding];
++    NSString *resolved_path = resolve_cache_dir(path, false);
++    MTLSetShaderCachePath(resolved_path);
++    params->ret_success = [MTLGetShaderCachePath() isEqualToString:resolved_path];
++    [path release];
++    return 0;
++  }
+ }
+ 
+ #else
+diff --git a/tests/regression/meson.build b/tests/regression/meson.build
+index 9adeafc1df1db4556dc0a1bc09d3c5200317d36a..f042417b82145089a5c7955e8b7c9e48e12c9249 100644
+--- a/tests/regression/meson.build
++++ b/tests/regression/meson.build
+@@ -147,6 +147,7 @@ test('track-a-opt', executable('track-a-opt',
+        meson.current_source_dir() / '../../src/d3d11/d3d11_context_impl.cpp',
+        meson.current_source_dir() / '../../src/d3d11/d3d11_context_imm.cpp',
+        meson.current_source_dir() / '../../src/dxmt/dxmt_command_queue.cpp',
++       meson.current_source_dir() / '../../src/dxmt/dxmt_command.cpp',
+      ], timeout: 30)
+ if host_machine.system() == 'darwin' and add_languages('objcpp', required: false, native: false)
+   metal_dep = dependency('appleframeworks', modules: ['Metal', 'Foundation'])
+diff --git a/tests/regression/track_a_opt.cpp b/tests/regression/track_a_opt.cpp
+index 60d0fb040f9cfde5e56d811e70a9ffae9b4a556f..d39bf7c4d02c26834c6ea6dd63b479f1d1f33cab 100644
+--- a/tests/regression/track_a_opt.cpp
++++ b/tests/regression/track_a_opt.cpp
+@@ -4,6 +4,7 @@
+ #include "../../src/dxmt/dxmt_deptrack.hpp"
+ #include "../../src/dxmt/dxmt_dynamic.hpp"
+ #include "../../src/dxmt/dxmt_pipeline_catalog.hpp"
++#include "../../src/dxmt/dxmt_render_pass_opt.hpp"
+ #include "../../src/dxmt/dxmt_residency.hpp"
+ #include "../../src/dxmt/dxmt_resource_initializer.hpp"
+ #include "../../src/dxmt/dxmt_ring_bump_allocator.hpp"
+@@ -23,6 +24,7 @@
+ #include <fstream>
+ #include <iterator>
+ #include <string>
++#include <thread>
+ #include <type_traits>
+ #include <unordered_map>
+ #include <unordered_set>
+@@ -46,10 +48,12 @@ struct MockObj {
+   uint32_t refcount = 1;
+   uint64_t gpu_address = 0;
+   std::vector<uint8_t> storage;
++  void *placed_ptr = nullptr;
+ };
+ 
+ static uint64_t g_next_handle = 1000;
+ static std::unordered_map<obj_handle_t, MockObj> g_objs;
++static std::unordered_map<void *, obj_handle_t> g_placed_buffers;
+ static std::unordered_map<obj_handle_t, uint64_t> g_event_signaled;
+ static std::unordered_map<obj_handle_t, std::unordered_set<obj_handle_t>> g_staged_residency;
+ static std::unordered_map<obj_handle_t, std::unordered_set<obj_handle_t>> g_committed_residency;
+@@ -124,6 +128,8 @@ aligned_malloc(size_t size, size_t alignment) {
+ 
+ void
+ aligned_free(void *ptr) {
++  if (ptr)
++    assert(!g_placed_buffers.contains(ptr));
+   std::free(ptr);
+ }
+ 
+@@ -148,7 +154,10 @@ NSObject_release(obj_handle_t obj) {
+     return;
+   assert(it->second.refcount > 0);
+   if (--it->second.refcount == 0) {
+-    if (it->second.kind == ObjKind::Buffer && g_live_zero_buffers > 0 && it->second.storage.empty())
++    if (it->second.placed_ptr)
++      g_placed_buffers.erase(it->second.placed_ptr);
++    if (it->second.kind == ObjKind::Buffer && g_live_zero_buffers > 0 && it->second.storage.empty() &&
++        !it->second.placed_ptr)
+       --g_live_zero_buffers;
+     g_objs.erase(it);
+   }
+@@ -232,6 +241,8 @@ MTLDevice_newBuffer(obj_handle_t, struct WMTBufferInfo *info) {
+   obj_handle_t h = alloc_obj(ObjKind::Buffer);
+   auto &o = g_objs.at(h);
+   if (info->memory.ptr) {
++    o.placed_ptr = info->memory.ptr;
++    g_placed_buffers[o.placed_ptr] = h;
+     info->gpu_address = o.gpu_address;
+   } else if ((info->options & 0xf0u) != WMTResourceStorageModePrivate) {
+     o.storage.assign(static_cast<size_t>(info->length), 0);
+@@ -461,30 +472,111 @@ test_ring_bump_and_idle_trimming() {
+ 
+   WMT::Device dev(alloc_obj(ObjKind::Queue));
+ 
+-  // RingBumpState: MRU reuse + oversized eviction + sweep keeping at most 1 warm block.
++  // RingBumpState: value snapshot isolation across concurrent free_blocks(),
++  // MRU reuse, oversized eviction, sweep keeping at most 1 warm block, and
++  // StagingBufferBlockAllocator::Block::operator= release ordering.
+   {
+     RingBumpState<StagingBufferBlockAllocator, 4096> ring(
+         StagingBufferBlockAllocator(dev, WMTResourceStorageModeShared, false)
+     );
+     auto [b1, o1] = ring.allocate(1, 0, 3000, 16);
+-    auto [b2, o2] = ring.allocate(2, 0, 3000, 16);
+-    auto [b3, o3] = ring.allocate(3, 0, 3000, 16);
++    auto [b2, o2] = ring.allocate(2, 0, 5000, 16); // oversized in middle of deque
++    auto [b3, o3] = ring.allocate(5, 0, 3000, 16); // live at back()
+     obj_handle_t h3 = b3.buffer.handle;
++    void *m3 = b3.mapped_address;
+     assert(b1.buffer.handle != b2.buffer.handle && b2.buffer.handle != h3);
+-    // MRU reuse when coherent_id == 3 picks b3 (most recently used at back).
+-    auto [reused, roff] = ring.allocate(4, 3, 3000, 16);
+-    assert(reused.buffer.handle == h3 && roff == 0);
++    // Erasing interior element b2 shifts fifo.back(); value snapshot b3 must remain intact!
++    ring.free_blocks(2);
++    assert(b3.buffer.handle == h3 && b3.mapped_address == m3 && o3 == 0);
++
+     // Oversized block is dropped immediately on free_blocks when coherent.
+-    auto [big, boff] = ring.allocate(5, 3, 8192, 16);
++    auto [big, boff] = ring.allocate(6, 5, 8192, 16);
+     obj_handle_t big_h = big.buffer.handle;
+     assert(boff == 0);
+-    ring.free_blocks(5);
++    ring.free_blocks(6);
+     assert(g_objs.find(big_h) == g_objs.end());
++    // MRU reuse when coherent_id == 6 picks remaining standard block at back.
++    auto [reused, roff] = ring.allocate(7, 6, 3000, 16);
++    assert(reused.buffer.handle == h3 && roff == 0);
+     // Idle > 60 chunks sweeps extra blocks down to at most 1 warm block.
+-    ring.free_blocks(5 + 62);
++    ring.free_blocks(7 + 62);
+     ring.free_blocks(~0ull);
+   }
+ 
++  // StagingBufferBlockAllocator::Block::operator= releases MTLBuffer strictly before aligned_free(placed_address).
++  {
++    StagingBufferBlockAllocator placed_alloc(dev, WMTResourceStorageModeShared, true);
++    auto blk_a = placed_alloc.allocate(1024);
++    auto blk_b = placed_alloc.allocate(1024);
++    void *old_placed = blk_a.placed_address;
++    assert(old_placed != nullptr && g_placed_buffers.contains(old_placed));
++    blk_a = std::move(blk_b);
++    assert(!g_placed_buffers.contains(old_placed));
++  }
++
++  // Multi-threaded RingBumpState allocate() vs concurrent free_blocks() interior deque erasures.
++  {
++    struct ConcurrentSnapAlloc {
++      struct Block {
++        std::vector<uint8_t> *buf = nullptr;
++        uint64_t id = 0;
++        struct BlockView {
++          uint8_t *data = nullptr;
++          uint64_t id = 0;
++          bool is_valid() const noexcept { return data != nullptr; }
++        };
++        Block() = default;
++        explicit Block(size_t sz, uint64_t bid) : buf(new std::vector<uint8_t>(sz, 0)), id(bid) {}
++        Block(const Block &) = delete;
++        Block &operator=(const Block &) = delete;
++        Block(Block &&o) noexcept : buf(o.buf), id(o.id) {
++          o.buf = nullptr;
++          o.id = 0;
++        }
++        Block &operator=(Block &&o) noexcept {
++          if (this != &o) {
++            delete buf;
++            buf = o.buf;
++            id = o.id;
++            o.buf = nullptr;
++            o.id = 0;
++          }
++          return *this;
++        }
++        ~Block() { delete buf; }
++        BlockView snapshot() const noexcept { return {buf ? buf->data() : nullptr, id}; }
++        bool is_valid() const noexcept { return buf != nullptr; }
++      };
++      std::atomic<uint64_t> *next_id = nullptr;
++      Block allocate(size_t sz) { return Block(sz, next_id->fetch_add(1, std::memory_order_relaxed)); }
++    };
++
++    std::atomic<uint64_t> alloc_id{1};
++    RingBumpState<ConcurrentSnapAlloc, 64> mt_ring{ConcurrentSnapAlloc{&alloc_id}};
++    std::atomic<uint64_t> prod_seq{1};
++    std::atomic<bool> done{false};
++    std::thread reaper([&]() {
++      while (!done.load(std::memory_order_acquire)) {
++        uint64_t cur = prod_seq.load(std::memory_order_acquire);
++        if (cur > 8)
++          mt_ring.free_blocks(cur - 8);
++        std::this_thread::yield();
++      }
++    });
++    for (uint64_t s = 1; s <= 400; ++s) {
++      size_t req = (s % 5 == 0) ? 96 : 48; // mix standard and oversized blocks to force interior erases
++      uint64_t cur = prod_seq.load(std::memory_order_relaxed);
++      uint64_t coh = cur > 10 ? cur - 10 : 0;
++      auto [snap, off] = mt_ring.allocate(s, coh, req, 16);
++      assert(snap.is_valid() && snap.data != nullptr && snap.id != 0);
++      snap.data[off] = static_cast<uint8_t>(s & 0xffu);
++      prod_seq.store(s, std::memory_order_release);
++    }
++    done.store(true, std::memory_order_release);
++    reaper.join();
++    mt_ring.free_blocks(~0ull);
++  }
++
+   // StagingResource & DynamicBuffer & RenamableTexturePool idle trimming (> 120).
+   {
+     Rc<StagingResource> stg = new StagingResource(dev, 1024, 1024, 1024);
+@@ -584,40 +676,123 @@ test_residency_lru_eviction() {
+   tracker->commit();
+   assert(tracker->residentBytes() == 9216);
+ 
+-  // Epoch 1 -> 2 (cutoff 1; nothing < 1 evicted).
+-  assert(tracker->advanceEpochAndEvict(10) == 0);
++  // Epoch 1 -> 2, closing epoch 1 at current_seq = 10.
++  assert(tracker->advanceEpochAndEvict(10, 10) == 0);
+   // Touch hot in epoch 2.
+   assert(alloc_hot->refreshResidencyEpoch(tracker.ptr(), 20));
+   assert(!alloc_cold->isResidentInCurrentEpoch(tracker.ptr()));
+   assert(alloc_hot->isResidentInCurrentEpoch(tracker.ptr()));
+ 
+-  // Epoch 2 -> 3 with coherent_seq = 5 (too low for seq 10): cold not yet evicted!
+-  assert(tracker->advanceEpochAndEvict(5) == 0);
+-  // Advance epoch 3 -> 4 with coherent_seq = 25: cold (epoch 1 < 3, seq 10 <= 25) is evicted, hot (epoch 2? wait: 2 < 3 also evicted unless touched in 3)
+-  // Re-touch hot in epoch 3 first so only cold is stale!
+-  assert(alloc_hot->refreshResidencyEpoch(tracker.ptr(), 22));
+-  assert(tracker->advanceEpochAndEvict(25) == 1);
++  // Epoch 2 -> 3 with coherent_seq = 5 (too low for epoch 1 closing seq 10): cold not yet evicted!
++  assert(tracker->advanceEpochAndEvict(5, 25) == 0);
++  // Re-touch hot in epoch 3 first so only cold is stale; epoch 2 closes at seq 25.
++  assert(alloc_hot->refreshResidencyEpoch(tracker.ptr(), 25));
++  // Even if entry last_used_seq <= coherent_seq, eviction waits until closing_seq[cutoff_epoch - 1] <= coherent_seq!
++  assert(tracker->advanceEpochAndEvict(20, 40) == 0);
++  // Re-touch hot in epoch 4 so epoch 3 closes at seq 40, then evict with coherent_seq = 40 >= epoch_closing_seq[2] (25) and [3] (40).
++  assert(alloc_hot->refreshResidencyEpoch(tracker.ptr(), 40));
++  assert(tracker->advanceEpochAndEvict(40, 45) == 1);
+   assert(tracker->residentBytes() == 5120); // pinned(1024) + hot(4096)
+   assert(!g_committed_residency[kSet].contains(alloc_cold->buffer().handle));
+   assert(g_committed_residency[kSet].contains(alloc_hot->buffer().handle));
+   assert(g_committed_residency[kSet].contains(pinned.handle));
+ 
+   // Evicted cold allocation refreshes cleanly and re-adds when needed again.
+-  assert(!alloc_cold->refreshResidencyEpoch(tracker.ptr(), 30));
+-  assert(alloc_cold->tryUseResidencySet(tracker.ptr(), alloc_cold->buffer(), 4096, 30));
++  assert(!alloc_cold->refreshResidencyEpoch(tracker.ptr(), 50));
++  assert(alloc_cold->tryUseResidencySet(tracker.ptr(), alloc_cold->buffer(), 4096, 50));
+   tracker->commit();
+   assert(tracker->residentBytes() == 9216);
+   assert(g_committed_residency[kSet].contains(alloc_cold->buffer().handle));
+ 
+   // Releasing cold after manual eviction does not double-remove or double-decrement.
+-  assert(alloc_hot->refreshResidencyEpoch(tracker.ptr(), 31));
+-  tracker->advanceEpochAndEvict(40); // leaves 3 -> cutoff 4? No, epoch 5 -> cutoff 4, evicts cold (epoch 4? cold was added at epoch 4, keep until next).
++  assert(alloc_hot->refreshResidencyEpoch(tracker.ptr(), 55));
++  tracker->advanceEpochAndEvict(55, 60);
+   uint32_t removes_before_drop = g_residency_remove_calls;
+   alloc_cold = nullptr; // either in GlobalBufferPool or removed; verify no negative underflow
+   assert(tracker->residentBytes() <= 9216);
+   (void)removes_before_drop;
+ }
+ 
++void
++test_readonly_dsv_clear_non_folding() {
++  using namespace dxmt;
++  struct MockAtt {
++    void *attachment = nullptr;
++    WMTLoadAction load_action = WMTLoadActionLoad;
++    WMTStoreAction store_action = WMTStoreActionDontCare;
++    float clear_depth = 0.0f;
++    uint8_t clear_stencil = 0;
++  };
++  struct MockClear {
++    void *attachment = nullptr;
++    uint32_t clear_dsv = 0;
++    uint16_t array_length = 0;
++    std::pair<float, uint8_t> depth_stencil{1.0f, 0x5au};
++  };
++  struct MockRender {
++    uint16_t render_target_array_length = 0;
++    uint8_t dsv_readonly_flags = 0;
++    bool depth_written = false;
++    bool stencil_written = false;
++    MockAtt depth{};
++    MockAtt stencil{};
++  };
++
++  int tex_obj = 1;
++  void *dsv_ptr = &tex_obj;
++
++  // 1. Read-only depth (dsv_readonly_flags = 1) must NOT fold clear_dsv = 1.
++  {
++    MockClear clr{dsv_ptr, 1, 0, {1.0f, 0}};
++    MockRender rnd{0, 1, false, false, {dsv_ptr, WMTLoadActionLoad, WMTStoreActionDontCare}, {}};
++    assert(!TryFoldClearDepthStencilIntoRender(&clr, &rnd));
++    assert(clr.clear_dsv == 1);
++    assert(rnd.depth.load_action == WMTLoadActionLoad);
++    assert(rnd.depth.store_action == WMTStoreActionDontCare);
++    assert(!rnd.depth_written);
++  }
++
++  // 2. Read-only stencil (dsv_readonly_flags = 2) must NOT fold clear_dsv = 2.
++  {
++    MockClear clr{dsv_ptr, 2, 0, {0.0f, 7}};
++    MockRender rnd{0, 2, false, false, {}, {dsv_ptr, WMTLoadActionLoad, WMTStoreActionDontCare}};
++    assert(!TryFoldClearDepthStencilIntoRender(&clr, &rnd));
++    assert(clr.clear_dsv == 2);
++    assert(rnd.stencil.load_action == WMTLoadActionLoad);
++    assert(!rnd.stencil_written);
++  }
++
++  // 3. Combined clear_dsv == 3 with writable depth + read-only stencil must NOT partially fold depth.
++  {
++    MockClear clr{dsv_ptr, 3, 0, {1.0f, 9}};
++    MockRender rnd{0, 2, false, false, {dsv_ptr, WMTLoadActionLoad, WMTStoreActionStore}, {dsv_ptr, WMTLoadActionLoad, WMTStoreActionDontCare}};
++    assert(!TryFoldClearDepthStencilIntoRender(&clr, &rnd));
++    assert(clr.clear_dsv == 3);
++    assert(rnd.depth.load_action == WMTLoadActionLoad && !rnd.depth_written);
++    assert(rnd.stencil.load_action == WMTLoadActionLoad && !rnd.stencil_written);
++  }
++
++  // 4. Combined clear_dsv == 3 with writable depth + unmatched stencil must NOT partially fold depth.
++  {
++    MockClear clr{dsv_ptr, 3, 0, {1.0f, 9}};
++    MockRender rnd{0, 0, false, false, {dsv_ptr, WMTLoadActionLoad, WMTStoreActionStore}, {nullptr, WMTLoadActionLoad, WMTStoreActionDontCare}};
++    assert(!TryFoldClearDepthStencilIntoRender(&clr, &rnd));
++    assert(clr.clear_dsv == 3);
++    assert(rnd.depth.load_action == WMTLoadActionLoad && !rnd.depth_written);
++  }
++
++  // 5. Combined clear_dsv == 3 with both writable depth and stencil folds cleanly.
++  {
++    MockClear clr{dsv_ptr, 3, 0, {0.5f, 0x2au}};
++    MockRender rnd{0, 0, false, false, {dsv_ptr, WMTLoadActionLoad, WMTStoreActionDontCare}, {dsv_ptr, WMTLoadActionLoad, WMTStoreActionDontCare}};
++    assert(TryFoldClearDepthStencilIntoRender(&clr, &rnd));
++    assert(clr.clear_dsv == 0);
++    assert(rnd.depth.load_action == WMTLoadActionClear && rnd.depth.store_action == WMTStoreActionStore && rnd.depth_written);
++    assert(rnd.stencil.load_action == WMTLoadActionClear && rnd.stencil.store_action == WMTStoreActionStore && rnd.stencil_written);
++    assert(rnd.depth.clear_depth == 0.5f && rnd.stencil.clear_stencil == 0x2au);
++  }
++}
++
+ void
+ test_pipeline_catalog_gs_ts() {
+   using namespace dxmt;
+@@ -694,13 +869,14 @@ test_exportable_texture1_interface() {
+ 
+ void
+ test_structural_checks(int argc, char **argv) {
+-  assert(argc >= 7);
++  assert(argc >= 8);
+   std::string winemetal_unix = read_text(argv[1]);
+   std::string cache_c = read_text(argv[2]);
+   std::string dxmt_ctx = read_text(argv[3]);
+   std::string d3d11_impl = read_text(argv[4]);
+   std::string d3d11_imm = read_text(argv[5]);
+   std::string cmd_queue = read_text(argv[6]);
++  std::string dxmt_cmd = read_text(argv[7]);
+ 
+   assert(winemetal_unix.find("MTLPipelineOptionFailOnBinaryArchiveMiss") != std::string::npos);
+   assert(winemetal_unix.find("wmt_binary_archive_queue") != std::string::npos);
+@@ -709,10 +885,14 @@ test_structural_checks(int argc, char **argv) {
+   assert(cache_c.find("CACHE_READER_POOL_SIZE") != std::string::npos);
+   assert(cache_c.find("PRAGMA journal_mode=WAL;") != std::string::npos);
+   assert(cache_c.find("BEGIN IMMEDIATE;") != std::string::npos);
++  assert(cache_c.find("ROLLBACK;") != std::string::npos);
++  assert(cache_c.find("_opening_count") != std::string::npos);
++  assert(cache_c.find("@autoreleasepool") != std::string::npos);
+ 
+   assert(dxmt_ctx.find("WMTComputeCommandMemoryBarrier") != std::string::npos);
+   assert(dxmt_ctx.find("DowngradeStoreActionOnClear") != std::string::npos);
+   assert(dxmt_ctx.find("pendingStores") != std::string::npos);
++  assert(dxmt_ctx.find("TryFoldClearDepthStencilIntoRender") != std::string::npos);
+ 
+   assert(d3d11_impl.find("discardTexture") != std::string::npos);
+   assert(d3d11_impl.find("WMTStoreActionDontCare") != std::string::npos);
+@@ -722,6 +902,9 @@ test_structural_checks(int argc, char **argv) {
+   assert(d3d11_imm.find("FlushForExportEx") != std::string::npos);
+ 
+   assert(cmd_queue.find("advanceEpochAndEvict") != std::string::npos);
++
++  assert(dxmt_cmd.find("pass_info.depth_written = true;") != std::string::npos);
++  assert(dxmt_cmd.find("pass_info.stencil_written = true;") != std::string::npos);
+ }
+ 
+ } // namespace
+@@ -733,6 +916,7 @@ main(int argc, char **argv) {
+   test_texture_view_key_is_array();
+   test_ring_bump_and_idle_trimming();
+   test_residency_lru_eviction();
++  test_readonly_dsv_clear_non_folding();
+   test_pipeline_catalog_gs_ts();
+   test_exportable_texture1_interface();
+   test_structural_checks(argc, argv);

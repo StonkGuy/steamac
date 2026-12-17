@@ -1,0 +1,1033 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 15:23:53 +0100
+Subject: [PATCH 88/92] dxmt,d3d11: shrink staging blocks, trim idle pools, and
+ add residency LRU eviction
+
+---
+ src/d3d11/d3d11_texture_device.cpp     |   4 +-
+ src/dxmt/dxmt_allocation.hpp           |  55 +++++++--
+ src/dxmt/dxmt_command_queue.cpp        |   9 +-
+ src/dxmt/dxmt_context.hpp              |  12 +-
+ src/dxmt/dxmt_dynamic.cpp              |  46 ++++----
+ src/dxmt/dxmt_dynamic.hpp              |   6 +-
+ src/dxmt/dxmt_residency.hpp            | 151 ++++++++++++++++++++++++-
+ src/dxmt/dxmt_resource_initializer.cpp |  32 +++++-
+ src/dxmt/dxmt_resource_initializer.hpp |   2 +
+ src/dxmt/dxmt_ring_bump_allocator.hpp  | 132 ++++++++++++++-------
+ src/dxmt/dxmt_staging.cpp              |  35 ++++--
+ src/dxmt/dxmt_staging.hpp              |   6 +-
+ src/dxmt/dxmt_texture.cpp              |  10 ++
+ src/dxmt/dxmt_texture.hpp              |   1 +
+ 14 files changed, 393 insertions(+), 108 deletions(-)
+
+diff --git a/src/d3d11/d3d11_texture_device.cpp b/src/d3d11/d3d11_texture_device.cpp
+index 7f8179f382f6216ac351bed533708dcb6ba0eb7d..ccfe92d90ab0f768674f6406ff9f793d1f256e19 100644
+--- a/src/d3d11/d3d11_texture_device.cpp
++++ b/src/d3d11/d3d11_texture_device.cpp
+@@ -497,7 +497,9 @@ HRESULT CreateDeviceTextureInternal(MTLD3D11Device *pDevice,
+   if (finalDesc.Usage == D3D11_USAGE_IMMUTABLE)
+     flags.set(TextureAllocationFlag::GpuReadonly);
+   if (single_subresource && (finalDesc.BindFlags & D3D11_BIND_DEPTH_STENCIL)) {
+-    Rc<RenamableTexturePool> renamable = new RenamableTexturePool(texture.ptr(), 32, flags);
++    const size_t pool_cap =
++        (info.sample_count > 1 || EstimateTextureBytes(info) >= (8ull << 20)) ? 4u : 8u;
++    Rc<RenamableTexturePool> renamable = new RenamableTexturePool(texture.ptr(), pool_cap, flags);
+     initialize(renamable->getNext(0));
+     *ppTexture = reinterpret_cast<typename tag::COM_IMPL *>(
+         ref(new DeviceTexture<tag>(&finalDesc, std::move(texture), std::move(renamable), pDevice)));
+diff --git a/src/dxmt/dxmt_allocation.hpp b/src/dxmt/dxmt_allocation.hpp
+index a5853e10f8d6d7dce253fbe319303d255b487181..b82ca5f148875ec726677d6176e195c0236670fb 100644
+--- a/src/dxmt/dxmt_allocation.hpp
++++ b/src/dxmt/dxmt_allocation.hpp
+@@ -58,20 +58,52 @@ public:
+ 
+   bool
+   isResidentIn(const ResidencySetTracker *residency_set) const noexcept {
+-    return residency_set_.ptr() == residency_set && residency_set != nullptr;
++    return residency_set_.ptr() == residency_set && residency_set != nullptr &&
++           residency_epoch_ >= residency_set->minResidentEpoch();
++  }
++
++  bool
++  isResidentInCurrentEpoch(const ResidencySetTracker *residency_set) const noexcept {
++    return residency_set_.ptr() == residency_set && residency_set != nullptr &&
++           residency_epoch_ >= residency_set->currentEpoch();
++  }
++
++  bool
++  refreshResidencyEpoch(ResidencySetTracker *residency_set, uint64_t seq_id) {
++    if (residency_set_.ptr() != residency_set || !residency_set)
++      return false;
++    uint64_t ep = residency_set->currentEpoch();
++    if (residency_set->touch(residency_object_, ep, seq_id)) {
++      residency_epoch_ = ep;
++      return true;
++    }
++    residency_set_ = nullptr;
++    residency_object_ = {};
++    residency_bytes_ = 0;
++    residency_epoch_ = 0;
++    return false;
+   }
+ 
+   // only called by the encoder thread
+   bool
+-  tryUseResidencySet(ResidencySetTracker *residency_set, WMT::Allocation object, uint64_t bytes = 0) {
+-    if (residency_set_.ptr() == residency_set && residency_object_ == object)
+-      return residency_set != nullptr;
++  tryUseResidencySet(
++      ResidencySetTracker *residency_set, WMT::Allocation object, uint64_t bytes = 0, uint64_t seq_id = 0
++  ) {
++    if (residency_set_.ptr() == residency_set && residency_object_ == object) {
++      if (!residency_set)
++        return false;
++      if (residency_epoch_ >= residency_set->currentEpoch())
++        return true;
++      if (refreshResidencyEpoch(residency_set, seq_id))
++        return true;
++    }
+     if (residency_hint_ == ResidencyHint::TransientUpload) {
+       if (residency_set_.ptr()) {
+         residency_set_->remove(residency_object_, residency_bytes_);
+         residency_set_ = nullptr;
+         residency_object_ = {};
+         residency_bytes_ = 0;
++        residency_epoch_ = 0;
+       }
+       return false;
+     }
+@@ -81,6 +113,7 @@ public:
+         residency_set_ = nullptr;
+         residency_object_ = {};
+         residency_bytes_ = 0;
++        residency_epoch_ = 0;
+       }
+       return false;
+     }
+@@ -89,18 +122,22 @@ public:
+       residency_set_ = nullptr;
+       residency_object_ = {};
+       residency_bytes_ = 0;
++      residency_epoch_ = 0;
+     }
+-    if (!residency_set->tryAdd(object, bytes))
++    if (!residency_set->tryAdd(object, bytes, seq_id))
+       return false;
+     residency_set_ = residency_set;
+     residency_object_ = object;
+     residency_bytes_ = bytes;
++    residency_epoch_ = residency_set->currentEpoch();
+     return true;
+   }
+ 
+   void
+-  useResidencySet(ResidencySetTracker *residency_set, WMT::Allocation object, uint64_t bytes = 0) {
+-    (void)tryUseResidencySet(residency_set, object, bytes);
++  useResidencySet(
++      ResidencySetTracker *residency_set, WMT::Allocation object, uint64_t bytes = 0, uint64_t seq_id = 0
++  ) {
++    (void)tryUseResidencySet(residency_set, object, bytes, seq_id);
+   }
+ 
+   void
+@@ -108,6 +145,7 @@ public:
+     residency_set_ = std::move(residency_set);
+     residency_object_ = object;
+     residency_bytes_ = bytes;
++    residency_epoch_ = residency_set_.ptr() ? residency_set_->epochOf(object) : 0;
+   }
+ 
+ protected:
+@@ -120,6 +158,7 @@ protected:
+     auto ret = std::make_tuple(std::move(residency_set_), residency_object_, residency_bytes_);
+     residency_object_ = {};
+     residency_bytes_ = 0;
++    residency_epoch_ = 0;
+     return ret;
+   }
+ 
+@@ -130,6 +169,7 @@ protected:
+       residency_set_ = nullptr;
+       residency_object_ = {};
+       residency_bytes_ = 0;
++      residency_epoch_ = 0;
+     }
+   }
+ 
+@@ -141,6 +181,7 @@ private:
+   Rc<ResidencySetTracker> residency_set_;
+   WMT::Allocation residency_object_;
+   uint64_t residency_bytes_ = 0;
++  uint64_t residency_epoch_ = 0;
+   ResidencyHint residency_hint_ = ResidencyHint::Persistent;
+ };
+ 
+diff --git a/src/dxmt/dxmt_command_queue.cpp b/src/dxmt/dxmt_command_queue.cpp
+index d66e73eeec3ed90182cb976463a8b10a720df798..b4bc639d532b778a8374c15aaa0efdc98bdba1ef 100644
+--- a/src/dxmt/dxmt_command_queue.cpp
++++ b/src/dxmt/dxmt_command_queue.cpp
+@@ -79,8 +79,8 @@ CommandQueue::CommandQueue(WMT::Device device) :
+         uint64_t rec_bytes = device.recommendedMaxWorkingSetSize();
+         budget.max_total_bytes =
+             rec_bytes > 0
+-                ? std::max<uint64_t>(512ull << 20, std::min<uint64_t>((rec_bytes * 3) / 4, 8ull << 30))
+-                : (2ull << 30);
++                ? std::max<uint64_t>(512ull << 20, std::min<uint64_t>(rec_bytes / 4, 2ull << 30))
++                : (1536ull << 20);
+       } else {
+         budget.max_total_bytes = mib_to_bytes(max_total_mib);
+       }
+@@ -239,8 +239,11 @@ CommandQueue::CommitChunkInternal(CommandChunk &chunk, uint64_t seq) {
+     cmdbuf.encodeWaitForEvent(initializer.event(), chunk.resource_initializer_event_id);
+   }
+   chunk.encode(chunk.attached_cmdbuf, this->argument_encoding_ctx);
+-  if (residency_set.ptr())
++  if (residency_set.ptr()) {
++    if ((seq % 300) == 0)
++      residency_set->advanceEpochAndEvict(cpu_coherent.signaledValue());
+     residency_set->commitBeforeCommandBuffer();
++  }
+   cmdbuf.commit();
+ 
+   ready_for_commit.fetch_add(1, std::memory_order_release);
+diff --git a/src/dxmt/dxmt_context.hpp b/src/dxmt/dxmt_context.hpp
+index 5f737eba9f5b50c64c130f8064b8a44dd2087231..401600497d8e2ec79c91176a9aadafaa376dbd2e 100644
+--- a/src/dxmt/dxmt_context.hpp
++++ b/src/dxmt/dxmt_context.hpp
+@@ -617,18 +617,22 @@ public:
+   makeResidentInSet(BufferAllocation *allocation) {
+     if (!residency_set_ || allocation->flags().test(BufferAllocationFlag::AllocatedOnHeap))
+       return false;
+-    if (likely(allocation->isResidentIn(residency_set_)))
++    if (likely(allocation->isResidentInCurrentEpoch(residency_set_)))
+       return true;
+-    return allocation->tryUseResidencySet(residency_set_, allocation->buffer(), allocation->backingLength());
++    if (allocation->refreshResidencyEpoch(residency_set_, seq_id_))
++      return true;
++    return allocation->tryUseResidencySet(residency_set_, allocation->buffer(), allocation->backingLength(), seq_id_);
+   }
+ 
+   bool
+   makeResidentInSet(TextureAllocation *allocation) {
+     if (!residency_set_ || allocation->flags().test(TextureAllocationFlag::AllocatedOnHeap))
+       return false;
+-    if (likely(allocation->isResidentIn(residency_set_)))
++    if (likely(allocation->isResidentInCurrentEpoch(residency_set_)))
++      return true;
++    if (allocation->refreshResidencyEpoch(residency_set_, seq_id_))
+       return true;
+-    return allocation->tryUseResidencySet(residency_set_, allocation->residencyObject(), allocation->estimatedBytes());
++    return allocation->tryUseResidencySet(residency_set_, allocation->residencyObject(), allocation->estimatedBytes(), seq_id_);
+   }
+ 
+   template <PipelineStage stage, PipelineKind kind>
+diff --git a/src/dxmt/dxmt_dynamic.cpp b/src/dxmt/dxmt_dynamic.cpp
+index 90d50f68a130dbfdf387d6150cf28f7524eb8a5e..ff3d9050a2cd1bcbf2faf8a4945e2dba895b0eaa 100644
+--- a/src/dxmt/dxmt_dynamic.cpp
++++ b/src/dxmt/dxmt_dynamic.cpp
+@@ -23,18 +23,19 @@ DynamicBuffer::decRef() {
+ Rc<BufferAllocation>
+ DynamicBuffer::allocate(uint64_t coherent_seq_id) {
+   std::lock_guard<dxmt::mutex> lock(mutex_);
++  constexpr uint64_t kIdleTrimChunks = 120;
+   Rc<BufferAllocation> ret;
+-  for (;;) {
+-    if (fifo.empty()) {
++  for (size_t i = fifo.size(); i > 0; i--) {
++    size_t idx = i - 1;
++    if (fifo[idx].will_free_at <= coherent_seq_id) {
++      ret = std::move(fifo[idx].allocation);
++      fifo.erase(fifo.begin() + static_cast<std::ptrdiff_t>(idx));
+       break;
+     }
+-    auto entry = fifo.front();
+-    if (entry.will_free_at > coherent_seq_id) {
+-      break;
+-    }
+-    ret = std::move(entry.allocation);
+-    fifo.pop();
+-    break;
++  }
++  while (fifo.size() > 2 && fifo.front().will_free_at <= coherent_seq_id &&
++         (coherent_seq_id - fifo.front().will_free_at) > kIdleTrimChunks) {
++    fifo.pop_front();
+   }
+   if (!ret.ptr()) {
+     auto alloc_flags = flags_;
+@@ -50,7 +51,7 @@ void
+ DynamicBuffer::updateImmediateName(uint64_t current_seq_id, Rc<BufferAllocation> &&allocation, uint32_t suballocation, bool owned_by_command_list) {
+   std::lock_guard<dxmt::mutex> lock(mutex_);
+   if (!owned_by_command_list_)
+-    fifo.push(QueueEntry{.allocation = std::move(name_), .will_free_at = current_seq_id});
++    fifo.push_back(QueueEntry{.allocation = std::move(name_), .will_free_at = current_seq_id});
+   name_ = std::move(allocation);
+   name_suballocation_ = suballocation;
+   owned_by_command_list_ = owned_by_command_list;
+@@ -66,7 +67,7 @@ DynamicBuffer::recycle(uint64_t current_seq_id, Rc<BufferAllocation> &&allocatio
+       return;
+     }
+   }
+-  fifo.push(QueueEntry{.allocation = std::move(allocation), .will_free_at = current_seq_id});
++  fifo.push_back(QueueEntry{.allocation = std::move(allocation), .will_free_at = current_seq_id});
+ }
+ 
+ uint32_t
+@@ -98,18 +99,19 @@ DynamicLinearTexture::decRef() {
+ Rc<TextureAllocation>
+ DynamicLinearTexture::allocate(uint64_t coherent_seq_id) {
+   std::lock_guard<dxmt::mutex> lock(mutex_);
++  constexpr uint64_t kIdleTrimChunks = 120;
+   Rc<TextureAllocation> ret;
+-  for (;;) {
+-    if (fifo.empty()) {
++  for (size_t i = fifo.size(); i > 0; i--) {
++    size_t idx = i - 1;
++    if (fifo[idx].will_free_at <= coherent_seq_id) {
++      ret = std::move(fifo[idx].allocation);
++      fifo.erase(fifo.begin() + static_cast<std::ptrdiff_t>(idx));
+       break;
+     }
+-    auto entry = fifo.front();
+-    if (entry.will_free_at > coherent_seq_id) {
+-      break;
+-    }
+-    ret = std::move(entry.allocation);
+-    fifo.pop();
+-    break;
++  }
++  while (fifo.size() > 2 && fifo.front().will_free_at <= coherent_seq_id &&
++         (coherent_seq_id - fifo.front().will_free_at) > kIdleTrimChunks) {
++    fifo.pop_front();
+   }
+   if (!ret.ptr())
+     ret = texture->allocate(flags_);
+@@ -120,7 +122,7 @@ void
+ DynamicLinearTexture::updateImmediateName(uint64_t current_seq_id, Rc<TextureAllocation> &&allocation, bool owned_by_command_list) {
+   std::lock_guard<dxmt::mutex> lock(mutex_);
+   if (!owned_by_command_list_)
+-    fifo.push(QueueEntry{.allocation = std::move(name_), .will_free_at = current_seq_id});
++    fifo.push_back(QueueEntry{.allocation = std::move(name_), .will_free_at = current_seq_id});
+   name_ = std::move(allocation);
+   owned_by_command_list_ = owned_by_command_list;
+ }
+@@ -135,7 +137,7 @@ DynamicLinearTexture::recycle(uint64_t current_seq_id, Rc<TextureAllocation> &&a
+       return;
+     }
+   }
+-  fifo.push(QueueEntry{.allocation = std::move(allocation), .will_free_at = current_seq_id});
++  fifo.push_back(QueueEntry{.allocation = std::move(allocation), .will_free_at = current_seq_id});
+ }
+ 
+ } // namespace dxmt
+diff --git a/src/dxmt/dxmt_dynamic.hpp b/src/dxmt/dxmt_dynamic.hpp
+index 9ee3b1d3c100ac062a6d80e32a25973f86706760..e4095d887f01951efad488c81e33dac0b03351c6 100644
+--- a/src/dxmt/dxmt_dynamic.hpp
++++ b/src/dxmt/dxmt_dynamic.hpp
+@@ -1,7 +1,7 @@
+ #pragma once
+ #include "dxmt_buffer.hpp"
+ #include "dxmt_texture.hpp"
+-#include <queue>
++#include <deque>
+ 
+ namespace dxmt {
+ 
+@@ -45,7 +45,7 @@ public:
+ private:
+   Flags<BufferAllocationFlag> flags_;
+   std::atomic<uint32_t> refcount_ = {0u};
+-  std::queue<QueueEntry> fifo;
++  std::deque<QueueEntry> fifo;
+   dxmt::mutex mutex_;
+   Rc<BufferAllocation> name_;
+   uint32_t name_suballocation_ = 0;
+@@ -85,7 +85,7 @@ public:
+ private:
+   Flags<TextureAllocationFlag> flags_;
+   std::atomic<uint32_t> refcount_ = {0u};
+-  std::queue<QueueEntry> fifo;
++  std::deque<QueueEntry> fifo;
+   dxmt::mutex mutex_;
+   Rc<TextureAllocation> name_;
+   bool owned_by_command_list_ = false;
+diff --git a/src/dxmt/dxmt_residency.hpp b/src/dxmt/dxmt_residency.hpp
+index f089d794b8cad42bff6c907d04c260625e6a16c1..de2178aae2f66d56685ad7a99bc8e76caf962ef7 100644
+--- a/src/dxmt/dxmt_residency.hpp
++++ b/src/dxmt/dxmt_residency.hpp
+@@ -2,9 +2,11 @@
+ #include "winemetal.h"
+ #include "Metal.hpp"
+ #include "thread.hpp"
++#include <algorithm>
+ #include <atomic>
+ #include <cstdint>
+ #include <mutex>
++#include <unordered_map>
+ #include <vector>
+ #include "ftl.hpp"
+ 
+@@ -39,6 +41,8 @@ public:
+     {
+       std::lock_guard<dxmt::mutex> lock(mutex_);
+       pending_add_.clear();
++      tracked_.clear();
++      evicting_ = false;
+       pending_removals_ = 0;
+       pending_removal_bytes_ = 0;
+       idle_ticks_ = 0;
+@@ -64,26 +68,73 @@ public:
+     }
+   }
+ 
++  uint64_t
++  currentEpoch() const noexcept {
++    return current_epoch_.load(std::memory_order_acquire);
++  }
++
++  uint64_t
++  minResidentEpoch() const noexcept {
++    return min_resident_epoch_.load(std::memory_order_acquire);
++  }
++
++  uint64_t
++  epochOf(WMT::Allocation allocation) const {
++    if (!allocation)
++      return 0;
++    std::lock_guard<dxmt::mutex> lock(mutex_);
++    auto it = tracked_.find(allocation.handle);
++    return it != tracked_.end() ? it->second.last_used_epoch : 0;
++  }
++
+   bool
+-  tryAdd(WMT::Allocation allocation, uint64_t bytes) {
++  touch(WMT::Allocation allocation, uint64_t epoch, uint64_t seq_id) {
+     if (!allocation)
+       return false;
+     std::lock_guard<dxmt::mutex> lock(mutex_);
++    auto it = tracked_.find(allocation.handle);
++    if (it == tracked_.end())
++      return false;
++    it->second.last_used_epoch = std::max(it->second.last_used_epoch, epoch);
++    it->second.last_used_seq = std::max(it->second.last_used_seq, seq_id);
++    return true;
++  }
++
++  bool
++  tryAdd(WMT::Allocation allocation, uint64_t bytes, uint64_t seq_id = 0) {
++    if (!allocation)
++      return false;
++    std::lock_guard<dxmt::mutex> lock(mutex_);
++    uint64_t ep = current_epoch_.load(std::memory_order_relaxed);
++    if (auto it = tracked_.find(allocation.handle); it != tracked_.end()) {
++      it->second.last_used_epoch = std::max(it->second.last_used_epoch, ep);
++      it->second.last_used_seq = std::max(it->second.last_used_seq, seq_id);
++      return true;
++    }
+     if (budget_.max_alloc_bytes && bytes > budget_.max_alloc_bytes)
+       return false;
+     if (budget_.max_total_bytes &&
+         (bytes > budget_.max_total_bytes || resident_bytes_ > budget_.max_total_bytes - bytes))
+       return false;
++    tracked_.emplace(allocation.handle, TrackedEntry{bytes, ep, seq_id, false});
+     pending_add_.push_back(allocation);
+     resident_bytes_ = satAdd(resident_bytes_, bytes);
+     return true;
+   }
+ 
+   void
+-  add(WMT::Allocation allocation, uint64_t bytes = 0) {
++  add(WMT::Allocation allocation, uint64_t bytes = 0, uint64_t seq_id = 0) {
+     if (!allocation)
+       return;
+     std::lock_guard<dxmt::mutex> lock(mutex_);
++    uint64_t ep = current_epoch_.load(std::memory_order_relaxed);
++    auto [it, inserted] = tracked_.emplace(allocation.handle, TrackedEntry{bytes, ep, seq_id, true});
++    if (!inserted) {
++      it->second.pinned = true;
++      it->second.last_used_epoch = std::max(it->second.last_used_epoch, ep);
++      it->second.last_used_seq = std::max(it->second.last_used_seq, seq_id);
++      return;
++    }
+     pending_add_.push_back(allocation);
+     resident_bytes_ = satAdd(resident_bytes_, bytes);
+   }
+@@ -92,16 +143,32 @@ public:
+   remove(WMT::Allocation allocation, uint64_t bytes = 0) {
+     if (!allocation)
+       return;
++    bool wait_evict = false;
+     {
+       std::lock_guard<dxmt::mutex> lock(mutex_);
+       for (size_t i = pending_add_.size(); i > 0; i--) {
+         if (pending_add_[i - 1] == allocation) {
+           pending_add_[i - 1] = pending_add_.back();
+           pending_add_.pop_back();
+-          resident_bytes_ = resident_bytes_ >= bytes ? resident_bytes_ - bytes : 0;
++          uint64_t remove_bytes = bytes;
++          if (auto it = tracked_.find(allocation.handle); it != tracked_.end()) {
++            if (it->second.bytes)
++              remove_bytes = it->second.bytes;
++            tracked_.erase(it);
++          }
++          resident_bytes_ = resident_bytes_ >= remove_bytes ? resident_bytes_ - remove_bytes : 0;
+           return;
+         }
+       }
++      if (tracked_.find(allocation.handle) == tracked_.end()) {
++        if (!evicting_)
++          return;
++        wait_evict = true;
++      }
++    }
++    if (wait_evict) {
++      std::lock_guard<dxmt::mutex> commit_lock(commit_mutex_);
++      return;
+     }
+ 
+     std::lock_guard<dxmt::mutex> commit_lock(commit_mutex_);
+@@ -113,13 +180,24 @@ public:
+         if (pending_add_[i - 1] == allocation) {
+           pending_add_[i - 1] = pending_add_.back();
+           pending_add_.pop_back();
+-          resident_bytes_ = resident_bytes_ >= bytes ? resident_bytes_ - bytes : 0;
++          uint64_t remove_bytes = bytes;
++          if (auto it = tracked_.find(allocation.handle); it != tracked_.end()) {
++            if (it->second.bytes)
++              remove_bytes = it->second.bytes;
++            tracked_.erase(it);
++          }
++          resident_bytes_ = resident_bytes_ >= remove_bytes ? resident_bytes_ - remove_bytes : 0;
+           return;
+         }
+       }
+-      resident_bytes_ = resident_bytes_ >= bytes ? resident_bytes_ - bytes : 0;
++      auto it = tracked_.find(allocation.handle);
++      if (it == tracked_.end())
++        return;
++      uint64_t remove_bytes = it->second.bytes ? it->second.bytes : bytes;
++      tracked_.erase(it);
++      resident_bytes_ = resident_bytes_ >= remove_bytes ? resident_bytes_ - remove_bytes : 0;
+       ++pending_removals_;
+-      pending_removal_bytes_ = satAdd(pending_removal_bytes_, bytes);
++      pending_removal_bytes_ = satAdd(pending_removal_bytes_, remove_bytes);
+       should_commit =
+           pending_removals_ >= kMaxDeferredRemovals ||
+           (budget_.max_pending_removal_bytes && pending_removal_bytes_ >= budget_.max_pending_removal_bytes);
+@@ -140,6 +218,56 @@ public:
+     }
+   }
+ 
++  size_t
++  advanceEpochAndEvict(uint64_t coherent_seq) {
++    std::lock_guard<dxmt::mutex> commit_lock(commit_mutex_);
++    std::vector<WMT::Allocation> evict_list;
++    std::vector<WMT::Allocation> adds;
++    {
++      std::lock_guard<dxmt::mutex> lock(mutex_);
++      uint64_t new_epoch = current_epoch_.fetch_add(1, std::memory_order_acq_rel) + 1;
++      if (new_epoch < 3)
++        return 0;
++      uint64_t cutoff_epoch = new_epoch - 1;
++      auto is_pending_add = [this](obj_handle_t handle) {
++        for (const auto &pending : pending_add_) {
++          if (pending.handle == handle)
++            return true;
++        }
++        return false;
++      };
++      for (auto it = tracked_.begin(); it != tracked_.end();) {
++        const auto &entry = it->second;
++        if (!entry.pinned && entry.last_used_epoch < cutoff_epoch && entry.last_used_seq <= coherent_seq &&
++            (pending_add_.empty() || !is_pending_add(it->first))) {
++          evict_list.push_back(WMT::Allocation(it->first));
++          resident_bytes_ = resident_bytes_ >= entry.bytes ? resident_bytes_ - entry.bytes : 0;
++          it = tracked_.erase(it);
++        } else {
++          ++it;
++        }
++      }
++      min_resident_epoch_.store(cutoff_epoch, std::memory_order_release);
++      if (evict_list.empty())
++        return 0;
++      evicting_ = true;
++      adds.swap(pending_add_);
++      pending_removals_ = 0;
++      pending_removal_bytes_ = 0;
++      idle_ticks_ = 0;
++      cb_ticks_without_flush_ = 0;
++    }
++    set_.removeAllocations(evict_list.data(), evict_list.size());
++    if (!adds.empty())
++      set_.addAllocations(adds.data(), adds.size());
++    set_.commit();
++    {
++      std::lock_guard<dxmt::mutex> lock(mutex_);
++      evicting_ = false;
++    }
++    return evict_list.size();
++  }
++
+   void
+   commit() {
+     std::lock_guard<dxmt::mutex> commit_lock(commit_mutex_);
+@@ -236,6 +364,13 @@ public:
+   }
+ 
+ private:
++  struct TrackedEntry {
++    uint64_t bytes = 0;
++    uint64_t last_used_epoch = 0;
++    uint64_t last_used_seq = 0;
++    bool pinned = false;
++  };
++
+   std::atomic<uint32_t> refcount_ = {0u};
+   // Strict lock hierarchy: commit_mutex_ -> mutex_. Never hold mutex_ across Metal IPC.
+   dxmt::mutex commit_mutex_;
+@@ -243,6 +378,10 @@ private:
+   WMT::Reference<WMT::ResidencySet> set_;
+   ResidencyBudget budget_{};
+   std::vector<WMT::Allocation> pending_add_;
++  std::unordered_map<obj_handle_t, TrackedEntry> tracked_;
++  std::atomic<uint64_t> current_epoch_{1};
++  std::atomic<uint64_t> min_resident_epoch_{1};
++  bool evicting_ = false;
+   uint32_t pending_removals_ = 0;
+   uint64_t pending_removal_bytes_ = 0;
+   uint64_t resident_bytes_ = 0;
+diff --git a/src/dxmt/dxmt_resource_initializer.cpp b/src/dxmt/dxmt_resource_initializer.cpp
+index 37f8d68fe087b7c2a43dff9e595d4a7973d39e19..e941b9f7d517f810d20e4dbf926af2eb1af06e96 100644
+--- a/src/dxmt/dxmt_resource_initializer.cpp
++++ b/src/dxmt/dxmt_resource_initializer.cpp
+@@ -455,15 +455,21 @@ std::uint64_t
+ ResourceInitializer::flushInternal() {
+   auto pool = WMT::MakeAutoreleasePool();
+ 
++  idle_flush_ticks_ = 0;
+   auto seq_id = current_seq_id_++;
+   auto cmdbuf = upload_queue_.commandBuffer();
+   encode(cmdbuf);
+   cmdbuf.encodeSignalEvent(upload_queue_event_, seq_id);
+   cmdbuf.commit();
+   reset();
+-  if (zero_buffer_size_ == 0)
+-    zero_buffer_ = nullptr;
+   cached_coherent_seq_id = upload_queue_event_.signaledValue();
++  constexpr uint64_t kZeroBufferIdleSeqs = 60;
++  if (zero_buffer_size_ == 0 ||
++      (zero_buffer_ && cached_coherent_seq_id >= zero_buffer_last_used_seq_id_ &&
++       (cached_coherent_seq_id - zero_buffer_last_used_seq_id_) > kZeroBufferIdleSeqs)) {
++    zero_buffer_ = nullptr;
++    zero_buffer_size_ = 0;
++  }
+   gpu_command_heap_allocator.free_blocks(cached_coherent_seq_id);
+   return seq_id;
+ }
+@@ -473,12 +479,24 @@ ResourceInitializer::flushToWait() {
+   std::lock_guard<dxmt::mutex> lock(mutex_);
+ 
+   if (idle()) {
++    constexpr uint64_t kIdleTrimTicks = 60;
+     gpu_command_heap_allocator.free_blocks(cached_coherent_seq_id);
+-    if (cached_coherent_seq_id == current_seq_id_ - 1)
+-      return 0;
+-    cached_coherent_seq_id = upload_queue_event_.signaledValue();
+-    if (cached_coherent_seq_id == current_seq_id_ - 1)
++    if (cached_coherent_seq_id != current_seq_id_ - 1) {
++      cached_coherent_seq_id = upload_queue_event_.signaledValue();
++      gpu_command_heap_allocator.free_blocks(cached_coherent_seq_id);
++    }
++    if (cached_coherent_seq_id == current_seq_id_ - 1) {
++      if (++idle_flush_ticks_ > kIdleTrimTicks) {
++        if (zero_buffer_) {
++          zero_buffer_ = nullptr;
++          zero_buffer_size_ = 0;
++        }
++        gpu_command_heap_allocator.free_blocks(~0ull);
++        idle_flush_ticks_ = 0;
++      }
+       return 0;
++    }
++    idle_flush_ticks_ = 0;
+     return current_seq_id_ - 1;
+   }
+ 
+@@ -582,6 +600,8 @@ ResourceInitializer::allocateZeroBuffer(size_t size) {
+     fill->offset = 0;
+     fill->value = 0;
+   }
++  zero_buffer_last_used_seq_id_ = current_seq_id_;
++  idle_flush_ticks_ = 0;
+   return zero_buffer_;
+ }
+ 
+diff --git a/src/dxmt/dxmt_resource_initializer.hpp b/src/dxmt/dxmt_resource_initializer.hpp
+index 1a53a823f836d05eb0f1a3947086d7cb6568cc83..6ccf64512519b180b0e8e0de0d79746f8211ea1c 100644
+--- a/src/dxmt/dxmt_resource_initializer.hpp
++++ b/src/dxmt/dxmt_resource_initializer.hpp
+@@ -155,6 +155,8 @@ private:
+   WMT::Reference<WMT::SharedEvent> upload_queue_event_;
+   WMT::Reference<WMT::Buffer> zero_buffer_;
+   size_t zero_buffer_size_ = 0;
++  uint64_t zero_buffer_last_used_seq_id_ = 0;
++  uint64_t idle_flush_ticks_ = 0;
+   dxmt::mutex mutex_;
+ 
+   void *cpu_command_heap;
+diff --git a/src/dxmt/dxmt_ring_bump_allocator.hpp b/src/dxmt/dxmt_ring_bump_allocator.hpp
+index bb9663e9ac00b47049fda93e7d2ca773078c0d5a..63e64e51bcf5324fda730ba9997242c0bb7f0fe2 100644
+--- a/src/dxmt/dxmt_ring_bump_allocator.hpp
++++ b/src/dxmt/dxmt_ring_bump_allocator.hpp
+@@ -8,8 +8,8 @@
+ #include "wsi_platform.hpp"
+ #include <algorithm>
+ #include <cstring>
++#include <deque>
+ #include <mutex>
+-#include <queue>
+ 
+ #ifndef DXMT_PAGE_SIZE
+ #define DXMT_PAGE_SIZE 4096
+@@ -110,9 +110,9 @@ WriteStagingData3D(
+   }
+ }
+ 
+-constexpr size_t kStagingBlockSize = 0x2000000; // 32MB
++constexpr size_t kStagingBlockSize = 0x800000; // 8MB
+ constexpr size_t kStagingBlockSizeForDeferredContext = 0x200000; // 2MB
+-constexpr size_t kStagingBlockLifetime = 300;
++constexpr size_t kStagingBlockLifetime = 60;
+ 
+ template <typename Allocator, size_t BlockSize = kStagingBlockSize, class mutex = dxmt::mutex> class RingBumpState {
+ 
+@@ -137,17 +137,14 @@ public:
+   void
+   reset_for_reuse() {
+     std::lock_guard<mutex> lock(mutex_);
+-    bool kept = false;
+-    std::queue<Allocation> next;
+-    while (!fifo.empty()) {
+-      auto entry = std::move(fifo.front());
+-      fifo.pop();
+-      if (!kept && entry.total_size == BlockSize) {
++    std::deque<Allocation> next;
++    for (auto &entry : fifo) {
++      if (entry.total_size == BlockSize) {
+         entry.allocated_size = 0;
+         entry.last_used_seq_id = 0;
+         entry.inc_time_to_live = 0;
+-        next.push(std::move(entry));
+-        kept = true;
++        next.push_back(std::move(entry));
++        break;
+       }
+     }
+     fifo = std::move(next);
+@@ -171,7 +168,7 @@ private:
+     return {allocation.block, offset};
+   };
+ 
+-  std::queue<Allocation> fifo;
++  std::deque<Allocation> fifo;
+   mutex mutex_;
+   Allocator allocator_;
+   typename Allocator::Block invalid_block_{};
+@@ -193,6 +190,8 @@ public:
+     Block() = default;
+     Block(const Block &copy) = delete;
+     Block(Block &&move) = default;
++    Block &operator=(const Block &) = delete;
++    Block &operator=(Block &&move) = default;
+ 
+     bool
+     is_valid() const noexcept {
+@@ -243,14 +242,32 @@ public:
+     Block() = default;
+ 
+     Block(const Block &) = delete;
+-    Block(Block &&move) {
++    Block &operator=(const Block &) = delete;
++    Block(Block &&move) noexcept {
+       buffer = std::move(move.buffer);
+       gpu_address = move.gpu_address;
+       mapped_address = move.mapped_address;
+       placed_address = move.placed_address;
++      move.gpu_address = 0;
+       move.mapped_address = nullptr;
+       move.placed_address = nullptr;
+     };
++    Block &
++    operator=(Block &&move) noexcept {
++      if (this == &move)
++        return *this;
++      buffer = std::move(move.buffer);
++      if (placed_address) {
++        wsi::aligned_free(placed_address);
++      }
++      gpu_address = move.gpu_address;
++      mapped_address = move.mapped_address;
++      placed_address = move.placed_address;
++      move.gpu_address = 0;
++      move.mapped_address = nullptr;
++      move.placed_address = nullptr;
++      return *this;
++    };
+ 
+     bool
+     is_valid() const noexcept {
+@@ -309,9 +326,20 @@ public:
+     Block() = default;
+ 
+     Block(const Block &) = delete;
+-    Block(Block &&move) {
++    Block &operator=(const Block &) = delete;
++    Block(Block &&move) noexcept {
++      ptr = move.ptr;
++      move.ptr = nullptr;
++    };
++    Block &
++    operator=(Block &&move) noexcept {
++      if (this == &move)
++        return *this;
++      if (ptr)
++        free(ptr);
+       ptr = move.ptr;
+       move.ptr = nullptr;
++      return *this;
+     };
+ 
+     ~Block() {
+@@ -361,20 +389,35 @@ template <typename Allocator, size_t BlockSize, class mutex>
+ void
+ RingBumpState<Allocator, BlockSize, mutex>::free_blocks(uint64_t coherent_id) {
+   std::lock_guard<mutex> lock(mutex_);
+-  while (!fifo.empty()) {
+-    auto &front = fifo.front();
+-    if (front.last_used_seq_id > coherent_id)
+-      break;
+-    auto expired = (coherent_id - front.last_used_seq_id) > kStagingBlockLifetime ||
+-                   front.inc_time_to_live > kStagingBlockLifetime || coherent_id == -1ull;
+-    auto adhoc = front.total_size != BlockSize;
+-    if (expired || adhoc) {
+-      // can be deallocated
+-      fifo.pop();
++  if (coherent_id == -1ull) {
++    fifo.clear();
++    return;
++  }
++  // Keep at most 1 warm standard-sized block across idle periods; sweep all other
++  // expired or oversized blocks in a single pass instead of rotating FIFO entries.
++  bool kept_warm_block = false;
++  for (size_t i = fifo.size(); i > 0; i--) {
++    size_t idx = i - 1;
++    auto &entry = fifo[idx];
++    if (entry.last_used_seq_id > coherent_id)
++      continue;
++    if (entry.total_size != BlockSize) {
++      fifo.erase(fifo.begin() + static_cast<std::ptrdiff_t>(idx));
++      continue;
++    }
++    bool expired = (coherent_id - entry.last_used_seq_id) > kStagingBlockLifetime ||
++                   entry.inc_time_to_live > kStagingBlockLifetime;
++    if (expired) {
++      if (!kept_warm_block) {
++        kept_warm_block = true;
++        entry.inc_time_to_live++;
++      } else {
++        fifo.erase(fifo.begin() + static_cast<std::ptrdiff_t>(idx));
++      }
+       continue;
+     }
+-    front.inc_time_to_live++;
+-    break;
++    kept_warm_block = true;
++    entry.inc_time_to_live++;
+   }
+ };
+ 
+@@ -383,28 +426,33 @@ RingBumpState<Allocator, BlockSize, mutex>::Allocation *
+ RingBumpState<Allocator, BlockSize, mutex>::allocate_or_reuse_block(
+     uint64_t seq_id, uint64_t coherent_id, size_t block_size
+ ) {
+-  while (!fifo.empty()) {
+-    auto &front = fifo.front();
+-    if (front.last_used_seq_id <= coherent_id) {
+-      if (front.total_size != BlockSize) {
+-        fifo.pop();
+-        continue;
+-      } else if (front.total_size >= block_size) {
+-        front.last_used_seq_id = seq_id;
+-        front.allocated_size = 0;
+-        front.inc_time_to_live = 0;
+-        fifo.push(std::move(front));
+-        fifo.pop();
+-        return &fifo.back();
++  // Drop any coherent oversized ad-hoc blocks immediately.
++  for (size_t i = fifo.size(); i > 0; i--) {
++    size_t idx = i - 1;
++    if (fifo[idx].total_size != BlockSize && fifo[idx].last_used_seq_id <= coherent_id)
++      fifo.erase(fifo.begin() + static_cast<std::ptrdiff_t>(idx));
++  }
++  // MRU reuse: pick the most recently retired coherent block from the back so hot
++  // frames keep reusing one warm block while older load-spike blocks stay cold at the front.
++  for (size_t i = fifo.size(); i > 0; i--) {
++    size_t idx = i - 1;
++    auto &entry = fifo[idx];
++    if (entry.last_used_seq_id <= coherent_id && entry.total_size == BlockSize && entry.total_size >= block_size) {
++      entry.last_used_seq_id = seq_id;
++      entry.allocated_size = 0;
++      entry.inc_time_to_live = 0;
++      if (idx != fifo.size() - 1) {
++        Allocation reused = std::move(entry);
++        fifo.erase(fifo.begin() + static_cast<std::ptrdiff_t>(idx));
++        fifo.push_back(std::move(reused));
+       }
+-      WARN("forced to allocate new block of size ", block_size);
++      return &fifo.back();
+     }
+-    break;
+   }
+   auto block = allocator_.allocate(block_size);
+   if (!block.is_valid())
+     return nullptr;
+-  fifo.push({
++  fifo.push_back({
+       .allocated_size = 0,
+       .total_size = block_size,
+       .last_used_seq_id = seq_id,
+diff --git a/src/dxmt/dxmt_staging.cpp b/src/dxmt/dxmt_staging.cpp
+index d660f3b463cbdccd7274fccc77273b08a0771e19..835fab668b7a9d3edd450782afd0b91f2cedbd53 100644
+--- a/src/dxmt/dxmt_staging.cpp
++++ b/src/dxmt/dxmt_staging.cpp
+@@ -62,18 +62,22 @@ StagingResource::unmap() {
+ uint64_t
+ StagingResource::allocate(uint64_t coherent_seq_id) {
+   std::lock_guard<dxmt::mutex> lock(mutex_);
++  constexpr uint64_t kIdleTrimChunks = 120;
+   uint64_t ret = ~0ull;
+-  for (;;) {
+-    if (fifo.empty()) {
++  for (size_t i = fifo.size(); i > 0; i--) {
++    size_t idx = i - 1;
++    if (fifo[idx].will_free_at <= coherent_seq_id) {
++      ret = fifo[idx].id;
++      fifo.erase(fifo.begin() + static_cast<std::ptrdiff_t>(idx));
+       break;
+     }
+-    auto entry = fifo.front();
+-    if (entry.will_free_at > coherent_seq_id) {
+-      break;
+-    }
+-    ret = entry.id;
+-    fifo.pop();
+-    break;
++  }
++  while (fifo.size() > 2 && fifo.front().will_free_at <= coherent_seq_id &&
++         (coherent_seq_id - fifo.front().will_free_at) > kIdleTrimChunks) {
++    uint64_t idle_id = fifo.front().id;
++    fifo.pop_front();
++    buffer_pool[idle_id] = nullptr;
++    free_ids_.push_back(idle_id);
+   }
+   if (ret == ~0ull) {
+     Flags<BufferAllocationFlag> flags;
+@@ -81,8 +85,15 @@ StagingResource::allocate(uint64_t coherent_seq_id) {
+ #ifdef __i386__
+     flags.set(BufferAllocationFlag::CpuPlaced);
+ #endif
+-    buffer_pool.push_back(buffer_->allocate(flags));
+-    ret = buffer_pool.size() - 1;
++    auto alloc = buffer_->allocate(flags);
++    if (!free_ids_.empty()) {
++      ret = free_ids_.back();
++      free_ids_.pop_back();
++      buffer_pool[ret] = std::move(alloc);
++    } else {
++      buffer_pool.push_back(std::move(alloc));
++      ret = buffer_pool.size() - 1;
++    }
+   }
+   return ret;
+ }
+@@ -90,7 +101,7 @@ StagingResource::allocate(uint64_t coherent_seq_id) {
+ void
+ StagingResource::updateImmediateName(uint64_t current_seq_id, uint64_t allocation) {
+   std::lock_guard<dxmt::mutex> lock(mutex_);
+-  fifo.push(QueueEntry{.id = immediate_name_, .will_free_at = current_seq_id});
++  fifo.push_back(QueueEntry{.id = immediate_name_, .will_free_at = current_seq_id});
+   immediate_name_ = allocation;
+   cpu_coherent_after_finished_seq_id = 0;
+   gpu_occupied_until_finished_seq_id = 0;
+diff --git a/src/dxmt/dxmt_staging.hpp b/src/dxmt/dxmt_staging.hpp
+index e933dfd666004b744fb7d372e59c8d8f9f43e690..77a49332cfb3ce61764bfd9ae2d0921dcb0aa0db 100644
+--- a/src/dxmt/dxmt_staging.hpp
++++ b/src/dxmt/dxmt_staging.hpp
+@@ -4,7 +4,8 @@
+ #include "thread.hpp"
+ #include <cstdint>
+ #include <atomic>
+-#include <queue>
++#include <deque>
++#include <vector>
+ 
+ namespace dxmt {
+ 
+@@ -72,8 +73,9 @@ private:
+   Rc<Buffer> buffer_;
+   uint64_t immediate_name_;
+   std::vector<Rc<BufferAllocation>> buffer_pool;
++  std::vector<uint64_t> free_ids_;
+   std::atomic<uint32_t> refcount_ = {0u};
+-  std::queue<QueueEntry> fifo;
++  std::deque<QueueEntry> fifo;
+   dxmt::mutex mutex_;
+   bool mapped = false;
+   // prevent read from staging before
+diff --git a/src/dxmt/dxmt_texture.cpp b/src/dxmt/dxmt_texture.cpp
+index 71d03f937aec2872585eb55c0b5cf2c892d31a2e..3293d41ee408373b62911602052df975d09cefc8 100644
+--- a/src/dxmt/dxmt_texture.cpp
++++ b/src/dxmt/dxmt_texture.cpp
+@@ -584,6 +584,7 @@ RenamableTexturePool::RenamableTexturePool(
+ ) :
+     texture_(texture),
+     allocations_(capacity, nullptr),
++    last_used_frame_(capacity, 0),
+     allocation_flags_(allocation_flags),
+     capacity_(capacity) {}
+ 
+@@ -600,13 +601,22 @@ RenamableTexturePool::decRef() {
+ 
+ Rc<TextureAllocation>
+ RenamableTexturePool::getNext(uint64_t frame) {
++  constexpr uint64_t kIdleTrimFrames = 120;
+   if (frame > last_frame_) {
++    for (unsigned i = 1; i < capacity_; ++i) {
++      if (allocations_[i].ptr() && frame > last_used_frame_[i] &&
++          (frame - last_used_frame_[i]) > kIdleTrimFrames) {
++        allocations_[i] = nullptr;
++        last_used_frame_[i] = 0;
++      }
++    }
+     last_frame_ = frame;
+     current_index_ = 0;
+   }
+   auto current_index = current_index_++ % capacity_;
+   if (!allocations_[current_index].ptr())
+     allocations_[current_index] = texture_->allocate(allocation_flags_);
++  last_used_frame_[current_index] = frame;
+   return allocations_[current_index];
+ }
+ 
+diff --git a/src/dxmt/dxmt_texture.hpp b/src/dxmt/dxmt_texture.hpp
+index 1835ecba38522897b9162c63f066dd813c02ef29..8ccde3427f8311e0ebc3dd0f0fdd132fa2a5adb3 100644
+--- a/src/dxmt/dxmt_texture.hpp
++++ b/src/dxmt/dxmt_texture.hpp
+@@ -419,6 +419,7 @@ public:
+ private:
+   Rc<Texture> texture_;
+   std::vector<Rc<TextureAllocation>> allocations_;
++  std::vector<uint64_t> last_used_frame_;
+   uint64_t last_frame_ = 0;
+   Flags<TextureAllocationFlag> allocation_flags_;
+   unsigned capacity_;
