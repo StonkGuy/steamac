@@ -129,6 +129,7 @@ bool Channel::send_messages(std::span<const Parts> messages)
 	if (wire.size() < need + 16)
 		wire.resize(need + 16);
 	size_t done = 0;
+	uint8_t stage[2048];
 	for (auto & m: messages)
 	{
 		size_t len = 0;
@@ -136,12 +137,74 @@ bool Channel::send_messages(std::span<const Parts> messages)
 			len += p.size();
 		uint8_t head[5], pad[16];
 		size_t varint = put_varint(head, uint32_t(len));
-		size_t pad_len = chunk_size(len, varint) - varint - len;
+		size_t total = chunk_size(len, varint);
+		size_t pad_len = total - varint - len;
 		take_padding(pad, pad_len);
-		done += enc->update(std::span<const uint8_t>(head, varint), std::span(wire).subspan(done));
+		if (total <= sizeof stage)
+		{
+			// Coalesce small chunks (audio packets, control messages, small P-frames) into one AES update.
+			size_t s = 0;
+			memcpy(stage + s, head, varint);
+			s += varint;
+			for (auto & p: m)
+				if (not p.empty())
+				{
+					memcpy(stage + s, p.data(), p.size());
+					s += p.size();
+				}
+			if (pad_len)
+				memcpy(stage + s, pad, pad_len);
+			done += enc->update(std::span<const uint8_t>(stage, total), std::span(wire).subspan(done));
+			continue;
+		}
+		// Large chunk: align prefix/tail pieces to 16-byte blocks in stage so bulk payloads run in one call.
+		size_t stage_len = 0;
+		auto flush_stage = [&] {
+			if (stage_len == 0)
+				return;
+			done += enc->update(std::span<const uint8_t>(stage, stage_len), std::span(wire).subspan(done));
+			stage_len = 0;
+		};
+		auto feed = [&](std::span<const uint8_t> sub) {
+			while (not sub.empty())
+			{
+				if (stage_len > 0)
+				{
+					size_t align = (16 - stage_len % 16) % 16;
+					if (sub.size() >= align + 16)
+					{
+						if (align > 0)
+						{
+							memcpy(stage + stage_len, sub.data(), align);
+							stage_len += align;
+							sub = sub.subspan(align);
+						}
+						flush_stage();
+					}
+				}
+				if (stage_len == 0 and sub.size() >= 16)
+				{
+					size_t blocks = (sub.size() / 16) * 16;
+					done += enc->update(sub.first(blocks), std::span(wire).subspan(done));
+					sub = sub.subspan(blocks);
+					continue;
+				}
+				size_t space = sizeof stage - stage_len;
+				size_t take = std::min(space, sub.size());
+				memcpy(stage + stage_len, sub.data(), take);
+				stage_len += take;
+				sub = sub.subspan(take);
+				if (stage_len == sizeof stage)
+					flush_stage();
+			}
+		};
+		feed({head, varint});
 		for (auto & p: m)
-			done += enc->update(p, std::span(wire).subspan(done));
-		done += enc->update(std::span<const uint8_t>(pad, pad_len), std::span(wire).subspan(done));
+			if (not p.empty())
+				feed(p);
+		if (pad_len)
+			feed({pad, pad_len});
+		flush_stage();
 	}
 	if (done != need)
 		throw std::logic_error("vd: chunk not block aligned");
@@ -156,6 +219,47 @@ bool Channel::recv_raw(uint8_t * out, size_t n, int timeout_ms, int64_t deadline
 	{
 		if (dead)
 			return false;
+		if (raw_pos < raw_end)
+		{
+			size_t avail = raw_end - raw_pos;
+			size_t take = std::min(avail, n - got);
+			memcpy(out + got, raw_rx.data() + raw_pos, take);
+			raw_pos += take;
+			got += take;
+			continue;
+		}
+		size_t rem = n - got;
+		ssize_t k = 0;
+		if (rem >= raw_rx.size() / 2)
+			k = ::recv(sock, out + got, rem, MSG_DONTWAIT);
+		else
+		{
+			k = ::recv(sock, raw_rx.data(), raw_rx.size(), MSG_DONTWAIT);
+			if (k > 0)
+			{
+				raw_pos = 0;
+				raw_end = size_t(k);
+				continue;
+			}
+		}
+		if (k > 0)
+		{
+			got += size_t(k);
+			continue;
+		}
+		if (k == 0)
+		{
+			dead = true;
+			return false;
+		}
+		if (errno == EINTR)
+			continue;
+		if (errno != EAGAIN and errno != EWOULDBLOCK)
+		{
+			if (got > 0)
+				dead = true;
+			return false;
+		}
 		int poll_ms = 200;
 		if (timeout_ms > 0)
 		{
@@ -184,17 +288,7 @@ bool Channel::recv_raw(uint8_t * out, size_t n, int timeout_ms, int64_t deadline
 					dead = true;
 				return false;
 			}
-			continue;
 		}
-		ssize_t k = recv(sock, out + got, n - got, 0);
-		if (k < 0 and errno == EINTR)
-			continue;
-		if (k <= 0)
-		{
-			dead = true;
-			return false;
-		}
-		got += size_t(k);
 	}
 	return true;
 }

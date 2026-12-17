@@ -706,5 +706,32 @@ int main()
 		auto decoded = parse_record(encode_record(cr));
 		CHECK(decoded and decoded->name == cr.name);
 	}
+	// Buffered Channel RX: coalesced multi-chunk arrivals across split/large reads + timeout with partial data
+	{
+		int sv[2];
+		REQUIRE(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+		AesKey k = AesKey::random();
+		Channel writer(sv[0]), reader(sv[1]);
+		writer.encrypt(k);
+		reader.encrypt(k);
+		std::vector<uint8_t> small_msg(47, 0x3a);
+		std::vector<uint8_t> big_msg(18000, 0x5c);
+		for (size_t i = 0; i < big_msg.size(); ++i)
+			big_msg[i] = uint8_t(i * 131 + 7);
+		bool wr_ok = false;
+		std::thread wt([&] {
+			wr_ok = writer.send(small_msg) and writer.send(big_msg) and writer.send(small_msg);
+		});
+		std::vector<uint8_t> got_s1(small_msg.size()), got_big(big_msg.size()), got_s2(small_msg.size());
+		CHECK(reader.read_exact(got_s1.data(), got_s1.size(), 1000));
+		CHECK(reader.read_exact(got_big.data(), got_big.size(), 1000));
+		CHECK(reader.read_exact(got_s2.data(), got_s2.size(), 1000));
+		wt.join();
+		CHECK(wr_ok);
+		CHECK(got_s1 == small_msg and got_big == big_msg and got_s2 == small_msg);
+		uint8_t extra = 0;
+		CHECK(not reader.read_exact(&extra, 1, 30));
+		CHECK(not reader.closed());
+	}
 	return test_result("vd_wire");
 }

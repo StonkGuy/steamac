@@ -52,6 +52,8 @@ private:
 	std::vector<uint8_t> plain; // decrypted, not yet consumed
 	std::vector<uint8_t> rx_buf;
 	size_t plain_pos = 0;
+	std::array<uint8_t, 65536> raw_rx;
+	size_t raw_pos = 0, raw_end = 0;
 	std::atomic<bool> dead{false};
 	std::atomic<uint64_t> sent{0};
 	// send side, under send_mutex

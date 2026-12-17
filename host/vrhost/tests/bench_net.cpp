@@ -246,6 +246,92 @@ static void vd_frame(const char * name, bool aes)
 	close(rfd);
 }
 
+static void vd_audio_batch(const char * name)
+{
+	int lfd = socket(AF_INET6, SOCK_STREAM, 0);
+	sockaddr_in6 a{.sin6_family = AF_INET6, .sin6_addr = in6addr_loopback};
+	bind(lfd, (sockaddr *)&a, sizeof a);
+	listen(lfd, 1);
+	socklen_t len = sizeof a;
+	getsockname(lfd, (sockaddr *)&a, &len);
+	int cfd = socket(AF_INET6, SOCK_STREAM, 0);
+	int big = 4 << 20;
+	setsockopt(cfd, SOL_SOCKET, SO_SNDBUF, &big, sizeof big);
+	connect(cfd, (sockaddr *)&a, sizeof a);
+	int rfd = accept(lfd, nullptr, nullptr);
+	setsockopt(rfd, SOL_SOCKET, SO_RCVBUF, &big, sizeof big);
+	close(lfd);
+	vd::tune_socket(cfd, false);
+	std::atomic<bool> stop{false};
+	std::thread reader([&] {
+		std::vector<uint8_t> buf(1 << 20);
+		while (not stop)
+		{
+			pollfd p{rfd, POLLIN, 0};
+			if (poll(&p, 1, 50) > 0 and recv(rfd, buf.data(), buf.size(), 0) <= 0)
+				break;
+		}
+	});
+	{
+		vd::Channel chan(cfd);
+		chan.encrypt(vd::AesKey::random());
+		std::array<uint8_t, 1152> pkt{};
+		std::array<uint8_t, 4> hdr{};
+		int32_t plen = int32_t(pkt.size());
+		memcpy(hdr.data(), &plen, 4);
+		struct Batch
+		{
+			std::array<std::span<const uint8_t>, 2> spans;
+		};
+		std::array<Batch, 8> batches;
+		std::array<vd::Channel::Parts, 8> msgs;
+		for (int i = 0; i < 8; ++i)
+		{
+			batches[i].spans = {std::span<const uint8_t>(hdr), std::span<const uint8_t>(pkt)};
+			msgs[i] = batches[i].spans;
+		}
+		std::vector<double> us;
+		for (int f = 0; f < warmup + frames; ++f)
+		{
+			auto t0 = Clock::now();
+			chan.send_messages(msgs);
+			auto t1 = Clock::now();
+			if (f >= warmup)
+				us.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
+			std::this_thread::sleep_for(frame_gap);
+		}
+		report(name, us);
+		stop = true;
+		chan.shutdown();
+	}
+	reader.join();
+	close(rfd);
+}
+
+static void vd_rx_tx_tracking(const char * name)
+{
+	int sv[2];
+	if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0)
+		return;
+	auto k = vd::AesKey::random();
+	vd::Channel sender(sv[0]), receiver(sv[1]);
+	sender.encrypt(k);
+	receiver.encrypt(k);
+	Bytes payload = eye_data(312, 9);
+	Bytes rx(payload.size());
+	std::vector<double> us;
+	for (int f = 0; f < warmup + frames; ++f)
+	{
+		auto t0 = Clock::now();
+		sender.send(payload);
+		receiver.read_exact(rx.data(), rx.size(), 1000);
+		auto t1 = Clock::now();
+		if (f >= warmup)
+			us.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
+	}
+	report(name, us);
+}
+
 int main(int argc, char ** argv)
 {
 	int rounds = 1;
@@ -279,6 +365,8 @@ int main(int argc, char ** argv)
 	        {"wivrn_two_eyes_2x100KB_aes_concurrent", [](const char * n) { wivrn_two_eyes(n, false); }},
 	        {"vd_tcp_frame_200KB_aes256cbc", [](const char * n) { vd_frame(n, true); }},
 	        {"vd_tcp_frame_200KB_plain", [](const char * n) { vd_frame(n, false); }},
+	        {"vd_audio_batch_8x1152B_aes256cbc", [](const char * n) { vd_audio_batch(n); }},
+	        {"vd_tcp_rx_tx_tracking_312B_aes256cbc", [](const char * n) { vd_rx_tx_tracking(n); }},
 	};
 	for (int r = 0; r < rounds; ++r)
 		for (auto & w: all)

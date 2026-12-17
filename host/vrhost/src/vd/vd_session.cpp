@@ -316,6 +316,8 @@ struct VdSession::impl
 	std::vector<std::unique_ptr<Task>> readers;
 
 	mutable std::mutex m; // channels, settings, headset state
+	std::mutex audio_ch_mutex;
+	std::shared_ptr<Channel> audio_ch;
 	SessionControl::AppRequest app_request; // under m
 	std::vector<uint64_t> installed_apps;   // under m (guest's installed VR apps)
 	std::array<std::shared_ptr<Channel>, channel_count> ch;
@@ -704,6 +706,11 @@ struct VdSession::impl
 				ch[c]->shutdown();
 			ch[c] = chan;
 		}
+		if (c == audio)
+		{
+			std::lock_guard al(audio_ch_mutex);
+			audio_ch = chan;
+		}
 		log(std::string("vd: ") + channel_name[c] + " channel connected");
 		switch (c)
 		{
@@ -728,6 +735,12 @@ struct VdSession::impl
 				return; // replaced already
 			ch[c].reset();
 		}
+		if (c == audio)
+		{
+			std::lock_guard al(audio_ch_mutex);
+			if (audio_ch == chan)
+				audio_ch.reset();
+		}
 		log(std::string("vd: ") + channel_name[c] + " channel closed");
 		if (c == control)
 			drop_session("control channel closed");
@@ -736,6 +749,10 @@ struct VdSession::impl
 
 	void drop_session(const char * why)
 	{
+		{
+			std::lock_guard al(audio_ch_mutex);
+			audio_ch.reset();
+		}
 		std::array<std::shared_ptr<Channel>, channel_count> old;
 		{
 			std::lock_guard lock(m);
@@ -1112,6 +1129,7 @@ struct VdSession::impl
 	// --- data channel: tracking + input up (VD-FACT(framedata-prefix)) ----------------------------------------------
 	void data_loop(std::shared_ptr<Channel> chan)
 	{
+		set_encode_thread_qos();
 		try
 		{
 			std::vector<uint8_t> in, out(frame_data_face);
@@ -1207,49 +1225,53 @@ struct VdSession::impl
 			listener->on_tracking(poses);
 
 		// VD-FACT(button-bits): one bitfield for both controllers.
-		std::vector<InputValue> changed;
+		std::array<InputValue, svr::count * 2> changed{};
+		size_t n_changed = 0;
 		const ControllerState & c = s.input;
 		auto bit = [](uint16_t v, uint16_t b) { return (v & b) ? 1.f : 0.f; };
-		for (int hand = 0; hand < 2; ++hand)
 		{
-			bool r = hand == 1;
-			std::array<float, svr::count> v{};
-			v[svr::trigger_value] = c.trigger[hand] / 255.f;
-			v[svr::trigger_click] = bit(c.buttons, r ? button_right_trigger : button_left_trigger);
-			v[svr::trigger_touch] = bit(c.touches, r ? touch_right_trigger : touch_left_trigger);
-			v[svr::squeeze_value] = c.grip[hand] / 255.f;
-			v[svr::squeeze_click] = bit(c.buttons, r ? button_right_grip : button_left_grip);
-			v[svr::thumbstick_x] = std::clamp(c.thumb_x[hand] / 32767.f, -1.f, 1.f);
-			v[svr::thumbstick_y] = std::clamp(c.thumb_y[hand] / 32767.f, -1.f, 1.f);
-			v[svr::thumbstick_click] = bit(c.buttons, r ? button_right_thumb : button_left_thumb);
-			v[svr::thumbstick_touch] = bit(c.touches, r ? touch_right_thumb : touch_left_thumb);
-			v[svr::a_click] = bit(c.buttons, r ? button_a : button_x);
-			v[svr::a_touch] = bit(c.touches, r ? touch_a : touch_x);
-			v[svr::b_click] = bit(c.buttons, r ? button_b : button_y);
-			v[svr::b_touch] = bit(c.touches, r ? touch_b : touch_y);
-			v[r ? svr::system_click : svr::menu_click] = bit(c.buttons, r ? button_back : button_enter);
-			v[svr::thumbrest_touch] = bit(c.touches, r ? touch_right_thumbrest : touch_left_thumbrest);
 			std::lock_guard il(input_mutex);
-			for (int i = 0; i < svr::count; ++i)
+			for (int hand = 0; hand < 2; ++hand)
 			{
-				uint32_t id;
-				if (v[i] == last_input[hand][i] or not vrl_input_to_wivrn(hand, i, id))
-					continue;
-				last_input[hand][i] = v[i];
-				changed.push_back({id, v[i], t});
+				bool r = hand == 1;
+				std::array<float, svr::count> v{};
+				v[svr::trigger_value] = c.trigger[hand] / 255.f;
+				v[svr::trigger_click] = bit(c.buttons, r ? button_right_trigger : button_left_trigger);
+				v[svr::trigger_touch] = bit(c.touches, r ? touch_right_trigger : touch_left_trigger);
+				v[svr::squeeze_value] = c.grip[hand] / 255.f;
+				v[svr::squeeze_click] = bit(c.buttons, r ? button_right_grip : button_left_grip);
+				v[svr::thumbstick_x] = std::clamp(c.thumb_x[hand] / 32767.f, -1.f, 1.f);
+				v[svr::thumbstick_y] = std::clamp(c.thumb_y[hand] / 32767.f, -1.f, 1.f);
+				v[svr::thumbstick_click] = bit(c.buttons, r ? button_right_thumb : button_left_thumb);
+				v[svr::thumbstick_touch] = bit(c.touches, r ? touch_right_thumb : touch_left_thumb);
+				v[svr::a_click] = bit(c.buttons, r ? button_a : button_x);
+				v[svr::a_touch] = bit(c.touches, r ? touch_a : touch_x);
+				v[svr::b_click] = bit(c.buttons, r ? button_b : button_y);
+				v[svr::b_touch] = bit(c.touches, r ? touch_b : touch_y);
+				v[r ? svr::system_click : svr::menu_click] = bit(c.buttons, r ? button_back : button_enter);
+				v[svr::thumbrest_touch] = bit(c.touches, r ? touch_right_thumbrest : touch_left_thumbrest);
+				for (int i = 0; i < svr::count; ++i)
+				{
+					uint32_t id;
+					if (v[i] == last_input[hand][i] or not vrl_input_to_wivrn(hand, i, id))
+						continue;
+					last_input[hand][i] = v[i];
+					changed[n_changed++] = {id, v[i], t};
+				}
 			}
 		}
-		if (not changed.empty())
+		if (n_changed > 0)
 		{
-			stats.inputs += changed.size();
+			stats.inputs += n_changed;
 			if (listener)
-				listener->on_input(changed);
+				listener->on_input({changed.data(), n_changed});
 		}
 	}
 
 	// --- audio channel (VD-FACT(audio-format)) ------------------------------------------------------------------
 	void audio_loop(std::shared_ptr<Channel> chan)
 	{
+		set_encode_thread_qos();
 		try
 		{
 			std::vector<int16_t> pcm;
@@ -1420,15 +1442,25 @@ void VdSession::submit(const Frame & f)
 		p->encoder_gen = gen;
 		force_idr = true;
 	}
-	auto h = headset();
 	std::shared_ptr<Channel> v;
-	bool annexb_out;
+	uint32_t eye_width = 0, eye_height = 0, nominal_render_width = 0, nominal_render_height = 0, bitrate_bps = 0;
+	float preferred_refresh_rate = 0;
+	bool is_hevc = true, annexb_out = true;
 	{
 		std::lock_guard mlock(p->m);
+		if (not p->info)
+			return;
 		v = p->ch[video];
 		annexb_out = p->annexb_out;
+		eye_width = p->info->eye_width;
+		eye_height = p->info->eye_height;
+		nominal_render_width = p->info->nominal_render_width;
+		nominal_render_height = p->info->nominal_render_height;
+		preferred_refresh_rate = p->info->preferred_refresh_rate;
+		bitrate_bps = p->info->bitrate_bps;
+		is_hevc = p->info->codecs.empty() or p->info->codecs.front() == Codec::hevc;
 	}
-	if (not p->is_connected or not h or not v)
+	if (not p->is_connected or not v)
 		return;
 	const bool sbs = p->cfg.sbs;
 	uint32_t d = p->divisor;
@@ -1436,11 +1468,11 @@ void VdSession::submit(const Frame & f)
 	for (int e = 0; e < streams; ++e)
 		if (not p->encoders[e])
 			p->encoders[e] = std::make_unique<VtEncoder>(EncoderConfig{
-			        .codec = h->codecs.front() == Codec::hevc ? EncoderConfig::Codec::hevc : EncoderConfig::Codec::h264,
-			        .width = sbs ? h->eye_width * 2 : h->eye_width,
-			        .height = h->eye_height,
-			        .fps = h->preferred_refresh_rate / d,
-			        .bitrate_bps = sbs ? h->bitrate_bps : h->bitrate_bps / 2,
+			        .codec = is_hevc ? EncoderConfig::Codec::hevc : EncoderConfig::Codec::h264,
+			        .width = sbs ? eye_width * 2 : eye_width,
+			        .height = eye_height,
+			        .fps = preferred_refresh_rate / d,
+			        .bitrate_bps = sbs ? bitrate_bps : bitrate_bps / 2,
 			        .low_latency_rc = not p->cfg.fast_encode,
 			        .prioritize_speed = p->cfg.fast_encode,
 			        .max_frame_delay = p->cfg.fast_encode ? 1 : -1,
@@ -1523,8 +1555,8 @@ void VdSession::submit(const Frame & f)
 		for (int hand = 0; hand < 2; ++hand)
 			md.haptic[hand].amplitude = now < p->haptic_until[hand] ? p->haptic_amp[hand] : 0;
 	}
-	md.render_width = int32_t(h->nominal_render_width);
-	md.render_height = int32_t(h->nominal_render_height);
+	md.render_width = int32_t(nominal_render_width);
+	md.render_height = int32_t(nominal_render_height);
 
 	std::array<std::vector<uint8_t>, 2> bits;
 	bits[0] = std::move(out[0].annexb);
@@ -1579,8 +1611,8 @@ void VdSession::send_audio(std::span<const int16_t> pcm)
 {
 	std::shared_ptr<Channel> a;
 	{
-		std::lock_guard lock(p->m);
-		a = p->ch[audio];
+		std::lock_guard lock(p->audio_ch_mutex);
+		a = p->audio_ch;
 	}
 	if (not a or not p->is_connected)
 		return;
