@@ -12,9 +12,12 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <mach/mach.h>
 #include <objc/message.h>
+#include <optional>
 #include <poll.h>
+#include <sched.h>
 #include <servers/bootstrap.h>
 #include <stdexcept>
 #include <sys/socket.h>
@@ -98,6 +101,7 @@ struct ImportedEvent
 constexpr size_t kMaxSwapchains = 4;
 constexpr size_t kMaxPendingMach = 32;
 constexpr size_t kMaxImportedEvents = 64;
+constexpr size_t kMaxPendingReleases = 4096;
 
 uint64_t pending_mach_key(uint32_t sc_id, uint32_t img_count)
 {
@@ -119,6 +123,11 @@ struct VrLinkServer::impl
 	std::thread thread;
 	std::atomic<bool> quit{false}, closed{false};
 	std::atomic<uint64_t> frames{0};
+	std::mutex send_mutex;
+	std::deque<vrl_release> pending_releases;
+	std::optional<vrl_state> pending_state;
+	std::atomic<uint64_t> release_queued{0}, release_dropped{0};
+	int64_t last_queue_log_ns = 0;
 	uint64_t seq = 0;
 	std::unordered_map<uint32_t, std::unique_ptr<Swapchain>> chains;
 	std::unordered_map<uint64_t, PendingMachSwapchain> pending_mach;
@@ -314,13 +323,115 @@ struct VrLinkServer::impl
 		return VRL_CAP_DIRECT_IOSURFACE | (can_import_event ? VRL_CAP_SHARED_EVENT : 0u);
 	}
 
+	bool try_send_dgram_locked(const void * msg, size_t size, int * err_out = nullptr)
+	{
+		ssize_t n;
+		int err = 0;
+		do
+			n = ::send(fd, msg, size, MSG_DONTWAIT);
+		while (n < 0 && errno == EINTR);
+		if (n < 0)
+		{
+			err = errno;
+			if (err == EPIPE || err == ENOTCONN || err == ECONNRESET)
+			{
+				closed = true;
+				pending_state.reset();
+				pending_releases.clear();
+			}
+		}
+		if (err_out)
+			*err_out = err;
+		return n == ssize_t(size);
+	}
+
+	void log_queue_throttled_locked(const char * what, size_t pending_count)
+	{
+		int64_t now = now_ns();
+		if (last_queue_log_ns == 0 || now - last_queue_log_ns >= 1'000'000'000ll)
+		{
+			last_queue_log_ns = now;
+			fprintf(stderr, "vrhost: %s queued (pending %zu, total queued %llu, dropped %llu)\n", what, pending_count,
+			        (unsigned long long)release_queued.load(std::memory_order_relaxed),
+			        (unsigned long long)release_dropped.load(std::memory_order_relaxed));
+		}
+	}
+
+	void clear_pending_locked()
+	{
+		pending_state.reset();
+		pending_releases.clear();
+	}
+
+	bool flush_pending_sends_locked()
+	{
+		if (closed)
+		{
+			clear_pending_locked();
+			return false;
+		}
+		while (!pending_releases.empty())
+		{
+			int err = 0;
+			const vrl_release & r = pending_releases.front();
+			if (try_send_dgram_locked(&r, sizeof r, &err))
+			{
+				pending_releases.pop_front();
+			}
+			else if (err == EAGAIN || err == EWOULDBLOCK || err == ENOBUFS)
+			{
+				return false;
+			}
+			else
+			{
+				if (closed)
+					clear_pending_locked();
+				else
+					pending_releases.pop_front();
+				return false;
+			}
+		}
+		if (pending_state)
+		{
+			int err = 0;
+			if (try_send_dgram_locked(&*pending_state, sizeof *pending_state, &err))
+			{
+				pending_state.reset();
+			}
+			else if (err == EAGAIN || err == EWOULDBLOCK || err == ENOBUFS)
+			{
+				return false;
+			}
+			else
+			{
+				pending_state.reset();
+				return false;
+			}
+		}
+		return true;
+	}
+
+	void queue_release_locked(const vrl_release & r)
+	{
+		if (pending_releases.size() < kMaxPendingReleases)
+		{
+			pending_releases.push_back(r);
+			release_queued.fetch_add(1, std::memory_order_relaxed);
+			log_queue_throttled_locked("VRL_RELEASE", pending_releases.size());
+		}
+		else
+		{
+			release_dropped.fetch_add(1, std::memory_order_relaxed);
+			log_queue_throttled_locked("VRL_RELEASE_OVERFLOW", pending_releases.size());
+		}
+	}
+
 	void send_hello()
 	{
 		struct vrl_hello hello = {{VRL_HELLO, sizeof hello}, VRL_VERSION, uint32_t(getpid()), host_caps(), 0};
-		ssize_t r;
-		do
-			r = ::send(fd, &hello, sizeof hello, MSG_DONTWAIT);
-		while (r < 0 && errno == EINTR);
+		std::lock_guard<std::mutex> lock(send_mutex);
+		flush_pending_sends_locked();
+		try_send_dgram_locked(&hello, sizeof hello);
 	}
 
 	void send_release(uint32_t chain, uint32_t image, uint64_t frame)
@@ -328,10 +439,33 @@ struct VrLinkServer::impl
 		if (!chain)
 			return;
 		vrl_release r{{VRL_RELEASE, sizeof r}, chain, image, frame, now_ns()};
-		ssize_t sr;
-		do
-			sr = ::send(fd, &r, sizeof r, MSG_DONTWAIT);
-		while (sr < 0 && errno == EINTR);
+		std::lock_guard<std::mutex> lock(send_mutex);
+		if (closed)
+		{
+			clear_pending_locked();
+			return;
+		}
+		flush_pending_sends_locked();
+		if (closed)
+		{
+			clear_pending_locked();
+			return;
+		}
+		if (!pending_releases.empty())
+		{
+			queue_release_locked(r);
+			return;
+		}
+		int err = 0;
+		if (try_send_dgram_locked(&r, sizeof r, &err))
+			return;
+		if (closed)
+		{
+			clear_pending_locked();
+			return;
+		}
+		if (err == EAGAIN || err == EWOULDBLOCK || err == ENOBUFS)
+			queue_release_locked(r);
 	}
 
 	void run()
@@ -347,8 +481,17 @@ struct VrLinkServer::impl
 		} u;
 		while (!quit)
 		{
+			bool has_pending = false;
+			{
+				std::lock_guard<std::mutex> lock(send_mutex);
+				if (pending_state || !pending_releases.empty())
+				{
+					flush_pending_sends_locked();
+					has_pending = pending_state.has_value() || !pending_releases.empty();
+				}
+			}
 			pollfd pf{fd, POLLIN, 0};
-			int pr = poll(&pf, 1, 100);
+			int pr = poll(&pf, 1, has_pending ? 5 : 100);
 			if (pr < 0 && errno == EINTR)
 				continue;
 			if (pr <= 0)
@@ -357,7 +500,9 @@ struct VrLinkServer::impl
 				socklen_t len = sizeof peer;
 				if (getpeername(fd, (sockaddr *)&peer, &len) != 0 && errno == ENOTCONN)
 				{
+					std::lock_guard<std::mutex> lock(send_mutex);
 					closed = true;
+					clear_pending_locked();
 					return;
 				}
 				continue;
@@ -370,7 +515,9 @@ struct VrLinkServer::impl
 				continue;
 			if (n <= 0)
 			{
+				std::lock_guard<std::mutex> lock(send_mutex);
 				closed = true;
+				clear_pending_locked();
 				return;
 			}
 			if (n < ssize_t(sizeof u.h) || u.h.size != uint32_t(n))
@@ -556,6 +703,10 @@ void VrLinkServer::stop()
 VrLinkServer::~VrLinkServer()
 {
 	stop();
+	{
+		std::lock_guard<std::mutex> lock(p->send_mutex);
+		p->flush_pending_sends_locked();
+	}
 	close(p->fd);
 	p->events.clear();
 	p->pending_mach.clear();
@@ -569,13 +720,40 @@ VrLinkServer::~VrLinkServer()
 
 bool VrLinkServer::send(const void * msg, size_t size)
 {
-	ssize_t n;
-	do
-		n = ::send(p->fd, msg, size, MSG_DONTWAIT);
-	while (n < 0 && errno == EINTR);
-	if (n < 0 && (errno == EPIPE || errno == ENOTCONN || errno == ECONNRESET))
-		p->closed = true;
-	return n == ssize_t(size);
+	std::lock_guard<std::mutex> lock(p->send_mutex);
+	if (p->closed)
+	{
+		p->clear_pending_locked();
+		return false;
+	}
+	p->flush_pending_sends_locked();
+	if (p->closed)
+	{
+		p->clear_pending_locked();
+		return false;
+	}
+	const bool is_state = size == sizeof(vrl_state) &&
+	                      static_cast<const vrl_header *>(msg)->type == VRL_STATE;
+	if (is_state && (p->pending_state || !p->pending_releases.empty()))
+	{
+		p->pending_state = *static_cast<const vrl_state *>(msg);
+		p->log_queue_throttled_locked("VRL_STATE", p->pending_releases.size() + 1);
+		return false;
+	}
+	int err = 0;
+	if (p->try_send_dgram_locked(msg, size, &err))
+		return true;
+	if (p->closed)
+	{
+		p->clear_pending_locked();
+		return false;
+	}
+	if (is_state && (err == EAGAIN || err == EWOULDBLOCK || err == ENOBUFS))
+	{
+		p->pending_state = *static_cast<const vrl_state *>(msg);
+		p->log_queue_throttled_locked("VRL_STATE", p->pending_releases.size() + 1);
+	}
+	return false;
 }
 
 void VrLinkServer::release(uint32_t chain, uint32_t image, uint64_t frame)
@@ -591,6 +769,22 @@ uint64_t VrLinkServer::frames() const
 bool VrLinkServer::peer_closed() const
 {
 	return p->closed;
+}
+
+uint64_t VrLinkServer::release_queued() const
+{
+	return p->release_queued.load(std::memory_order_relaxed);
+}
+
+uint64_t VrLinkServer::release_dropped() const
+{
+	return p->release_dropped.load(std::memory_order_relaxed);
+}
+
+size_t VrLinkServer::pending_sends() const
+{
+	std::lock_guard<std::mutex> lock(p->send_mutex);
+	return p->pending_releases.size() + (p->pending_state ? 1u : 0u);
 }
 
 int VrLinkServer::accept_one(const std::string & path, int timeout_ms)

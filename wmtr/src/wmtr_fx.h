@@ -32,6 +32,11 @@ static os_unfair_lock fx_lock = OS_UNFAIR_LOCK_INIT;
 static _Atomic uint64_t fx_cfg_gen = 1;
 static _Atomic uint32_t fx_live_contexts = 0;
 static _Atomic uint32_t fx_edr_bits = 0x3f800000u; /* 1.0f */
+static _Atomic uint32_t fx_panel_fps_bits = 0x42700000u; /* 60.0f */
+static _Atomic int fx_fi_cfg_enabled = 0;
+static double fx_ema_gpu_wait = 0.0;
+static double fx_ema_gpu_exec = 0.0;
+static uint64_t fx_gpu_samples = 0;
 
 static void fx_context_attach(void) {
   atomic_fetch_add_explicit(&fx_live_contexts, 1u, memory_order_relaxed);
@@ -54,6 +59,72 @@ static float fx_get_edr_scale(void) {
   memcpy(&s, &b, sizeof s);
   return (isfinite(s) && s >= 1.0f) ? s : 1.0f;
 }
+
+static void fx_set_panel_fps(float fps) {
+  if (!isfinite(fps) || fps < 24.0f || fps > 240.0f) return;
+  uint32_t b;
+  memcpy(&b, &fps, sizeof b);
+  atomic_store_explicit(&fx_panel_fps_bits, b, memory_order_relaxed);
+}
+
+static float fx_get_panel_fps(void) {
+  uint32_t b = atomic_load_explicit(&fx_panel_fps_bits, memory_order_relaxed);
+  float fps = 60.0f;
+  memcpy(&fps, &b, sizeof fps);
+  return (isfinite(fps) && fps >= 24.0f && fps <= 240.0f) ? fps : 60.0f;
+}
+
+static _Atomic int fx_fg_mode_cache = -1;
+
+static int fx_framegen_mode(void) {
+  int v = atomic_load_explicit(&fx_fg_mode_cache, memory_order_relaxed);
+  if (v >= 0) return v;
+  const char *m = getenv("WMTR_FRAMEGEN_MODE");
+  if (!m || !*m || !strcmp(m, "adaptive")) v = 1;
+  else if (!strcmp(m, "off") || !strcmp(m, "0")) v = 0;
+  else if (!strcmp(m, "force") || !strcmp(m, "1")) v = 2;
+  else v = 1;
+  atomic_store_explicit(&fx_fg_mode_cache, v, memory_order_relaxed);
+  return v;
+}
+
+static int fx_cfg_fi_enabled(void) {
+  return atomic_load_explicit(&fx_fi_cfg_enabled, memory_order_relaxed);
+}
+
+static void fx_record_gpu_timing(double qwait_s, double gexec_s) {
+  if (!isfinite(qwait_s) || qwait_s < 0.0) qwait_s = 0.0;
+  if (!isfinite(gexec_s) || gexec_s < 0.0) gexec_s = 0.0;
+  os_unfair_lock_lock(&fx_lock);
+  if (fx_gpu_samples == 0) {
+    fx_ema_gpu_wait = qwait_s;
+    fx_ema_gpu_exec = gexec_s;
+  } else {
+    fx_ema_gpu_wait = fx_ema_gpu_wait * 0.8 + qwait_s * 0.2;
+    fx_ema_gpu_exec = fx_ema_gpu_exec * 0.8 + gexec_s * 0.2;
+  }
+  fx_gpu_samples++;
+  os_unfair_lock_unlock(&fx_lock);
+}
+
+#ifdef WMTR_TESTING
+__attribute__((visibility("default"))) int wmtr_debug_fx_framegen_mode(void) { return fx_framegen_mode(); }
+__attribute__((visibility("default"))) void wmtr_debug_fx_reset_framegen_mode(void) {
+  atomic_store_explicit(&fx_fg_mode_cache, -1, memory_order_relaxed);
+}
+__attribute__((visibility("default"))) void wmtr_debug_fx_set_gpu_timing(double qwait_s, uint64_t samples) {
+  os_unfair_lock_lock(&fx_lock);
+  fx_ema_gpu_wait = qwait_s;
+  fx_gpu_samples = samples;
+  os_unfair_lock_unlock(&fx_lock);
+}
+__attribute__((visibility("default"))) double wmtr_debug_fx_ema_gpu_wait(void) {
+  os_unfair_lock_lock(&fx_lock);
+  double v = fx_ema_gpu_wait;
+  os_unfair_lock_unlock(&fx_lock);
+  return v;
+}
+#endif
 static struct {
   int spatial;
   int frame_interp;
@@ -218,6 +289,7 @@ wmtr_fx_configure(int spatial, int frame_interp, float upscale_cap, float render
   fx_cfg.frame_interp = frame_interp ? 1 : 0;
   fx_cfg.upscale_cap = upscale_cap > 0.0f ? upscale_cap : 0.0f;
   fx_cfg.render_scale = (render_scale > 0.0f && render_scale <= 1.0f) ? render_scale : 1.0f;
+  atomic_store_explicit(&fx_fi_cfg_enabled, fx_cfg.frame_interp, memory_order_relaxed);
   atomic_fetch_add_explicit(&fx_cfg_gen, 1, memory_order_release);
   os_unfair_lock_unlock(&fx_lock);
 }
@@ -909,6 +981,9 @@ struct fx_layer_state {
   uint64_t frames_since_reset;
   double last_present_t;
   double ema_frame_dt;
+  uint64_t dt_samples;
+  int fi_bypass_active;
+  double fi_cooldown_until;
   _Atomic int inflight_real_cbs;
   /* Last applied call 70 properties to suppress redundant main-queue work */
   int has_props, has_applied;
@@ -971,6 +1046,9 @@ fx_layer_release_resources_locked(struct fx_layer_state *fl) {
   [fl->fi release]; fl->fi = nil;
   fl->frames_since_reset = 0;
   fl->last_present_t = 0.0;
+  fl->dt_samples = 0;
+  fl->fi_bypass_active = 0;
+  fl->fi_cooldown_until = 0.0;
 }
 
 static void
@@ -1038,6 +1116,11 @@ fx_layer_destroy(CAMetalLayer *layer) {
           break;
         }
       }
+      if (!more && fx_n_layers == 0) {
+        fx_ema_gpu_wait = 0.0;
+        fx_ema_gpu_exec = 0.0;
+        fx_gpu_samples = 0;
+      }
     }
     fx_sync_active_cb_count_locked();
     os_unfair_lock_unlock(&fx_lock);
@@ -1074,6 +1157,9 @@ fx_cleanup_if_idle(void) {
       [fx_devs[i].dev release];
     }
     fx_n_devs = 0;
+    fx_ema_gpu_wait = 0.0;
+    fx_ema_gpu_exec = 0.0;
+    fx_gpu_samples = 0;
   }
   fx_sync_active_cb_count_locked();
   os_unfair_lock_unlock(&fx_lock);
@@ -1115,6 +1201,9 @@ fx_cleanup_all_layers(void) {
     [fx_devs[i].dev release];
   }
   fx_n_devs = 0;
+  fx_ema_gpu_wait = 0.0;
+  fx_ema_gpu_exec = 0.0;
+  fx_gpu_samples = 0;
   fx_sync_active_cb_count_locked();
   os_unfair_lock_unlock(&fx_lock);
 }
@@ -1144,7 +1233,7 @@ fx_compute_target_locked(id<MTLDevice> dev, uint32_t gw, uint32_t gh, uint32_t *
   /* Prevent double-upscaling if DXMT's own SpatialScaler already upscaled guest_w/h to target. */
   int can_sp = spatial_cfg && under_cap && sp_ok &&
                gw >= 64 && gh >= 64 && tw >= gw && th >= gh && (tw > gw || th > gh);
-  int can_fi = fx_cfg.frame_interp && fi_ok &&
+  int can_fi = fx_cfg.frame_interp && fi_ok && fx_framegen_mode() != 0 &&
                gw >= 64 && gh >= 64;
   (void)spCls;
   *tw_out = can_sp ? tw : gw;
@@ -1169,6 +1258,9 @@ fx_rebuild_layer_locked(struct fx_layer_state *fl, id<MTLDevice> dev, uint32_t g
   if (same && (fl->color_slot[0] || (!fl->spatial_active && !fl->fi_active))) return;
 
   fx_layer_release_resources_locked(fl);
+  fx_ema_gpu_wait = 0.0;
+  fx_ema_gpu_exec = 0.0;
+  fx_gpu_samples = 0;
   if (fl->dev != dev) { [fl->dev release]; fl->dev = [dev retain]; }
   fl->guest_w = gw; fl->guest_h = gh; fl->guest_pf = pf;
   fl->out_w = out_w; fl->out_h = out_h;

@@ -51,6 +51,7 @@ struct WivrnConfig
 	float keyframe_interval_s = 0; // > 0: an IDR at least this often (else only when the headset reports a loss)
 	bool prioritize_speed = false;
 	bool fast_encode = false;
+	bool half_rate = false; // render at half the display refresh rate (render_divisor = 2)
 	// Video codec: automatic = HEVC when the headset lists it, else H.264 (WiVRn's default choice for these clients).
 	enum class Codec
 	{

@@ -52,6 +52,7 @@ struct wmtr_vr_stats {
   uint64_t stage_ns[WMTR_VR_STAGES]; /* cumulative, see WMTR_VR_STAGE_* */
 };
 void wmtr_vr_get_stats(struct wmtr_vr *vr, struct wmtr_vr_stats *out);
+int wmtr_vr_is_streaming(struct wmtr_vr *vr);
 
 /* The frame the guest's WaitGetPoses gets (SVR_FRAME), from the host's newest pacer timing. The guest's frame ids
  * must only grow, but the host's restart at every headset (re)connect (pacer reset) and stop while none is

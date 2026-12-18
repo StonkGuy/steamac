@@ -1926,6 +1926,131 @@ int main(void) {
           remote(1, &rph);
           { struct unixcall_generic_obj_uint64_ret sync_q = {0}; remote(39, &sync_q); }
         }
+        /* Raw zero-attachment call 32 (render_target_width/height == 0, all textures 0) skips cleanly */
+        {
+          struct unixcall_generic_obj_ret zpool = {0};
+          if (ch_on) CHECK(remote(10, &zpool) == 0 && zpool.ret, "zero-attach pool");
+          struct unixcall_generic_obj_obj_ret cb_z = {(obj_handle_t)real_cb_queue, 0};
+          CHECK(remote(11, &cb_z) == 0 && cb_z.ret, "zero-attach cb");
+          struct WMTRenderPassInfo zinfo; memset(&zinfo, 0, sizeof zinfo);
+          struct unixcall_generic_obj_uint64_obj_ret zenc = {cb_z.ret, (uint64_t)(uintptr_t)&zinfo, 0xdead};
+          CHECK(remote(32, &zenc) == 0, "raw zero-attach call 32");
+          if (ch_on) {
+            CHECK((zenc.ret & WMTR_REF_MASK) == WMTR_HANDLE_TAG,
+                  "raw zero-attach async call 32 returned %llx (want client handle)", zenc.ret);
+            struct wmtcmd_base znop = {.type = WMTRenderCommandNop};
+            struct unixcall_generic_obj_cmd_noret zecmd = {zenc.ret, {&znop}};
+            struct unixcall_generic_obj_noret zend = {zenc.ret};
+            CHECK(remote(38, &zecmd) == 0 && remote(33, &zend) == 0, "raw zero-attach 38/33 skipped cleanly");
+          } else {
+            CHECK(zenc.ret == 0, "raw zero-attach call 32 returned %llx (want 0)", zenc.ret);
+          }
+          struct unixcall_generic_obj_noret zcm = {cb_z.ret}, zwt = {cb_z.ret};
+          CHECK(remote(12, &zcm) == 0 && remote(13, &zwt) == 0, "zero-attach commit+wait");
+          struct unixcall_generic_obj_uint64_ret zst = {cb_z.ret, 0};
+          CHECK(remote(14, &zst) == 0 && zst.ret == WMTCommandBufferStatusCompleted,
+                "zero-attach CB status %llu", zst.ret);
+          if (ch_on) {
+            obj_handle_t zph = zpool.ret;
+            remote(1, &zph);
+            struct unixcall_generic_obj_uint64_ret sync_q = {0};
+            remote(39, &sync_q);
+          }
+        }
+        /* VR mirror suppression on BOTH async (WMTR_F_CLIENT_HANDLE) and sync call 67 */
+        {
+          char mname[64];
+          snprintf(mname, sizeof mname, "com.steamac.vrhost.mirrortest.%d", (int)getpid());
+          mach_port_t mport = MACH_PORT_NULL;
+          mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &mport);
+          mach_port_insert_right(mach_task_self(), mport, mport, MACH_MSG_TYPE_MAKE_SEND);
+          CHECK(bootstrap_register2(bootstrap_port, mname, mport, 0) == KERN_SUCCESS, "mirror bootstrap_register2");
+          int msv[2];
+          CHECK(socketpair(AF_UNIX, SOCK_DGRAM, 0, msv) == 0, "mirror socketpair");
+          struct wmtr_vr *mvr = wmtr_vr_create(msv[0], mname);
+          CHECK(mvr != NULL, "mirror wmtr_vr_create");
+          struct vrl_state mst = {{VRL_STATE, sizeof mst}, 1, 1832, 1920, 90.0f, 0.065f,
+                                  {{-0.9f, 0.8f, 0.85f, -0.85f}, {-0.8f, 0.9f, 0.85f, -0.85f}},
+                                  VRL_PROFILE_INDEX, 0, "MirrorTest"};
+          send(msv[1], &mst, sizeof mst, 0);
+          MTLTextureDescriptor *mtd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:32 height:32 mipmapped:NO];
+          mtd.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+          id<MTLTexture> mtex = [dev newTextureWithDescriptor:mtd];
+          struct WMTVRSubmitInfo msub; memset(&msub, 0, sizeof msub);
+          msub.frame_id = 1;
+          msub.eye[0] = (struct WMTVREye){(obj_handle_t)mtex, 0, 0, 0, 0, 0, 0};
+          msub.eye[1] = (struct WMTVREye){(obj_handle_t)mtex, 0, 0, 0, 0, 0, 0};
+          wmtr_host_set_vr(H, mvr);
+          CHECK(wmtr_vr_submit(mvr, &msub) == 0, "mirror vr submit");
+          for (int w = 0; w < 200 && !wmtr_vr_is_streaming(mvr); w++) usleep(5000);
+          CHECK(wmtr_vr_is_streaming(mvr) == 1, "mirror vr must report streaming");
+
+          /* Ensure ready_layers has `layer` set before throttled calls */
+          struct unixcall_generic_obj_obj_ret d_first = {(obj_handle_t)layer, 0};
+          CHECK(remote(67, &d_first) == 0 && d_first.ret != 0, "mirror initial 67 acquires drawable");
+          { struct unixcall_generic_obj_uint64_ret sync_q = {0}; remote(39, &sync_q); }
+          /* Confirm ready_layers still contains `layer` */
+          int ready_before = 0;
+          for (uint32_t i = 0; i < WMTR_READY_LAYERS; i++)
+            if (__atomic_load_n(&((struct wmtr_ring *)blob_base[0])->ready_layers[i], __ATOMIC_ACQUIRE) == (uint64_t)(uintptr_t)layer)
+              ready_before = 1;
+          CHECK(ready_before == 1, "mirror initial 67 keeps layer in ready_layers");
+
+          /* Immediately follow with second call 67 (throttled within 100 ms interval):
+           * async (ch_on && ps_on && ad_on) gets known-nil client handle with 0 sync round trips;
+           * sync gets ret == 0; NEITHER may clear ready_layers. */
+          struct wmtr_host_stats ms0, ms1;
+          wmtr_host_get_stats(H, &ms0);
+          int pres_m0 = atomic_load(&present_calls);
+          struct unixcall_generic_obj_ret mpool = {0};
+          CHECK(remote(10, &mpool) == 0 && mpool.ret, "mirror pool");
+          struct unixcall_generic_obj_obj_ret mcb = {(obj_handle_t)real_cb_queue, 0};
+          CHECK(remote(11, &mcb) == 0 && mcb.ret, "mirror cb");
+          struct unixcall_generic_obj_obj_ret mdr = {(obj_handle_t)layer, 0};
+          CHECK(remote(67, &mdr) == 0, "mirror throttled 67");
+          if (ch_on && ps_on && ad_on) {
+            CHECK((mdr.ret & WMTR_REF_MASK) == WMTR_HANDLE_TAG, "mirror throttled async 67 returned handle %llx", mdr.ret);
+          } else {
+            CHECK(mdr.ret == 0, "mirror throttled sync 67 returned %llx (want 0)", mdr.ret);
+          }
+          struct unixcall_generic_obj_obj_ret mtx = {mdr.ret, 0};
+          CHECK(remote(66, &mtx) == 0, "mirror throttled 66");
+          struct WMTRenderPassInfo mrpi; memset(&mrpi, 0, sizeof mrpi);
+          mrpi.colors[0].texture = mtx.ret;
+          struct unixcall_generic_obj_uint64_obj_ret menc = {mcb.ret, (uint64_t)(uintptr_t)&mrpi, 0};
+          CHECK(remote(32, &menc) == 0, "mirror throttled 32");
+          struct wmtcmd_base mnop = {.type = WMTRenderCommandNop};
+          struct unixcall_generic_obj_cmd_noret mecmd = {menc.ret, {&mnop}};
+          struct unixcall_generic_obj_noret mend = {menc.ret};
+          CHECK(remote(38, &mecmd) == 0 && remote(33, &mend) == 0, "mirror throttled 38/33");
+          struct unixcall_generic_obj_obj_noret mpres = {mcb.ret, mdr.ret};
+          CHECK(remote(47, &mpres) == 0, "mirror throttled 47");
+          wmtr_host_get_stats(H, &ms1);
+          struct unixcall_generic_obj_noret mcm = {mcb.ret}, mwt = {mcb.ret};
+          CHECK(remote(12, &mcm) == 0 && remote(13, &mwt) == 0, "mirror throttled commit+wait");
+          obj_handle_t mph = mpool.ret;
+          remote(1, &mph);
+          { struct unixcall_generic_obj_uint64_ret sync_q = {0}; remote(39, &sync_q); }
+          CHECK(atomic_load(&present_calls) == pres_m0, "mirror throttled drawable skipped present");
+          if (ch_on && ps_on && ad_on) {
+            CHECK(ms1.sync_requests - ms0.sync_requests == 0,
+                  "mirror throttled async 67->66->32->38->47 sync_requests=%llu (want 0)",
+                  ms1.sync_requests - ms0.sync_requests);
+          }
+          int ready_after = 0;
+          for (uint32_t i = 0; i < WMTR_READY_LAYERS; i++)
+            if (__atomic_load_n(&((struct wmtr_ring *)blob_base[0])->ready_layers[i], __ATOMIC_ACQUIRE) == (uint64_t)(uintptr_t)layer)
+              ready_after = 1;
+          CHECK(ready_after == 1, "mirror throttled 67 must NOT clear ready_layers");
+
+          wmtr_host_set_vr(H, NULL);
+          wmtr_vr_destroy(mvr);
+          close(msv[1]);
+          [mtex release];
+          mach_port_deallocate(mach_task_self(), mport);
+          mach_port_mod_refs(mach_task_self(), mport, MACH_PORT_RIGHT_RECEIVE, -1);
+          { struct unixcall_generic_obj_uint64_ret sync_q = {0}; remote(39, &sync_q); }
+        }
         /* CB slot collision + out-of-order publish + failed CB error publish safety */
         if (ch_on && ps_on) {
           id<MTLCommandQueue> q2 = [dev newCommandQueue];

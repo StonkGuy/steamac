@@ -40,7 +40,7 @@ final class LauncherSettings: ObservableObject {
         case shaderCacheGiB, asyncShaderCompile, shaderCompilesBackground
         // VR
         case vrEnabled, vrBitrateMbps, vrEyeSize, vrCodec, vrPairOnRequest, vrHeadsetAudio, vrGameAppID, vrTrackerAppID
-        case vrRenderScale, vrUpscaler, vrSharpness, vrForceSRGB, vrKeyframeInterval, vrTCPOnly, vrVirtualDesktop, vrShowStats
+        case vrRenderScale, vrUpscaler, vrSharpness, vrForceSRGB, vrKeyframeInterval, vrTCPOnly, vrVirtualDesktop, vrSpacewarp, vrShowStats
 
         var nextStart: Bool {
             switch self {
@@ -50,7 +50,7 @@ final class LauncherSettings: ObservableObject {
                  .diskImage, .sharedFolder, .sharedMount, .sharedLibrary, .steamClient, .followMacTime, .vulkanDriver, .graphicsPath,
                  .wmtr, .wmtrLibrary, .frameLatency, .experimentalGameSupport, .asyncShaderCompile, .vrEnabled,
                  .vrEyeSize, .vrCodec, .vrPairOnRequest, .vrHeadsetAudio, .vrRenderScale, .vrUpscaler, .vrSharpness,
-                 .vrForceSRGB, .vrKeyframeInterval, .vrTCPOnly, .vrVirtualDesktop, .vrTrackerAppID:
+                 .vrForceSRGB, .vrKeyframeInterval, .vrTCPOnly, .vrVirtualDesktop, .vrSpacewarp, .vrTrackerAppID:
                 return true
             default:
                 return false
@@ -513,12 +513,18 @@ final class LauncherSettings: ObservableObject {
     @Published var vrTCPOnly = false { didSet { save(.vrTCPOnly, vrTCPOnly) } }
     /// Settings > VR "Headset app": Virtual Desktop instead of WiVRn (vrhost --adapter vd).
     @Published var vrVirtualDesktop = false { didSet { save(.vrVirtualDesktop, vrVirtualDesktop) } }
+    /// Settings > VR "SpaceWarp (half rate)": headset (VD automatic), on (half rate / SSW), or off.
+    @Published var vrSpacewarp = VRSpacewarp.headset { didSet { save(.vrSpacewarp, vrSpacewarp.rawValue) } }
     /// Settings > VR live statistics section (panel only, read while Settings is open).
     @Published var vrShowStats = false { didSet { save(.vrShowStats, vrShowStats) } }
     static let vrRenderScaleRange = 0.5...1.5
     static let vrKeyframeIntervals = [0.0, 1, 2, 5]
     enum VRUpscaler: String, CaseIterable, Identifiable {
         case metalfx, bilinear
+        var id: String { rawValue }
+    }
+    enum VRSpacewarp: String, CaseIterable, Identifiable {
+        case headset, on, off
         var id: String { rawValue }
     }
     /// Settings > VR quality presets: machine-side values only (the headset keeps its own refresh rate and size).
@@ -690,6 +696,7 @@ final class LauncherSettings: ObservableObject {
         if let v = d.object(forKey: Key.vrKeyframeInterval.rawValue) as? Double, (0...60).contains(v) { vrKeyframeInterval = v }
         bool(.vrTCPOnly, &vrTCPOnly)
         bool(.vrVirtualDesktop, &vrVirtualDesktop)
+        if let v = d.string(forKey: Key.vrSpacewarp.rawValue).flatMap(VRSpacewarp.init(rawValue:)) { vrSpacewarp = v }
         bool(.vrShowStats, &vrShowStats)
         bool(.experimentalGameSupport, &experimentalGameSupport)
         reloadGames()
@@ -799,6 +806,7 @@ final class LauncherSettings: ObservableObject {
         case .vrKeyframeInterval: guard let d, (0...60).contains(d) else { return false }; vrKeyframeInterval = d
         case .vrTCPOnly: guard let b else { return false }; vrTCPOnly = b
         case .vrVirtualDesktop: guard let b else { return false }; vrVirtualDesktop = b
+        case .vrSpacewarp: guard let v = VRSpacewarp(rawValue: text) else { return false }; vrSpacewarp = v
         case .vrShowStats: guard let b else { return false }; vrShowStats = b
         case .experimentalGameSupport: guard let b else { return false }; experimentalGameSupport = b
         }
@@ -846,7 +854,8 @@ final class LauncherSettings: ObservableObject {
         vrGameAppID = fresh.vrGameAppID; vrTrackerAppID = fresh.vrTrackerAppID
         vrRenderScale = fresh.vrRenderScale; vrUpscaler = fresh.vrUpscaler; vrSharpness = fresh.vrSharpness
         vrForceSRGB = fresh.vrForceSRGB; vrKeyframeInterval = fresh.vrKeyframeInterval
-        vrTCPOnly = fresh.vrTCPOnly; vrVirtualDesktop = fresh.vrVirtualDesktop; vrShowStats = fresh.vrShowStats
+        vrTCPOnly = fresh.vrTCPOnly; vrVirtualDesktop = fresh.vrVirtualDesktop; vrSpacewarp = fresh.vrSpacewarp
+        vrShowStats = fresh.vrShowStats
         experimentalGameSupport = fresh.experimentalGameSupport
         loading = false
         reloadGames()
@@ -888,6 +897,7 @@ final class LauncherSettings: ObservableObject {
             .vrPairOnRequest: vrPairOnRequest, .vrHeadsetAudio: vrHeadsetAudio, .vrRenderScale: vrRenderScale,
             .vrUpscaler: vrUpscaler.rawValue, .vrSharpness: vrSharpness, .vrForceSRGB: vrForceSRGB,
             .vrKeyframeInterval: vrKeyframeInterval, .vrTCPOnly: vrTCPOnly, .vrVirtualDesktop: vrVirtualDesktop,
+            .vrSpacewarp: vrSpacewarp.rawValue,
             .vrTrackerAppID: vrTrackerAppID,
         ]
         var s: [Key: String] = [:]

@@ -136,6 +136,8 @@ struct vr_swapchain {
   IOSurfaceRef surface[VR_IMAGES];
   id<MTLTexture> image[VR_IMAGES];
   _Atomic int busy[VR_IMAGES]; /* between the blit and VRL_RELEASE */
+  _Atomic int64_t busy_since_ns[VR_IMAGES];
+  _Atomic uint64_t busy_frame_id[VR_IMAGES];
 };
 
 struct vr_direct_swapchain {
@@ -145,6 +147,8 @@ struct vr_direct_swapchain {
   IOSurfaceID ios_id[VRL_MAX_IMAGES];
   IOSurfaceRef surface[VRL_MAX_IMAGES];
   _Atomic int busy[VRL_MAX_IMAGES];
+  _Atomic int64_t busy_since_ns[VRL_MAX_IMAGES];
+  _Atomic uint64_t busy_frame_id[VRL_MAX_IMAGES];
   id<MTLSharedEvent> sig_ev[VRL_MAX_IMAGES];
   uint64_t sig_val[VRL_MAX_IMAGES];
 };
@@ -182,6 +186,8 @@ struct wmtr_vr {
   uint64_t blit_seq;
   /* submit serialization across multi-context shared_vr */
   pthread_mutex_t submit_lock;
+  /* socket send serialization across reader/query/submit/completion threads */
+  pthread_mutex_t send_lock;
   /* newest host state for the guest's polls; under `lock` (the reader thread and the executor both drain) */
   pthread_mutex_t lock;
   pthread_cond_t timing_cond;
@@ -199,6 +205,8 @@ struct wmtr_vr {
   struct vrl_input input;
   _Atomic uint64_t queries, haptics;
   _Atomic int have_state; /* a VRL_STATE arrived on this link */
+  _Atomic int vr_connected;
+  _Atomic int64_t last_submit_ns;
   int64_t state_wait_ns;  /* when a hello last waited for it */
   /* where a frame's time between WMTVRSubmit and VRL_SUBMIT goes (wmtr_vr_stats.stage_ns) */
   _Atomic uint64_t stage_frames, stage_ns[WMTR_VR_STAGES];
@@ -239,10 +247,21 @@ format_info(uint32_t mtl, uint32_t *fourcc, uint32_t *bpe) {
   }
 }
 
+static ssize_t
+vr_send_dgram(struct wmtr_vr *vr, const void *p, size_t n, int flags, int *err_out) {
+  ssize_t r;
+  int err = 0;
+  pthread_mutex_lock(&vr->send_lock);
+  do r = send(vr->fd, p, n, flags); while (r < 0 && errno == EINTR);
+  if (r < 0) err = errno;
+  pthread_mutex_unlock(&vr->send_lock);
+  if (err_out) *err_out = err;
+  return r;
+}
+
 static int
 send_packet(struct wmtr_vr *vr, const void *p, size_t n) {
-  ssize_t r;
-  do r = send(vr->fd, p, n, 0); while (r < 0 && errno == EINTR);
+  ssize_t r = vr_send_dgram(vr, p, n, 0, NULL);
   if (r != (ssize_t)n) { atomic_fetch_add(&vr->errors, 1); return 0; }
   return 1;
 }
@@ -283,6 +302,8 @@ swapchain_free(struct vr_swapchain *s) {
     [s->image[i] release]; s->image[i] = nil;
     if (s->surface[i]) CFRelease(s->surface[i]);
     s->surface[i] = NULL;
+    atomic_store(&s->busy_frame_id[i], 0);
+    atomic_store(&s->busy_since_ns[i], 0);
     atomic_store(&s->busy[i], 0);
   }
   atomic_store(&s->id, 0);
@@ -303,6 +324,8 @@ direct_swapchain_reset(struct vr_direct_swapchain *s, pthread_mutex_t *lock, str
     s->sig_val[i] = 0;
     s->surface[i] = NULL;
     s->ios_id[i] = 0;
+    atomic_store(&s->busy_frame_id[i], 0);
+    atomic_store(&s->busy_since_ns[i], 0);
     atomic_store(&s->busy[i], 0);
   }
   s->count = 0;
@@ -484,22 +507,33 @@ drain_releases(struct wmtr_vr *vr) {
     case VRL_RELEASE:
       if (n < (ssize_t)sizeof u.r) break;
       for (int e = 0; e < 2; e++) {
-        if (atomic_load(&vr->sc[e].id) == u.r.swapchain && u.r.image < VR_IMAGES)
-          atomic_store(&vr->sc[e].busy[u.r.image], 0);
+        if (atomic_load(&vr->sc[e].id) == u.r.swapchain && u.r.image < VR_IMAGES) {
+          if (atomic_load(&vr->sc[e].busy[u.r.image]) &&
+              atomic_load(&vr->sc[e].busy_frame_id[u.r.image]) == u.r.frame_id) {
+            atomic_store(&vr->sc[e].busy_frame_id[u.r.image], 0);
+            atomic_store(&vr->sc[e].busy_since_ns[u.r.image], 0);
+            atomic_store(&vr->sc[e].busy[u.r.image], 0);
+          }
+        }
         if (atomic_load(&vr->direct_sc[e].id) == u.r.swapchain && u.r.image < VRL_MAX_IMAGES) {
           struct vr_direct_swapchain *ds = &vr->direct_sc[e];
-          if (ds->sig_ev[u.r.image]) {
-            if (n_rel_sigs < 32) {
-              rel_sigs[n_rel_sigs].ev = ds->sig_ev[u.r.image];
-              rel_sigs[n_rel_sigs].val = ds->sig_val[u.r.image];
-              n_rel_sigs++;
-            } else {
-              [ds->sig_ev[u.r.image] release];
+          if (atomic_load(&ds->busy[u.r.image]) &&
+              atomic_load(&ds->busy_frame_id[u.r.image]) == u.r.frame_id) {
+            if (ds->sig_ev[u.r.image]) {
+              if (n_rel_sigs < 32) {
+                rel_sigs[n_rel_sigs].ev = ds->sig_ev[u.r.image];
+                rel_sigs[n_rel_sigs].val = ds->sig_val[u.r.image];
+                n_rel_sigs++;
+              } else {
+                [ds->sig_ev[u.r.image] release];
+              }
+              ds->sig_ev[u.r.image] = nil;
+              ds->sig_val[u.r.image] = 0;
             }
-            ds->sig_ev[u.r.image] = nil;
-            ds->sig_val[u.r.image] = 0;
+            atomic_store(&ds->busy_frame_id[u.r.image], 0);
+            atomic_store(&ds->busy_since_ns[u.r.image], 0);
+            atomic_store(&ds->busy[u.r.image], 0);
           }
-          atomic_store(&ds->busy[u.r.image], 0);
         }
       }
       atomic_fetch_add(&vr->released, 1);
@@ -507,6 +541,7 @@ drain_releases(struct wmtr_vr *vr) {
     case VRL_STATE:
       if (n == sizeof u.s) {
         vr->state = u.s;
+        atomic_store_explicit(&vr->vr_connected, u.s.connected ? 1 : 0, memory_order_release);
         if (!u.s.connected) { vr->poll_valid = 0; vr->timing.frame_id = 0; wake_timing = 1; }
         atomic_store(&vr->have_state, 1);
       }
@@ -515,6 +550,54 @@ drain_releases(struct wmtr_vr *vr) {
     case VRL_POSES: if (n == sizeof u.p) vr->poses = u.p; break;
     case VRL_INPUT: if (n == sizeof u.i) vr->input = u.i; break;
     default: break;
+    }
+  }
+  if (atomic_load_explicit(&vr->have_state, memory_order_acquire) && !vr->state.connected) {
+    int64_t now = now_ns();
+    int inflight = atomic_load(&vr->inflight);
+    if (inflight == 0 && pthread_mutex_trylock(&vr->submit_lock) == 0) {
+      int reclaimed = 0;
+      for (int e = 0; e < 2; e++) {
+        for (int i = 0; i < VR_IMAGES; i++) {
+          if (atomic_load(&vr->sc[e].busy[i])) {
+            int64_t since = atomic_load(&vr->sc[e].busy_since_ns[i]);
+            int64_t age = (since > 0 && now > since) ? (now - since) : 0;
+            if (age >= 500000000ll) {
+              atomic_store(&vr->sc[e].busy_frame_id[i], 0);
+              atomic_store(&vr->sc[e].busy_since_ns[i], 0);
+              atomic_store(&vr->sc[e].busy[i], 0);
+              reclaimed++;
+            }
+          }
+        }
+        struct vr_direct_swapchain *ds = &vr->direct_sc[e];
+        for (uint32_t i = 0; i < VRL_MAX_IMAGES; i++) {
+          if (atomic_load(&ds->busy[i])) {
+            int64_t since = atomic_load(&ds->busy_since_ns[i]);
+            int64_t age = (since > 0 && now > since) ? (now - since) : 0;
+            if (age >= 500000000ll) {
+              if (ds->sig_ev[i]) {
+                if (n_rel_sigs < 32) {
+                  rel_sigs[n_rel_sigs].ev = ds->sig_ev[i];
+                  rel_sigs[n_rel_sigs].val = ds->sig_val[i];
+                  n_rel_sigs++;
+                } else {
+                  [ds->sig_ev[i] release];
+                }
+                ds->sig_ev[i] = nil;
+                ds->sig_val[i] = 0;
+              }
+              atomic_store(&ds->busy_frame_id[i], 0);
+              atomic_store(&ds->busy_since_ns[i], 0);
+              atomic_store(&ds->busy[i], 0);
+              reclaimed++;
+            }
+          }
+        }
+      }
+      pthread_mutex_unlock(&vr->submit_lock);
+      if (reclaimed > 0)
+        fprintf(stderr, "wmtr-vr: reclaimed %d stale busy slot(s) on disconnect (inflight=%d)\n", reclaimed, inflight);
     }
   }
   if (wake_timing) pthread_cond_broadcast(&vr->timing_cond);
@@ -903,7 +986,11 @@ release_direct_pending(struct wmtr_vr *vr, int const img[2], int clear_busy) {
         ds->sig_ev[img[e]] = nil;
         ds->sig_val[img[e]] = 0;
       }
-      if (clear_busy) atomic_store(&ds->busy[img[e]], 0);
+      if (clear_busy) {
+        atomic_store(&ds->busy_frame_id[img[e]], 0);
+        atomic_store(&ds->busy_since_ns[img[e]], 0);
+        atomic_store(&ds->busy[img[e]], 0);
+      }
     }
   }
   pthread_mutex_unlock(&vr->lock);
@@ -969,6 +1056,8 @@ try_direct_submit_locked(struct wmtr_vr *vr, const struct WMTVRSubmitInfo *info,
       uint32_t idx = ds->count++;
       ds->ios_id[idx] = sids[e];
       ds->surface[idx] = (IOSurfaceRef)CFRetain(surf[e]);
+      atomic_store(&ds->busy_frame_id[idx], 0);
+      atomic_store(&ds->busy_since_ns[idx], 0);
       atomic_store(&ds->busy[idx], 0);
       pthread_mutex_unlock(&vr->lock);
       img[e] = (int)idx;
@@ -990,16 +1079,28 @@ try_direct_submit_locked(struct wmtr_vr *vr, const struct WMTVRSubmitInfo *info,
     }
   }
 
+  pthread_mutex_lock(&vr->lock);
+  int64_t direct_host_id = (int64_t)info->frame_id - vr->cadence.offset;
+  pthread_mutex_unlock(&vr->lock);
+  uint64_t submit_frame_id = direct_host_id > 0 ? (uint64_t)direct_host_id : info->frame_id;
+
   int claimed[2] = {-1, -1};
   for (int attempt = 0; attempt < 2; attempt++) {
     for (int e = 0; e < 2; e++) {
       int expect = 0;
-      if (atomic_compare_exchange_strong(&vr->direct_sc[e].busy[img[e]], &expect, 1))
+      if (atomic_compare_exchange_strong(&vr->direct_sc[e].busy[img[e]], &expect, 1)) {
+        atomic_store(&vr->direct_sc[e].busy_frame_id[img[e]], submit_frame_id);
+        atomic_store(&vr->direct_sc[e].busy_since_ns[img[e]], t_submit);
         claimed[e] = img[e];
+      }
     }
     if (claimed[0] >= 0 && claimed[1] >= 0) break;
     for (int e = 0; e < 2; e++) {
-      if (claimed[e] >= 0) atomic_store(&vr->direct_sc[e].busy[claimed[e]], 0);
+      if (claimed[e] >= 0) {
+        atomic_store(&vr->direct_sc[e].busy_frame_id[claimed[e]], 0);
+        atomic_store(&vr->direct_sc[e].busy_since_ns[claimed[e]], 0);
+        atomic_store(&vr->direct_sc[e].busy[claimed[e]], 0);
+      }
       claimed[e] = -1;
     }
     if (attempt == 0) drain_releases(vr);
@@ -1016,7 +1117,6 @@ try_direct_submit_locked(struct wmtr_vr *vr, const struct WMTVRSubmitInfo *info,
   p.h.type = VRL_SUBMIT;
   p.h.size = sizeof p;
   pthread_mutex_lock(&vr->lock);
-  int64_t host_id = (int64_t)info->frame_id - vr->cadence.offset;
   for (int e = 0; e < 2; e++) {
     if (sig_ev[e] && sig_val[e]) {
       struct vr_direct_swapchain *ds = &vr->direct_sc[e];
@@ -1027,7 +1127,7 @@ try_direct_submit_locked(struct wmtr_vr *vr, const struct WMTVRSubmitInfo *info,
   }
   pthread_mutex_unlock(&vr->lock);
 
-  p.frame_id = host_id > 0 ? (uint64_t)host_id : info->frame_id;
+  p.frame_id = submit_frame_id;
   p.display_time = (int64_t)info->display_time;
   p.app_submit_time = t_submit;
   for (int e = 0; e < 2; e++) {
@@ -1048,12 +1148,12 @@ try_direct_submit_locked(struct wmtr_vr *vr, const struct WMTVRSubmitInfo *info,
 
   if (!wait_ev || !wait_val || p.wait_event_id != 0) {
     p.ready_time = p.wait_event_id ? 0 : now_ns();
-    ssize_t r;
-    do r = send(vr->fd, &p, sizeof p, MSG_DONTWAIT); while (r < 0 && errno == EINTR);
+    int send_err = 0;
+    ssize_t r = vr_send_dgram(vr, &p, sizeof p, MSG_DONTWAIT, &send_err);
     if (r == (ssize_t)sizeof p) {
       atomic_fetch_add(&vr->sent, 1);
     } else {
-      if (r < 0 && (errno == EAGAIN || errno == ENOBUFS)) atomic_fetch_add(&vr->dropped, 1);
+      if (r < 0 && (send_err == EAGAIN || send_err == ENOBUFS)) atomic_fetch_add(&vr->dropped, 1);
       else atomic_fetch_add(&vr->errors, 1);
       release_direct_pending(vr, img, 1);
       enqueue_signal_or_cpu(vr, wait_ev, wait_val, sig_ev, sig_val);
@@ -1085,20 +1185,23 @@ try_direct_submit_locked(struct wmtr_vr *vr, const struct WMTVRSubmitInfo *info,
                       atomic_load(&v->direct_sc[1].id) == q.eye[1].swapchain);
       pthread_mutex_unlock(&v->lock);
       if (valid_sc) {
-        ssize_t r;
-        do r = send(v->fd, &q, sizeof q, MSG_DONTWAIT); while (r < 0 && errno == EINTR);
+        int send_err = 0;
+        ssize_t r = vr_send_dgram(v, &q, sizeof q, MSG_DONTWAIT, &send_err);
         if (r == (ssize_t)sizeof q) {
           atomic_fetch_add(&v->sent, 1);
         } else {
-          if (r < 0 && (errno == EAGAIN || errno == ENOBUFS)) atomic_fetch_add(&v->dropped, 1);
+          if (r < 0 && (send_err == EAGAIN || send_err == ENOBUFS)) atomic_fetch_add(&v->dropped, 1);
           else atomic_fetch_add(&v->errors, 1);
           pthread_mutex_lock(&v->lock);
           for (int e = 0; e < 2; e++) {
-            if (atomic_load(&v->direct_sc[e].id) == q.eye[e].swapchain && q.eye[e].image < VRL_MAX_IMAGES) {
+            if (atomic_load(&v->direct_sc[e].id) == q.eye[e].swapchain && q.eye[e].image < VRL_MAX_IMAGES &&
+                atomic_load(&v->direct_sc[e].busy_frame_id[q.eye[e].image]) == q.frame_id) {
               fail_ev[e] = v->direct_sc[e].sig_ev[q.eye[e].image];
               fail_val[e] = v->direct_sc[e].sig_val[q.eye[e].image];
               v->direct_sc[e].sig_ev[q.eye[e].image] = nil;
               v->direct_sc[e].sig_val[q.eye[e].image] = 0;
+              atomic_store(&v->direct_sc[e].busy_frame_id[q.eye[e].image], 0);
+              atomic_store(&v->direct_sc[e].busy_since_ns[q.eye[e].image], 0);
               atomic_store(&v->direct_sc[e].busy[q.eye[e].image], 0);
             }
           }
@@ -1176,6 +1279,7 @@ wmtr_vr_submit(struct wmtr_vr *vr, const struct WMTVRSubmitInfo *info) {
     }
     if (!vr->device) { vr->device = [src[e].device retain]; vr->queue = [vr->device newCommandQueue]; }
   }
+  atomic_store_explicit(&vr->last_submit_ns, t_submit, memory_order_release);
 
   int direct_rc = STATUS_SUCCESS;
   if (try_direct_submit_locked(vr, info, t_submit, src, rx, ry, rw, rh, wait_ev, wait_val, sig_ev, sig_val, &direct_rc)) {
@@ -1199,18 +1303,31 @@ wmtr_vr_submit(struct wmtr_vr *vr, const struct WMTVRSubmitInfo *info) {
     }
   }
 
+  pthread_mutex_lock(&vr->lock);
+  int64_t host_id = (int64_t)info->frame_id - vr->cadence.offset;
+  pthread_mutex_unlock(&vr->lock);
+  uint64_t submit_frame_id = host_id > 0 ? (uint64_t)host_id : info->frame_id;
+
   int img[2] = {-1, -1};
   for (int attempt = 0; attempt < 2; attempt++) {
     for (int e = 0; e < 2; e++) {
       img[e] = -1;
       for (int i = 0; i < VR_IMAGES && img[e] < 0; i++) {
         int expect = 0;
-        if (atomic_compare_exchange_strong(&vr->sc[e].busy[i], &expect, 1)) img[e] = i;
+        if (atomic_compare_exchange_strong(&vr->sc[e].busy[i], &expect, 1)) {
+          atomic_store(&vr->sc[e].busy_frame_id[i], submit_frame_id);
+          atomic_store(&vr->sc[e].busy_since_ns[i], t_submit);
+          img[e] = i;
+        }
       }
     }
     if (img[0] >= 0 && img[1] >= 0) break;
     for (int e = 0; e < 2; e++) {
-      if (img[e] >= 0) atomic_store(&vr->sc[e].busy[img[e]], 0);
+      if (img[e] >= 0) {
+        atomic_store(&vr->sc[e].busy_frame_id[img[e]], 0);
+        atomic_store(&vr->sc[e].busy_since_ns[img[e]], 0);
+        atomic_store(&vr->sc[e].busy[img[e]], 0);
+      }
       img[e] = -1;
     }
     if (attempt == 0) drain_releases(vr);
@@ -1225,10 +1342,7 @@ wmtr_vr_submit(struct wmtr_vr *vr, const struct WMTVRSubmitInfo *info) {
   struct vrl_submit p;
   memset(&p, 0, sizeof p);
   p.h.type = VRL_SUBMIT; p.h.size = sizeof p;
-  pthread_mutex_lock(&vr->lock);
-  int64_t host_id = (int64_t)info->frame_id - vr->cadence.offset;
-  pthread_mutex_unlock(&vr->lock);
-  p.frame_id = host_id > 0 ? (uint64_t)host_id : info->frame_id;
+  p.frame_id = submit_frame_id;
   p.display_time = (int64_t)info->display_time;
   p.app_submit_time = t_submit;
   memcpy(p.pose, info->pose, sizeof p.pose);
@@ -1236,7 +1350,11 @@ wmtr_vr_submit(struct wmtr_vr *vr, const struct WMTVRSubmitInfo *info) {
 
   id<MTLCommandBuffer> cb = [vr->queue commandBuffer];
   if (!cb) {
-    for (int e = 0; e < 2; e++) atomic_store(&vr->sc[e].busy[img[e]], 0);
+    for (int e = 0; e < 2; e++) {
+      atomic_store(&vr->sc[e].busy_frame_id[img[e]], 0);
+      atomic_store(&vr->sc[e].busy_since_ns[img[e]], 0);
+      atomic_store(&vr->sc[e].busy[img[e]], 0);
+    }
     atomic_fetch_add(&vr->errors, 1);
     enqueue_signal_or_cpu(vr, wait_ev, wait_val, sig_ev, sig_val);
     pthread_mutex_unlock(&vr->submit_lock);
@@ -1245,7 +1363,11 @@ wmtr_vr_submit(struct wmtr_vr *vr, const struct WMTVRSubmitInfo *info) {
   if (wait_ev && wait_val) [cb encodeWaitForEvent:wait_ev value:wait_val];
   id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
   if (!be) {
-    for (int e = 0; e < 2; e++) atomic_store(&vr->sc[e].busy[img[e]], 0);
+    for (int e = 0; e < 2; e++) {
+      atomic_store(&vr->sc[e].busy_frame_id[img[e]], 0);
+      atomic_store(&vr->sc[e].busy_since_ns[img[e]], 0);
+      atomic_store(&vr->sc[e].busy[img[e]], 0);
+    }
     atomic_fetch_add(&vr->errors, 1);
     enqueue_signal_or_cpu(vr, wait_ev, wait_val, sig_ev, sig_val);
     pthread_mutex_unlock(&vr->submit_lock);
@@ -1268,7 +1390,11 @@ wmtr_vr_submit(struct wmtr_vr *vr, const struct WMTVRSubmitInfo *info) {
     os_unfair_lock_unlock(&gate->lock);
     if (!blit) {
       gate_unref(gate);
-      for (int e = 0; e < 2; e++) atomic_store(&vr->sc[e].busy[img[e]], 0);
+      for (int e = 0; e < 2; e++) {
+        atomic_store(&vr->sc[e].busy_frame_id[img[e]], 0);
+        atomic_store(&vr->sc[e].busy_since_ns[img[e]], 0);
+        atomic_store(&vr->sc[e].busy[img[e]], 0);
+      }
       atomic_fetch_add(&vr->errors, 1);
       enqueue_signal_or_cpu(vr, wait_ev, wait_val, sig_ev, sig_val);
       pthread_mutex_unlock(&vr->submit_lock);
@@ -1327,6 +1453,7 @@ wmtr_vr_submit(struct wmtr_vr *vr, const struct WMTVRSubmitInfo *info) {
     uint64_t val[2] = {0, 0};
     BOOL failed = (done.status != MTLCommandBufferStatusCompleted);
     int need_signal_copy_ev = 0;
+    int need_send_q = 0;
     os_unfair_lock_lock(&gate->lock);
     struct wmtr_vr *v = gate->vr;
     if (!v) {
@@ -1354,7 +1481,12 @@ wmtr_vr_submit(struct wmtr_vr *vr, const struct WMTVRSubmitInfo *info) {
       atomic_fetch_add(&v->errors, 1);
       if (!eager_send || (es && es->send_done && !es->send_ok)) {
         for (int e = 0; e < 2; e++)
-          if (atomic_load(&v->sc[e].id) == q.eye[e].swapchain) atomic_store(&v->sc[e].busy[q.eye[e].image], 0);
+          if (atomic_load(&v->sc[e].id) == q.eye[e].swapchain &&
+              atomic_load(&v->sc[e].busy_frame_id[q.eye[e].image]) == q.frame_id) {
+            atomic_store(&v->sc[e].busy_frame_id[q.eye[e].image], 0);
+            atomic_store(&v->sc[e].busy_since_ns[q.eye[e].image], 0);
+            atomic_store(&v->sc[e].busy[q.eye[e].image], 0);
+          }
       } else if (eager_send && eager_copy_ev) {
         need_signal_copy_ev = 1;
       }
@@ -1364,24 +1496,41 @@ wmtr_vr_submit(struct wmtr_vr *vr, const struct WMTVRSubmitInfo *info) {
       if (eager_send) {
         if (es && es->send_done && !es->send_ok) {
           for (int e = 0; e < 2; e++)
-            if (atomic_load(&v->sc[e].id) == q.eye[e].swapchain) atomic_store(&v->sc[e].busy[q.eye[e].image], 0);
+            if (atomic_load(&v->sc[e].id) == q.eye[e].swapchain &&
+                atomic_load(&v->sc[e].busy_frame_id[q.eye[e].image]) == q.frame_id) {
+              atomic_store(&v->sc[e].busy_frame_id[q.eye[e].image], 0);
+              atomic_store(&v->sc[e].busy_since_ns[q.eye[e].image], 0);
+              atomic_store(&v->sc[e].busy[q.eye[e].image], 0);
+            }
         }
       } else {
         q.ready_time = t_done;
-        ssize_t r;
-        do r = send(v->fd, &q, sizeof q, MSG_DONTWAIT); while (r < 0 && errno == EINTR);
-        if (r == (ssize_t)sizeof q) atomic_fetch_add(&v->sent, 1);
-        else {
-          if (r < 0 && (errno == EAGAIN || errno == ENOBUFS)) atomic_fetch_add(&v->dropped, 1);
-          else atomic_fetch_add(&v->errors, 1);
-          for (int e = 0; e < 2; e++)
-            if (atomic_load(&v->sc[e].id) == q.eye[e].swapchain) atomic_store(&v->sc[e].busy[q.eye[e].image], 0);
-        }
+        need_send_q = 1;
+        atomic_fetch_add(&gate->cb_active, 1);
       }
     }
     if (es && atomic_fetch_sub(&es->refs, 1) == 1) es_free_locked(gate, es);
-    atomic_fetch_sub(&v->inflight, 1);
+    if (!need_send_q) atomic_fetch_sub(&v->inflight, 1);
     os_unfair_lock_unlock(&gate->lock);
+    if (need_send_q) {
+      int send_err = 0;
+      ssize_t r = vr_send_dgram(v, &q, sizeof q, MSG_DONTWAIT, &send_err);
+      if (r == (ssize_t)sizeof q) {
+        atomic_fetch_add(&v->sent, 1);
+      } else {
+        if (r < 0 && (send_err == EAGAIN || send_err == ENOBUFS)) atomic_fetch_add(&v->dropped, 1);
+        else atomic_fetch_add(&v->errors, 1);
+        for (int e = 0; e < 2; e++)
+          if (atomic_load(&v->sc[e].id) == q.eye[e].swapchain &&
+              atomic_load(&v->sc[e].busy_frame_id[q.eye[e].image]) == q.frame_id) {
+            atomic_store(&v->sc[e].busy_frame_id[q.eye[e].image], 0);
+            atomic_store(&v->sc[e].busy_since_ns[q.eye[e].image], 0);
+            atomic_store(&v->sc[e].busy[q.eye[e].image], 0);
+          }
+      }
+      atomic_fetch_sub(&v->inflight, 1);
+      atomic_fetch_sub(&gate->cb_active, 1);
+    }
     if (need_signal_copy_ev && eager_copy_ev)
       signal_cpu_event(gate, eager_copy_ev, eager_copy_val);
     for (int e = 0; e < 2; e++) {
@@ -1395,13 +1544,13 @@ wmtr_vr_submit(struct wmtr_vr *vr, const struct WMTVRSubmitInfo *info) {
   if (vr->last_cb != cb) { [vr->last_cb release]; vr->last_cb = [cb retain]; }
   [cb commit];
   if (eager_send) {
-    ssize_t r;
-    do r = send(vr->fd, &p, sizeof p, MSG_DONTWAIT); while (r < 0 && errno == EINTR);
+    int send_err = 0;
+    ssize_t r = vr_send_dgram(vr, &p, sizeof p, MSG_DONTWAIT, &send_err);
     int sent_ok = (r == (ssize_t)sizeof p);
     if (sent_ok) {
       atomic_fetch_add(&vr->sent, 1);
     } else {
-      if (r < 0 && (errno == EAGAIN || errno == ENOBUFS)) atomic_fetch_add(&vr->dropped, 1);
+      if (r < 0 && (send_err == EAGAIN || send_err == ENOBUFS)) atomic_fetch_add(&vr->dropped, 1);
       else atomic_fetch_add(&vr->errors, 1);
     }
     os_unfair_lock_lock(&gate->lock);
@@ -1410,7 +1559,12 @@ wmtr_vr_submit(struct wmtr_vr *vr, const struct WMTVRSubmitInfo *info) {
       es->send_ok = sent_ok;
       if (!sent_ok && es->cb_done) {
         for (int e = 0; e < 2; e++)
-          if (atomic_load(&vr->sc[e].id) == p.eye[e].swapchain) atomic_store(&vr->sc[e].busy[img[e]], 0);
+          if (atomic_load(&vr->sc[e].id) == p.eye[e].swapchain &&
+              atomic_load(&vr->sc[e].busy_frame_id[img[e]]) == p.frame_id) {
+            atomic_store(&vr->sc[e].busy_frame_id[img[e]], 0);
+            atomic_store(&vr->sc[e].busy_since_ns[img[e]], 0);
+            atomic_store(&vr->sc[e].busy[img[e]], 0);
+          }
       }
       if (atomic_fetch_sub(&es->refs, 1) == 1) es_free_locked(gate, es);
     }
@@ -1438,6 +1592,7 @@ wmtr_vr_create(int link_fd, const char *mach_name) {
   int on = 1;
   setsockopt(link_fd, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof on);
   pthread_mutex_init(&vr->submit_lock, NULL);
+  pthread_mutex_init(&vr->send_lock, NULL);
   pthread_cond_init(&vr->timing_cond, NULL);
   pthread_mutexattr_t ma;
   pthread_mutexattr_init(&ma);
@@ -1538,6 +1693,7 @@ wmtr_vr_destroy(struct wmtr_vr *vr) {
   if (vr->service) mach_port_deallocate(mach_task_self(), vr->service);
   [vr->device release];
   pthread_mutex_destroy(&vr->submit_lock);
+  pthread_mutex_destroy(&vr->send_lock);
   pthread_cond_destroy(&vr->timing_cond);
   pthread_mutex_destroy(&vr->lock);
   free(vr);
@@ -1556,4 +1712,13 @@ wmtr_vr_get_stats(struct wmtr_vr *vr, struct wmtr_vr_stats *o) {
   o->queries = vr->queries; o->haptics = vr->haptics;
   o->stage_frames = vr->stage_frames;
   for (int i = 0; i < WMTR_VR_STAGES; i++) o->stage_ns[i] = vr->stage_ns[i];
+}
+
+int
+wmtr_vr_is_streaming(struct wmtr_vr *vr) {
+  if (!vr) return 0;
+  if (!atomic_load_explicit(&vr->vr_connected, memory_order_acquire)) return 0;
+  int64_t last = atomic_load_explicit(&vr->last_submit_ns, memory_order_acquire);
+  if (!last) return 0;
+  return (now_ns() - last) < 2000000000ll ? 1 : 0;
 }

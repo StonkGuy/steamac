@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
 Date: Thu, 17 Dec 2026 15:12:30 +0100
-Subject: [PATCH 86/94] winemetal,d3d11: async binary archive queue, lock-free
+Subject: [PATCH 86/95] winemetal,d3d11: async binary archive queue, lock-free
  hit probe, and low-priority compile QoS
 
 ---

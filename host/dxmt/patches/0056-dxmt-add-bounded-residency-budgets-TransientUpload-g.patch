@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
 Date: Wed, 16 Dec 2026 20:19:42 +0100
-Subject: [PATCH 56/94] dxmt: add bounded residency budgets, TransientUpload
+Subject: [PATCH 56/95] dxmt: add bounded residency budgets, TransientUpload
  guard, and dummy_cbuffer residency
 
 ---

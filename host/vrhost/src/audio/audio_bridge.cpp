@@ -55,6 +55,17 @@ AudioBridge::AudioBridge(vra_region * region, VrSession & s, SessionListener * n
 		auto t = std::chrono::steady_clock::now();
 		while (not quit)
 		{
+			if (not session.connected())
+			{
+				publish_headset();
+				pump_speaker();
+				poll_microphone_state();
+				std::unique_lock idle_lock(idle_mutex);
+				idle_cv.wait_for(idle_lock, std::chrono::milliseconds(200),
+				                 [this] { return quit.load() || session.connected(); });
+				t = std::chrono::steady_clock::now();
+				continue;
+			}
 			t += std::chrono::milliseconds(quantum_ms);
 			auto now = std::chrono::steady_clock::now();
 			if (t < now - std::chrono::milliseconds(50))
@@ -69,7 +80,11 @@ AudioBridge::AudioBridge(vra_region * region, VrSession & s, SessionListener * n
 
 AudioBridge::~AudioBridge()
 {
-	quit = true;
+	{
+		std::lock_guard idle_lock(idle_mutex);
+		quit = true;
+	}
+	idle_cv.notify_all();
 	if (tick.joinable())
 		tick.join();
 	// The guest's audio goes back to the Mac at once, not after the beat timeout.
@@ -96,6 +111,10 @@ void AudioBridge::on_connected(const HeadsetInfo & h)
 		microphone = h.microphone;
 	}
 	last_mic_active.store(-1, std::memory_order_release); // re-announce the microphone state on the new connection
+	{
+		std::lock_guard idle_lock(idle_mutex);
+		idle_cv.notify_all();
+	}
 	if (next)
 		next->on_connected(h);
 }
@@ -108,6 +127,10 @@ void AudioBridge::on_disconnected()
 		microphone.reset();
 	}
 	std::atomic_ref<uint32_t>(r->headset).store(0, std::memory_order_release);
+	{
+		std::lock_guard idle_lock(idle_mutex);
+		idle_cv.notify_all();
+	}
 	if (next)
 		next->on_disconnected();
 }

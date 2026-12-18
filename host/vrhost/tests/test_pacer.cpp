@@ -118,6 +118,19 @@ int main()
 		CHECK(phase_err_ms < 0.5);
 		CHECK(std::abs((tdisplay - tpresent) / 1e6 - expect) < 0.5);
 	}
+
+	// Half-rate mode sets frame duration to 2x display period and predicts once per frame: sequential frame_ids.
+	{
+		wivrn::pacer half_pacer(period * 2);
+		CHECK(half_pacer.get_frame_duration() == uint64_t(period * 2));
+		int64_t hid = 0, hwake = 0, hpresent = 0, hslop = 0, hdisplay = 0;
+		for (int f = 0; f < 8; ++f)
+		{
+			half_pacer.predict(hid, hwake, hpresent, hslop, hdisplay);
+			CHECK(hid == f);
+		}
+		CHECK(half_pacer.get_frame_duration() / 2 == uint64_t(period));
+	}
 	// Rapid construct/destruct stress (must not lose stop wakeup and deadlock ~pacer)
 	for (int i = 0; i < 64; ++i)
 	{

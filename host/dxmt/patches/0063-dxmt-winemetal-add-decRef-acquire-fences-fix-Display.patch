@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
 Date: Wed, 16 Dec 2026 21:01:55 +0100
-Subject: [PATCH 63/94] dxmt,winemetal: add decRef acquire fences, fix
+Subject: [PATCH 63/95] dxmt,winemetal: add decRef acquire fences, fix
  DisplaySettingPollThrottle race and visibility pool
 
 ---

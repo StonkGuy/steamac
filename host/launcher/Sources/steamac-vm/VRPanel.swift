@@ -528,6 +528,15 @@ struct VRTab: View {
                            detail: String(localized: "Stream to the Virtual Desktop app on the headset instead of WiVRn. Needs Virtual Desktop Streamer for macOS installed in Applications and signed in to the same account as the headset."),
                            now: false, key: .vrVirtualDesktop)
                 }
+                Picker(selection: $settings.vrSpacewarp) {
+                    Text("Headset setting").tag(LauncherSettings.VRSpacewarp.headset)
+                    Text("On (half rate)").tag(LauncherSettings.VRSpacewarp.on)
+                    Text("Off").tag(LauncherSettings.VRSpacewarp.off)
+                } label: {
+                    Label2(title: "SpaceWarp (half rate)",
+                           detail: String(localized: "Renders and encodes at half the headset's refresh rate so the headset synthesizes intermediate frames (reduces GPU load in heavy worlds). Headset setting lets Virtual Desktop choose."),
+                           now: false, key: .vrSpacewarp)
+                }
                 Toggle(isOn: $settings.vrTCPOnly) {
                     Label2(title: "TCP only",
                            detail: String(localized: "Sends the video over TCP instead of UDP, for networks that drop UDP. Adds latency when packets are lost."),

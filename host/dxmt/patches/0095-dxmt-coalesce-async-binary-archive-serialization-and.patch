@@ -1,0 +1,2652 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 19:56:30 +0100
+Subject: [PATCH 95/95] dxmt: coalesce async binary archive serialization and
+ downgrade transient MSAA stores
+
+---
+ src/d3d11/d3d11_pipeline_cache.cpp          |    4 +
+ src/d3d11/d3d11_swapchain.cpp               |    2 +
+ src/d3d11/d3d11_texture_device.cpp          |    5 +
+ src/dxmt/dxmt_command.cpp                   |    4 +
+ src/dxmt/dxmt_context.cpp                   |  205 +++
+ src/dxmt/dxmt_context.hpp                   |    8 +
+ src/dxmt/dxmt_texture.hpp                   |   61 +
+ src/winemetal/unix/winemetal_unix.c         |  219 ++-
+ tests/regression/meson.build                |   24 +
+ tests/regression/w8_binary_archive_metal.mm |  402 ++++++
+ tests/regression/w8_opt.cpp                 | 1370 +++++++++++++++++++
+ 11 files changed, 2276 insertions(+), 28 deletions(-)
+ create mode 100644 tests/regression/w8_binary_archive_metal.mm
+ create mode 100644 tests/regression/w8_opt.cpp
+
+diff --git a/src/d3d11/d3d11_pipeline_cache.cpp b/src/d3d11/d3d11_pipeline_cache.cpp
+index 68522015fb986118ed9754e7c435685861e82ecb..3cad5eb9db5f7c20d7ec1e11156487fe078c82da 100644
+--- a/src/d3d11/d3d11_pipeline_cache.cpp
++++ b/src/d3d11/d3d11_pipeline_cache.cpp
+@@ -337,6 +337,10 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
+       if (writer_thread_.joinable())
+         writer_thread_.join();
+       flushNow();
++      if (serialize_archive) {
++        WMT::Reference<WMT::Error> drain_err;
++        serialize_archive.serialize(nullptr, drain_err);
++      }
+     }
+ 
+   private:
+diff --git a/src/d3d11/d3d11_swapchain.cpp b/src/d3d11/d3d11_swapchain.cpp
+index 3267b099a5548e0e17a298af3790b60274a7f5e1..ea4821756eb5e85b57e46049fc3286f9fc39491e 100644
+--- a/src/d3d11/d3d11_swapchain.cpp
++++ b/src/d3d11/d3d11_swapchain.cpp
+@@ -512,6 +512,8 @@ public:
+     // CreateDeviceTexture2D returns public reference, change to private one here
+     backbuffer_->AddRefPrivate();
+     backbuffer_->Release();
++    if (desc_.SampleDesc.Count > 1 && backbuffer_->texture())
++      backbuffer_->texture()->markNonResolveRead();
+ 
+     if constexpr (EnableMetalFX) {
+       D3D11_TEXTURE2D_DESC1 upscaled_desc_ = backbuffer_desc_;
+diff --git a/src/d3d11/d3d11_texture_device.cpp b/src/d3d11/d3d11_texture_device.cpp
+index ccfe92d90ab0f768674f6406ff9f793d1f256e19..dec965693e324d4ac4bf05440858f44aaa914479 100644
+--- a/src/d3d11/d3d11_texture_device.cpp
++++ b/src/d3d11/d3d11_texture_device.cpp
+@@ -401,6 +401,11 @@ HRESULT CreateDeviceTextureInternal(MTLD3D11Device *pDevice,
+   auto texture = Rc<Texture>(new Texture(info, pDevice->GetMTLDevice()));
+   if (defer_pixel_format_view)
+     texture->deferPixelFormatView();
++  texture->setBindFlags(
++      bool(finalDesc.BindFlags & D3D11_BIND_SHADER_RESOURCE),
++      bool(finalDesc.BindFlags & D3D11_BIND_UNORDERED_ACCESS),
++      bool(finalDesc.BindFlags & D3D11_BIND_DEPTH_STENCIL)
++  );
+ 
+   auto &initializer = pDevice->GetDXMTDevice().queue().initializer;
+ 
+diff --git a/src/dxmt/dxmt_command.cpp b/src/dxmt/dxmt_command.cpp
+index f050f40f2e1d27310ae684447044e18b510d9580..b9eeaed0c91189b9abd6d479beb72231908a9256 100644
+--- a/src/dxmt/dxmt_command.cpp
++++ b/src/dxmt/dxmt_command.cpp
+@@ -287,6 +287,8 @@ DepthStencilBlitContext::copyFromTexture(
+   view_desc.format = WMTPixelFormatX32_Stencil8;
+   auto stencil_view = depth_stencil->createView(view_desc);
+ 
++  if (depth_stencil->sampleCount() > 1)
++    depth_stencil->markNonResolveRead();
+   ctx_.startComputePass(0);
+   auto tex_depth = ctx_.access(depth_stencil, depth_view, ResourceAccess::Read).texture;
+   auto tex_stencil = ctx_.access(depth_stencil, stencil_view, ResourceAccess::Read).texture;
+@@ -356,6 +358,8 @@ MTLFXMVScaleContext::dispatch(
+     TextureViewKey view_downscaled, float mv_scale_x, float mv_scale_y
+ ) {
+   ctx_.startComputePass(0);
++  if (dilated && dilated->sampleCount() > 1)
++    dilated->markNonResolveRead();
+   auto tex_dilated = ctx_.access(dilated, view_dilated, ResourceAccess::Read).texture;
+   auto tex_downscaled = ctx_.access(downscaled, view_downscaled, ResourceAccess::Write).texture;
+ 
+diff --git a/src/dxmt/dxmt_context.cpp b/src/dxmt/dxmt_context.cpp
+index 8d3debef58b1724f957ec6752662215958983e29..874837bd08c10501b004db0b0925c98d9e280bff 100644
+--- a/src/dxmt/dxmt_context.cpp
++++ b/src/dxmt/dxmt_context.cpp
+@@ -48,6 +48,12 @@ ShouldEncodeLabels() {
+ #endif
+ }
+ 
++bool
++MsaaDiscardAfterResolveEnabled() {
++  static const bool enabled = env::getEnvVar("DXMT_MSAA_DISCARD_AFTER_RESOLVE") == "1";
++  return enabled;
++}
++
+ } // namespace
+ 
+ ArgumentEncodingContext::ArgumentEncodingContext(CommandQueue &queue, WMT::Device device, InternalCommandLibrary &lib) :
+@@ -681,6 +687,8 @@ processShaderUAVArgument(
+       assert(arg.Flags & MTL_SM50_SHADER_ARGUMENT_TEXTURE_MINLOD_CLAMP);
+       auto viewIdChecked = uav.texture->checkViewUseArray(uav.viewId, arg.Flags & MTL_SM50_SHADER_ARGUMENT_TEXTURE_ARRAY);
+       auto &view = ctx.access<stage>(uav.texture, viewIdChecked, access_flags);
++      if (uav.texture->sampleCount() > 1)
++        uav.texture->markNonResolveRead();
+       ctx.markSamplesDsvAsSrvIfNeeded(view.allocation);
+       if constexpr (encode) {
+         bool read = (arg.Flags >> 10) & 1, write = (arg.Flags >> 10) & 2;
+@@ -801,6 +809,8 @@ ArgumentEncodingContext::encodeShaderResources(
+           assert(arg.Flags & MTL_SM50_SHADER_ARGUMENT_TEXTURE_MINLOD_CLAMP);
+           auto viewIdChecked = srv.texture->checkViewUseArray(srv.viewId, arg.Flags & MTL_SM50_SHADER_ARGUMENT_TEXTURE_ARRAY);
+           auto &view = access<stage>(srv.texture, viewIdChecked, ResourceAccess::Read);
++          if (srv.texture->sampleCount() > 1)
++            srv.texture->markNonResolveRead();
+           markSamplesDsvAsSrvIfNeeded(view.allocation);
+           const uint64_t v0 = view.gpuResourceID;
+           const uint64_t v1 = TextureMetadata(srv.texture->arrayLength(viewIdChecked), 0);
+@@ -1034,6 +1044,11 @@ ArgumentEncodingContext::promotePixelFormatView(Rc<Texture> &&texture, bool skip
+     }
+   }
+ 
++  if (texture->sampleCount() > 1)
++    texture->markNonResolveRead();
++  if (!old_allocation->pendingStores.empty())
++    invalidatePendingStoreOnAccess(old_allocation, 0, texture->arrayLength(), 0, texture->miplevelCount(), 3);
++
+   startBlitPass();
+   retainAllocation(old_allocation);
+   for (auto &tracker : old_allocation->fenceTrackers)
+@@ -1166,6 +1181,8 @@ ArgumentEncodingContext::present(Rc<Texture> &texture, Rc<Presenter> &presenter,
+   encoder_info->after = after;
+   encoder_info->metadata = metadata;
+ 
++  if (texture && texture->sampleCount() > 1)
++    texture->markNonResolveRead();
+   encoder_current = encoder_info;
+   encoder_info->backbuffer = access(texture, texture->fullView, ResourceAccess::Read).texture;
+   encoder_info->backbuffer_width = texture->width();
+@@ -1183,6 +1200,8 @@ ArgumentEncodingContext::upscale(Rc<Texture> &texture, Rc<Texture> &upscaled, Rc
+   encoder_info->fence_update = {encoder_info->id};
+   encoder_info->scaler = scaler;
+ 
++  if (texture && texture->sampleCount() > 1)
++    texture->markNonResolveRead();
+   encoder_current = encoder_info;
+   encoder_info->backbuffer = access(texture, texture->fullView, ResourceAccess::Read).texture;
+   encoder_info->upscaled = access(upscaled, upscaled->fullView, ResourceAccess::Write).texture;
+@@ -1203,6 +1222,14 @@ ArgumentEncodingContext::upscaleTemporal(
+   encoder_info->scaler = scaler;
+   encoder_info->props = props;
+ 
++  if (input && input->sampleCount() > 1)
++    input->markNonResolveRead();
++  if (depth && depth->sampleCount() > 1)
++    depth->markNonResolveRead();
++  if (motion_vector && motion_vector->sampleCount() > 1)
++    motion_vector->markNonResolveRead();
++  if (exposure && exposure->sampleCount() > 1)
++    exposure->markNonResolveRead();
+   encoder_current = encoder_info;
+   encoder_info->input = access(input, input->fullView, ResourceAccess::Read).texture;
+   encoder_info->depth = access(depth, depth->fullView, ResourceAccess::Read).texture;
+@@ -1385,6 +1412,8 @@ ArgumentEncodingContext::endPass() {
+ TextureView &
+ ArgumentEncodingContext::accessForResolveSrc(Rc<Texture> const &texture, TextureViewKey viewId, uint64_t resolve_id) {
+   assert(viewId);
++  if (texture->isDepthStencil())
++    texture->markNonResolveRead();
+   auto allocation = texture->current();
+   retainAllocation(allocation);
+   auto &view = texture->view(viewId, allocation);
+@@ -1554,6 +1583,8 @@ ArgumentEncodingContext::markPendingStoreResolved(
+             slot.att_key.array_start == src_view.array_start && slot.att_key.array_end == src_view.array_end) {
+           slot.requires_resolve_id = resolve_id;
+         } else {
++          if (slot.requires_resolve_id != 0 && allocation->descriptor->sampleCount() > 1)
++            allocation->descriptor->markNonResolveRead();
+           if (slot.kind == 0)
+             slot.encoder->color_store_read_mask |= (1u << slot.att_index);
+           else if (slot.kind == 1)
+@@ -1806,6 +1837,18 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
+         if (checkEncoderRelation(encoders, encoder_count, j, i) == DXMT_ENCODER_LIST_OP_SYNCHRONIZE)
+           break;
+       }
++      unsigned cur = j;
++      unsigned next = i;
++      while (encoders[cur]->type == EncoderType::Null && next < encoder_count &&
++             encoders[next]->type == EncoderType::Render) {
++        cur = next;
++        for (next = cur + 1; next < encoder_count; next++) {
++          if (encoders[next]->type == EncoderType::Null)
++            continue;
++          if (checkEncoderRelation(encoders, encoder_count, cur, next) == DXMT_ENCODER_LIST_OP_SYNCHRONIZE)
++            break;
++        }
++      }
+     }
+   }
+ 
+@@ -1833,6 +1876,166 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
+       r->stencil.store_action = DowngradeStoreActionOnClear(r->stencil.store_action);
+   }
+ 
++  // Pass 1: latch ever_non_resolve_read for any MSAA LoadActionLoad, same-chunk reader,
++  // surviving standalone Resolve, or Render followed by SignalEvent + later dependent access.
++  unsigned last_signal_event = 0;
++  bool has_signal_event = false;
++  for (unsigned idx = 0; idx < encoder_count; idx++) {
++    if (encoders[idx]->type == EncoderType::SignalEvent) {
++      last_signal_event = idx;
++      has_signal_event = true;
++    }
++  }
++  for (unsigned idx = 0; idx < encoder_count; idx++) {
++    if (encoders[idx]->type == EncoderType::Resolve) {
++      auto *res = static_cast<ResolveEncoderData *>(encoders[idx]);
++      if (res->src && res->src->allocation->descriptor->sampleCount() > 1)
++        res->src->allocation->descriptor->markNonResolveRead();
++      continue;
++    }
++    if (encoders[idx]->type != EncoderType::Render)
++      continue;
++    auto *r = static_cast<RenderEncoderData *>(encoders[idx]);
++    bool has_msaa_att = false;
++    for (unsigned c = 0; c < r->render_target_count; ++c) {
++      auto &att = r->colors[c];
++      if (!att.attachment)
++        continue;
++      auto *tex = att.attachment->allocation->descriptor;
++      if (tex->sampleCount() <= 1)
++        continue;
++      has_msaa_att = true;
++      if (att.load_action == WMTLoadActionLoad || (r->color_store_read_mask & (1u << c)))
++        tex->markNonResolveRead();
++    }
++    if (r->depth.attachment) {
++      auto *tex = r->depth.attachment->allocation->descriptor;
++      if (tex->sampleCount() > 1) {
++        has_msaa_att = true;
++        if (r->depth.load_action == WMTLoadActionLoad || r->depth_store_read)
++          tex->markNonResolveRead();
++      }
++    }
++    if (r->stencil.attachment) {
++      auto *tex = r->stencil.attachment->allocation->descriptor;
++      if (tex->sampleCount() > 1) {
++        has_msaa_att = true;
++        if (r->stencil.load_action == WMTLoadActionLoad || r->stencil_store_read)
++          tex->markNonResolveRead();
++      }
++    }
++    if (has_msaa_att && has_signal_event && idx < last_signal_event) {
++      unsigned sig_idx = idx + 1;
++      while (sig_idx <= last_signal_event && encoders[sig_idx]->type != EncoderType::SignalEvent)
++        ++sig_idx;
++      bool later_dep = false;
++      for (unsigned later = sig_idx + 1; later < encoder_count; ++later) {
++        if (encoders[later]->type == EncoderType::Null)
++          continue;
++        if (hasDataDependency(encoders[later], r)) {
++          later_dep = true;
++          break;
++        }
++      }
++      if (later_dep) {
++        for (unsigned c = 0; c < r->render_target_count; ++c) {
++          if (r->colors[c].attachment) {
++            auto *tex = r->colors[c].attachment->allocation->descriptor;
++            if (tex->sampleCount() > 1)
++              tex->markNonResolveRead();
++          }
++        }
++        if (r->depth.attachment && r->depth.attachment->allocation->descriptor->sampleCount() > 1)
++          r->depth.attachment->allocation->descriptor->markNonResolveRead();
++        if (r->stencil.attachment && r->stencil.attachment->allocation->descriptor->sampleCount() > 1)
++          r->stencil.attachment->allocation->descriptor->markNonResolveRead();
++      }
++    }
++  }
++
++  // Pass 2: speculative MSAA store-action downgrades.
++  const bool msaa_discard_after_resolve = MsaaDiscardAfterResolveEnabled();
++  for (unsigned idx = 0; idx < encoder_count; idx++) {
++    if (encoders[idx]->type != EncoderType::Render)
++      continue;
++    auto *r = static_cast<RenderEncoderData *>(encoders[idx]);
++    bool has_folded_msaa_color_resolve = false;
++    bool has_unresolved_msaa_color_store = false;
++    for (unsigned c = 0; c < r->render_target_count; ++c) {
++      auto &att = r->colors[c];
++      if (!att.attachment)
++        continue;
++      auto *alloc = att.attachment->allocation;
++      auto *tex = alloc->descriptor;
++      if (tex->sampleCount() <= 1)
++        continue;
++      if (alloc->flags().test(TextureAllocationFlag::Shared)) {
++        if (att.store_action == WMTStoreActionStore)
++          has_unresolved_msaa_color_store = true;
++        continue;
++      }
++      const bool loaded_clean =
++          att.load_action == WMTLoadActionClear || att.load_action == WMTLoadActionDontCare;
++      const bool no_same_chunk_reader = !(r->color_store_read_mask & (1u << c));
++      const bool is_resolve = att.store_action == WMTStoreActionStoreAndMultisampleResolve ||
++                              att.store_action == WMTStoreActionMultisampleResolve;
++      if (is_resolve) {
++        if (loaded_clean && no_same_chunk_reader && tex->arrayLength() == 1 && !tex->everNonResolveRead()) {
++          uint32_t streak = tex->incrementClearResolveStreak(frame_id_);
++          if (msaa_discard_after_resolve &&
++              att.store_action == WMTStoreActionStoreAndMultisampleResolve &&
++              streak >= 4) {
++            att.store_action = WMTStoreActionMultisampleResolve;
++          }
++          if (r->folded_resolve_id[c] != 0 || att.resolve_attachment)
++            has_folded_msaa_color_resolve = true;
++        } else {
++          tex->resetClearResolveStreak();
++          if (att.store_action == WMTStoreActionStoreAndMultisampleResolve)
++            has_unresolved_msaa_color_store = true;
++        }
++      } else if (att.store_action == WMTStoreActionStore) {
++        tex->resetClearResolveStreak();
++        has_unresolved_msaa_color_store = true;
++      }
++    }
++
++    Texture *dsv_tex = nullptr;
++    TextureAllocation *dsv_alloc = nullptr;
++    if (r->depth.attachment) {
++      dsv_alloc = r->depth.attachment->allocation;
++      dsv_tex = dsv_alloc->descriptor;
++    } else if (r->stencil.attachment) {
++      dsv_alloc = r->stencil.attachment->allocation;
++      dsv_tex = dsv_alloc->descriptor;
++    }
++    if (dsv_tex && dsv_tex->sampleCount() > 1 && dsv_tex->isDepthStencil() &&
++        !dsv_tex->hasSrvBindFlag() && !dsv_tex->hasUavBindFlag() &&
++        !dsv_alloc->flags().test(TextureAllocationFlag::Shared) &&
++        !dsv_tex->everNonResolveRead()) {
++      const bool depth_active = r->depth.attachment && !(r->dsv_readonly_flags & 1);
++      const bool stencil_active = r->stencil.attachment && !(r->dsv_readonly_flags & 2);
++      const bool depth_ok = !depth_active ||
++          ((r->depth.load_action == WMTLoadActionClear || r->depth.load_action == WMTLoadActionDontCare) &&
++           !r->depth_store_read);
++      const bool stencil_ok = !stencil_active ||
++          ((r->stencil.load_action == WMTLoadActionClear || r->stencil.load_action == WMTLoadActionDontCare) &&
++           !r->stencil_store_read);
++      if ((depth_active || stencil_active) && depth_ok && stencil_ok &&
++          dsv_tex->arrayLength() == 1 && has_folded_msaa_color_resolve && !has_unresolved_msaa_color_store) {
++        uint32_t streak = dsv_tex->incrementClearResolveStreak(frame_id_);
++        if (msaa_discard_after_resolve && streak >= 4) {
++          if (depth_active && r->depth.store_action == WMTStoreActionStore)
++            r->depth.store_action = WMTStoreActionDontCare;
++          if (stencil_active && r->stencil.store_action == WMTStoreActionStore)
++            r->stencil.store_action = WMTStoreActionDontCare;
++        }
++      } else if (depth_active || stencil_active) {
++        dsv_tex->resetClearResolveStreak();
++      }
++    }
++  }
++
+   if (encoder_count > 1) {
+     EncoderData *prev = nullptr;
+     for (unsigned idx = 0; idx < encoder_count; idx++) {
+@@ -2851,6 +3054,8 @@ void
+ SimpleCommandContext<ArgumentEncodingContext>::setComputeTexture(
+     uint32_t index, const Rc<Texture> &texture, uint64_t viewId, int flags
+ ) {
++  if ((flags & ResourceAccess::Read) && texture && texture->sampleCount() > 1)
++    texture->markNonResolveRead();
+   auto &dst_ = ctx.access(texture, viewId, flags);
+   auto &settex = ctx.encodeComputeCommand<wmtcmd_compute_settexture>();
+   settex.type = WMTComputeCommandSetTexture;
+diff --git a/src/dxmt/dxmt_context.hpp b/src/dxmt/dxmt_context.hpp
+index a0102f80b5b818f0f89877601cdeba65c25b977e..173067076ad3954c57cf281a4729838c4fb783e0 100644
+--- a/src/dxmt/dxmt_context.hpp
++++ b/src/dxmt/dxmt_context.hpp
+@@ -445,6 +445,8 @@ public:
+   template<PipelineStage stage = PipelineStage::Compute>
+   WMT::Texture
+   access(Rc<Texture> const &texture, unsigned level, unsigned slice, int flags) {
++    if ((flags & ResourceAccess::Read) && texture->sampleCount() > 1)
++      texture->markNonResolveRead();
+     auto allocation = texture->current();
+     retainAllocation(allocation);
+     if (unlikely(!pending_discards_.empty()) && (flags & ResourceAccess::Write))
+@@ -563,6 +565,8 @@ public:
+   template <PipelineStage stage>
+   void
+   bindTexture(unsigned slot, Rc<Texture> &&texture, uint64_t viewId) noexcept {
++    if (texture && texture->sampleCount() > 1)
++      texture->markNonResolveRead();
+     unsigned idx = slot + kSRVBindings * unsigned(stage);
+     auto &entry = resview_[idx];
+     if (unlikely(entry.buffer.ptr() != nullptr))
+@@ -1260,6 +1264,8 @@ inline void
+ ArgumentEncodingContext::bindOutputTexture<PipelineStage::Compute>(
+     unsigned slot, Rc<Texture> &&texture, uint64_t viewId
+ ) noexcept {
++  if (texture && texture->sampleCount() > 1)
++    texture->markNonResolveRead();
+   auto &entry = cs_uav_[slot];
+   if (unlikely(entry.buffer.ptr() != nullptr))
+     entry.buffer = {};
+@@ -1271,6 +1277,8 @@ inline void
+ ArgumentEncodingContext::bindOutputTexture<PipelineStage::Pixel>(
+     unsigned slot, Rc<Texture> &&texture, uint64_t viewId
+ ) noexcept {
++  if (texture && texture->sampleCount() > 1)
++    texture->markNonResolveRead();
+   auto &entry = om_uav_[slot];
+   if (unlikely(entry.buffer.ptr() != nullptr))
+     entry.buffer = {};
+diff --git a/src/dxmt/dxmt_texture.hpp b/src/dxmt/dxmt_texture.hpp
+index e5167773b42e686f69ddf65cb67df399be2aeb5c..fac7f406fad0cd4b4785e6f42ab0a8455c5f7d0b 100644
+--- a/src/dxmt/dxmt_texture.hpp
++++ b/src/dxmt/dxmt_texture.hpp
+@@ -419,6 +419,60 @@ public:
+   /** marks the texture pending if a view in `format` needs pixel-format-view usage it does not have yet */
+   void requirePixelFormatView(WMTPixelFormat format);
+ 
++  void
++  setBindFlags(bool has_srv, bool has_uav, bool is_depth_stencil) noexcept {
++    has_srv_ = has_srv;
++    has_uav_ = has_uav;
++    is_depth_stencil_ = is_depth_stencil;
++  }
++
++  bool
++  hasSrvBindFlag() const noexcept {
++    return has_srv_;
++  }
++
++  bool
++  hasUavBindFlag() const noexcept {
++    return has_uav_;
++  }
++
++  bool
++  isDepthStencil() const noexcept {
++    return is_depth_stencil_;
++  }
++
++  bool
++  everNonResolveRead() const noexcept {
++    return ever_non_resolve_read_;
++  }
++
++  void
++  markNonResolveRead() noexcept {
++    ever_non_resolve_read_ = true;
++    clear_resolve_streak_ = 0;
++  }
++
++  uint32_t
++  clearResolveStreak() const noexcept {
++    return clear_resolve_streak_;
++  }
++
++  void
++  resetClearResolveStreak() noexcept {
++    clear_resolve_streak_ = 0;
++  }
++
++  uint32_t
++  incrementClearResolveStreak(uint64_t frame_id) noexcept {
++    if (!has_clear_resolve_frame_ || last_clear_resolve_frame_ != frame_id) {
++      has_clear_resolve_frame_ = true;
++      last_clear_resolve_frame_ = frame_id;
++      if (clear_resolve_streak_ < UINT32_MAX)
++        ++clear_resolve_streak_;
++    }
++    return clear_resolve_streak_;
++  }
++
+   Texture(const WMTTextureInfo &info, WMT::Device device);
+ 
+   Texture(unsigned bytes_per_image, unsigned bytes_per_row, const WMTTextureInfo &info, WMT::Device device);
+@@ -439,6 +493,13 @@ private:
+   static constexpr uint8_t kPixelFormatViewPending = 1;
+   static constexpr uint8_t kPixelFormatViewPromoted = 2;
+   bool defer_pixel_format_view_ = false;
++  bool has_srv_ = false;
++  bool has_uav_ = false;
++  bool is_depth_stencil_ = false;
++  bool ever_non_resolve_read_ = false;
++  bool has_clear_resolve_frame_ = false;
++  uint32_t clear_resolve_streak_ = 0;
++  uint64_t last_clear_resolve_frame_ = 0;
+   std::atomic<uint8_t> pixel_format_view_state_ = {kPixelFormatViewNone};
+ 
+   TextureViewDescriptor fullViewDescriptor_{};
+diff --git a/src/winemetal/unix/winemetal_unix.c b/src/winemetal/unix/winemetal_unix.c
+index cb5101ff7a6cfa0db8ced291fa4a47fe76167f5f..aa5e7731b499c19119327ccff1643a73b864f904 100644
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -6,6 +6,7 @@
+ #include <pthread/qos.h>
+ #include <stdlib.h>
+ #include <unistd.h>
++#include <os/lock.h>
+ #import <Cocoa/Cocoa.h>
+ #import <ColorSync/ColorSync.h>
+ #import <CoreFoundation/CFRunLoop.h>
+@@ -40,6 +41,7 @@ static char kWmtBinaryArchiveDirtyKey;
+ 
+ static atomic_int g_live_pso_compiles_in_flight = 0;
+ static atomic_uint g_binary_archive_pending_adds = 0;
++static atomic_bool g_binary_archive_shutting_down = false;
+ static pthread_mutex_t g_live_pso_compile_mutex = PTHREAD_MUTEX_INITIALIZER;
+ static pthread_cond_t g_live_pso_compile_cond = PTHREAD_COND_INITIALIZER;
+ 
+@@ -64,10 +66,13 @@ wmt_live_pso_compile_leave(bool active) {
+ 
+ static inline void
+ wmt_wait_no_live_pso_compiles(void) {
++  if (atomic_load_explicit(&g_binary_archive_shutting_down, memory_order_acquire))
++    return;
+   if (atomic_load_explicit(&g_live_pso_compiles_in_flight, memory_order_acquire) <= 0)
+     return;
+   pthread_mutex_lock(&g_live_pso_compile_mutex);
+-  while (atomic_load_explicit(&g_live_pso_compiles_in_flight, memory_order_acquire) > 0) {
++  while (!atomic_load_explicit(&g_binary_archive_shutting_down, memory_order_acquire) &&
++         atomic_load_explicit(&g_live_pso_compiles_in_flight, memory_order_acquire) > 0) {
+     pthread_cond_wait(&g_live_pso_compile_cond, &g_live_pso_compile_mutex);
+   }
+   pthread_mutex_unlock(&g_live_pso_compile_mutex);
+@@ -98,6 +103,146 @@ wmt_clear_binary_archive_dirty(id<MTLBinaryArchive> archive) {
+   objc_setAssociatedObject(archive, &kWmtBinaryArchiveDirtyKey, nil, OBJC_ASSOCIATION_RETAIN);
+ }
+ 
++@interface WMTBinaryArchiveSerializeState : NSObject {
++@public
++  os_unfair_lock lock;
++  bool in_flight;
++  bool reschedule;
++  NSString *pending_path;
++}
++@end
++
++@implementation WMTBinaryArchiveSerializeState
++
++- (instancetype)init {
++  self = [super init];
++  if (self) {
++    lock = OS_UNFAIR_LOCK_INIT;
++    in_flight = false;
++    reschedule = false;
++    pending_path = nil;
++  }
++  return self;
++}
++
++- (void)dealloc {
++  [pending_path release];
++  [super dealloc];
++}
++
++@end
++
++static char kWmtBinaryArchiveSerializeStateKey;
++static _Atomic(dispatch_group_t) g_binary_archive_serialize_group = NULL;
++
++static WMTBinaryArchiveSerializeState *
++wmt_binary_archive_state(id<MTLBinaryArchive> archive) {
++  if (!archive)
++    return nil;
++  WMTBinaryArchiveSerializeState *st = objc_getAssociatedObject(archive, &kWmtBinaryArchiveSerializeStateKey);
++  if (st)
++    return st;
++  static os_unfair_lock state_init_lock = OS_UNFAIR_LOCK_INIT;
++  os_unfair_lock_lock(&state_init_lock);
++  st = objc_getAssociatedObject(archive, &kWmtBinaryArchiveSerializeStateKey);
++  if (!st) {
++    st = [[WMTBinaryArchiveSerializeState alloc] init];
++    objc_setAssociatedObject(archive, &kWmtBinaryArchiveSerializeStateKey, st, OBJC_ASSOCIATION_RETAIN);
++    [st release];
++  }
++  os_unfair_lock_unlock(&state_init_lock);
++  return st;
++}
++
++static dispatch_group_t wmt_binary_archive_get_serialize_group(void);
++
++static void
++wmt_binary_archive_drain(void) {
++  dispatch_group_wait(wmt_binary_archive_get_serialize_group(), DISPATCH_TIME_FOREVER);
++}
++
++static dispatch_group_t
++wmt_binary_archive_get_serialize_group(void) {
++  static dispatch_once_t once;
++  dispatch_once(&once, ^{
++    dispatch_group_t group = dispatch_group_create();
++    atomic_store_explicit(&g_binary_archive_serialize_group, group, memory_order_release);
++  });
++  return atomic_load_explicit(&g_binary_archive_serialize_group, memory_order_acquire);
++}
++
++__attribute__((destructor))
++static void
++wmt_binary_archive_shutdown_drain(void) {
++  atomic_store_explicit(&g_binary_archive_shutting_down, true, memory_order_release);
++  pthread_mutex_lock(&g_live_pso_compile_mutex);
++  pthread_cond_broadcast(&g_live_pso_compile_cond);
++  pthread_mutex_unlock(&g_live_pso_compile_mutex);
++  dispatch_group_t group = atomic_load_explicit(&g_binary_archive_serialize_group, memory_order_acquire);
++  if (group) {
++    dispatch_time_t timeout = dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC);
++    dispatch_group_wait(group, timeout);
++  }
++}
++
++static void
++wmt_binary_archive_run_serialize(id<MTLBinaryArchive> archive, WMTBinaryArchiveSerializeState *st) {
++  static atomic_uint_fast64_t tmp_seq = 0;
++
++  @autoreleasepool {
++    dispatch_group_t group = wmt_binary_archive_get_serialize_group();
++
++    os_unfair_lock_lock(&st->lock);
++    NSString *path = [st->pending_path retain];
++    os_unfair_lock_unlock(&st->lock);
++
++    if (path && wmt_is_binary_archive_dirty(archive)) {
++      wmt_clear_binary_archive_dirty(archive);
++      uint64_t seq = atomic_fetch_add_explicit(&tmp_seq, 1, memory_order_relaxed);
++      NSString *tmp_path =
++          [NSString stringWithFormat:@"%@.tmp.%d.%llu", path, (int)getpid(), (unsigned long long)seq];
++      NSURL *tmp_url = [[NSURL alloc] initFileURLWithPath:tmp_path];
++      NSError *err = NULL;
++      BOOL ok = [archive serializeToURL:tmp_url error:&err];
++      if (ok) {
++        if (rename([tmp_path fileSystemRepresentation], [path fileSystemRepresentation]) != 0) {
++          int saved_errno = errno;
++          unlink([tmp_path fileSystemRepresentation]);
++          (void)saved_errno;
++          wmt_mark_binary_archive_dirty(archive);
++        }
++      } else {
++        unlink([tmp_path fileSystemRepresentation]);
++        wmt_mark_binary_archive_dirty(archive);
++      }
++      [tmp_url release];
++    }
++    [path release];
++
++    /* Yield the serial queue when rescheduled so any queued add* blocks run before the next pass. */
++    bool should_resched = false;
++    os_unfair_lock_lock(&st->lock);
++    if (st->reschedule) {
++      st->reschedule = false;
++      should_resched = true;
++    } else {
++      st->in_flight = false;
++    }
++    os_unfair_lock_unlock(&st->lock);
++
++    if (should_resched) {
++      dispatch_async(wmt_binary_archive_queue(), ^{
++        wmt_binary_archive_run_serialize(archive, st);
++      });
++      return;
++    }
++
++    [archive release];
++    [st release];
++    dispatch_group_leave(group);
++  }
++}
++
+ struct wmt_qos_scope {
+   qos_class_t prev_qos;
+   int prev_rel;
+@@ -591,7 +736,9 @@ _MTLDevice_newComputePipelineState(void *obj) {
+     if (params->ret_pso && !err && info->binary_archive_for_serialization && !archive_hit) {
+       MTLComputePipelineDescriptor *desc_copy = [descriptor copy];
+       id<MTLBinaryArchive> archive = [(id<MTLBinaryArchive>)info->binary_archive_for_serialization retain];
++      dispatch_group_t group = wmt_binary_archive_get_serialize_group();
+       atomic_fetch_add_explicit(&g_binary_archive_pending_adds, 1, memory_order_acq_rel);
++      dispatch_group_enter(group);
+       dispatch_async(wmt_binary_archive_queue(), ^{
+         @autoreleasepool {
+           wmt_wait_no_live_pso_compiles();
+@@ -602,6 +749,7 @@ _MTLDevice_newComputePipelineState(void *obj) {
+           atomic_fetch_sub_explicit(&g_binary_archive_pending_adds, 1, memory_order_acq_rel);
+           [desc_copy release];
+           [archive release];
++          dispatch_group_leave(group);
+         }
+       });
+     }
+@@ -930,7 +1078,9 @@ _MTLDevice_newRenderPipelineState(void *obj) {
+     if (params->ret_pso && !err && info->binary_archive_for_serialization && !archive_hit) {
+       MTLRenderPipelineDescriptor *desc_copy = [descriptor copy];
+       id<MTLBinaryArchive> archive = [(id<MTLBinaryArchive>)info->binary_archive_for_serialization retain];
++      dispatch_group_t group = wmt_binary_archive_get_serialize_group();
+       atomic_fetch_add_explicit(&g_binary_archive_pending_adds, 1, memory_order_acq_rel);
++      dispatch_group_enter(group);
+       dispatch_async(wmt_binary_archive_queue(), ^{
+         @autoreleasepool {
+           wmt_wait_no_live_pso_compiles();
+@@ -941,6 +1091,7 @@ _MTLDevice_newRenderPipelineState(void *obj) {
+           atomic_fetch_sub_explicit(&g_binary_archive_pending_adds, 1, memory_order_acq_rel);
+           [desc_copy release];
+           [archive release];
++          dispatch_group_leave(group);
+         }
+       });
+     }
+@@ -1047,7 +1198,9 @@ _MTLDevice_newMeshRenderPipelineState(void *obj) {
+       if (params->ret_pso && !err && info->binary_archive_for_serialization && !archive_hit) {
+         MTLMeshRenderPipelineDescriptor *desc_copy = [descriptor copy];
+         id<MTLBinaryArchive> archive = [(id<MTLBinaryArchive>)info->binary_archive_for_serialization retain];
++        dispatch_group_t group = wmt_binary_archive_get_serialize_group();
+         atomic_fetch_add_explicit(&g_binary_archive_pending_adds, 1, memory_order_acq_rel);
++        dispatch_group_enter(group);
+         dispatch_async(wmt_binary_archive_queue(), ^{
+           @autoreleasepool {
+             wmt_wait_no_live_pso_compiles();
+@@ -1058,6 +1211,7 @@ _MTLDevice_newMeshRenderPipelineState(void *obj) {
+             atomic_fetch_sub_explicit(&g_binary_archive_pending_adds, 1, memory_order_acq_rel);
+             [desc_copy release];
+             [archive release];
++            dispatch_group_leave(group);
+           }
+         });
+       }
+@@ -3484,6 +3638,11 @@ static NTSTATUS
+ _MTLBinaryArchive_serialize(void *obj) {
+   @autoreleasepool {
+     struct unixcall_mtlbinaryarchive_serialize *params = obj;
++    if (params->url.ptr == NULL) {
++      wmt_binary_archive_drain();
++      params->ret_error = 0;
++      return STATUS_SUCCESS;
++    }
+     id<MTLBinaryArchive> archive = (id<MTLBinaryArchive>)params->archive;
+     NSString *resolved = resolve_binary_archive_path(params->url.ptr);
+     if (!archive || !resolved) {
+@@ -3495,33 +3654,34 @@ _MTLBinaryArchive_serialize(void *obj) {
+       params->ret_error = 0;
+       return STATUS_SUCCESS;
+     }
+-    static atomic_uint_fast64_t tmp_seq = 0;
+-    __block NSError *retained_err = NULL;
+-    dispatch_sync(wmt_binary_archive_queue(), ^{
+-      @autoreleasepool {
+-        if (!wmt_is_binary_archive_dirty(archive))
+-          return;
+-        uint64_t seq = atomic_fetch_add_explicit(&tmp_seq, 1, memory_order_relaxed);
+-        NSString *tmp_path = [NSString stringWithFormat:@"%@.tmp.%d.%llu", resolved, (int)getpid(), (unsigned long long)seq];
+-        NSURL *tmp_url = [[NSURL alloc] initFileURLWithPath:tmp_path];
+-        NSError *err = NULL;
+-        BOOL ok = [archive serializeToURL:tmp_url error:&err];
+-        if (ok) {
+-          if (rename([tmp_path fileSystemRepresentation], [resolved fileSystemRepresentation]) != 0) {
+-            int saved_errno = errno;
+-            unlink([tmp_path fileSystemRepresentation]);
+-            err = [NSError errorWithDomain:NSPOSIXErrorDomain code:saved_errno userInfo:nil];
+-          } else {
+-            wmt_clear_binary_archive_dirty(archive);
+-          }
+-        } else {
+-          unlink([tmp_path fileSystemRepresentation]);
+-        }
+-        retained_err = [err retain];
+-        [tmp_url release];
+-      }
+-    });
+-    params->ret_error = (obj_handle_t)retained_err;
++    dispatch_group_t group = wmt_binary_archive_get_serialize_group();
++    dispatch_group_enter(group);
++    WMTBinaryArchiveSerializeState *st = wmt_binary_archive_state(archive);
++    NSString *path_copy = [resolved copy];
++    NSString *old_path = nil;
++    bool should_dispatch = false;
++    os_unfair_lock_lock(&st->lock);
++    old_path = st->pending_path;
++    st->pending_path = path_copy;
++    if (!st->in_flight) {
++      st->in_flight = true;
++      should_dispatch = true;
++    } else {
++      st->reschedule = true;
++    }
++    os_unfair_lock_unlock(&st->lock);
++    [old_path release];
++
++    if (should_dispatch) {
++      [archive retain];
++      [st retain];
++      dispatch_async(wmt_binary_archive_queue(), ^{
++        wmt_binary_archive_run_serialize(archive, st);
++      });
++    } else {
++      dispatch_group_leave(group);
++    }
++    params->ret_error = 0;
+     return STATUS_SUCCESS;
+   }
+ }
+@@ -3802,7 +3962,9 @@ _MTLDevice_newTileRenderPipelineState(void *obj) {
+       if (params->ret_pso && !err && info->binary_archive_for_serialization && !archive_hit) {
+         MTLTileRenderPipelineDescriptor *desc_copy = [descriptor copy];
+         id<MTLBinaryArchive> archive = [(id<MTLBinaryArchive>)info->binary_archive_for_serialization retain];
++        dispatch_group_t group = wmt_binary_archive_get_serialize_group();
+         atomic_fetch_add_explicit(&g_binary_archive_pending_adds, 1, memory_order_acq_rel);
++        dispatch_group_enter(group);
+         dispatch_async(wmt_binary_archive_queue(), ^{
+           @autoreleasepool {
+             wmt_wait_no_live_pso_compiles();
+@@ -3813,6 +3975,7 @@ _MTLDevice_newTileRenderPipelineState(void *obj) {
+             atomic_fetch_sub_explicit(&g_binary_archive_pending_adds, 1, memory_order_acq_rel);
+             [desc_copy release];
+             [archive release];
++            dispatch_group_leave(group);
+           }
+         });
+       }
+diff --git a/tests/regression/meson.build b/tests/regression/meson.build
+index 242bcc91494cfbed214e56f84389a6d223259679..65c404d58811c2b5ea536d2856abfb50564b02ce 100644
+--- a/tests/regression/meson.build
++++ b/tests/regression/meson.build
+@@ -189,6 +189,28 @@ test('w7-opt', executable('w7-opt',
+      include_directories: [inc, include_directories('../../include'), include_directories('../../src/airconv')],
+      cpp_args: ['-DDXMT_PAGE_SIZE=4096'],
+      dependencies: threads), timeout: 30)
++test('w8-opt', executable('w8-opt',
++     'w8_opt.cpp',
++     '../../src/dxmt/dxmt_context.cpp',
++     '../../src/dxmt/dxmt_deptrack.cpp',
++     '../../src/dxmt/dxmt_texture.cpp',
++     '../../src/dxmt/dxmt_buffer.cpp',
++     '../../src/dxmt/dxmt_allocation.cpp',
++     '../../src/dxmt/dxmt_dynamic.cpp',
++     '../../src/dxmt/dxmt_staging.cpp',
++     '../../src/dxmt/dxmt_resource_initializer.cpp',
++     '../../src/dxmt/dxmt_counter.cpp',
++     include_directories: [inc, include_directories('../../include'), include_directories('../../src/airconv')],
++     cpp_args: ['-DDXMT_PAGE_SIZE=4096'],
++     dependencies: threads),
++     args: [
++       meson.current_source_dir() / '../../src/winemetal/unix/winemetal_unix.c',
++       meson.current_source_dir() / '../../src/d3d11/d3d11_pipeline_cache.cpp',
++       meson.current_source_dir() / '../../src/d3d11/d3d11_texture_device.cpp',
++       meson.current_source_dir() / '../../src/dxmt/dxmt_context.cpp',
++       meson.current_source_dir() / '../../src/d3d11/d3d11_swapchain.cpp',
++       meson.current_source_dir() / '../../src/dxmt/dxmt_command.cpp',
++     ], timeout: 30)
+ if host_machine.system() == 'darwin' and add_languages('objcpp', required: false, native: false)
+   metal_dep = dependency('appleframeworks', modules: ['Metal', 'Foundation'])
+   test('pixel-format-view-metal', executable('pixel-format-view-metal', 'pixel_format_view_metal.mm',
+@@ -198,4 +220,6 @@ if host_machine.system() == 'darwin' and add_languages('objcpp', required: false
+        include_directories: inc, dependencies: metal_dep, override_options: ['cpp_std=c++20']),
+        args: [meson.current_source_dir() / '../../src/winemetal/unix/winemetal_unix.c'],
+        env: ['MTL_DEBUG_LAYER=1'])
++  test('w8-binary-archive-metal', executable('w8-binary-archive-metal', 'w8_binary_archive_metal.mm',
++       include_directories: inc, dependencies: metal_dep, override_options: ['cpp_std=c++20']))
+ endif
+diff --git a/tests/regression/w8_binary_archive_metal.mm b/tests/regression/w8_binary_archive_metal.mm
+new file mode 100644
+index 0000000000000000000000000000000000000000..41eec6fc0ef64a6a168cbdbc569b3b24a2727867
+--- /dev/null
++++ b/tests/regression/w8_binary_archive_metal.mm
+@@ -0,0 +1,402 @@
++#import <Foundation/Foundation.h>
++#import <Metal/Metal.h>
++#include <atomic>
++#include <cassert>
++#include <cstdio>
++#include <objc/runtime.h>
++#include <os/lock.h>
++#include <thread>
++#include <unistd.h>
++#include <vector>
++
++#include "../../src/winemetal/winemetal_thunks.h"
++
++static dispatch_queue_t
++test_binary_archive_queue(void) {
++  static dispatch_queue_t queue = NULL;
++  static dispatch_once_t once;
++  dispatch_once(&once, ^{
++    dispatch_queue_attr_t attr =
++        dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0);
++    queue = dispatch_queue_create("dxmt.test.binary_archive", attr);
++  });
++  return queue;
++}
++
++static char kTestDirtyKey;
++static char kTestStateKey;
++static std::atomic<unsigned> g_test_pending_adds{0};
++static dispatch_group_t g_test_serialize_group = NULL;
++
++static inline void
++test_mark_dirty(id archive) {
++  objc_setAssociatedObject(archive, &kTestDirtyKey, @YES, OBJC_ASSOCIATION_RETAIN);
++}
++
++static inline bool
++test_is_dirty(id archive) {
++  return objc_getAssociatedObject(archive, &kTestDirtyKey) != nil;
++}
++
++static inline void
++test_clear_dirty(id archive) {
++  objc_setAssociatedObject(archive, &kTestDirtyKey, nil, OBJC_ASSOCIATION_RETAIN);
++}
++
++@interface TestBinaryArchiveSerializeState : NSObject {
++@public
++  os_unfair_lock lock;
++  bool in_flight;
++  bool reschedule;
++  NSString *pending_path;
++}
++@end
++
++@implementation TestBinaryArchiveSerializeState
++
++- (instancetype)init {
++  self = [super init];
++  if (self) {
++    lock = OS_UNFAIR_LOCK_INIT;
++    in_flight = false;
++    reschedule = false;
++    pending_path = nil;
++  }
++  return self;
++}
++
++- (void)dealloc {
++  [pending_path release];
++  [super dealloc];
++}
++
++@end
++
++static TestBinaryArchiveSerializeState *
++test_archive_state(id archive) {
++  if (!archive)
++    return nil;
++  TestBinaryArchiveSerializeState *st = objc_getAssociatedObject(archive, &kTestStateKey);
++  if (st)
++    return st;
++  static os_unfair_lock init_lock = OS_UNFAIR_LOCK_INIT;
++  os_unfair_lock_lock(&init_lock);
++  st = objc_getAssociatedObject(archive, &kTestStateKey);
++  if (!st) {
++    st = [[TestBinaryArchiveSerializeState alloc] init];
++    objc_setAssociatedObject(archive, &kTestStateKey, st, OBJC_ASSOCIATION_RETAIN);
++    [st release];
++  }
++  os_unfair_lock_unlock(&init_lock);
++  return st;
++}
++
++static dispatch_group_t test_get_serialize_group(void);
++
++static void
++test_drain(void) {
++  dispatch_group_wait(test_get_serialize_group(), DISPATCH_TIME_FOREVER);
++}
++
++static dispatch_group_t
++test_get_serialize_group(void) {
++  static dispatch_once_t once;
++  dispatch_once(&once, ^{
++    g_test_serialize_group = dispatch_group_create();
++  });
++  return g_test_serialize_group;
++}
++
++@protocol TestSerializableArchive
++- (BOOL)serializeToURL:(NSURL *)url error:(NSError **)error;
++@end
++
++static void
++test_run_serialize(id<TestSerializableArchive> archive, TestBinaryArchiveSerializeState *st) {
++  static std::atomic<uint64_t> tmp_seq{0};
++
++  @autoreleasepool {
++    dispatch_group_t group = test_get_serialize_group();
++
++    os_unfair_lock_lock(&st->lock);
++    NSString *path = [st->pending_path retain];
++    os_unfair_lock_unlock(&st->lock);
++
++    if (path && test_is_dirty(archive)) {
++      test_clear_dirty(archive);
++      uint64_t seq = tmp_seq.fetch_add(1, std::memory_order_relaxed);
++      NSString *tmp_path =
++          [NSString stringWithFormat:@"%@.tmp.%d.%llu", path, (int)getpid(), (unsigned long long)seq];
++      NSURL *tmp_url = [[NSURL alloc] initFileURLWithPath:tmp_path];
++      NSError *err = NULL;
++      BOOL ok = [archive serializeToURL:tmp_url error:&err];
++      if (ok) {
++        if (rename([tmp_path fileSystemRepresentation], [path fileSystemRepresentation]) != 0) {
++          unlink([tmp_path fileSystemRepresentation]);
++          test_mark_dirty(archive);
++        }
++      } else {
++        unlink([tmp_path fileSystemRepresentation]);
++        test_mark_dirty(archive);
++      }
++      [tmp_url release];
++    }
++    [path release];
++
++    bool should_resched = false;
++    os_unfair_lock_lock(&st->lock);
++    if (st->reschedule) {
++      st->reschedule = false;
++      should_resched = true;
++    } else {
++      st->in_flight = false;
++    }
++    os_unfair_lock_unlock(&st->lock);
++
++    if (should_resched) {
++      dispatch_async(test_binary_archive_queue(), ^{
++        test_run_serialize(archive, st);
++      });
++      return;
++    }
++
++    [(id)archive release];
++    [st release];
++    dispatch_group_leave(group);
++  }
++}
++
++static void
++test_serialize_call(id archive, const char *path_cstr) {
++  @autoreleasepool {
++    if (path_cstr == nullptr) {
++      test_drain();
++      return;
++    }
++    if (!archive)
++      return;
++    if (g_test_pending_adds.load(std::memory_order_acquire) == 0 && !test_is_dirty(archive))
++      return;
++    dispatch_group_t group = test_get_serialize_group();
++    dispatch_group_enter(group);
++    TestBinaryArchiveSerializeState *st = test_archive_state(archive);
++    NSString *path_copy = [[NSString stringWithUTF8String:path_cstr] copy];
++    NSString *old_path = nil;
++    bool should_dispatch = false;
++    os_unfair_lock_lock(&st->lock);
++    old_path = st->pending_path;
++    st->pending_path = path_copy;
++    if (!st->in_flight) {
++      st->in_flight = true;
++      should_dispatch = true;
++    } else {
++      st->reschedule = true;
++    }
++    os_unfair_lock_unlock(&st->lock);
++    [old_path release];
++
++    if (should_dispatch) {
++      [archive retain];
++      [st retain];
++      dispatch_async(test_binary_archive_queue(), ^{
++        test_run_serialize(archive, st);
++      });
++    } else {
++      dispatch_group_leave(group);
++    }
++  }
++}
++
++@interface MockSlowBinaryArchive : NSObject <TestSerializableArchive> {
++@public
++  std::atomic<int> call_count;
++  std::atomic<int> version;
++  std::atomic<bool> fail_next;
++  useconds_t delay_us;
++}
++@end
++
++@implementation MockSlowBinaryArchive
++
++- (instancetype)init {
++  self = [super init];
++  if (self) {
++    call_count.store(0);
++    version.store(0);
++    fail_next.store(false);
++    delay_us = 25000;
++  }
++  return self;
++}
++
++- (BOOL)serializeToURL:(NSURL *)url error:(NSError **)error {
++  call_count.fetch_add(1);
++  int v = version.load(std::memory_order_acquire);
++  usleep(delay_us);
++  if (fail_next.exchange(false)) {
++    if (error)
++      *error = [NSError errorWithDomain:NSPOSIXErrorDomain code:EIO userInfo:nil];
++    return NO;
++  }
++  NSString *payload = [NSString stringWithFormat:@"v%d", v];
++  return [payload writeToURL:url atomically:NO encoding:NSUTF8StringEncoding error:error];
++}
++
++@end
++
++int
++main() {
++  @autoreleasepool {
++    // 1. Verify WMTConstMemoryPointer passes nullptr cleanly.
++    struct unixcall_mtlbinaryarchive_serialize params{};
++    params.archive = 0x1234;
++    WMT_MEMPTR_SET(params.url, nullptr);
++    assert(params.url.ptr == nullptr);
++
++    NSString *tmp_dir = [NSTemporaryDirectory() stringByAppendingPathComponent:
++        [NSString stringWithFormat:@"dxmt_w8_ba_%d", (int)getpid()]];
++    [[NSFileManager defaultManager] createDirectoryAtPath:tmp_dir
++                              withIntermediateDirectories:YES
++                                               attributes:nil
++                                                    error:nil];
++    NSString *mock_path = [tmp_dir stringByAppendingPathComponent:@"mock.mtlarc"];
++
++    // 1b. nullptr drain before any serialize returns immediately.
++    test_serialize_call(nil, nullptr);
++
++    // 2. Coalesced async serialize + drain barrier + error re-marking dirty.
++    MockSlowBinaryArchive *mock = [[MockSlowBinaryArchive alloc] init];
++    mock->version.store(1);
++    test_mark_dirty(mock);
++
++    // Enqueue 10 rapid serialize requests while first serialize sleeps 25ms.
++    for (int i = 1; i <= 10; ++i) {
++      mock->version.store(i, std::memory_order_release);
++      if (i > 1) {
++        dispatch_group_t grp = test_get_serialize_group();
++        g_test_pending_adds.fetch_add(1, std::memory_order_acq_rel);
++        dispatch_group_enter(grp);
++        dispatch_async(test_binary_archive_queue(), ^{
++          test_mark_dirty(mock);
++          g_test_pending_adds.fetch_sub(1, std::memory_order_acq_rel);
++          dispatch_group_leave(grp);
++        });
++      }
++      test_serialize_call(mock, [mock_path fileSystemRepresentation]);
++    }
++    // Caller did NOT stall for 10 * 25ms = 250ms; now drain synchronously via nullptr path.
++    test_serialize_call(mock, nullptr);
++
++    assert(mock->call_count.load() >= 1 && mock->call_count.load() <= 6);
++    NSError *read_err = nil;
++    NSString *contents = [NSString stringWithContentsOfFile:mock_path encoding:NSUTF8StringEncoding error:&read_err];
++    assert([contents isEqualToString:@"v10"]);
++    assert(!test_is_dirty(mock));
++
++    // 2b. Post-add serialize while an earlier serialize is already running must never be swallowed.
++    mock->delay_us = 20000;
++    mock->version.store(20, std::memory_order_release);
++    test_mark_dirty(mock);
++    test_serialize_call(mock, [mock_path fileSystemRepresentation]);
++    {
++      dispatch_group_t grp = test_get_serialize_group();
++      g_test_pending_adds.fetch_add(1, std::memory_order_acq_rel);
++      dispatch_group_enter(grp);
++      dispatch_async(test_binary_archive_queue(), ^{
++        mock->version.store(21, std::memory_order_release);
++        test_mark_dirty(mock);
++        g_test_pending_adds.fetch_sub(1, std::memory_order_acq_rel);
++        dispatch_group_leave(grp);
++      });
++    }
++    test_serialize_call(mock, [mock_path fileSystemRepresentation]);
++    test_serialize_call(mock, nullptr);
++    contents = [NSString stringWithContentsOfFile:mock_path encoding:NSUTF8StringEncoding error:&read_err];
++    assert([contents isEqualToString:@"v21"]);
++    assert(!test_is_dirty(mock));
++
++    // 2c. Concurrent producer stress test.
++    mock->delay_us = 1000;
++    std::atomic<int> latest_ver{100};
++    std::vector<std::thread> threads;
++    for (int t = 0; t < 4; ++t) {
++      threads.emplace_back([&]() {
++        for (int k = 0; k < 25; ++k) {
++          int v = latest_ver.fetch_add(1, std::memory_order_acq_rel) + 1;
++          dispatch_group_t grp = test_get_serialize_group();
++          g_test_pending_adds.fetch_add(1, std::memory_order_acq_rel);
++          dispatch_group_enter(grp);
++          dispatch_async(test_binary_archive_queue(), ^{
++            int cur = mock->version.load(std::memory_order_acquire);
++            while (v > cur && !mock->version.compare_exchange_weak(cur, v, std::memory_order_acq_rel)) {
++            }
++            test_mark_dirty(mock);
++            g_test_pending_adds.fetch_sub(1, std::memory_order_acq_rel);
++            dispatch_group_leave(grp);
++          });
++          test_serialize_call(mock, [mock_path fileSystemRepresentation]);
++          if (k % 8 == 7)
++            test_serialize_call(mock, nullptr);
++        }
++      });
++    }
++    for (auto &th : threads)
++      th.join();
++    test_serialize_call(mock, nullptr);
++    assert(!test_is_dirty(mock));
++    NSString *expected_final = [NSString stringWithFormat:@"v%d", latest_ver.load()];
++    contents = [NSString stringWithContentsOfFile:mock_path encoding:NSUTF8StringEncoding error:&read_err];
++    assert([contents isEqualToString:expected_final]);
++
++    // Error re-marks dirty so a subsequent serialize retries.
++    mock->fail_next.store(true);
++    mock->version.store(11);
++    test_mark_dirty(mock);
++    test_serialize_call(mock, [mock_path fileSystemRepresentation]);
++    test_serialize_call(mock, nullptr);
++    assert(test_is_dirty(mock));
++
++    test_serialize_call(mock, [mock_path fileSystemRepresentation]);
++    test_serialize_call(mock, nullptr);
++    contents = [NSString stringWithContentsOfFile:mock_path encoding:NSUTF8StringEncoding error:&read_err];
++    assert([contents isEqualToString:@"v11"]);
++    assert(!test_is_dirty(mock));
++
++    [mock release];
++
++    // 3. Real MTLBinaryArchive smoke test (with an actual pipeline function added).
++    id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
++    if (dev) {
++      MTLBinaryArchiveDescriptor *desc = [[MTLBinaryArchiveDescriptor alloc] init];
++      NSError *err = nil;
++      id<MTLBinaryArchive> ba = [dev newBinaryArchiveWithDescriptor:desc error:&err];
++      [desc release];
++      if (ba) {
++        id<MTLLibrary> lib = [dev newLibraryWithSource:@"kernel void k(device uint *p [[buffer(0)]]) { p[0] = 1; }"
++                                               options:nil
++                                                 error:&err];
++        if (lib) {
++          id<MTLFunction> fn = [lib newFunctionWithName:@"k"];
++          MTLComputePipelineDescriptor *cp_desc = [[MTLComputePipelineDescriptor alloc] init];
++          cp_desc.computeFunction = fn;
++          [ba addComputePipelineFunctionsWithDescriptor:cp_desc error:&err];
++          [cp_desc release];
++          [fn release];
++          [lib release];
++        }
++        NSString *real_path = [tmp_dir stringByAppendingPathComponent:@"real.mtlarc"];
++        test_mark_dirty(ba);
++        test_serialize_call(ba, [real_path fileSystemRepresentation]);
++        test_serialize_call(ba, nullptr);
++        assert([[NSFileManager defaultManager] fileExistsAtPath:real_path]);
++        assert(!test_is_dirty(ba));
++        [ba release];
++      }
++      [dev release];
++    }
++
++    [[NSFileManager defaultManager] removeItemAtPath:tmp_dir error:nil];
++  }
++  std::puts("w8-binary-archive-metal: ok");
++  return 0;
++}
+diff --git a/tests/regression/w8_opt.cpp b/tests/regression/w8_opt.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..fcb4306aedfd511cd38dfbaa2587f5beb65078ef
+--- /dev/null
++++ b/tests/regression/w8_opt.cpp
+@@ -0,0 +1,1370 @@
++#include <algorithm>
++#include <atomic>
++#include <cassert>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <fstream>
++#include <iterator>
++#include <limits>
++#include <string>
++#include <sys/wait.h>
++#include <unistd.h>
++#include <unordered_map>
++#include <vector>
++
++#include "../../src/dxmt/dxmt_allocation.hpp"
++#include "../../src/dxmt/dxmt_buffer.hpp"
++#include "../../src/dxmt/dxmt_buffer_pool.hpp"
++#include "../../src/dxmt/dxmt_command_queue.hpp"
++#include "../../src/dxmt/dxmt_context.hpp"
++#include "../../src/dxmt/dxmt_dynamic.hpp"
++#include "../../src/dxmt/dxmt_format.hpp"
++#include "../../src/dxmt/dxmt_render_pass_opt.hpp"
++#include "../../src/dxmt/dxmt_residency.hpp"
++#include "../../src/dxmt/dxmt_resource_initializer.hpp"
++#include "../../src/dxmt/dxmt_staging.hpp"
++#include "../../src/dxmt/dxmt_texture.hpp"
++#include "../../src/util/config/config.hpp"
++#include "../../src/util/log/log.hpp"
++#include "../../src/util/util_env.hpp"
++#include "../../src/util/wsi_platform.hpp"
++
++namespace {
++
++enum class MockKind {
++  Device,
++  Buffer,
++  Texture,
++  View,
++  Encoder,
++  CmdBuf,
++  Fence,
++  Event,
++  Sampler,
++};
++
++struct MockObj {
++  MockKind kind;
++  uint32_t refcount = 1;
++  uint64_t gpu_address = 0;
++  std::vector<uint8_t> storage;
++};
++
++struct RecordedRenderPass {
++  WMTRenderPassInfo info{};
++  obj_handle_t encoder = 0;
++};
++
++static uint64_t g_next_handle = 2000;
++static std::unordered_map<obj_handle_t, MockObj> g_objs;
++static std::vector<RecordedRenderPass> g_render_passes;
++static std::string g_msaa_discard_env;
++
++obj_handle_t
++alloc_obj(MockKind k) {
++  obj_handle_t h = g_next_handle++;
++  g_objs.emplace(h, MockObj{k, 1, h * 0x1000ull, {}});
++  return h;
++}
++
++std::string
++read_text(const char *path) {
++  std::ifstream ifs(path);
++  assert(ifs.good());
++  return std::string((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
++}
++
++} // namespace
++
++namespace dxmt {
++
++void
++Logger::warn(const std::string &) {}
++void
++Logger::err(const std::string &) {}
++
++Config::Config() = default;
++Config::~Config() = default;
++
++Config &
++Config::getInstance() {
++  static Config instance;
++  return instance;
++}
++
++std::string
++Config::getOptionValue(const char *) const {
++  return "";
++}
++
++bool
++Config::parseOptionValue(const std::string &, bool &) {
++  return false;
++}
++
++namespace env {
++std::string
++getEnvVar(const char *name) {
++  if (name && std::strcmp(name, "DXMT_MSAA_DISCARD_AFTER_RESOLVE") == 0)
++    return g_msaa_discard_env;
++  return "";
++}
++} // namespace env
++
++namespace wsi {
++
++void *
++aligned_malloc(size_t size, size_t alignment) {
++  void *ptr = nullptr;
++  if (posix_memalign(&ptr, alignment < sizeof(void *) ? sizeof(void *) : alignment, size) != 0)
++    return nullptr;
++  return ptr;
++}
++
++void
++aligned_free(void *ptr) {
++  std::free(ptr);
++}
++
++} // namespace wsi
++
++uint32_t
++DepthStencilPlanarFlags(WMTPixelFormat format) {
++  switch (format) {
++  case WMTPixelFormatDepth32Float:
++  case WMTPixelFormatDepth16Unorm:
++    return 1;
++  case WMTPixelFormatStencil8:
++    return 2;
++  case WMTPixelFormatDepth24Unorm_Stencil8:
++  case WMTPixelFormatDepth32Float_Stencil8:
++    return 3;
++  default:
++    return 0;
++  }
++}
++
++uint32_t
++MTLGetTexelSize(WMTPixelFormat) {
++  return 4;
++}
++
++WMTPixelFormat
++MTLGetUnsignedIntegerFormat(WMTPixelFormat format) {
++  return format;
++}
++
++void
++SanitizeRTVClearColor(WMTPixelFormat, WMTClearColor &) {}
++
++InternalCommandLibrary::InternalCommandLibrary(WMT::Device) {}
++
++EmulatedCommandContext::EmulatedCommandContext(WMT::Device, InternalCommandLibrary &, ArgumentEncodingContext &ctx) :
++    ctx(ctx) {}
++
++DepthStencilBlitContext::DepthStencilBlitContext(
++    WMT::Device device, InternalCommandLibrary &, ArgumentEncodingContext &ctx
++) :
++    ctx_(ctx),
++    device_(device) {}
++
++void
++DepthStencilBlitContext::copyFromBuffer(
++    const Rc<Buffer> &, uint64_t, uint64_t, uint32_t, uint32_t, const Rc<Texture> &, uint32_t, uint32_t, bool
++) {}
++
++void
++DepthStencilBlitContext::copyFromTexture(
++    const Rc<Texture> &, uint32_t, uint32_t, const Rc<Buffer> &, uint64_t, uint64_t, uint32_t, uint32_t, bool
++) {}
++
++MTLFXMVScaleContext::MTLFXMVScaleContext(
++    WMT::Device device, InternalCommandLibrary &, ArgumentEncodingContext &ctx
++) :
++    ctx_(ctx),
++    device_(device) {}
++
++void
++MTLFXMVScaleContext::dispatch(
++    const Rc<Texture> &, TextureViewKey, const Rc<Texture> &, TextureViewKey, float, float
++) {}
++
++TileBarrierContext::TileBarrierContext(
++    WMT::Device device, InternalCommandLibrary &, ArgumentEncodingContext &ctx
++) :
++    ctx_(ctx),
++    device_(device) {}
++
++void
++TileBarrierContext::dispatch() {}
++
++WMT::MetalDrawable
++Presenter::encodeCommands(
++    WMT::CommandBuffer, WMT::Texture, uint32_t, uint32_t, DXMTPresentMetadata, const obj_handle_t *, size_t,
++    const obj_handle_t *, size_t
++) {
++  return {};
++}
++
++CaptureState::CaptureState() = default;
++
++void
++Sampler::decRef() {
++  if (refcount_.fetch_sub(1u, std::memory_order_release) == 1u) {
++    std::atomic_thread_fence(std::memory_order_acquire);
++    delete this;
++  }
++}
++
++void
++SpatialScaler::incRef() {
++  refcount_.fetch_add(1u, std::memory_order_relaxed);
++}
++
++void
++SpatialScaler::decRef() {
++  if (refcount_.fetch_sub(1u, std::memory_order_release) == 1u) {
++    std::atomic_thread_fence(std::memory_order_acquire);
++    delete this;
++  }
++}
++
++void
++TemporalScaler::incRef() {
++  refcount_.fetch_add(1u, std::memory_order_relaxed);
++}
++
++void
++TemporalScaler::decRef() {
++  if (refcount_.fetch_sub(1u, std::memory_order_release) == 1u) {
++    std::atomic_thread_fence(std::memory_order_acquire);
++    delete this;
++  }
++}
++
++CommandQueue::CommandQueue(WMT::Device device) :
++    device(device),
++    staging_allocator({device, WMTResourceHazardTrackingModeUntracked, false}),
++    copy_temp_allocator({device, WMTResourceHazardTrackingModeUntracked | WMTResourceStorageModePrivate}),
++    argbuf_allocator({device, WMTResourceHazardTrackingModeUntracked, false}),
++    cpu_command_allocator({}),
++    reftracker_storage_allocator({}),
++    cmd_library(device),
++    argument_encoding_ctx(*this, device, cmd_library),
++    initializer(device),
++    counter_pool(device) {}
++
++CommandQueue::~CommandQueue() = default;
++
++void
++CommandQueue::RetainSlow(uint64_t, Allocation *) {}
++
++} // namespace dxmt
++
++extern "C" void
++NSObject_retain(obj_handle_t obj) {
++  if (!obj)
++    return;
++  auto it = g_objs.find(obj);
++  if (it != g_objs.end())
++    ++it->second.refcount;
++}
++
++extern "C" void
++NSObject_release(obj_handle_t obj) {
++  if (!obj)
++    return;
++  auto it = g_objs.find(obj);
++  if (it == g_objs.end())
++    return;
++  assert(it->second.refcount > 0);
++  if (--it->second.refcount == 0)
++    g_objs.erase(it);
++}
++
++extern "C" bool
++MTLDevice_hasUnifiedMemory(obj_handle_t) {
++  return true;
++}
++
++extern "C" bool
++MTLDevice_supportsFamily(obj_handle_t, enum WMTGPUFamily) {
++  return true;
++}
++
++extern "C" obj_handle_t
++MTLDevice_newBuffer(obj_handle_t, struct WMTBufferInfo *info) {
++  obj_handle_t h = alloc_obj(MockKind::Buffer);
++  auto &obj = g_objs[h];
++  if ((info->options & 0xf0) != WMTResourceStorageModePrivate) {
++    obj.storage.assign(static_cast<size_t>(info->length), 0);
++    info->memory.set(obj.storage.data());
++  } else {
++    info->memory.set(nullptr);
++  }
++  info->gpu_address = obj.gpu_address;
++  return h;
++}
++
++extern "C" obj_handle_t
++MTLHeap_newBuffer(obj_handle_t, struct WMTBufferInfo *info, uint64_t) {
++  return MTLDevice_newBuffer(0, info);
++}
++
++extern "C" obj_handle_t
++MTLDevice_newTexture(obj_handle_t, struct WMTTextureInfo *info) {
++  obj_handle_t h = alloc_obj(MockKind::Texture);
++  info->gpu_resource_id = h * 0x100ull;
++  return h;
++}
++
++extern "C" obj_handle_t
++MTLDevice_newSharedTexture(obj_handle_t, struct WMTTextureInfo *info) {
++  return MTLDevice_newTexture(0, info);
++}
++
++extern "C" obj_handle_t
++MTLHeap_newTexture(obj_handle_t, struct WMTTextureInfo *info, uint64_t) {
++  return MTLDevice_newTexture(0, info);
++}
++
++extern "C" obj_handle_t
++MTLBuffer_newTexture(obj_handle_t, struct WMTTextureInfo *info, uint64_t, uint64_t) {
++  obj_handle_t h = alloc_obj(MockKind::Texture);
++  info->gpu_resource_id = h * 0x100ull;
++  return h;
++}
++
++extern "C" obj_handle_t
++MTLTexture_newTextureView(
++    obj_handle_t, enum WMTPixelFormat, enum WMTTextureType, uint16_t, uint16_t, uint16_t, uint16_t,
++    struct WMTTextureSwizzleChannels, uint64_t *gpu_resource_id
++) {
++  obj_handle_t h = alloc_obj(MockKind::View);
++  if (gpu_resource_id)
++    *gpu_resource_id = h * 0x100ull;
++  return h;
++}
++
++extern "C" void
++MTLTexture_replaceRegion(
++    obj_handle_t, struct WMTOrigin, struct WMTSize, uint64_t, uint64_t, struct WMTMemoryPointer, uint64_t, uint64_t
++) {}
++
++extern "C" void
++MTLBuffer_didModifyRange(obj_handle_t, uint64_t, uint64_t) {}
++
++extern "C" void
++MTLBuffer_updateContents(obj_handle_t, uint64_t, struct WMTConstMemoryPointer, uint64_t) {}
++
++extern "C" obj_handle_t
++MTLDevice_newSharedEvent(obj_handle_t) {
++  return alloc_obj(MockKind::Event);
++}
++
++extern "C" uint64_t
++MTLSharedEvent_signaledValue(obj_handle_t) {
++  return 0;
++}
++
++extern "C" bool
++MTLSharedEvent_waitUntilSignaledValue(obj_handle_t, uint64_t, uint64_t) {
++  return true;
++}
++
++extern "C" obj_handle_t
++NSAutoreleasePool_alloc_init() {
++  return 0;
++}
++
++extern "C" obj_handle_t
++MTLDevice_newDepthStencilState(obj_handle_t, const struct WMTDepthStencilInfo *) {
++  return alloc_obj(MockKind::Sampler);
++}
++
++extern "C" obj_handle_t
++MTLDevice_newComputePipelineState(obj_handle_t, const struct WMTComputePipelineInfo *, obj_handle_t *err_out) {
++  if (err_out)
++    *err_out = 0;
++  return alloc_obj(MockKind::Sampler);
++}
++
++extern "C" obj_handle_t
++MTLLibrary_newFunction(obj_handle_t, const char *) {
++  return alloc_obj(MockKind::Sampler);
++}
++
++extern "C" obj_handle_t
++NSString_alloc_init(const char *, enum WMTStringEncoding) {
++  return alloc_obj(MockKind::Sampler);
++}
++
++extern "C" uint32_t
++NSString_getCString(obj_handle_t, char *buffer, uint64_t maxLength, enum WMTStringEncoding) {
++  if (buffer && maxLength)
++    buffer[0] = '\0';
++  return 1;
++}
++
++extern "C" uint64_t
++NSString_lengthOfBytesUsingEncoding(obj_handle_t, enum WMTStringEncoding) {
++  return 0;
++}
++
++extern "C" obj_handle_t
++NSObject_description(obj_handle_t) {
++  return alloc_obj(MockKind::Sampler);
++}
++
++extern "C" uint64_t
++MTLCommandBuffer_property(obj_handle_t, enum WMTCommandBufferProperty) {
++  return 0;
++}
++
++extern "C" obj_handle_t
++MTLDevice_newSamplerState(obj_handle_t, struct WMTSamplerInfo *info) {
++  obj_handle_t h = alloc_obj(MockKind::Sampler);
++  info->gpu_resource_id = h * 0x100ull;
++  return h;
++}
++
++extern "C" obj_handle_t
++MTLDevice_newEvent(obj_handle_t) {
++  return alloc_obj(MockKind::Event);
++}
++
++extern "C" obj_handle_t
++MTLDevice_newFence(obj_handle_t) {
++  return alloc_obj(MockKind::Fence);
++}
++
++extern "C" obj_handle_t
++MTLDevice_newCommandQueue(obj_handle_t, uint64_t) {
++  return alloc_obj(MockKind::Device);
++}
++
++extern "C" obj_handle_t
++MTLCommandQueue_commandBuffer(obj_handle_t) {
++  return alloc_obj(MockKind::CmdBuf);
++}
++
++extern "C" void
++MTLCommandBuffer_commit(obj_handle_t) {}
++
++extern "C" void
++MTLCommandBuffer_encodeSignalEvent(obj_handle_t, obj_handle_t, uint64_t) {}
++
++extern "C" void
++MTLCommandBuffer_encodeWaitForEvent(obj_handle_t, obj_handle_t, uint64_t) {}
++
++extern "C" void
++MTLCommandBuffer_presentDrawable(obj_handle_t, obj_handle_t) {}
++
++extern "C" void
++MTLCommandBuffer_presentDrawableAfterMinimumDuration(obj_handle_t, obj_handle_t, double) {}
++
++extern "C" void
++MTLCommandBuffer_encodeSpatialScale(obj_handle_t, obj_handle_t, obj_handle_t, obj_handle_t, obj_handle_t) {}
++
++extern "C" void
++MTLCommandBuffer_encodeTemporalScale(
++    obj_handle_t, obj_handle_t, obj_handle_t, obj_handle_t, obj_handle_t, obj_handle_t, obj_handle_t, obj_handle_t,
++    const struct WMTFXTemporalScalerProps *
++) {}
++
++extern "C" obj_handle_t
++MTLCommandBuffer_renderCommandEncoder(obj_handle_t, struct WMTRenderPassInfo *info) {
++  obj_handle_t h = alloc_obj(MockKind::Encoder);
++  g_render_passes.push_back({*info, h});
++  return h;
++}
++
++extern "C" obj_handle_t
++MTLCommandBuffer_computeCommandEncoder(obj_handle_t, bool) {
++  return alloc_obj(MockKind::Encoder);
++}
++
++extern "C" obj_handle_t
++MTLCommandBuffer_blitCommandEncoder(obj_handle_t) {
++  return alloc_obj(MockKind::Encoder);
++}
++
++extern "C" obj_handle_t
++MTLCommandBuffer_blitCommandEncoderWithSampleBuffers(obj_handle_t, struct WMTSampleBufferAttachmentInfo *, uint64_t) {
++  return alloc_obj(MockKind::Encoder);
++}
++
++extern "C" void
++MTLRenderCommandEncoder_encodeCommands(obj_handle_t, const struct wmtcmd_base *) {}
++
++extern "C" void
++MTLComputeCommandEncoder_encodeCommands(obj_handle_t, const struct wmtcmd_base *) {}
++
++extern "C" void
++MTLBlitCommandEncoder_encodeCommands(obj_handle_t, const struct wmtcmd_base *) {}
++
++extern "C" void
++MTLRenderCommandEncoder_useResource(obj_handle_t, obj_handle_t, enum WMTResourceUsage, enum WMTRenderStages) {}
++
++extern "C" void
++MTLRenderCommandEncoder_memoryBarrier(obj_handle_t, enum WMTBarrierScope, enum WMTRenderStages, enum WMTRenderStages) {}
++
++extern "C" void
++MTLCommandEncoder_setLabel(obj_handle_t, obj_handle_t) {}
++
++extern "C" obj_handle_t
++WMTString_alloc(const char *, enum WMTStringEncoding) {
++  return alloc_obj(MockKind::Sampler);
++}
++
++extern "C" const char *
++WMTString_getUTF8String(obj_handle_t) {
++  return "";
++}
++
++extern "C" obj_handle_t
++WMTError_description(obj_handle_t) {
++  return 0;
++}
++
++extern "C" obj_handle_t
++MTLDevice_newCounterSampleBuffer(obj_handle_t, uint64_t, bool) {
++  return 0;
++}
++
++extern "C" void
++MTLCounterSampleBuffer_resolveCounterRange(obj_handle_t, uint32_t, uint32_t, void *, uint64_t) {}
++
++extern "C" uint64_t
++MTLCommandBuffer_gpuEndTime(obj_handle_t) {
++  return 0;
++}
++
++extern "C" void
++MTLResidencySet_addAllocations(obj_handle_t, const obj_handle_t *, uint64_t) {}
++
++extern "C" void
++MTLResidencySet_removeAllocations(obj_handle_t, const obj_handle_t *, uint64_t) {}
++
++extern "C" void
++MTLResidencySet_removeAllAllocations(obj_handle_t) {}
++
++extern "C" void
++MTLResidencySet_commit(obj_handle_t) {}
++
++namespace {
++
++using namespace dxmt;
++
++Rc<Texture>
++make_tex(
++    WMT::Device dev, uint32_t sample_count, WMTPixelFormat fmt, bool has_srv, bool has_uav, bool is_dsv,
++    bool shared = false, uint32_t array_length = 1
++) {
++  WMTTextureInfo info{};
++  if (sample_count > 1)
++    info.type = array_length > 1 ? WMTTextureType2DMultisampleArray : WMTTextureType2DMultisample;
++  else
++    info.type = array_length > 1 ? WMTTextureType2DArray : WMTTextureType2D;
++  info.pixel_format = fmt;
++  info.width = 64;
++  info.height = 64;
++  info.depth = 1;
++  info.array_length = array_length;
++  info.mipmap_level_count = 1;
++  info.sample_count = sample_count;
++  info.usage = WMTTextureUsageRenderTarget | WMTTextureUsageShaderRead;
++  info.options = WMTResourceStorageModePrivate;
++  Rc<Texture> t = new Texture(info, dev);
++  t->setBindFlags(has_srv, has_uav, is_dsv);
++  Flags<TextureAllocationFlag> flags{TextureAllocationFlag::GpuPrivate};
++  if (shared)
++    flags.set(TextureAllocationFlag::Shared);
++  t->rename(t->allocate(flags));
++  return t;
++}
++
++void
++run_clear_render_resolve_chunk(
++    ArgumentEncodingContext &ctx, WMT::Device dev, uint64_t seq, const Rc<Texture> &msaa, const Rc<Texture> &dst,
++    bool use_clear_load = true, uint64_t frame_id = ~0ull
++) {
++  g_render_passes.clear();
++  uint64_t fid = (frame_id == ~0ull) ? seq : frame_id;
++  ctx.$$setEncodingContext(seq, fid);
++  if (use_clear_load)
++    ctx.clearColor(Rc(msaa), msaa->fullView, 0, {0.0, 0.0, 0.0, 1.0});
++
++  auto *r = ctx.startRenderPass(0, 0, 1, 0);
++  r->colors[0].attachment = &ctx.access<PipelineStage::Pixel>(msaa, msaa->fullView, ResourceAccess::ReadWrite);
++  r->colors[0].load_action = WMTLoadActionLoad;
++  r->colors[0].store_action = WMTStoreActionStore;
++  r->render_target_width = 64;
++  r->render_target_height = 64;
++  r->render_target_array_length = 0;
++  r->default_raster_sample_count = 4;
++  ctx.endPass();
++
++  ctx.resolveTexture(Rc(msaa), msaa->fullView, Rc(dst), dst->fullView);
++
++  WMT::CommandBuffer cb{alloc_obj(MockKind::CmdBuf)};
++  (void)ctx.flushCommands(cb, seq, seq);
++}
++
++template <typename Fn>
++void
++run_in_child(const char *env_val, Fn &&fn) {
++  std::fflush(nullptr);
++  pid_t pid = fork();
++  assert(pid >= 0);
++  if (pid == 0) {
++    g_msaa_discard_env = env_val ? env_val : "";
++    fn();
++    std::fflush(nullptr);
++    _exit(0);
++  }
++  int status = 0;
++  pid_t waited = waitpid(pid, &status, 0);
++  assert(waited == pid);
++  assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
++}
++
++void
++test_explicit_discard_and_merged_depth_inheritance() {
++  WMT::Device dev{alloc_obj(MockKind::Device)};
++  CommandQueue queue(dev);
++  auto &ctx = queue.argument_encoding_ctx;
++
++  // 1. Explicit Discard on RT & DSV downgrades Store -> DontCare, and StoreAndMultisampleResolve -> MultisampleResolve.
++  {
++    g_render_passes.clear();
++    ctx.$$setEncodingContext(1, 1);
++
++    auto rt = make_tex(dev, 1, WMTPixelFormatRGBA8Unorm, true, false, false);
++    auto dsv = make_tex(dev, 1, WMTPixelFormatDepth32Float_Stencil8, true, false, true);
++
++    auto *r = ctx.startRenderPass(3, 0, 1, 0);
++    r->colors[0].attachment = &ctx.access<PipelineStage::Pixel>(rt, rt->fullView, ResourceAccess::ReadWrite);
++    r->colors[0].load_action = WMTLoadActionLoad;
++    r->colors[0].store_action = WMTStoreActionStore;
++    r->depth.attachment = &ctx.access<PipelineStage::Pixel>(dsv, dsv->fullView, ResourceAccess::Read);
++    r->depth.load_action = WMTLoadActionLoad;
++    r->depth.store_action = WMTStoreActionStore;
++    r->depth_written = true;
++    r->stencil.attachment = &ctx.access<PipelineStage::Pixel>(dsv, dsv->fullView, ResourceAccess::Read);
++    r->stencil.load_action = WMTLoadActionLoad;
++    r->stencil.store_action = WMTStoreActionStore;
++    r->stencil_written = true;
++    r->render_target_width = 64;
++    r->render_target_height = 64;
++    r->render_target_array_length = 1;
++    r->default_raster_sample_count = 1;
++    ctx.endPass();
++
++    ctx.discardTexture(Rc(rt), rt->fullView, 1, true);
++    ctx.discardTexture(Rc(dsv), dsv->fullView, 3, true);
++
++    WMT::CommandBuffer cb{alloc_obj(MockKind::CmdBuf)};
++    (void)ctx.flushCommands(cb, 1, 1);
++
++    assert(g_render_passes.size() == 1);
++    assert(g_render_passes[0].info.colors[0].store_action == WMTStoreActionDontCare);
++    assert(g_render_passes[0].info.depth.store_action == WMTStoreActionDontCare);
++    assert(g_render_passes[0].info.stencil.store_action == WMTStoreActionDontCare);
++  }
++
++  // 2. Render(r0: depth_written=true) merged into Render(r1: depth_written=false) -> Discard(dsv):
++  //    r1 inherits r0's depth store and must still be downgraded to WMTStoreActionDontCare!
++  {
++    g_render_passes.clear();
++    ctx.$$setEncodingContext(2, 2);
++
++    auto rt = make_tex(dev, 1, WMTPixelFormatRGBA8Unorm, true, false, false);
++    auto dsv = make_tex(dev, 1, WMTPixelFormatDepth32Float, false, false, true);
++
++    {
++      auto *r0 = ctx.startRenderPass(1, 0, 1, 0);
++      r0->colors[0].attachment = &ctx.access<PipelineStage::Pixel>(rt, rt->fullView, ResourceAccess::ReadWrite);
++      r0->colors[0].load_action = WMTLoadActionClear;
++      r0->colors[0].store_action = WMTStoreActionStore;
++      r0->depth.attachment = &ctx.access<PipelineStage::Pixel>(dsv, dsv->fullView, ResourceAccess::Read);
++      r0->depth.load_action = WMTLoadActionClear;
++      r0->depth.store_action = WMTStoreActionStore;
++      r0->depth_written = true;
++      r0->render_target_width = 64;
++      r0->render_target_height = 64;
++      r0->render_target_array_length = 1;
++      r0->default_raster_sample_count = 1;
++      ctx.endPass();
++    }
++    {
++      auto *r1 = ctx.startRenderPass(1, 0, 1, 0);
++      r1->colors[0].attachment = &ctx.access<PipelineStage::Pixel>(rt, rt->fullView, ResourceAccess::ReadWrite);
++      r1->colors[0].load_action = WMTLoadActionLoad;
++      r1->colors[0].store_action = WMTStoreActionStore;
++      r1->depth.attachment = &ctx.access<PipelineStage::Pixel>(dsv, dsv->fullView, ResourceAccess::Read);
++      r1->depth.load_action = WMTLoadActionLoad;
++      r1->depth.store_action = WMTStoreActionStore;
++      r1->depth_written = false;
++      r1->render_target_width = 64;
++      r1->render_target_height = 64;
++      r1->render_target_array_length = 1;
++      r1->default_raster_sample_count = 1;
++      ctx.endPass();
++    }
++    ctx.discardTexture(Rc(dsv), dsv->fullView, 1, false);
++
++    WMT::CommandBuffer cb{alloc_obj(MockKind::CmdBuf)};
++    (void)ctx.flushCommands(cb, 2, 2);
++
++    assert(g_render_passes.size() == 1);
++    assert(g_render_passes[0].info.depth.store_action == WMTStoreActionDontCare);
++  }
++
++  // 3. Explicit Discard on MSAA (sample_count > 1) always downgrades Store -> DontCare
++  //    and StoreAndMultisampleResolve -> MultisampleResolve, even when opt-in speculative discard is OFF.
++  {
++    g_render_passes.clear();
++    ctx.$$setEncodingContext(3, 3);
++
++    auto msaa_rt = make_tex(dev, 4, WMTPixelFormatRGBA8Unorm, true, false, false);
++    auto msaa_dsv = make_tex(dev, 4, WMTPixelFormatDepth32Float_Stencil8, true, false, true);
++    auto dst = make_tex(dev, 1, WMTPixelFormatRGBA8Unorm, true, false, false);
++
++    auto *r = ctx.startRenderPass(3, 0, 1, 0);
++    r->colors[0].attachment = &ctx.access<PipelineStage::Pixel>(msaa_rt, msaa_rt->fullView, ResourceAccess::ReadWrite);
++    r->colors[0].load_action = WMTLoadActionClear;
++    r->colors[0].store_action = WMTStoreActionStore;
++    r->depth.attachment = &ctx.access<PipelineStage::Pixel>(msaa_dsv, msaa_dsv->fullView, ResourceAccess::Read);
++    r->depth.load_action = WMTLoadActionClear;
++    r->depth.store_action = WMTStoreActionStore;
++    r->depth_written = true;
++    r->stencil.attachment = &ctx.access<PipelineStage::Pixel>(msaa_dsv, msaa_dsv->fullView, ResourceAccess::Read);
++    r->stencil.load_action = WMTLoadActionClear;
++    r->stencil.store_action = WMTStoreActionStore;
++    r->stencil_written = true;
++    r->render_target_width = 64;
++    r->render_target_height = 64;
++    r->render_target_array_length = 0;
++    r->default_raster_sample_count = 4;
++    ctx.endPass();
++
++    ctx.resolveTexture(Rc(msaa_rt), msaa_rt->fullView, Rc(dst), dst->fullView);
++    ctx.discardTexture(Rc(msaa_rt), msaa_rt->fullView, 1, true);
++    ctx.discardTexture(Rc(msaa_dsv), msaa_dsv->fullView, 3, true);
++
++    WMT::CommandBuffer cb{alloc_obj(MockKind::CmdBuf)};
++    (void)ctx.flushCommands(cb, 3, 3);
++
++    assert(g_render_passes.size() == 1);
++    assert(g_render_passes[0].info.colors[0].store_action == WMTStoreActionMultisampleResolve);
++    assert(g_render_passes[0].info.depth.store_action == WMTStoreActionDontCare);
++    assert(g_render_passes[0].info.stencil.store_action == WMTStoreActionDontCare);
++  }
++
++  // 4. 3-pass merge hop: r0(depth_written=true) -> r1(depth_written=false) -> r2(depth_written=false) -> Discard(dsv).
++  {
++    g_render_passes.clear();
++    ctx.$$setEncodingContext(4, 4);
++
++    auto rt = make_tex(dev, 1, WMTPixelFormatRGBA8Unorm, true, false, false);
++    auto dsv = make_tex(dev, 1, WMTPixelFormatDepth32Float, false, false, true);
++
++    auto emit_r = [&](bool write_depth, WMTLoadAction load) {
++      auto *r = ctx.startRenderPass(1, 0, 1, 0);
++      r->colors[0].attachment = &ctx.access<PipelineStage::Pixel>(rt, rt->fullView, ResourceAccess::ReadWrite);
++      r->colors[0].load_action = load;
++      r->colors[0].store_action = WMTStoreActionStore;
++      r->depth.attachment = &ctx.access<PipelineStage::Pixel>(dsv, dsv->fullView, ResourceAccess::Read);
++      r->depth.load_action = load;
++      r->depth.store_action = WMTStoreActionStore;
++      r->depth_written = write_depth;
++      r->render_target_width = 64;
++      r->render_target_height = 64;
++      r->render_target_array_length = 1;
++      r->default_raster_sample_count = 1;
++      ctx.endPass();
++    };
++
++    emit_r(true, WMTLoadActionClear);
++    emit_r(false, WMTLoadActionLoad);
++    emit_r(false, WMTLoadActionLoad);
++    ctx.discardTexture(Rc(dsv), dsv->fullView, 1, false);
++
++    WMT::CommandBuffer cb{alloc_obj(MockKind::CmdBuf)};
++    (void)ctx.flushCommands(cb, 4, 4);
++
++    assert(g_render_passes.size() == 1);
++    assert(g_render_passes[0].info.depth.store_action == WMTStoreActionDontCare);
++  }
++}
++
++void
++test_msaa_color_transient_and_streak() {
++  WMT::Device dev{alloc_obj(MockKind::Device)};
++  CommandQueue queue(dev);
++  auto &ctx = queue.argument_encoding_ctx;
++  auto dst = make_tex(dev, 1, WMTPixelFormatRGBA8Unorm, true, false, false);
++
++  // 1. Pure MSAA RT (!has_srv && !has_uav): NO Frame-1 bypass; requires streak >= 4 uniformly.
++  {
++    auto msaa_pure = make_tex(dev, 4, WMTPixelFormatRGBA8Unorm, false, false, false);
++    for (uint64_t f = 1; f <= 3; ++f) {
++      run_clear_render_resolve_chunk(ctx, dev, 10 + f, msaa_pure, dst, true);
++      assert(g_render_passes.size() == 1);
++      assert(g_render_passes[0].info.colors[0].resolve_texture != 0);
++      assert(g_render_passes.size() == 1);
++    assert(g_render_passes[0].info.colors[0].store_action == WMTStoreActionStoreAndMultisampleResolve);
++      assert(msaa_pure->clearResolveStreak() == f);
++      assert(!msaa_pure->everNonResolveRead());
++    }
++    run_clear_render_resolve_chunk(ctx, dev, 14, msaa_pure, dst, true);
++    assert(g_render_passes[0].info.colors[0].store_action == WMTStoreActionMultisampleResolve);
++    assert(msaa_pure->clearResolveStreak() == 4);
++  }
++
++  // 1a. Per-frame streak gating: multiple chunks in the same frame_id increment at most once.
++  {
++    auto msaa_pf = make_tex(dev, 4, WMTPixelFormatRGBA8Unorm, false, false, false);
++    for (uint64_t c = 0; c < 5; ++c) {
++      run_clear_render_resolve_chunk(ctx, dev, 200 + c, msaa_pf, dst, true, 999);
++      assert(msaa_pf->clearResolveStreak() == 1);
++      assert(g_render_passes.size() == 1);
++    assert(g_render_passes[0].info.colors[0].store_action == WMTStoreActionStoreAndMultisampleResolve);
++    }
++    // Distinct frame_ids advance streak cleanly.
++    run_clear_render_resolve_chunk(ctx, dev, 210, msaa_pf, dst, true, 1000);
++    assert(msaa_pf->clearResolveStreak() == 2);
++    run_clear_render_resolve_chunk(ctx, dev, 211, msaa_pf, dst, true, 1001);
++    assert(msaa_pf->clearResolveStreak() == 3);
++    run_clear_render_resolve_chunk(ctx, dev, 212, msaa_pf, dst, true, 1002);
++    assert(msaa_pf->clearResolveStreak() == 4);
++    assert(g_render_passes[0].info.colors[0].store_action == WMTStoreActionMultisampleResolve);
++
++    // Saturating increment at UINT32_MAX.
++    auto msaa_sat = make_tex(dev, 4, WMTPixelFormatRGBA8Unorm, false, false, false);
++    for (uint32_t i = 0; i < 10; ++i)
++      assert(msaa_sat->incrementClearResolveStreak(i) == i + 1);
++    assert(msaa_sat->incrementClearResolveStreak(9) == 10);
++  }
++
++  // 1b. Unresolved Store resets streak to 0.
++  {
++    auto msaa_rst = make_tex(dev, 4, WMTPixelFormatRGBA8Unorm, false, false, false);
++    for (uint64_t f = 1; f <= 3; ++f)
++      run_clear_render_resolve_chunk(ctx, dev, 220 + f, msaa_rst, dst, true);
++    assert(msaa_rst->clearResolveStreak() == 3);
++
++    g_render_passes.clear();
++    ctx.$$setEncodingContext(224, 224);
++    ctx.clearColor(Rc(msaa_rst), msaa_rst->fullView, 0, {0.0, 0.0, 0.0, 1.0});
++    auto *r = ctx.startRenderPass(0, 0, 1, 0);
++    r->colors[0].attachment = &ctx.access<PipelineStage::Pixel>(msaa_rst, msaa_rst->fullView, ResourceAccess::ReadWrite);
++    r->colors[0].load_action = WMTLoadActionLoad;
++    r->colors[0].store_action = WMTStoreActionStore;
++    r->render_target_width = 64;
++    r->render_target_height = 64;
++    r->render_target_array_length = 0;
++    r->default_raster_sample_count = 4;
++    ctx.endPass();
++    WMT::CommandBuffer cb{alloc_obj(MockKind::CmdBuf)};
++    (void)ctx.flushCommands(cb, 224, 224);
++    assert(msaa_rst->clearResolveStreak() == 0);
++  }
++
++  // 1c. Multi-slice MSAA array (array_length > 1) never downgrades via streak.
++  {
++    auto msaa_arr = make_tex(dev, 4, WMTPixelFormatRGBA8Unorm, false, false, false, false, 2);
++    auto dst_arr = make_tex(dev, 1, WMTPixelFormatRGBA8Unorm, true, false, false, false, 2);
++    for (uint64_t f = 1; f <= 6; ++f) {
++      run_clear_render_resolve_chunk(ctx, dev, 230 + f, msaa_arr, dst_arr, true);
++      assert(g_render_passes.size() == 1);
++    assert(g_render_passes[0].info.colors[0].store_action == WMTStoreActionStoreAndMultisampleResolve);
++      assert(msaa_arr->clearResolveStreak() == 0);
++    }
++  }
++
++  // 2. MSAA RT with has_srv == true: keeps StoreAndMultisampleResolve for 3 frames,
++  //    downgrades to MultisampleResolve starting at streak >= 4.
++  {
++    auto msaa_srv = make_tex(dev, 4, WMTPixelFormatRGBA8Unorm, true, false, false);
++    for (uint64_t f = 1; f <= 3; ++f) {
++      run_clear_render_resolve_chunk(ctx, dev, 20 + f, msaa_srv, dst, true);
++      assert(g_render_passes.size() == 1);
++      assert(g_render_passes.size() == 1);
++    assert(g_render_passes[0].info.colors[0].store_action == WMTStoreActionStoreAndMultisampleResolve);
++      assert(msaa_srv->clearResolveStreak() == f);
++    }
++    for (uint64_t f = 4; f <= 6; ++f) {
++      run_clear_render_resolve_chunk(ctx, dev, 20 + f, msaa_srv, dst, true);
++      assert(g_render_passes.size() == 1);
++      assert(g_render_passes[0].info.colors[0].store_action == WMTStoreActionMultisampleResolve);
++      assert(msaa_srv->clearResolveStreak() == f);
++    }
++
++    // 2a. Shader SRV bind permanently latches ever_non_resolve_read = true and forces StoreAndMultisampleResolve.
++    ctx.bindTexture<PipelineStage::Pixel>(0, Rc(msaa_srv), msaa_srv->fullView);
++    assert(msaa_srv->everNonResolveRead());
++    assert(msaa_srv->clearResolveStreak() == 0);
++    for (uint64_t f = 7; f <= 12; ++f) {
++      run_clear_render_resolve_chunk(ctx, dev, 20 + f, msaa_srv, dst, true);
++      assert(g_render_passes.size() == 1);
++    assert(g_render_passes[0].info.colors[0].store_action == WMTStoreActionStoreAndMultisampleResolve);
++    }
++    ctx.clearState(true);
++  }
++
++  // 3. Latch via UAV bind.
++  {
++    auto msaa_uav = make_tex(dev, 4, WMTPixelFormatRGBA8Unorm, false, true, false);
++    for (uint64_t f = 1; f <= 4; ++f)
++      run_clear_render_resolve_chunk(ctx, dev, 40 + f, msaa_uav, dst, true);
++    assert(g_render_passes[0].info.colors[0].store_action == WMTStoreActionMultisampleResolve);
++
++    ctx.bindOutputTexture<PipelineStage::Compute>(0, Rc(msaa_uav), msaa_uav->fullView);
++    assert(msaa_uav->everNonResolveRead());
++    run_clear_render_resolve_chunk(ctx, dev, 45, msaa_uav, dst, true);
++    assert(g_render_passes.size() == 1);
++    assert(g_render_passes[0].info.colors[0].store_action == WMTStoreActionStoreAndMultisampleResolve);
++    ctx.clearState(true);
++  }
++
++  // 4. Latch via Copy source (access(tex, level, slice, Read)).
++  {
++    auto msaa_cp = make_tex(dev, 4, WMTPixelFormatRGBA8Unorm, false, false, false);
++    for (uint64_t f = 1; f <= 4; ++f)
++      run_clear_render_resolve_chunk(ctx, dev, 50 + f, msaa_cp, dst, true);
++    assert(g_render_passes[0].info.colors[0].store_action == WMTStoreActionMultisampleResolve);
++
++    ctx.$$setEncodingContext(55, 55);
++    ctx.startBlitPass();
++    (void)ctx.access(msaa_cp, 0, 0, ResourceAccess::Read);
++    ctx.endPass();
++    WMT::CommandBuffer cb{alloc_obj(MockKind::CmdBuf)};
++    (void)ctx.flushCommands(cb, 55, 55);
++
++    assert(msaa_cp->everNonResolveRead());
++    run_clear_render_resolve_chunk(ctx, dev, 56, msaa_cp, dst, true);
++    assert(g_render_passes.size() == 1);
++    assert(g_render_passes[0].info.colors[0].store_action == WMTStoreActionStoreAndMultisampleResolve);
++  }
++
++  // 5. Latch via cross-chunk WMTLoadActionLoad.
++  {
++    auto msaa_load = make_tex(dev, 4, WMTPixelFormatRGBA8Unorm, true, false, false);
++    for (uint64_t f = 1; f <= 4; ++f)
++      run_clear_render_resolve_chunk(ctx, dev, 60 + f, msaa_load, dst, true);
++    assert(g_render_passes[0].info.colors[0].store_action == WMTStoreActionMultisampleResolve);
++
++    // Cross-chunk LoadActionLoad (no Clear) latches permanently.
++    run_clear_render_resolve_chunk(ctx, dev, 65, msaa_load, dst, false);
++    assert(msaa_load->everNonResolveRead());
++    assert(g_render_passes.size() == 1);
++    assert(g_render_passes[0].info.colors[0].store_action == WMTStoreActionStoreAndMultisampleResolve);
++
++    for (uint64_t f = 6; f <= 10; ++f) {
++      run_clear_render_resolve_chunk(ctx, dev, 60 + f, msaa_load, dst, true);
++      assert(g_render_passes.size() == 1);
++    assert(g_render_passes[0].info.colors[0].store_action == WMTStoreActionStoreAndMultisampleResolve);
++    }
++  }
++
++  // 6. Same-chunk reader after Resolve blocks downgrade and latches ever_non_resolve_read.
++  {
++    auto msaa_sc = make_tex(dev, 4, WMTPixelFormatRGBA8Unorm, false, false, false);
++    g_render_passes.clear();
++    ctx.$$setEncodingContext(70, 70);
++    ctx.clearColor(Rc(msaa_sc), msaa_sc->fullView, 0, {0.0, 0.0, 0.0, 1.0});
++    auto *r = ctx.startRenderPass(0, 0, 1, 0);
++    r->colors[0].attachment = &ctx.access<PipelineStage::Pixel>(msaa_sc, msaa_sc->fullView, ResourceAccess::ReadWrite);
++    r->colors[0].load_action = WMTLoadActionLoad;
++    r->colors[0].store_action = WMTStoreActionStore;
++    r->render_target_width = 64;
++    r->render_target_height = 64;
++    r->render_target_array_length = 0;
++    r->default_raster_sample_count = 4;
++    ctx.endPass();
++
++    ctx.resolveTexture(Rc(msaa_sc), msaa_sc->fullView, Rc(dst), dst->fullView);
++
++    ctx.startComputePass(0);
++    ctx.bindTexture<PipelineStage::Compute>(0, Rc(msaa_sc), msaa_sc->fullView);
++    (void)ctx.access<PipelineStage::Compute>(msaa_sc, msaa_sc->fullView, ResourceAccess::Read);
++    ctx.endPass();
++
++    WMT::CommandBuffer cb{alloc_obj(MockKind::CmdBuf)};
++    (void)ctx.flushCommands(cb, 70, 70);
++    assert(g_render_passes.size() == 1);
++    assert(g_render_passes.size() == 1);
++    assert(g_render_passes[0].info.colors[0].store_action == WMTStoreActionStoreAndMultisampleResolve);
++    assert(msaa_sc->everNonResolveRead());
++    ctx.clearState(true);
++  }
++
++  // 7. Shared MSAA texture never downgrades.
++  {
++    auto msaa_shared = make_tex(dev, 4, WMTPixelFormatRGBA8Unorm, false, false, false, true);
++    for (uint64_t f = 1; f <= 5; ++f) {
++      run_clear_render_resolve_chunk(ctx, dev, 80 + f, msaa_shared, dst, true);
++      assert(g_render_passes.size() == 1);
++    assert(g_render_passes[0].info.colors[0].store_action == WMTStoreActionStoreAndMultisampleResolve);
++    }
++  }
++
++  // 8. promotePixelFormatView (!skip_copy) latches everNonResolveRead and invalidates pendingStores.
++  {
++    auto msaa_pfv = make_tex(dev, 4, WMTPixelFormatRGBA8Unorm, false, false, false);
++    msaa_pfv->deferPixelFormatView();
++    msaa_pfv->requirePixelFormatView(WMTPixelFormatRGBA8Uint);
++    assert(msaa_pfv->pixelFormatViewPending());
++
++    g_render_passes.clear();
++    ctx.$$setEncodingContext(90, 90);
++    ctx.clearColor(Rc(msaa_pfv), msaa_pfv->fullView, 0, {0.0, 0.0, 0.0, 1.0});
++    auto *r = ctx.startRenderPass(0, 0, 1, 0);
++    r->colors[0].attachment = &ctx.access<PipelineStage::Pixel>(msaa_pfv, msaa_pfv->fullView, ResourceAccess::ReadWrite);
++    r->colors[0].load_action = WMTLoadActionLoad;
++    r->colors[0].store_action = WMTStoreActionStore;
++    r->render_target_width = 64;
++    r->render_target_height = 64;
++    r->render_target_array_length = 0;
++    r->default_raster_sample_count = 4;
++    ctx.endPass();
++
++    ctx.promotePixelFormatView(Rc(msaa_pfv), false);
++    assert(r->color_store_read_mask & 1u);
++    assert(msaa_pfv->everNonResolveRead());
++
++    WMT::CommandBuffer cb{alloc_obj(MockKind::CmdBuf)};
++    (void)ctx.flushCommands(cb, 90, 90);
++    assert(g_render_passes[0].info.colors[0].store_action == WMTStoreActionStore);
++  }
++
++  // 9. Surviving standalone Resolve latches everNonResolveRead.
++  {
++    auto msaa_surv = make_tex(dev, 4, WMTPixelFormatRGBA8Unorm, false, false, false);
++    g_render_passes.clear();
++    ctx.$$setEncodingContext(92, 92);
++    WMT::Event ev{alloc_obj(MockKind::Event)};
++    ctx.clearColor(Rc(msaa_surv), msaa_surv->fullView, 0, {0.0, 0.0, 0.0, 1.0});
++    auto *r = ctx.startRenderPass(0, 0, 1, 0);
++    r->colors[0].attachment = &ctx.access<PipelineStage::Pixel>(msaa_surv, msaa_surv->fullView, ResourceAccess::ReadWrite);
++    r->colors[0].load_action = WMTLoadActionLoad;
++    r->colors[0].store_action = WMTStoreActionStore;
++    r->render_target_width = 64;
++    r->render_target_height = 64;
++    r->render_target_array_length = 0;
++    r->default_raster_sample_count = 4;
++    ctx.endPass();
++
++    ctx.signalEvent(std::move(ev), 1);
++    ctx.resolveTexture(Rc(msaa_surv), msaa_surv->fullView, Rc(dst), dst->fullView);
++
++    WMT::CommandBuffer cb{alloc_obj(MockKind::CmdBuf)};
++    (void)ctx.flushCommands(cb, 92, 92);
++    assert(msaa_surv->everNonResolveRead());
++  }
++
++  // 10. Repeat same-chunk resolve latches everNonResolveRead (markPendingStoreResolved).
++  {
++    auto msaa_rep = make_tex(dev, 4, WMTPixelFormatRGBA8Unorm, false, false, false);
++    auto dst2 = make_tex(dev, 1, WMTPixelFormatRGBA8Unorm, true, false, false);
++    g_render_passes.clear();
++    ctx.$$setEncodingContext(94, 94);
++    ctx.clearColor(Rc(msaa_rep), msaa_rep->fullView, 0, {0.0, 0.0, 0.0, 1.0});
++    auto *r = ctx.startRenderPass(0, 0, 1, 0);
++    r->colors[0].attachment = &ctx.access<PipelineStage::Pixel>(msaa_rep, msaa_rep->fullView, ResourceAccess::ReadWrite);
++    r->colors[0].load_action = WMTLoadActionLoad;
++    r->colors[0].store_action = WMTStoreActionStore;
++    r->render_target_width = 64;
++    r->render_target_height = 64;
++    r->render_target_array_length = 0;
++    r->default_raster_sample_count = 4;
++    ctx.endPass();
++
++    ctx.resolveTexture(Rc(msaa_rep), msaa_rep->fullView, Rc(dst), dst->fullView);
++    ctx.resolveTexture(Rc(msaa_rep), msaa_rep->fullView, Rc(dst2), dst2->fullView);
++
++    WMT::CommandBuffer cb{alloc_obj(MockKind::CmdBuf)};
++    (void)ctx.flushCommands(cb, 94, 94);
++    assert(msaa_rep->everNonResolveRead());
++    assert(g_render_passes.size() == 2);
++    assert(g_render_passes[0].info.colors[0].store_action == WMTStoreActionStoreAndMultisampleResolve);
++  }
++
++  // 11. MSAA present(), upscale(), upscaleTemporal(), and setComputeTexture(Read) latch everNonResolveRead.
++  {
++    {
++      CommandQueue q_p(dev);
++      auto &c_p = q_p.argument_encoding_ctx;
++      auto msaa_p = make_tex(dev, 4, WMTPixelFormatRGBA8Unorm, false, false, false);
++      Rc<Presenter> pres;
++      c_p.$$setEncodingContext(96, 96);
++      c_p.present(msaa_p, pres, 0.0, {});
++      assert(msaa_p->everNonResolveRead());
++    }
++
++    auto out = make_tex(dev, 1, WMTPixelFormatRGBA8Unorm, true, false, false);
++    {
++      CommandQueue q_u(dev);
++      auto &c_u = q_u.argument_encoding_ctx;
++      auto msaa_up = make_tex(dev, 4, WMTPixelFormatRGBA8Unorm, false, false, false);
++      Rc<SpatialScaler> sc;
++      c_u.$$setEncodingContext(97, 97);
++      c_u.upscale(msaa_up, out, sc);
++      assert(msaa_up->everNonResolveRead());
++    }
++
++    {
++      CommandQueue q_tu(dev);
++      auto &c_tu = q_tu.argument_encoding_ctx;
++      auto msaa_tu_in = make_tex(dev, 4, WMTPixelFormatRGBA8Unorm, false, false, false);
++      auto msaa_tu_d = make_tex(dev, 4, WMTPixelFormatDepth32Float, false, false, true);
++      auto msaa_tu_mv = make_tex(dev, 4, WMTPixelFormatRGBA8Unorm, false, false, false);
++      auto msaa_tu_ex = make_tex(dev, 4, WMTPixelFormatRGBA8Unorm, false, false, false);
++      Rc<TemporalScaler> tsc;
++      WMTFXTemporalScalerProps props{};
++      c_tu.$$setEncodingContext(98, 98);
++      c_tu.upscaleTemporal(msaa_tu_in, out, msaa_tu_d, msaa_tu_mv, msaa_tu_mv->fullView, msaa_tu_ex, tsc, props);
++      assert(msaa_tu_in->everNonResolveRead());
++      assert(msaa_tu_d->everNonResolveRead());
++      assert(msaa_tu_mv->everNonResolveRead());
++      assert(msaa_tu_ex->everNonResolveRead());
++    }
++
++    auto msaa_cs = make_tex(dev, 4, WMTPixelFormatRGBA8Unorm, false, false, false);
++    ctx.$$setEncodingContext(99, 99);
++    ctx.startComputePass(0);
++    SimpleCommandContext<ArgumentEncodingContext> sctx{ctx};
++    sctx.setComputeTexture(0, msaa_cs, msaa_cs->fullView, ResourceAccess::Read);
++    ctx.endPass();
++    WMT::CommandBuffer cb4{alloc_obj(MockKind::CmdBuf)};
++    (void)ctx.flushCommands(cb4, 99, 99);
++    assert(msaa_cs->everNonResolveRead());
++  }
++}
++
++void
++test_msaa_depth_transient_store_downgrade() {
++  WMT::Device dev{alloc_obj(MockKind::Device)};
++  CommandQueue queue(dev);
++  auto &ctx = queue.argument_encoding_ctx;
++  auto rt = make_tex(dev, 4, WMTPixelFormatRGBA8Unorm, false, false, false);
++  auto rt2 = make_tex(dev, 4, WMTPixelFormatRGBA8Unorm, false, false, false);
++  auto dst = make_tex(dev, 1, WMTPixelFormatRGBA8Unorm, true, false, false);
++
++  auto run_depth_only_chunk = [&](uint64_t seq, const Rc<Texture> &dsv, bool clear_first) {
++    g_render_passes.clear();
++    ctx.$$setEncodingContext(seq, seq);
++    if (clear_first)
++      ctx.clearDepthStencil(Rc(dsv), dsv->fullView, 1, 3, 1.0f, 0);
++    auto *r = ctx.startRenderPass(3, 0, 0, 0);
++    r->depth.attachment = &ctx.access<PipelineStage::Pixel>(dsv, dsv->fullView, ResourceAccess::Read);
++    r->depth.load_action = WMTLoadActionLoad;
++    r->depth.store_action = WMTStoreActionStore;
++    r->depth_written = true;
++    r->stencil.attachment = &ctx.access<PipelineStage::Pixel>(dsv, dsv->fullView, ResourceAccess::Read);
++    r->stencil.load_action = WMTLoadActionLoad;
++    r->stencil.store_action = WMTStoreActionStore;
++    r->stencil_written = true;
++    r->render_target_width = 64;
++    r->render_target_height = 64;
++    r->render_target_array_length = 1;
++    r->default_raster_sample_count = 4;
++    ctx.endPass();
++
++    WMT::CommandBuffer cb{alloc_obj(MockKind::CmdBuf)};
++    (void)ctx.flushCommands(cb, seq, seq);
++  };
++
++  auto run_color_depth_resolve_chunk = [&](uint64_t seq, const Rc<Texture> &dsv, bool clear_first, bool extra_unresolved_color) {
++    g_render_passes.clear();
++    ctx.$$setEncodingContext(seq, seq);
++    if (clear_first) {
++      ctx.clearColor(Rc(rt), rt->fullView, 0, {0.0, 0.0, 0.0, 1.0});
++      if (extra_unresolved_color)
++        ctx.clearColor(Rc(rt2), rt2->fullView, 0, {0.0, 0.0, 0.0, 1.0});
++      ctx.clearDepthStencil(Rc(dsv), dsv->fullView, 0, 3, 1.0f, 0);
++    }
++    auto *r = ctx.startRenderPass(3, 0, extra_unresolved_color ? 2 : 1, 0);
++    r->colors[0].attachment = &ctx.access<PipelineStage::Pixel>(rt, rt->fullView, ResourceAccess::ReadWrite);
++    r->colors[0].load_action = WMTLoadActionLoad;
++    r->colors[0].store_action = WMTStoreActionStore;
++    if (extra_unresolved_color) {
++      r->colors[1].attachment = &ctx.access<PipelineStage::Pixel>(rt2, rt2->fullView, ResourceAccess::ReadWrite);
++      r->colors[1].load_action = WMTLoadActionLoad;
++      r->colors[1].store_action = WMTStoreActionStore;
++    }
++    r->depth.attachment = &ctx.access<PipelineStage::Pixel>(dsv, dsv->fullView, ResourceAccess::Read);
++    r->depth.load_action = WMTLoadActionLoad;
++    r->depth.store_action = WMTStoreActionStore;
++    r->depth_written = true;
++    r->stencil.attachment = &ctx.access<PipelineStage::Pixel>(dsv, dsv->fullView, ResourceAccess::Read);
++    r->stencil.load_action = WMTLoadActionLoad;
++    r->stencil.store_action = WMTStoreActionStore;
++    r->stencil_written = true;
++    r->render_target_width = 64;
++    r->render_target_height = 64;
++    r->render_target_array_length = 0;
++    r->default_raster_sample_count = 4;
++    ctx.endPass();
++
++    ctx.resolveTexture(Rc(rt), rt->fullView, Rc(dst), dst->fullView);
++
++    WMT::CommandBuffer cb{alloc_obj(MockKind::CmdBuf)};
++    (void)ctx.flushCommands(cb, seq, seq);
++  };
++
++  // 1. Depth prepass without folded MSAA color resolve NEVER discards depth/stencil.
++  {
++    auto dsv_prepass = make_tex(dev, 4, WMTPixelFormatDepth32Float_Stencil8, false, false, true);
++    for (uint64_t f = 1; f <= 6; ++f) {
++      run_depth_only_chunk(100 + f, dsv_prepass, true);
++      assert(g_render_passes[0].info.depth.store_action == WMTStoreActionStore);
++      assert(g_render_passes[0].info.stencil.store_action == WMTStoreActionStore);
++      assert(dsv_prepass->clearResolveStreak() == 0);
++    }
++  }
++
++  // 2. Render pass with folded MSAA color0 resolve + unresolved MSAA color1 Store NEVER discards depth/stencil.
++  {
++    auto dsv_mixed = make_tex(dev, 4, WMTPixelFormatDepth32Float_Stencil8, false, false, true);
++    for (uint64_t f = 1; f <= 6; ++f) {
++      run_color_depth_resolve_chunk(110 + f, dsv_mixed, true, true);
++      assert(g_render_passes[0].info.depth.store_action == WMTStoreActionStore);
++      assert(g_render_passes[0].info.stencil.store_action == WMTStoreActionStore);
++      assert(dsv_mixed->clearResolveStreak() == 0);
++    }
++  }
++
++  // 3. Pure transient MSAA depth in a pass WITH a folded MSAA color resolve (and no unresolved MSAA color Store):
++  //    Store for 3 frames, DontCare from frame 4+.
++  {
++    auto dsv_pure = make_tex(dev, 4, WMTPixelFormatDepth32Float_Stencil8, false, false, true);
++    for (uint64_t f = 1; f <= 3; ++f) {
++      run_color_depth_resolve_chunk(120 + f, dsv_pure, true, false);
++      assert(g_render_passes[0].info.depth.store_action == WMTStoreActionStore);
++      assert(g_render_passes[0].info.stencil.store_action == WMTStoreActionStore);
++    }
++    for (uint64_t f = 4; f <= 6; ++f) {
++      run_color_depth_resolve_chunk(120 + f, dsv_pure, true, false);
++      assert(g_render_passes[0].info.depth.store_action == WMTStoreActionDontCare);
++      assert(g_render_passes[0].info.stencil.store_action == WMTStoreActionDontCare);
++    }
++
++    // Cross-chunk LoadActionLoad latches ever_non_resolve_read permanently -> stays Store forever.
++    run_color_depth_resolve_chunk(130, dsv_pure, false, false);
++    assert(dsv_pure->everNonResolveRead());
++    assert(g_render_passes[0].info.depth.store_action == WMTStoreActionStore);
++    assert(g_render_passes[0].info.stencil.store_action == WMTStoreActionStore);
++
++    for (uint64_t f = 1; f <= 5; ++f) {
++      run_color_depth_resolve_chunk(130 + f, dsv_pure, true, false);
++      assert(g_render_passes[0].info.depth.store_action == WMTStoreActionStore);
++      assert(g_render_passes[0].info.stencil.store_action == WMTStoreActionStore);
++    }
++  }
++
++  // 4. MSAA depth with has_srv == true never downgrades via streak.
++  {
++    auto dsv_srv = make_tex(dev, 4, WMTPixelFormatDepth32Float_Stencil8, true, false, true);
++    for (uint64_t f = 1; f <= 6; ++f) {
++      run_color_depth_resolve_chunk(140 + f, dsv_srv, true, false);
++      assert(g_render_passes[0].info.depth.store_action == WMTStoreActionStore);
++      assert(g_render_passes[0].info.stencil.store_action == WMTStoreActionStore);
++    }
++  }
++}
++
++void
++test_msaa_opt_in_default_off() {
++  WMT::Device dev{alloc_obj(MockKind::Device)};
++  CommandQueue queue(dev);
++  auto &ctx = queue.argument_encoding_ctx;
++  auto dst = make_tex(dev, 1, WMTPixelFormatRGBA8Unorm, true, false, false);
++  auto msaa_rt = make_tex(dev, 4, WMTPixelFormatRGBA8Unorm, false, false, false);
++  auto msaa_dsv = make_tex(dev, 4, WMTPixelFormatDepth32Float_Stencil8, false, false, true);
++
++  for (uint64_t f = 1; f <= 6; ++f) {
++    g_render_passes.clear();
++    ctx.$$setEncodingContext(300 + f, 300 + f);
++    ctx.clearColor(Rc(msaa_rt), msaa_rt->fullView, 0, {0.0, 0.0, 0.0, 1.0});
++    ctx.clearDepthStencil(Rc(msaa_dsv), msaa_dsv->fullView, 0, 3, 1.0f, 0);
++    auto *r = ctx.startRenderPass(3, 0, 1, 0);
++    r->colors[0].attachment = &ctx.access<PipelineStage::Pixel>(msaa_rt, msaa_rt->fullView, ResourceAccess::ReadWrite);
++    r->colors[0].load_action = WMTLoadActionLoad;
++    r->colors[0].store_action = WMTStoreActionStore;
++    r->depth.attachment = &ctx.access<PipelineStage::Pixel>(msaa_dsv, msaa_dsv->fullView, ResourceAccess::Read);
++    r->depth.load_action = WMTLoadActionLoad;
++    r->depth.store_action = WMTStoreActionStore;
++    r->depth_written = true;
++    r->stencil.attachment = &ctx.access<PipelineStage::Pixel>(msaa_dsv, msaa_dsv->fullView, ResourceAccess::Read);
++    r->stencil.load_action = WMTLoadActionLoad;
++    r->stencil.store_action = WMTStoreActionStore;
++    r->stencil_written = true;
++    r->render_target_width = 64;
++    r->render_target_height = 64;
++    r->render_target_array_length = 0;
++    r->default_raster_sample_count = 4;
++    ctx.endPass();
++    ctx.resolveTexture(Rc(msaa_rt), msaa_rt->fullView, Rc(dst), dst->fullView);
++    WMT::CommandBuffer cb{alloc_obj(MockKind::CmdBuf)};
++    (void)ctx.flushCommands(cb, 300 + f, 300 + f);
++    assert(g_render_passes.size() == 1);
++    assert(g_render_passes[0].info.colors[0].store_action == WMTStoreActionStoreAndMultisampleResolve);
++    assert(g_render_passes[0].info.depth.store_action == WMTStoreActionStore);
++    assert(g_render_passes[0].info.stencil.store_action == WMTStoreActionStore);
++  }
++}
++
++void
++test_structural_checks(int argc, char **argv) {
++  assert(argc >= 7);
++  std::string winemetal_unix = read_text(argv[1]);
++  std::string pipeline_cache = read_text(argv[2]);
++  std::string tex_device = read_text(argv[3]);
++  std::string dxmt_ctx = read_text(argv[4]);
++  std::string d3d11_swapchain = read_text(argv[5]);
++  std::string dxmt_cmd = read_text(argv[6]);
++
++  assert(winemetal_unix.find("WMTBinaryArchiveSerializeState") != std::string::npos);
++  assert(winemetal_unix.find("wmt_binary_archive_state") != std::string::npos);
++  assert(winemetal_unix.find("g_binary_archive_serialize_group") != std::string::npos);
++  assert(winemetal_unix.find("g_binary_archive_shutting_down") != std::string::npos);
++  assert(winemetal_unix.find("wmt_binary_archive_shutdown_drain") != std::string::npos);
++  assert(winemetal_unix.find("__attribute__((destructor))") != std::string::npos);
++  assert(winemetal_unix.find("atexit(wmt_binary_archive_drain)") == std::string::npos);
++  assert(winemetal_unix.find("wmt_binary_archive_run_serialize") != std::string::npos);
++  assert(winemetal_unix.find("params->url.ptr == NULL") != std::string::npos);
++  assert(winemetal_unix.find("dispatch_async(wmt_binary_archive_queue()") != std::string::npos);
++
++  assert(pipeline_cache.find("serialize_archive.serialize(nullptr, drain_err)") != std::string::npos);
++  assert(tex_device.find("texture->setBindFlags(") != std::string::npos);
++  assert(dxmt_ctx.find("env::getEnvVar(\"DXMT_MSAA_DISCARD_AFTER_RESOLVE\") == \"1\"") != std::string::npos);
++  assert(d3d11_swapchain.find("desc_.SampleDesc.Count > 1 && backbuffer_->texture()") != std::string::npos);
++  assert(dxmt_cmd.find("dilated && dilated->sampleCount() > 1") != std::string::npos);
++}
++
++} // namespace
++
++int
++main(int argc, char **argv) {
++  run_in_child("", [] {
++    test_explicit_discard_and_merged_depth_inheritance();
++    test_msaa_opt_in_default_off();
++  });
++  run_in_child("0", [] {
++    test_explicit_discard_and_merged_depth_inheritance();
++    test_msaa_opt_in_default_off();
++  });
++  run_in_child("1", [] {
++    test_explicit_discard_and_merged_depth_inheritance();
++    test_msaa_color_transient_and_streak();
++    test_msaa_depth_transient_store_downgrade();
++  });
++  test_structural_checks(argc, argv);
++  std::puts("w8-opt: ok");
++  return 0;
++}

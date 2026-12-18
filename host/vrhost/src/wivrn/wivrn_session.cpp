@@ -1040,7 +1040,7 @@ void WivrnSession::impl::on_headset_info(const fh::headset_info_packet & hi)
 	if (hi.microphone and valid_audio(*hi.microphone))
 		h.microphone = AudioFormat{hi.microphone->num_channels, hi.microphone->sample_rate};
 	refresh = h.preferred_refresh_rate;
-	pacer.set_frame_duration(uint64_t(1e9 / h.preferred_refresh_rate));
+	pacer.set_frame_duration(uint64_t(1e9 / h.preferred_refresh_rate) * (cfg.half_rate ? 2 : 1));
 	pacer.reset();
 	wire_index.reset();
 
@@ -1060,7 +1060,7 @@ void WivrnSession::impl::on_headset_info(const fh::headset_info_packet & hi)
 			        .codec = codec,
 			        .width = h.eye_width,
 			        .height = h.eye_height,
-			        .fps = h.preferred_refresh_rate,
+			        .fps = cfg.half_rate ? h.preferred_refresh_rate * 0.5f : h.preferred_refresh_rate,
 			        .bitrate_bps = cfg.bitrate_bps / 2,
 			        .low_latency_rc = not cfg.fast_encode,
 			        .prioritize_speed = cfg.prioritize_speed or cfg.fast_encode,
@@ -1257,7 +1257,7 @@ void WivrnSession::impl::handle(fh::packets && packet)
 			        if (not valid_refresh_rate(pkt.to))
 				        return;
 			        refresh = pkt.to;
-			        pacer.set_frame_duration(uint64_t(1e9 / pkt.to));
+			        pacer.set_frame_duration(uint64_t(1e9 / pkt.to) * (cfg.half_rate ? 2 : 1));
 			        if (listener)
 				        listener->on_refresh_rate(pkt.to);
 		        }
@@ -1729,7 +1729,12 @@ FrameTiming WivrnSession::next_frame_timing()
 		timespec ts{.tv_sec = time_t((wake - now) / 1'000'000'000), .tv_nsec = long((wake - now) % 1'000'000'000)};
 		nanosleep(&ts, nullptr);
 	}
-	return {.wake_up = wake, .predicted_display = predicted_display, .frame_id = uint64_t(frame_id)};
+	ns period = ns(p->pacer.get_frame_duration());
+	return {.wake_up = wake,
+	        .predicted_display = predicted_display,
+	        .frame_id = uint64_t(frame_id),
+	        .display_period = p->cfg.half_rate ? period / 2 : period,
+	        .render_divisor = p->cfg.half_rate ? 2u : 1u};
 }
 
 std::optional<TrackedPose> WivrnSession::pose_at(Device d, ns t)

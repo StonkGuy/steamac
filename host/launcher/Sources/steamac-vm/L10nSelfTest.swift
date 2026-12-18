@@ -17,7 +17,7 @@ enum L10nSelfTest {
          "Not available here: %@; MoltenVK is used.", "Render scale", "Off (1.0×)", "Upscale lower game resolutions",
          "Frame latency", "Experimental game support", "Loading…", "not included in this build (%@)",
          "VR (experimental)", "VR pairing PIN %@", "Pairing PIN", "Let new headsets ask to pair", "Start in VR",
-         "Game audio in the headset", "Treat game images as sRGB", "Upscaler", "Preset",
+         "Game audio in the headset", "Treat game images as sRGB", "Upscaler", "Preset", "SpaceWarp (half rate)",
          "The VR host did not answer.", "No headset is connected, or it does not offer this refresh rate.",
          "“%@” tried to connect but is not paired, and pairing is off.",
          "MetalFX upscale", "Frame rate cap",

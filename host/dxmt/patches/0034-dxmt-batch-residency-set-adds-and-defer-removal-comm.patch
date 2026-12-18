@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
 Date: Mon, 14 Dec 2026 21:06:17 +0100
-Subject: [PATCH 34/94] dxmt: batch residency set adds and defer removal
+Subject: [PATCH 34/95] dxmt: batch residency set adds and defer removal
  commits
 
 ResidencySetTracker::add() previously sent a single-element addAllocations call per resource, and remove() called set_.commit() synchronously on every freed allocation. Under wmtr, freeing a burst of allocations after a command chunk stalled the host executor on dozens of consecutive MTLResidencySet_commit calls (~530 us each).

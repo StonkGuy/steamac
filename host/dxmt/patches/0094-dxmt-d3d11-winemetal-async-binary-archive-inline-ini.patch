@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
 Date: Fri, 18 Dec 2026 11:54:01 +0100
-Subject: [PATCH 94/94] dxmt,d3d11,winemetal: async binary archive, inline init
+Subject: [PATCH 94/95] dxmt,d3d11,winemetal: async binary archive, inline init
  batch, 5-slot argbuf dedup, RO depth pass merge, CLZ dep-track waits, and
  PSO/pool optimizations
 

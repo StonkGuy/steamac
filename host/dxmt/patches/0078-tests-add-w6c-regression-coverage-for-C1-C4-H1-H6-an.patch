@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
 Date: Wed, 16 Dec 2026 21:43:55 +0100
-Subject: [PATCH 78/94] tests: add w6c regression coverage for C1-C4, H1-H6 and
+Subject: [PATCH 78/95] tests: add w6c regression coverage for C1-C4, H1-H6 and
  M1-M4
 
 ---

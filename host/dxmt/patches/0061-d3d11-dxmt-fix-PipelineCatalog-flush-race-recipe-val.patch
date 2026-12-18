@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
 Date: Wed, 16 Dec 2026 20:59:46 +0100
-Subject: [PATCH 61/94] d3d11,dxmt: fix PipelineCatalog flush race, recipe
+Subject: [PATCH 61/95] d3d11,dxmt: fix PipelineCatalog flush race, recipe
  validation and IndexBufferFormat normalization
 
 ---

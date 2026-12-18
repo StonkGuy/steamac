@@ -576,6 +576,29 @@ int main(void) {
       CHECK(atomic_load(&qos_call29) == QOS_CLASS_USER_INTERACTIVE,
             "call 29 QoS %#x != QOS_CLASS_USER_INTERACTIVE (%#x)", atomic_load(&qos_call29), QOS_CLASS_USER_INTERACTIVE);
 
+      /* 7. Adaptive FrameGen mode caching + GPU wait EMA + wmtr_vr_is_streaming smoke checks */
+      extern int wmtr_debug_fx_framegen_mode(void);
+      extern void wmtr_debug_fx_reset_framegen_mode(void);
+      extern void wmtr_debug_fx_set_gpu_timing(double qwait_s, uint64_t samples);
+      extern double wmtr_debug_fx_ema_gpu_wait(void);
+      CHECK(wmtr_vr_is_streaming(NULL) == 0, "wmtr_vr_is_streaming(NULL) != 0");
+      wmtr_debug_fx_reset_framegen_mode();
+      setenv("WMTR_FRAMEGEN_MODE", "off", 1);
+      CHECK(wmtr_debug_fx_framegen_mode() == 0, "WMTR_FRAMEGEN_MODE=off");
+      setenv("WMTR_FRAMEGEN_MODE", "force", 1);
+      CHECK(wmtr_debug_fx_framegen_mode() == 0, "WMTR_FRAMEGEN_MODE cached before reset");
+      wmtr_debug_fx_reset_framegen_mode();
+      CHECK(wmtr_debug_fx_framegen_mode() == 2, "WMTR_FRAMEGEN_MODE=force");
+      wmtr_debug_fx_reset_framegen_mode();
+      setenv("WMTR_FRAMEGEN_MODE", "adaptive", 1);
+      CHECK(wmtr_debug_fx_framegen_mode() == 1, "WMTR_FRAMEGEN_MODE=adaptive");
+      wmtr_debug_fx_set_gpu_timing(0.012, 8);
+      CHECK(wmtr_debug_fx_ema_gpu_wait() > 0.011 && wmtr_debug_fx_ema_gpu_wait() < 0.013,
+            "fx_ema_gpu_wait mismatch");
+      wmtr_debug_fx_set_gpu_timing(0.0, 0);
+      wmtr_debug_fx_reset_framegen_mode();
+      unsetenv("WMTR_FRAMEGEN_MODE");
+
       wmtr_host_destroy(H);
       printf(failures ? "wmtr_fx_test: %d FAILED\n" : "wmtr_fx_test: all passed\n", failures);
       fflush(stdout);

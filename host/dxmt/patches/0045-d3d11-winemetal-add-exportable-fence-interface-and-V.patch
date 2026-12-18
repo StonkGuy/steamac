@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
 Date: Tue, 15 Dec 2026 19:28:39 +0100
-Subject: [PATCH 45/94] d3d11, winemetal: add exportable fence interface and VR
+Subject: [PATCH 45/95] d3d11, winemetal: add exportable fence interface and VR
  copy-done signal ABI
 
 Add IMTLD3D11ExportableFence::GetMetalSharedEvent(UINT64*) on MTLD3D11FenceImpl (returning the underlying MTLSharedEvent winemetal handle with null/invalid guards), extend WMTVRSubmitInfo with per-eye signal_event[2]/signal_value[2]/flags/reserved plus WMTVR_SUBMIT_SIGNAL_ONLY while preserving the 184-byte v1 prefix, and add regression coverage in tests/regression/exportable_fence.cpp.

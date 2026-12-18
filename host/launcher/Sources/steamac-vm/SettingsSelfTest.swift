@@ -177,7 +177,7 @@ enum SettingsSelfTest {
             SteamControllerRouting.selfCheck(), GenericHIDRouting.selfCheck(), PadPort.coalesceSelfCheck(),
             Ext4Probe.selfCheck(), DiskShrinker.selfCheck(), CreateDiskWindowController.firstRunSelfCheck(),
             CreateDiskModel.phaseSelfCheck(), sharedLibrarySelfCheck(), profileDXMTSelfCheck(),
-            experimentalGameSupportCheck(), GameSessionTracker.selfCheck(), MemoryReclaim.selfCheck(),
+            experimentalGameSupportCheck(), vrSpacewarpSelfCheck(), GameSessionTracker.selfCheck(), MemoryReclaim.selfCheck(),
         ].flatMap { $0 }
         var lowDPI = Options()
         lowDPI.dpi = 50
@@ -831,6 +831,38 @@ enum SettingsSelfTest {
         s.resetAll()
         check(!s.experimentalGameSupport && !LauncherSettings().experimentalGameSupport, "reset does not turn it off")
         log("selftest-settings: experimental game support: \(failures.isEmpty ? "ok" : failures.joined(separator: ", "))")
+        return failures
+    }
+
+    private static func vrSpacewarpSelfCheck() -> [String] {
+        var failures: [String] = []
+        func check(_ ok: Bool, _ what: String) { if !ok { failures.append("vrSpacewarp: \(what)") } }
+        let domain = "\(LauncherSettings.defaultDomain).selftest-vrssw-\(getpid())"
+        let previous = ProcessInfo.processInfo.environment["STEAMAC_DEFAULTS_DOMAIN"]
+        setenv("STEAMAC_DEFAULTS_DOMAIN", domain, 1)
+        defer {
+            if let previous { setenv("STEAMAC_DEFAULTS_DOMAIN", previous, 1) } else { unsetenv("STEAMAC_DEFAULTS_DOMAIN") }
+            UserDefaults.standard.removePersistentDomain(forName: domain)
+        }
+        let s = LauncherSettings()
+        check(s.vrSpacewarp == .headset, "default is not headset")
+        check(LauncherSettings.Key.vrSpacewarp.nextStart, "not a next-start key")
+        check(s.set("vrSpacewarp", "on") && s.vrSpacewarp == .on, "set on failed")
+        check(LauncherSettings().vrSpacewarp == .on, "on not persisted")
+        check(!s.set("vrSpacewarp", "invalid"), "accepted invalid vrSpacewarp value")
+        do {
+            var o = try Options.parse(["steamac-vm", "--vr-ssw", "off"])
+            let ov = o.applySettings(s)
+            check(o.vrSpacewarp == .off && ov[.vrSpacewarp] == "--vr-ssw off", "--vr-ssw off override failed")
+            var d = try Options.parse(["steamac-vm"])
+            let dov = d.applySettings(s)
+            check(d.vrSpacewarp == .on && dov[.vrSpacewarp] == nil, "saved setting not applied without flag")
+        } catch {
+            check(false, "\(error)")
+        }
+        s.resetAll()
+        check(s.vrSpacewarp == .headset && LauncherSettings().vrSpacewarp == .headset, "reset did not restore headset")
+        log("selftest-settings: vrSpacewarp: \(failures.isEmpty ? "ok" : failures.joined(separator: ", "))")
         return failures
     }
 }

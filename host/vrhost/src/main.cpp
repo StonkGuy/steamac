@@ -81,6 +81,7 @@ static void usage()
 	        "  --keyframe-interval S  an IDR at least every S seconds (default: only when the headset asks)\n"
 	        "  --prioritize-speed  VideoToolbox: encoding speed over quality\n"
 	        "  --no-encryption     WiVRn's 'encryption disabled' mode (trusted LAN only)\n"
+	        "  --half-rate         WiVRn: pace the game at half the headset's refresh rate (render divisor 2)\n"
 	        "  --port N            TCP/UDP port (default 9757)\n"
 	        "  --no-advertise      do not publish _wivrn._tcp via Bonjour\n"
 	        "  --tcp-only          send everything over TCP\n"
@@ -663,6 +664,7 @@ int main(int argc, char ** argv)
 	std::string adapter_name = "wivrn";
 	VdOptions vd_opts;
 	bool bitrate_given = false;
+	bool explicit_half_rate = false;
 	for (int i = 1; i < argc; ++i)
 	{
 		std::string a = argv[i];
@@ -783,6 +785,15 @@ int main(int argc, char ** argv)
 		{
 			auto m = next();
 			vd_opts.spacewarp = m == "on" ? VdConfig::Spacewarp::on : m == "off" ? VdConfig::Spacewarp::off : VdConfig::Spacewarp::headset;
+			if (vd_opts.spacewarp == VdConfig::Spacewarp::on)
+				cfg.half_rate = true;
+			else if (not explicit_half_rate)
+				cfg.half_rate = false;
+		}
+		else if (a == "--half-rate")
+		{
+			cfg.half_rate = true;
+			explicit_half_rate = true;
 		}
 		else if (a == "--vd-no-encryption")
 			vd_opts.encrypt = false;

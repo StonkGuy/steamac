@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
 Date: Thu, 17 Dec 2026 15:25:04 +0100
-Subject: [PATCH 89/94] dxmt,d3d11: coalesce dependent compute passes, shrink
+Subject: [PATCH 89/95] dxmt,d3d11: coalesce dependent compute passes, shrink
  access tracker, optimize draw hot paths and event queries
 
 ---

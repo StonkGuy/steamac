@@ -336,6 +336,11 @@ void VrPipeline::on_connected(const HeadsetInfo & h)
 
 void VrPipeline::on_disconnected()
 {
+	{
+		std::lock_guard lock(m);
+		if (bridge)
+			bridge->wait_idle();
+	}
 	in_flight.reset();
 	{
 		std::lock_guard l(input_mutex);

@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
 Date: Wed, 16 Dec 2026 22:08:44 +0100
-Subject: [PATCH 84/94] dxmt,d3d11: fix NO_OVERWRITE deferred fallback,
+Subject: [PATCH 84/95] dxmt,d3d11: fix NO_OVERWRITE deferred fallback,
  task_scheduler promote/scaling, allocator/query null guards, cmdlist pool,
  mutex and state pointer ABA
 

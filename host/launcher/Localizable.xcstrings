@@ -4550,6 +4550,22 @@
         }
       }
     },
+    "Headset setting" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Настройка гарнитуры"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "使用头显设置"
+          }
+        }
+      }
+    },
     "Headset setup" : {
       "localizations" : {
         "ru" : {
@@ -6457,6 +6473,22 @@
         }
       }
     },
+    "On (half rate)" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Вкл. (половинная частота)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "开启（半帧率）"
+          }
+        }
+      }
+    },
     "On (AES-128, paired headsets)" : {
       "localizations" : {
         "ru" : {
@@ -7494,6 +7526,22 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "渲染分辨率"
+          }
+        }
+      }
+    },
+    "Renders and encodes at half the headset's refresh rate so the headset synthesizes intermediate frames (reduces GPU load in heavy worlds). Headset setting lets Virtual Desktop choose." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Рендеринг и кодирование выполняются с половинной частотой обновления гарнитуры, а промежуточные кадры синтезирует сама гарнитура (снижает нагрузку на GPU в тяжёлых мирах). «Настройка гарнитуры» оставляет выбор за Virtual Desktop."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "以头显刷新率的一半进行渲染和编码，由头显端合成中间帧（可降低高负载场景下的 GPU 压力）。“使用头显设置”将由 Virtual Desktop 自行决定。"
           }
         }
       }
@@ -8952,6 +9000,22 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "此虚拟机启动时声音处于关闭状态。"
+          }
+        }
+      }
+    },
+    "SpaceWarp (half rate)" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "SpaceWarp (половинная частота)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "SpaceWarp（半帧率）"
           }
         }
       }

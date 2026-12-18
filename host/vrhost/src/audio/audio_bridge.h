@@ -16,6 +16,7 @@
 #include "session/vr_session.h"
 
 #include <atomic>
+#include <condition_variable>
 #include <mutex>
 #include <optional>
 #include <thread>
@@ -68,6 +69,8 @@ private:
 	std::atomic<int> last_mic_active{-1};
 
 	std::atomic<bool> quit{false};
+	std::mutex idle_mutex;
+	std::condition_variable idle_cv;
 	std::thread tick;
 };
 } // namespace vrhost

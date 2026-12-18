@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
 Date: Tue, 15 Dec 2026 23:00:54 +0100
-Subject: [PATCH 50/94] dxmt,d3d11: use direct CPU-mapped shared staging
+Subject: [PATCH 50/95] dxmt,d3d11: use direct CPU-mapped shared staging
  buffers
 
 Add dxmt.sharedStagingBuffers (True default) and allocate temporary staging

@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
 Date: Tue, 15 Dec 2026 15:58:38 +0100
-Subject: [PATCH 44/94] d3d11,dxmt: pixel-format-view deferral review fixes
+Subject: [PATCH 44/95] d3d11,dxmt: pixel-format-view deferral review fixes
 
 - never defer depth targets: R32_TYPELESS/R16_TYPELESS with BIND_DEPTH_STENCIL
   carry no depth flag in the format table

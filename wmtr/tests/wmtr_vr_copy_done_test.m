@@ -327,8 +327,8 @@ static void fill_submit_info(struct WMTVRSubmitInfo *info, id<MTLTexture> l, id<
   info->eye[1] = (struct WMTVREye){ (obj_handle_t)r, 0, 0, 0, 0, 0, 0 };
 }
 
-static void send_vrl_release(int host_fd, uint32_t sc, uint32_t img) {
-  struct vrl_release rel = { { VRL_RELEASE, sizeof rel }, sc, img, 0 };
+static void send_vrl_release(int host_fd, uint32_t sc, uint32_t img, uint64_t frame_id) {
+  struct vrl_release rel = { { VRL_RELEASE, sizeof rel }, sc, img, frame_id, 0 };
   send(host_fd, &rel, sizeof rel, 0);
 }
 
@@ -394,7 +394,7 @@ static void test_drop_on_full_and_shared_ordering(id<MTLDevice> dev) {
         "drop-on-full queued signal reaches 9 (%llu)", fresh_ev.signaledValue);
   for (int e = 0; e < 2; e++)
     for (uint32_t img = 0; img < 3; img++)
-      send_vrl_release(L.host_fd, sub.eye[e].swapchain, img);
+      send_vrl_release(L.host_fd, sub.eye[e].swapchain, img, (uint64_t)(img + 1));
   CHECK(wait_until_cond(1000, ^BOOL {
     /* wait until reader drains all 3 releases before claiming Frame 10 */
     struct wmtr_vr_stats cur; wmtr_vr_get_stats(L.vr, &cur);
@@ -678,7 +678,7 @@ static void test_4slot_rt_race_under_stall(id<MTLDevice> dev) {
         }
       }
       if ((got % 6) == 0) usleep(10000); /* 10 ms vrhost stall */
-      for (int e = 0; e < 2; e++) send_vrl_release(Lp->host_fd, sub.eye[e].swapchain, sub.eye[e].image);
+      for (int e = 0; e < 2; e++) send_vrl_release(Lp->host_fd, sub.eye[e].swapchain, sub.eye[e].image, sub.frame_id);
     }
     atomic_store(&host_received, got);
     dispatch_semaphore_signal(host_done);
@@ -795,7 +795,7 @@ static void test_shared_event_monotonic_race(id<MTLDevice> dev) {
     CHECK(prev == base + 3, "monotonic round %d ended at %llu (got %llu)", round, base + 3, prev);
     for (int k = 0; k < 2; k++) {
       CHECK(recv_vr_pkt(L.host_fd, VRL_SUBMIT, &sub, sizeof sub, 2000), "monotonic round %d submit %d", round, k);
-      for (int e = 0; e < 2; e++) send_vrl_release(L.host_fd, sub.eye[e].swapchain, sub.eye[e].image);
+      for (int e = 0; e < 2; e++) send_vrl_release(L.host_fd, sub.eye[e].swapchain, sub.eye[e].image, sub.frame_id);
     }
   }
   CHECK(regressions == 0, "zero signaledValue regressions observed (%d)", regressions);
@@ -812,6 +812,49 @@ static void test_shared_event_monotonic_race(id<MTLDevice> dev) {
   close_fake_link(&L, YES);
 }
 
+static void test_stale_release_frame_id_ignored(id<MTLDevice> dev) {
+  struct fake_host_link L = open_fake_link();
+  id<MTLTexture> tex_l = make_test_tex(dev, 64, 64, 0x11111111u);
+  id<MTLTexture> tex_r = make_test_tex(dev, 64, 64, 0x22222222u);
+  struct WMTVRSubmitInfo info;
+  struct vrl_submit subs[3];
+  for (int f = 0; f < 3; f++) {
+    fill_submit_info(&info, tex_l, tex_r, (uint64_t)(100 + f));
+    CHECK(wmtr_vr_submit(L.vr, &info) == 0, "stale-rel submit %d", f);
+    CHECK(recv_vr_pkt(L.host_fd, VRL_SUBMIT, &subs[f], sizeof subs[f], 2000), "stale-rel recv %d", f);
+  }
+  struct wmtr_vr_stats s0;
+  wmtr_vr_get_stats(L.vr, &s0);
+  /* Send stale VRL_RELEASE with wrong frame_id (999 and 0) for all 3 busy images: none may be freed. */
+  for (int f = 0; f < 3; f++) {
+    for (int e = 0; e < 2; e++) {
+      send_vrl_release(L.host_fd, subs[f].eye[e].swapchain, subs[f].eye[e].image, 999);
+      send_vrl_release(L.host_fd, subs[f].eye[e].swapchain, subs[f].eye[e].image, 0);
+    }
+  }
+  CHECK(wait_until_cond(1000, ^BOOL {
+    struct wmtr_vr_stats cur; wmtr_vr_get_stats(L.vr, &cur);
+    return cur.released >= s0.released + 12;
+  }), "stale releases drained");
+  fill_submit_info(&info, tex_l, tex_r, 200);
+  CHECK(wmtr_vr_submit(L.vr, &info) == 0, "submit while all slots still busy");
+  struct wmtr_vr_stats s1;
+  wmtr_vr_get_stats(L.vr, &s1);
+  CHECK(s1.dropped == s0.dropped + 1, "stale VRL_RELEASE must not free busy slot (dropped %llu -> %llu)",
+        s0.dropped, s1.dropped);
+  /* Send exact matching frame_id for image 0 -> next submit succeeds. */
+  for (int e = 0; e < 2; e++)
+    send_vrl_release(L.host_fd, subs[0].eye[e].swapchain, subs[0].eye[e].image, subs[0].frame_id);
+  usleep(20000);
+  fill_submit_info(&info, tex_l, tex_r, 201);
+  CHECK(wmtr_vr_submit(L.vr, &info) == 0, "submit after matching release");
+  struct vrl_submit got201;
+  CHECK(recv_vr_pkt(L.host_fd, VRL_SUBMIT, &got201, sizeof got201, 2000) && got201.frame_id == 201,
+        "matching VRL_RELEASE freed slot for frame 201");
+  [tex_l release]; [tex_r release];
+  close_fake_link(&L, YES);
+}
+
 int main(void) { @autoreleasepool {
   id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
   if (!dev) { fprintf(stderr, "No Metal device available\n"); return 77; }
@@ -822,6 +865,7 @@ int main(void) { @autoreleasepool {
   test_null_vr_and_error_paths(dev);
   test_host_early_release_while_pending(dev);
   test_4slot_rt_race_under_stall(dev);
+  test_stale_release_frame_id_ignored(dev);
 
   printf("%s: %d checks, %d failures\n", g_failures ? "FAIL" : "PASS", g_checks, g_failures);
   return g_failures ? 1 : 0;

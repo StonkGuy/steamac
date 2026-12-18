@@ -210,6 +210,10 @@ target_link_libraries(vrhost-test-vd PRIVATE vrhost-core "-framework Foundation"
 add_executable(test_vrlink_validate tests/test_vrlink_validate.cpp src/compositor/foveation_params.cpp)
 target_link_libraries(test_vrlink_validate PRIVATE vrhost-core)
 add_test(NAME vrlink_validate COMMAND test_vrlink_validate)
+add_executable(test_vrlink_send tests/test_vrlink_send.cpp)
+target_link_libraries(test_vrlink_send PRIVATE vrhost-core vrhost-compositor "-framework Foundation")
+add_test(NAME vrlink_send COMMAND test_vrlink_send)
+set_tests_properties(vrlink_send PROPERTIES TIMEOUT 30)
 # Annex-B and audio PCM benchmark (5 interleaved before/after rounds, p50/p99): excluded from default ctest
 # (CONFIGURATIONS Bench, label bench); smoke check keeps it building and verified
 add_executable(bench_annexb_audio tests/bench_annexb_audio.cpp)

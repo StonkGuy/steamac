@@ -128,6 +128,7 @@ mod games;
 mod launchvr;
 mod profiles;
 mod keyboard;
+mod throttle;
 
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, Instant};
@@ -391,13 +392,13 @@ fn report_boot(
     profiles: &profiles::Requests,
     compact: &compact::Compact,
     cursor: &mut cursor::Cursor,
+    ui: &mut Ui,
 ) {
     let home = std::env::var("HOME").unwrap_or_else(|_| "/home/steamos".into());
     let log_path = std::env::var("FX_PROGRESS_STEAM_LOG")
         .unwrap_or_else(|_| format!("{home}/.local/share/Steam/logs/bootstrap_log.txt"));
     // 5 s margin: the guest clock is set from the RTC before Steam writes.
     let mut tail = steamlog::Tailer::new(log_path, boot_time() - 5);
-    let mut ui = Ui::new();
 
     rep.stage(Stage::Session, 100, "Session started");
     rep.stage(Stage::Check, -1, "Starting Steam client");
@@ -541,6 +542,11 @@ fn main() {
     let compact = compact::Compact::new();
     let mut names = appname::Names::new(appname::steam_root(),
         format!("/tmp/.fx-progress-named-{}", unsafe { libc::getuid() }).into());
+    let mut ui = Ui::new();
+    let mut throttler = throttle::SteamWebHelperThrottler::new();
+    let mut last_throttled_game: Option<u32> = None;
+    let mut last_throttle_rescan = Instant::now();
+    const THROTTLE_RESCAN: Duration = Duration::from_secs(5);
     let force = std::env::var("FX_PROGRESS_FORCE").map_or(false, |v| v == "1");
     let already = !force && std::fs::read_to_string(ready_marker()).map_or(false, |s| s.trim() == boot_id());
     let mut desktop_ready_pending = false;
@@ -552,10 +558,15 @@ fn main() {
         rep.stage(Stage::Session, 100, "Session started");
         desktop_ready_pending = true;
     } else {
-        report_boot(&mut rep, &mut focus, heartbeat.as_ref(), &mut collector, &mut freezer, &mut games, &mut names, &profiles, &compact, &mut cursor_state);
+        report_boot(&mut rep, &mut focus, heartbeat.as_ref(), &mut collector, &mut freezer, &mut games, &mut names, &profiles, &compact, &mut cursor_state, &mut ui);
     }
     // Once after `ready` (or at agent start on a later session): current focus.
     focus.pump(&mut rep.port, true, &mut names);
+    if focus.game().is_some() {
+        let steam_ui_mapped = matches!(ui.check(), UiState::OnScreen);
+        throttler.update(!steam_ui_mapped, if steam_ui_mapped { "steam UI mapped" } else { "game focused" });
+        last_throttled_game = focus.game();
+    }
 
     // Idle until the session is torn down: block in ppoll(2) on the X
     // connection (focus changes), the heartbeat timer, host requests on the
@@ -577,6 +588,17 @@ fn main() {
             serve_host(&mut rep.port, &mut collector, &mut freezer, &focus, &profiles, &compact, &mut cursor_state, &games);
             collector.pump(&mut rep.port);
             focus.pump(&mut rep.port, false, &mut names);
+            let cur_game = focus.game();
+            if cur_game != last_throttled_game {
+                if cur_game.is_some() {
+                    let steam_ui_mapped = matches!(ui.check(), UiState::OnScreen);
+                    throttler.update(!steam_ui_mapped, if steam_ui_mapped { "steam UI mapped" } else { "game focused" });
+                    last_throttle_rescan = Instant::now();
+                } else {
+                    throttler.update(false, "focus left game");
+                }
+                last_throttled_game = cur_game;
+            }
             cursor_state.pump(&mut rep.port);
             if desktop_ready_pending && focus.desktop_shown() {
                 desktop_ready_pending = false;
@@ -587,6 +609,11 @@ fn main() {
             if let Some(hb) = heartbeat.as_ref() {
                 if hb.pump(&mut rep.port) {
                     games.pump(Instant::now(), &mut rep.port, &mut names);
+                    if cur_game.is_some() && last_throttle_rescan.elapsed() >= THROTTLE_RESCAN {
+                        let steam_ui_mapped = matches!(ui.check(), UiState::OnScreen);
+                        throttler.update(!steam_ui_mapped, if steam_ui_mapped { "steam UI mapped" } else { "game focused" });
+                        last_throttle_rescan = Instant::now();
+                    }
                 }
             }
             pfds.clear();
@@ -628,6 +655,7 @@ fn main() {
         libc::sigprocmask(libc::SIG_SETMASK, &old, std::ptr::null_mut());
     }
     // Never leave a game frozen behind (shutdown, session end).
+    throttler.restore("agent exiting");
     freezer.thaw("agent exiting");
     freezer.send_replies(&mut rep.port);
     let sig = SIGNAL.load(Ordering::SeqCst);

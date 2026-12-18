@@ -35,6 +35,7 @@ struct Options {
     enum GraphicsPath { case dxmt, moltenvk }
     enum VRCodec: String { case automatic = "auto", hevc, h264 }
     enum VRUpscaler: String { case metalfx, bilinear }
+    enum VRSpacewarp: String { case headset, on, off }
     var vr = false
     var graphicsPath: GraphicsPath = .dxmt
     var vrBitrateMbps = 50
@@ -48,6 +49,7 @@ struct Options {
     var vrKeyframeInterval: Double = 0
     var vrTCPOnly = false
     var vrVirtualDesktop = false
+    var vrSpacewarp: VRSpacewarp = .headset
     var vrGameAppID = 0
     var vrGameName: String?
 }

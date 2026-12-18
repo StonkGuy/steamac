@@ -82,8 +82,12 @@ enum VRHost {
         if o.vrForceSRGB { a.append("--force-srgb") }
         if o.vrKeyframeInterval > 0 { a += ["--keyframe-interval", String(format: "%g", o.vrKeyframeInterval)] }
         if o.vrTCPOnly { a.append("--tcp-only") }
-        // Virtual Desktop: its own pairing (no PIN), spacewarp as set on the headset, and SBS encoding
-        if o.vrVirtualDesktop { a += ["--adapter", "vd", "--vd-ssw", "headset", "--vd-sbs"] }
+        // Virtual Desktop: its own pairing (no PIN), SSW mode and SBS encoding
+        if o.vrVirtualDesktop {
+            a += ["--adapter", "vd", "--vd-ssw", o.vrSpacewarp.rawValue, "--vd-sbs"]
+        } else if o.vrSpacewarp == .on {
+            a.append("--half-rate")
+        }
         if o.vrGameAppID > 0 { a += ["--app", "\(o.vrGameAppID)=\(gameName(o.vrGameAppID, known: o.vrGameName))"] }
         return a
     }
@@ -279,6 +283,14 @@ enum VRSelfTest {
         let vdArgs = Array(VRHost.hostArgs(enc, controlSocket: "/s").drop { $0 != "--tcp-only" })
         check(vdArgs == ["--tcp-only", "--adapter", "vd", "--vd-ssw", "headset", "--vd-sbs", "--app", "620=Portal 2"],
               "Virtual Desktop arguments: \(vdArgs)")
+        enc.vrSpacewarp = .on
+        let vdSswOn = Array(VRHost.hostArgs(enc, controlSocket: "/s").drop { $0 != "--adapter" })
+        check(vdSswOn == ["--adapter", "vd", "--vd-ssw", "on", "--vd-sbs", "--app", "620=Portal 2"],
+              "Virtual Desktop SSW on arguments: \(vdSswOn)")
+        enc.vrVirtualDesktop = false
+        let wivrnHalf = Array(VRHost.hostArgs(enc, controlSocket: "/s").drop { $0 != "--half-rate" })
+        check(wivrnHalf == ["--half-rate", "--app", "620=Portal 2"], "WiVRn half-rate arguments: \(wivrnHalf)")
+        enc.vrSpacewarp = .headset
         let presets = LauncherSettings.VRPreset.allCases
         check(presets.allSatisfy { $0.renderScale == 1 } && presets.map(\.bitrateMbps) == [30, 40, 50, 80] && LauncherSettings.VRPreset.high.bitrateMbps == LauncherSettings.vrDefaultBitrateMbps
               && presets.allSatisfy { LauncherSettings.vrRenderScaleRange.contains($0.renderScale)

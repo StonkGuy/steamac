@@ -158,6 +158,7 @@ struct Options {
     var vrKeyframeInterval = 0.0
     var vrTCPOnly = false
     var vrVirtualDesktop = false
+    var vrSpacewarp = LauncherSettings.VRSpacewarp.headset
     /// Its name as the guest agent reported it (`game <appid> <name>`), if seen before.
     var vrGameName: String?
     var selftestVR = false
@@ -232,7 +233,8 @@ struct Options {
                       [--lan-remote-play | --no-lan-remote-play] [--no-free-page-replace]
                       [--no-memory-reclaim]
                       [--vr | --no-vr] [--vr-bitrate MBIT] [--vr-size WxH]
-                      [--vr-codec auto|hevc|h264] [--no-vr-pair-on-request] [--no-vr-audio]
+                      [--vr-codec auto|hevc|h264] [--vr-ssw headset|on|off]
+                      [--no-vr-pair-on-request] [--no-vr-audio]
                       [--experimental-game-support | --no-experimental-game-support]
            steamac-vm --selftest-display [--headless] [--selftest-out DIR] [--display WxH]
            steamac-vm --selftest-overlay [--selftest-out DIR] [--display WxH]
@@ -367,6 +369,7 @@ struct Options {
       --vr-bitrate MBIT    total VR stream bitrate, 5-200 Mbit/s (default: Settings > VR, 50)
       --vr-size WxH        encoded size per eye (default: Settings > VR; the headset's own size)
       --vr-codec C         auto (HEVC when the headset has it), hevc or h264 (default: Settings > VR)
+      --vr-ssw M           SpaceWarp / half-rate mode: headset, on or off (default: Settings > VR)
       --no-vr-pair-on-request  an unpaired headset is refused instead of opening pairing with a new PIN
       --no-vr-audio        keep the guest's audio on the Mac while a headset is connected
       --selftest-vr        spawn/teardown self-test of steamac-vrhost (no VM, no headset)
@@ -566,6 +569,10 @@ struct Options {
                 o.vrCodec = c
             case "--vr-pair-on-request": o.vrPairOnRequest = true
             case "--no-vr-pair-on-request": o.vrPairOnRequest = false
+            case "--vr-ssw":
+                let s = try value(a)
+                guard let m = LauncherSettings.VRSpacewarp(rawValue: s) else { throw OptionError("--vr-ssw: headset, on or off") }
+                o.vrSpacewarp = m
             case "--no-vr-audio": o.vrHeadsetAudio = false
             case "--selftest-vr": o.selftestVR = true
             case "--experimental-game-support": o.experimentalGameSupport = true
@@ -825,6 +832,7 @@ struct Options {
         vrTrackerAppID = s.vrTrackerAppID
         vrRenderScale = s.vrRenderScale; vrUpscaler = s.vrUpscaler; vrSharpness = s.vrSharpness; vrForceSRGB = s.vrForceSRGB
         vrKeyframeInterval = s.vrKeyframeInterval; vrTCPOnly = s.vrTCPOnly; vrVirtualDesktop = s.vrVirtualDesktop
+        if given("--vr-ssw") { ov[.vrSpacewarp] = "--vr-ssw \(vrSpacewarp.rawValue)" } else { vrSpacewarp = s.vrSpacewarp }
         if given("--experimental-game-support") || given("--no-experimental-game-support") {
             ov[.experimentalGameSupport] = experimentalGameSupport ? "--experimental-game-support" : "--no-experimental-game-support"
         } else { experimentalGameSupport = s.experimentalGameSupport }

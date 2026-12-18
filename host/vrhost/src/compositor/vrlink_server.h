@@ -59,6 +59,9 @@ public:
 
 	uint64_t frames() const;
 	bool peer_closed() const;
+	uint64_t release_queued() const;
+	uint64_t release_dropped() const;
+	size_t pending_sends() const;
 
 private:
 	struct impl;

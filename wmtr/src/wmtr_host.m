@@ -253,6 +253,7 @@ struct wmtr_host {
   /* VR export (call 146); owned when created from the environment */
   struct wmtr_vr *_Atomic vr;
   int owns_vr;
+  _Atomic uint64_t vr_mirror_last_drawable_ns;
   /* queue recovery: client queue -> struct queue_recovery (NULL: off); under callbacks->lock, which keeps
    * the host alive for completion handlers. The times of the last 3 recoveries (under callbacks->lock) */
   CFMutableDictionaryRef queues;
@@ -446,6 +447,9 @@ callstats_dump(void) {
       fprintf(cs_file, "%llu,%d,%s,9,%llu,0,%llu\n", (unsigned long long)t, 210 + i, cs_vr_stage[i],
               (unsigned long long)v.stage_frames, (unsigned long long)v.stage_ns[i]);
     fprintf(cs_file, "%llu,214,_vr_dropped,9,%llu,0,0\n", (unsigned long long)t, (unsigned long long)v.dropped);
+    fprintf(cs_file, "%llu,215,_vr_sent,9,%llu,0,0\n", (unsigned long long)t, (unsigned long long)v.sent);
+    fprintf(cs_file, "%llu,216,_vr_released,9,%llu,0,0\n", (unsigned long long)t, (unsigned long long)v.released);
+    fprintf(cs_file, "%llu,217,_vr_errors,9,%llu,0,0\n", (unsigned long long)t, (unsigned long long)v.errors);
   }
   fprintf(cs_file, "%llu,220,_gpu_cmdbuf,9,%llu,0,%llu\n", (unsigned long long)t, (unsigned long long)atomic_load(&pp_cb_count),
           (unsigned long long)atomic_load(&pp_cb_gpu_ns));
@@ -744,6 +748,31 @@ frame_record_on_completion(id<MTLCommandBuffer> cb, struct frame_counters c) {
 }
 
 #include "wmtr_fx.h"
+
+#define VR_MIRROR_INTERVAL_NS 100000000ull /* 10 Hz desktop mirror while VR actively streams */
+
+static inline int
+vr_mirror_suppress(struct wmtr_host *h) {
+  static _Atomic int keep_mirror = -1;
+  int km = atomic_load_explicit(&keep_mirror, memory_order_relaxed);
+  if (km < 0) {
+    const char *e = getenv("WMTR_VR_MIRROR");
+    km = (e && e[0] == '1' && !e[1]) ? 1 : 0;
+    atomic_store_explicit(&keep_mirror, km, memory_order_relaxed);
+  }
+  if (km || !h) return 0;
+  struct wmtr_vr *vr = atomic_load_explicit(&h->vr, memory_order_relaxed);
+  return vr ? wmtr_vr_is_streaming(vr) : 0;
+}
+
+static inline int
+vr_mirror_throttle_due(_Atomic uint64_t *last_ns) {
+  uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+  uint64_t prev = atomic_load_explicit(last_ns, memory_order_relaxed);
+  if (prev && now - prev < VR_MIRROR_INTERVAL_NS) return 0;
+  return atomic_compare_exchange_strong_explicit(last_ns, &prev, now,
+                                                 memory_order_relaxed, memory_order_relaxed);
+}
 
 
 /* ------------------------------------------------------------------------------------------- *
@@ -1940,10 +1969,12 @@ host_call(struct wmtr_host *h, uint16_t call, uint8_t *params, const struct wmtr
     if (!((struct unixcall_generic_obj_obj_noret *)params)->arg) {
       /* DXMT does not check acquisition failure. Skip presentation, not the command buffer's
        * remaining work/commit, and do not count/capture a frame that cannot reach the screen. */
-      uint32_t n = atomic_fetch_add_explicit(&h->nil_present_logs, 1, memory_order_relaxed);
-      if (n < 4) {
-        LOG(0, "call %u slot %u: nil drawable; skipping presentation%s\n", call, r->h.slot,
-            n == 3 ? " (further nil presentations suppressed for this context)" : "");
+      if (!vr_mirror_suppress(h)) {
+        uint32_t n = atomic_fetch_add_explicit(&h->nil_present_logs, 1, memory_order_relaxed);
+        if (n < 4) {
+          LOG(0, "call %u slot %u: nil drawable; skipping presentation%s\n", call, r->h.slot,
+              n == 3 ? " (further nil presentations suppressed for this context)" : "");
+        }
       }
       return STATUS_SUCCESS;
     }
@@ -2132,6 +2163,8 @@ host_call(struct wmtr_host *h, uint16_t call, uint8_t *params, const struct wmtr
             NSScreen *scr = [NSScreen mainScreen];
             if (scr && [scr respondsToSelector:@selector(maximumExtendedDynamicRangeColorComponentValue)])
               fx_set_edr_scale((float)scr.maximumExtendedDynamicRangeColorComponentValue);
+            if (scr && [scr respondsToSelector:@selector(maximumFramesPerSecond)])
+              fx_set_panel_fps((float)scr.maximumFramesPerSecond);
           });
         }
         ready_layer_clear(h, lp->handle);
@@ -2203,7 +2236,8 @@ host_call(struct wmtr_host *h, uint16_t call, uint8_t *params, const struct wmtr
                                    dw == fx_cfg.backing_w && dh == fx_cfg.backing_h) ? 1u : 0u;
           uint32_t out_w = gw, out_h = gh;
           int want_sp = 0, want_fi = 0;
-          fx_compute_target_locked(drv_layer.device ? drv_layer.device : dtex.device, gw, gh, &out_w, &out_h, &want_sp, &want_fi);
+          if (!vr_mirror_suppress(h))
+            fx_compute_target_locked(drv_layer.device ? drv_layer.device : dtex.device, gw, gh, &out_w, &out_h, &want_sp, &want_fi);
           if (compat && (want_sp || want_fi)) {
             fx_rebuild_layer_locked(fl, drv_layer.device ? drv_layer.device : dtex.device, gw, gh,
                                     dtex.pixelFormat, out_w, out_h, dw, dh, dtex.usage,
@@ -2345,41 +2379,70 @@ host_call(struct wmtr_host *h, uint16_t call, uint8_t *params, const struct wmtr
         uint32_t cur = fx_ent.cur_idx;
         int sc_on = atomic_load_explicit(&stream_capture_active, memory_order_relaxed);
         int inflight = atomic_load_explicit(&fl->inflight_real_cbs, memory_order_acquire);
+        int vr_sup = vr_mirror_suppress(h);
+        int fg_mode = fx_framegen_mode(); /* 0=off, 1=adaptive, 2=force */
+        float panel_fps = fx_get_panel_fps();
+        double panel_period = 1.0 / (double)(panel_fps > 0.0f ? panel_fps : 60.0f);
 
         wmtr_u_lock(&fx_lock);
+        double now = (double)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) * 1e-9;
         id<MTLTexture> src_tex = [fl->color_slot[cur] retain];
-        id<MTLFXSpatialScaler> scaler = (fl->spatial_active && fl->scaler) ? [fl->scaler retain] : nil;
+        id<MTLFXSpatialScaler> scaler = (!vr_sup && fl->spatial_active && fl->scaler) ? [fl->scaler retain] : nil;
         id<MTLTexture> sp_out = scaler ? [(fl->fi_active ? fl->scaled_slot[cur] : fl->spatial_out) retain] : nil;
-        int fi_want = (fl->fi_active && fl->fi && !sc_on);
-        int fi_soft_skip = fi_want && (inflight >= 2);
+        int fi_want = (!vr_sup && fl->fi_active && fl->fi && !sc_on && fg_mode != 0);
+        id<MTLTexture> prev_tex = nil;
+        id<MTLTexture> fi_tmp = nil;
+        int release_slot_now = 1;
+        double clamped_dt = panel_period, half_dur = panel_period * 0.5;
+        int warmup = 0;
+        BOOL reset_hist = NO;
+
+        if (fi_want) {
+          double dt = (fl->last_present_t > 0.0) ? (now - fl->last_present_t) : panel_period;
+          clamped_dt = dt < (1.0 / 240.0) ? (1.0 / 240.0) : (dt > 0.1 ? 0.1 : dt);
+          if (fl->last_present_t > 0.0 && dt <= 0.1) {
+            fl->ema_frame_dt = (fl->dt_samples == 0) ? clamped_dt : (fl->ema_frame_dt * 0.75 + clamped_dt * 0.25);
+            if (fl->dt_samples < UINT64_MAX) fl->dt_samples++;
+          }
+          if (fg_mode == 1) {
+            int near_refresh = (fl->dt_samples >= 8 && fl->ema_frame_dt <= panel_period * 1.15);
+            int gpu_congested = (fx_gpu_samples >= 16 && fx_ema_gpu_wait > panel_period * 0.45);
+            if (near_refresh || gpu_congested) {
+              fl->fi_bypass_active = 1;
+              fl->fi_cooldown_until = now + 2.0;
+            } else if (fl->fi_bypass_active) {
+              int rate_clear = (fl->dt_samples < 8 || fl->ema_frame_dt > panel_period * 1.25);
+              int gpu_clear = (fx_gpu_samples < 16 || fx_ema_gpu_wait <= panel_period * 0.30);
+              if (now >= fl->fi_cooldown_until && rate_clear && gpu_clear)
+                fl->fi_bypass_active = 0;
+            }
+          } else {
+            fl->fi_bypass_active = 0;
+          }
+        } else {
+          fl->fi_bypass_active = 0;
+        }
+
+        int fi_soft_skip = fi_want && (inflight >= 2 || fl->fi_bypass_active);
         id fi = (fi_want && !fi_soft_skip) ? [fl->fi retain] : nil;
         uint32_t fi_w = fl->fi_w, fi_h = fl->fi_h;
         uint32_t out_w = fl->out_w, out_h = fl->out_h;
         MTLPixelFormat guest_pf = fl->guest_pf;
-        uint32_t spatial_on = fl->spatial_active;
-        id<MTLTexture> prev_tex = nil;
-        id<MTLTexture> fi_tmp = nil;
-        int release_slot_now = 1;
-        double clamped_dt = 1.0 / 60.0, half_dur = 1.0 / 120.0;
-        int warmup = 0;
-        BOOL reset_hist = NO;
+        uint32_t spatial_on = vr_sup ? 0u : fl->spatial_active;
 
         if (!fi_want) {
           fl->frames_since_reset = 0;
+          if (vr_sup) fl->last_present_t = now;
         } else if (fi_soft_skip) {
-          double now = (double)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) * 1e-9;
-          double dt = (fl->last_present_t > 0.0) ? (now - fl->last_present_t) : (1.0 / 60.0);
-          if (dt > 0.1) fl->frames_since_reset = 0;
+          double dt = (fl->last_present_t > 0.0) ? (now - fl->last_present_t) : panel_period;
+          if (fl->fi_bypass_active || dt > 0.1) fl->frames_since_reset = 0;
           else if (fl->frames_since_reset > 2) fl->frames_since_reset = 2;
           fl->prev_idx = cur;
           fl->last_present_t = now;
         } else {
-          double now = (double)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) * 1e-9;
           double dt = (fl->last_present_t > 0.0) ? (now - fl->last_present_t) : (1.0 / 60.0);
           clamped_dt = dt < (1.0 / 240.0) ? (1.0 / 240.0) : (dt > 0.1 ? 0.1 : dt);
           if (dt > 0.1) fl->frames_since_reset = 0;
-          if (fl->frames_since_reset > 0 && dt <= 0.1)
-            fl->ema_frame_dt = fl->ema_frame_dt * 0.75 + clamped_dt * 0.25;
           half_dur = fl->ema_frame_dt * 0.5;
           if (half_dur < (1.0 / 240.0)) half_dur = 1.0 / 240.0;
           if (half_dur > (1.0 / 30.0)) half_dur = 1.0 / 30.0;
@@ -2396,7 +2459,7 @@ host_call(struct wmtr_host *h, uint16_t call, uint8_t *params, const struct wmtr
         }
         wmtr_u_unlock(&fx_lock);
 
-        int direct_sp = (!fi_want && scaler && src_tex && matches_view && !cursor_should_draw() &&
+        int direct_sp = (!fi && !vr_sup && scaler && src_tex && matches_view && !cursor_should_draw() &&
                          out_w == (uint32_t)dst.width && out_h == (uint32_t)dst.height &&
                          guest_pf == dst.pixelFormat &&
                          ((dst.usage & [scaler outputTextureUsage]) == [scaler outputTextureUsage]));
@@ -2541,6 +2604,33 @@ host_call(struct wmtr_host *h, uint16_t call, uint8_t *params, const struct wmtr
     trace_drawable_present(drawable, duration);
   }
 
+  /* call 67: throttle desktop mirror drawable acquisition while VR is actively streaming */
+  if (call == 67 && vr_mirror_suppress(h) &&
+      !vr_mirror_throttle_due(&h->vr_mirror_last_drawable_ns)) {
+    struct unixcall_generic_obj_obj_ret *dp = (void *)params;
+    dp->ret = 0;
+    keep_autoreleased(h, r->h.slot, call, params);
+    return STATUS_SUCCESS;
+  }
+
+  if (call == 12 && fx_cfg_fi_enabled()) {
+    id<MTLCommandBuffer> timing_cb =
+        (id<MTLCommandBuffer>)(uintptr_t)((struct unixcall_generic_obj_noret *)params)->handle;
+    if (timing_cb && [timing_cb respondsToSelector:@selector(addCompletedHandler:)]) {
+      double commit_t = CACurrentMediaTime();
+      [timing_cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+        if (done.status == MTLCommandBufferStatusCompleted) {
+          double gstart = done.GPUStartTime;
+          double gend = done.GPUEndTime;
+          if (gstart > 0.0 && gend >= gstart) {
+            double qwait = (commit_t > 0.0 && gstart >= commit_t) ? (gstart - commit_t) : 0.0;
+            fx_record_gpu_timing(qwait, gend - gstart);
+          }
+        }
+      }];
+    }
+  }
+
   NTSTATUS st = f(params);
   if (call == 12) {
     uint64_t cb_val = ((struct unixcall_generic_obj_noret *)params)->handle;
@@ -2621,7 +2711,7 @@ host_call(struct wmtr_host *h, uint16_t call, uint8_t *params, const struct wmtr
       ready_layer_set(h, dp->handle);
     } else {
       ready_layer_clear(h, dp->handle);
-      if (st == STATUS_SUCCESS &&
+      if (st == STATUS_SUCCESS && !vr_mirror_suppress(h) &&
           atomic_load_explicit(&h->missing_drawable_logs, memory_order_relaxed) < 4 &&
           atomic_fetch_add_explicit(&h->missing_drawable_logs, 1, memory_order_relaxed) < 4) {
         CAMetalLayer *layer = (CAMetalLayer *)dp->handle;
@@ -2746,28 +2836,32 @@ handles_in(struct wmtr_host *h, const struct wmtr_req_ext *r, uint8_t *payload, 
       LOG(1, "call %u: client handle %llx unknown; call skipped\n", r->h.call, (unsigned long long)walk.bad_handle);
       return 0;
     }
-    if (r->h.call == 32 && walk.saw_nil) {
+    if (r->h.call == 32) {
       struct WMTRenderPassInfo *info = (void *)(uintptr_t)((struct unixcall_generic_obj_uint64_obj_ret *)payload)->arg;
-      for (int i = 0; i < 8; i++) {
-        if (!info->colors[i].texture) {
-          info->colors[i].resolve_texture = 0;
-          info->colors[i].load_action = WMTLoadActionDontCare;
-          info->colors[i].store_action = WMTStoreActionDontCare;
-        } else if (!info->colors[i].resolve_texture) {
-          if (info->colors[i].store_action == WMTStoreActionMultisampleResolve)
+      if (walk.saw_nil) {
+        for (int i = 0; i < 8; i++) {
+          if (!info->colors[i].texture) {
+            info->colors[i].resolve_texture = 0;
+            info->colors[i].load_action = WMTLoadActionDontCare;
             info->colors[i].store_action = WMTStoreActionDontCare;
-          else if (info->colors[i].store_action == WMTStoreActionStoreAndMultisampleResolve)
-            info->colors[i].store_action = WMTStoreActionStore;
+          } else if (!info->colors[i].resolve_texture) {
+            if (info->colors[i].store_action == WMTStoreActionMultisampleResolve)
+              info->colors[i].store_action = WMTStoreActionDontCare;
+            else if (info->colors[i].store_action == WMTStoreActionStoreAndMultisampleResolve)
+              info->colors[i].store_action = WMTStoreActionStore;
+          }
         }
       }
-      int any_live = info->depth.texture != 0 || info->stencil.texture != 0;
-      for (int i = 0; i < 8 && !any_live; i++)
-        any_live = info->colors[i].texture != 0;
-      if (!any_live) {
-        if (*cid) handle_store(h, *cid, 0);
-        memset(payload + offsetof(struct unixcall_generic_obj_uint64_obj_ret, ret), 0, 8);
-        *skip_nil = 1;
-        return 1;
+      if (info && (walk.saw_nil || (info->render_target_width == 0 && info->render_target_height == 0))) {
+        int any_live = info->depth.texture != 0 || info->stencil.texture != 0;
+        for (int i = 0; i < 8 && !any_live; i++)
+          any_live = info->colors[i].texture != 0;
+        if (!any_live) {
+          if (*cid) handle_store(h, *cid, 0);
+          memset(payload + offsetof(struct unixcall_generic_obj_uint64_obj_ret, ret), 0, 8);
+          *skip_nil = 1;
+          return 1;
+        }
       }
     } else if ((r->h.call == 58 || r->h.call == 59) && walk.saw_nil) {
       *skip_nil = 1;
