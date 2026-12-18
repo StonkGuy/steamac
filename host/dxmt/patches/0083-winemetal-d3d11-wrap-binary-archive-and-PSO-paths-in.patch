@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
 Date: Wed, 16 Dec 2026 22:06:11 +0100
-Subject: [PATCH 83/93] winemetal,d3d11: wrap binary archive and PSO paths in
+Subject: [PATCH 83/94] winemetal,d3d11: wrap binary archive and PSO paths in
  @autoreleasepool and harden archive error/path handling
 
 ---

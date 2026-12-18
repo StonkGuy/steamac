@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
 Date: Tue, 15 Dec 2026 19:36:16 +0100
-Subject: [PATCH 46/93] d3d11, winemetal: share exportable fence mixin and C11
+Subject: [PATCH 46/94] d3d11, winemetal: share exportable fence mixin and C11
  ABI checks
 
 Factor MTLD3D11ExportableFenceMixin into src/d3d11/d3d11_fence_export.hpp so MTLD3D11FenceImpl and tests/regression/exportable_fence.cpp exercise the same production QueryInterface and GetMetalSharedEvent implementation. Expand regression coverage for ID3D11DeviceChild cross-QI and self-QI with non-null out-pointers, and enforce C11 _Static_assert checks on WMTVREye and WMTVRSubmitInfo in src/winemetal/winemetal.h.

@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
 Date: Wed, 16 Dec 2026 20:34:47 +0100
-Subject: [PATCH 59/93] dxmt,d3d11,winemetal: optimize shared buffers, encoder
+Subject: [PATCH 59/94] dxmt,d3d11,winemetal: optimize shared buffers, encoder
  merging, query flushes and pool zero-init
 
 ---

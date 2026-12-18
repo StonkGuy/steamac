@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
 Date: Wed, 16 Dec 2026 20:38:34 +0100
-Subject: [PATCH 60/93] tests/regression: cover residency budgets,
+Subject: [PATCH 60/94] tests/regression: cover residency budgets,
  TransientUpload, zero-fill skip, SM50 reclaim and async catalog
 
 ---

@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
 Date: Wed, 16 Dec 2026 22:05:19 +0100
-Subject: [PATCH 82/93] dxmt,d3d11: preserve Discard ordering across active
+Subject: [PATCH 82/94] dxmt,d3d11: preserve Discard ordering across active
  passes, enable Clear->Discard fence transfer and deferred-PFV discard
  preservation
 

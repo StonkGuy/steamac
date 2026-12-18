@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
 Date: Tue, 15 Dec 2026 23:02:29 +0100
-Subject: [PATCH 49/93] d3d11,dxmt: skip clean UAV argbuf encoding and fix
+Subject: [PATCH 49/94] d3d11,dxmt: skip clean UAV argbuf encoding and fix
  non-replaced counter rebind
 
 - Skip PreAllocateArgumentBuffer/encodeShaderResources/makeResident/Set*BufferOffset when SRVs, samplers, and referenced UAV slots are clean (under d3d11.optimizeStateUpdates), emitting ArgumentEncodingContext::trackShaderUAVs<stage> instead so GenericAccessTracker intrapass barriers and BeginUAVOverlap/EndUAVOverlap stay intact.

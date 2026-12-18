@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
 Date: Tue, 15 Dec 2026 02:06:37 +0100
-Subject: [PATCH 40/93] dxmt: pool visibility readback buffers, retain warm
+Subject: [PATCH 40/94] dxmt: pool visibility readback buffers, retain warm
  command blocks, and defer idle residency commits
 
 Pools VisibilityResultReadback buffers in CommandQueue (zeroing used entries after GPU readback), retains one warm staging/command block across MTLD3D11CommandList::Recycle(), and avoids committing single residency removals on every idle frame drain.

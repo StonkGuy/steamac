@@ -7,8 +7,8 @@ WORK=${WORK:-$HOME/fex-eac-work}
 SRC=$WORK/FEX
 STAGE=$WORK/stage
 REPO=https://github.com/StonkGuy/FEX.git
-FEX_EAC_TAG=eac-2611.7
-FEX_EAC_SHA=497003dfa1448501e47069f5d3ce113a6692c1ee
+FEX_EAC_TAG=eac-2611.8
+FEX_EAC_SHA=0f4058c64076c1f3dc972a12567602b2edebb7ac
 
 # Clone the exact tag shallowly unless the tree is already there.
 if [ ! -d "$SRC/.git" ]; then
