@@ -23,7 +23,7 @@
     <key>CFBundleShortVersionString</key>
     <string>1.10.1</string>
     <key>SteamacForkRelease</key>
-    <string>7</string>
+    <string>8</string>
     <key>CFBundleIconFile</key>
     <string>AppIcon</string>
     <key>CFBundleIconName</key>

@@ -5,6 +5,7 @@
 // render-divisor pacing (A1).
 #include "check.h"
 #include "session/clock.h"
+#include "vd/vd_accounts.h"
 #include "vd/vd_channel.h"
 #include "vd/vd_discovery.h"
 #include "vd/vd_session.h"
@@ -14,12 +15,15 @@
 #include <climits>
 #include <cmath>
 #include <cstddef>
+#include <filesystem>
+#include <fstream>
 #include <limits>
 #include <lz4.h>
 #include <set>
 #include <stdexcept>
 #include <sys/socket.h>
 #include <thread>
+#include <unistd.h>
 
 using namespace vrhost;
 using namespace vrhost::vd;
@@ -732,6 +736,100 @@ int main()
 		uint8_t extra = 0;
 		CHECK(not reader.read_exact(&extra, 1, 30));
 		CHECK(not reader.closed());
+	}
+	// VD 1.34.25 signed discovery offers + AccountStore resilience and migration
+	{
+		RsaKeyPair kp(1024);
+		std::string xml = kp.public_xml();
+		AesKey disc = AesKey::random();
+		uint32_t rng = 0x13579BDFu;
+		for (int iter = 0; iter < 16; ++iter)
+		{
+			std::vector<uint8_t> raw(xml.begin(), xml.end());
+			raw.push_back(1);
+			for (int i = 0; i < 256; ++i)
+			{
+				rng = rng * 1664525u + 1013904223u;
+				uint8_t byte = uint8_t(rng >> 24);
+				if (iter == 0 and i == 0)
+					byte = 0x00;
+				if (iter == 1 and i == 5)
+					byte = '\n';
+				if (iter == 2 and i == 7)
+					byte = '\t';
+				raw.push_back(byte);
+			}
+			raw.push_back(1);
+			raw.push_back(34);
+			uint8_t plat = uint8_t((iter % 4) + 1);
+			raw.push_back(plat);
+			std::string acct = "SignedUser_" + std::to_string(iter);
+			raw.insert(raw.end(), acct.begin(), acct.end());
+			if (iter % 2 == 0)
+			{
+				raw.push_back(' ');
+				raw.push_back('\0');
+			}
+			auto parsed = parse_offer(raw);
+			CHECK(parsed and parsed->platform == plat and parsed->account == acct);
+
+			std::vector<uint8_t> parts[] = {raw};
+			auto wrapped = chunk_wrap(disc, parts);
+			auto unwrapped = unwrap_offer(disc, wrapped);
+			CHECK(unwrapped and unwrapped->platform == plat and unwrapped->account == acct);
+		}
+		const std::string bad_offers[] = {
+		        "", "bad\ruser", "bad\nuser", "bad\tuser", std::string("bad\0user", 8), std::string("   \0\r\n", 6),
+		};
+		for (const std::string & bad: bad_offers)
+		{
+			std::vector<uint8_t> raw(xml.begin(), xml.end());
+			raw.push_back(0);
+			raw.push_back(1);
+			raw.insert(raw.end(), bad.begin(), bad.end());
+			CHECK(not parse_offer(raw).has_value());
+		}
+
+		std::filesystem::path acct_path =
+		        "/tmp/test_steamac_vd_accounts_" + std::to_string(getpid()) + ".tsv";
+		::unlink(acct_path.c_str());
+		{
+			std::ofstream f(acct_path, std::ios::binary | std::ios::trunc);
+			f << "not_a_num\t12345\tBadLine\n";
+			f << "1\tnot_ts\tBadTs\n";
+			f << "999999\t123\tOverflowPlat\n";
+			f << "missing_tabs\n";
+			f << "0\t1700000000\t";
+			f.put(1);
+			for (int i = 0; i < 256; ++i)
+				f.put(char((i % 200) + 32));
+			f.put(1);
+			f.put(34);
+			f.put(3);
+			f << "MigratedUser\n";
+			f << "0\t1700000001\t";
+			f.put(1);
+			for (int i = 0; i < 258; ++i)
+				f.put(char(0x21));
+			f.put(2);
+			f << "\xFF\xFE" "BadUtf8\n";
+			f << "2\t1700000002\tCleanUser\n";
+		}
+		AccountStore store(acct_path);
+		auto all = store.list();
+		CHECK(all.size() == 2);
+		CHECK(store.allowed(3, "MigratedUser"));
+		CHECK(store.allowed(2, "CleanUser"));
+		auto all2 = store.list();
+		CHECK(all2.size() == 2 and all2[0].platform == 3 and all2[0].name == "MigratedUser");
+
+		store.allow(1, "");
+		store.allow(1, "bad\tname");
+		store.allow(1, "bad\nname");
+		store.allow(1, "bad\rname");
+		store.allow(1, std::string("bad\0name", 8));
+		CHECK(store.list().size() == 2);
+		::unlink(acct_path.c_str());
 	}
 	return test_result("vd_wire");
 }

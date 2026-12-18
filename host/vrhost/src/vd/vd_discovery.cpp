@@ -30,12 +30,30 @@ std::optional<Offer> parse_offer(std::span<const uint8_t> b)
 	if (not o.rsa_public_xml.starts_with("<RSAKeyValue>") or not o.rsa_public_xml.ends_with("</RSAKeyValue>"))
 		return std::nullopt;
 	auto rest = b.subspan(offer_key_chars);
-	if (rest.size() >= 2 and rest[0] == 0)
+	if (rest.size() >= 260 and rest[0] == 1)
+	{
+		// VD 1.34.x signed discovery offer: [0x01][256B signature][2B version][1B platform][account...]
+		o.platform = rest[259];
+		o.account.assign(reinterpret_cast<const char *>(rest.data() + 260), rest.size() - 260);
+	}
+	else if (rest.size() >= 2 and rest[0] == 0)
 	{
 		o.platform = rest[1];
-		rest = rest.subspan(2);
+		o.account.assign(reinterpret_cast<const char *>(rest.data() + 2), rest.size() - 2);
 	}
-	o.account.assign(rest.begin(), rest.end());
+	else
+	{
+		o.account.assign(reinterpret_cast<const char *>(rest.data()), rest.size());
+	}
+	while (not o.account.empty() and
+	       (o.account.back() == '\0' or o.account.back() == '\r' or o.account.back() == '\n' or
+	        o.account.back() == ' ' or o.account.back() == '\t'))
+		o.account.pop_back();
+	if (o.account.empty())
+		return std::nullopt;
+	for (unsigned char c: o.account)
+		if (c < 0x20 or c == 0x7f)
+			return std::nullopt;
 	return o;
 }
 
