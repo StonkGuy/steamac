@@ -267,7 +267,8 @@ int main(void) { @autoreleasepool {
   /* A committed real Metal buffer must not reach encoder creation (Metal would abort). */
   a=new_host(); struct unixcall_generic_obj_ret qr={0}; CHECK(call(a,62,&qr,sizeof qr)==0);
   struct unixcall_generic_obj_obj_ret cb={qr.ret,0}; CHECK(call(a,11,&cb,sizeof cb)==0);
-  [(id<MTLCommandBuffer>)cb.ret commit]; [(id<MTLCommandBuffer>)cb.ret waitUntilCompleted];
+  struct unixcall_generic_obj_noret cb_cm={cb.ret};
+  CHECK(call(a,12,&cb_cm,sizeof cb_cm)==0 && call(a,13,&cb_cm,sizeof cb_cm)==0);
   struct unixcall_generic_obj_obj_ret enc={cb.ret,0}; before=dispatched;
   CHECK(call(a,30,&enc,sizeof enc)==STATUS_INVALID_PARAMETER && enc.ret==0 && dispatched==before && a->faulted);
   destroy_host(a);

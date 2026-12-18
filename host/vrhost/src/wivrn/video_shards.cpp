@@ -12,7 +12,8 @@ namespace th = wivrn::to_headset;
 
 size_t send_video_shards(control_socket * control, stream_socket * stream, th::video_stream_data_shard & shard,
                          std::span<uint8_t> data, th::video_stream_data_shard::timing_info_t timing,
-                         const std::function<XrTime()> & headset_now)
+                         const std::function<XrTime()> & headset_now,
+                         std::optional<th::video_stream_data_shard::view_info_t> * recycle_vi)
 {
 	bool on_control = stream == nullptr;
 	ssize_t max_payload = on_control ? std::numeric_limits<uint32_t>::max() : th::video_stream_data_shard::max_payload_size;
@@ -41,6 +42,8 @@ size_t send_video_shards(control_socket * control, stream_socket * stream, th::v
 			}
 			sent += size_t(next - begin);
 			++shard.shard_idx;
+			if (recycle_vi and shard.view_info)
+				*recycle_vi = std::move(shard.view_info);
 			shard.view_info.reset();
 			begin = next;
 		}
@@ -84,6 +87,8 @@ size_t send_video_shards(control_socket * control, stream_socket * stream, th::v
 		}
 		for (size_t i = 0; i < n; ++i)
 		{
+			if (recycle_vi and not *recycle_vi and batch_shards[i].view_info)
+				*recycle_vi = std::move(batch_shards[i].view_info);
 			batch_shards[i].view_info.reset();
 			batch_shards[i].timing_info.reset();
 		}

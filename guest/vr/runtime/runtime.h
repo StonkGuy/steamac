@@ -126,8 +126,12 @@ class Runtime {
  private:
   Runtime() = default;
   vr::EVRInitError finish_init_locked(std::shared_ptr<Transport> t, vr::EVRApplicationType type);
+  bool fetch_frame_common(const std::shared_ptr<Transport> &t, const svr_hdr *req, bool *need_view,
+                          svr_frame_rep *rep, int64_t *now_out, int64_t *offset_out);
   bool fetch_rep(const std::shared_ptr<Transport> &t, uint64_t last_frame_id, bool *need_view, svr_frame_rep *rep,
                  int64_t *now_out, int64_t *offset_out);
+  bool wait_frame_rep(const std::shared_ptr<Transport> &t, uint64_t last_frame_id, uint64_t timeout_ns,
+                      bool *need_view, svr_frame_rep *rep, int64_t *now_out, int64_t *offset_out);
   bool fetch(svr_frame_rep *out);
   bool fetch_mirror(svr_frame_rep *out);
   bool init_secondary_locked();

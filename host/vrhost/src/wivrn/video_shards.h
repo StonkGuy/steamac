@@ -10,6 +10,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <span>
 
 namespace vrhost
@@ -24,5 +25,6 @@ using stream_socket = wivrn::typed_socket<wivrn::UDP, wivrn::from_headset::packe
 // Returns the payload bytes handed to the socket.
 size_t send_video_shards(control_socket * control, stream_socket * stream, wivrn::to_headset::video_stream_data_shard & shard,
                          std::span<uint8_t> data, wivrn::to_headset::video_stream_data_shard::timing_info_t timing,
-                         const std::function<XrTime()> & headset_now);
+                         const std::function<XrTime()> & headset_now,
+                         std::optional<wivrn::to_headset::video_stream_data_shard::view_info_t> * recycle_vi = nullptr);
 } // namespace vrhost

@@ -17,6 +17,7 @@ struct wmtr_host;
 struct wmtr_vr *wmtr_vr_create(int link_fd, const char *mach_name);
 /* connect to a listener at `path` (SOCK_STREAM) that hands over the link fd by SCM_RIGHTS (tests, manual runs) */
 struct wmtr_vr *wmtr_vr_connect(const char *path, const char *mach_name);
+void wmtr_vr_cancel_waits(struct wmtr_vr *vr);
 void wmtr_vr_destroy(struct wmtr_vr *vr);
 /* returns an NTSTATUS (0 = queued or dropped, see stats) */
 int wmtr_vr_submit(struct wmtr_vr *vr, const struct WMTVRSubmitInfo *info);

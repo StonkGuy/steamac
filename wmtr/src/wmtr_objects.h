@@ -115,12 +115,17 @@ static id object_drop(struct wmtr_host *h, uint64_t obj, int pool) {
   object_drop_finish(h, obj, &out);
   return nil;
 }
+struct present_job;
 #define OBJECT_LEASE_INLINE 64
 struct object_walk {
   struct wmtr_host *h; uint8_t *base; uint32_t size; int mode; uint16_t call;
   id *leased; uint32_t n_leased, cap_leased; uint64_t last_leased;
   uint64_t bad_handle; int saw_nil, saw_live, saw_end_encoding;
   uint8_t cb_has_open_encoders;
+  uint8_t cb_committed, cb_is_known;
+  uint8_t raw_relocs, pending_hit;
+  uint64_t pending_bloom;
+  struct present_job *pending_job;
   uint64_t lease_seen[128];
 };
 enum {
@@ -131,7 +136,9 @@ enum {
   OBJECT_VALIDATE_LEASE,
   OBJECT_RESOLVE_CLIENT,
   OBJECT_RESOLVE_AND_VALIDATE,
-  OBJECT_RESOLVE_AND_LEASE
+  OBJECT_RESOLVE_AND_LEASE,
+  OBJECT_CHECK_PENDING,
+  OBJECT_COLLECT_PENDING
 };
 static inline int object_validating(int mode) {
   return mode == OBJECT_VALIDATE || mode == OBJECT_VALIDATE_LEASE ||
@@ -183,9 +190,32 @@ static int object_unknown_ok(struct object_walk *w, uint64_t value) {
         live ? "live object, call proceeds" : "not a live object, refusing call");
   return live;
 }
+static inline uint64_t pending_bloom_mask(uint64_t key);
+static int pending_has_key(struct wmtr_host *h, uint64_t key);
+static void present_job_collect_key(struct wmtr_host *h, struct present_job *j, uint64_t key);
 static int object_field(struct object_walk *w, obj_handle_t *field) {
   uint64_t value = *field;
   if (!value) return 1;
+  if (w->mode == OBJECT_COLLECT_PENDING) {
+    present_job_collect_key(w->h, w->pending_job, value);
+    return 1;
+  }
+  if (w->mode == OBJECT_CHECK_PENDING) {
+    if ((w->pending_bloom & pending_bloom_mask(value)) && pending_has_key(w->h, value)) {
+      w->pending_hit = 1;
+      return 0;
+    }
+    if ((value & WMTR_REF_MASK) == WMTR_HANDLE_TAG && !(value & WMTR_HANDLE_POOL)) {
+      uint64_t obj = 0;
+      int knil = 0;
+      if (resolve_client_handle(w->h, value, &obj, &knil) && obj &&
+          (w->pending_bloom & pending_bloom_mask(obj)) && pending_has_key(w->h, obj)) {
+        w->pending_hit = 1;
+        return 0;
+      }
+    }
+    return 1;
+  }
   if (object_resolving(w->mode)) {
     if (object_plain_field(w, field)) return 1;
     if ((value & WMTR_REF_MASK) != WMTR_HANDLE_TAG) {
@@ -218,7 +248,11 @@ static int object_field(struct object_walk *w, obj_handle_t *field) {
       LOG(0, "call 1: release of borrowed object %llx without retain; refusing call\n", (unsigned long long)value);
       return 0;
     }
-    if (field == (obj_handle_t *)w->base && e->cb_open_encoders > 0) w->cb_has_open_encoders = 1;
+    if (field == (obj_handle_t *)w->base) {
+      if (e->cb_open_encoders > 0) w->cb_has_open_encoders = 1;
+      if (e->flags & WMTR_OBJ_CB_COMMITTED) w->cb_committed = 1;
+      if (e->flags & WMTR_OBJ_IS_CB) w->cb_is_known = 1;
+    }
     return e->plain ? 1 : object_lease_push(w, value);
   }
   if (w->mode == OBJECT_UNLEASE) {
@@ -248,7 +282,7 @@ static int object_field(struct object_walk *w, obj_handle_t *field) {
     } else if (w->call == 72 && field != (obj_handle_t *)w->base) {
       e->is_layer = 1;
     }
-    if (w->call == 11) e->flags |= WMTR_OBJ_IS_CB;
+    if (w->call == 11) e->flags = (e->flags | WMTR_OBJ_IS_CB) & (uint8_t)~WMTR_OBJ_CB_COMMITTED;
     if ((w->call == 32 || w->call == 66 || w->call == 67) && patha_has_any_hint(value))
       e->flags |= WMTR_OBJ_IN_PATHA;
     if (is_enc && (!e->open_encoder || e->encoder_cb != cb)) {
@@ -278,7 +312,11 @@ static int object_field(struct object_walk *w, obj_handle_t *field) {
     if (!object_plain_field(w, field)) [(id)value retain];
     return 1;
   }
-  if (field == (obj_handle_t *)w->base && e->cb_open_encoders > 0) w->cb_has_open_encoders = 1;
+  if (field == (obj_handle_t *)w->base) {
+    if (e->cb_open_encoders > 0) w->cb_has_open_encoders = 1;
+    if (e->flags & WMTR_OBJ_CB_COMMITTED) w->cb_committed = 1;
+    if (e->flags & WMTR_OBJ_IS_CB) w->cb_is_known = 1;
+  }
   if ((w->mode == OBJECT_VALIDATE || w->mode == OBJECT_RESOLVE_AND_VALIDATE) &&
       w->call == 1 && e->refs == e->pool_refs) {
     LOG(0, "call 1: release of borrowed object %llx without retain; refusing call\n", (unsigned long long)value);
@@ -325,15 +363,43 @@ static int object_range(struct object_walk *w, const void *ptr, uint64_t count, 
   uintptr_t p = (uintptr_t)ptr, b = (uintptr_t)w->base;
   return !count || (ptr && p >= b && p - b <= w->size && count <= (w->size - (p - b)) / stride);
 }
+static void *object_walk_ptr(struct object_walk *w, uint64_t raw, uint64_t count, uint64_t stride) {
+  if (!raw) return NULL;
+  if (!w->raw_relocs) {
+    void *p = (void *)(uintptr_t)raw;
+    return object_range(w, p, count, stride) ? p : NULL;
+  }
+  uint64_t tag = raw & WMTR_REF_MASK;
+  uint32_t off = (uint32_t)raw;
+  if (tag == WMTR_REF_EXTRA) {
+    if (off > w->size || (count && count > (w->size - off) / stride)) return NULL;
+    return w->base + off;
+  }
+  if (tag == WMTR_REF_ARENA) {
+    uint32_t blob = (uint32_t)((raw >> 32) & 0xffff);
+    uint64_t bsize = 0;
+    uint8_t *b = (w->h && w->h->ops && w->h->ops->blob_ptr) ? w->h->ops->blob_ptr(w->h->ctx, blob, &bsize) : NULL;
+    if (!b || off > bsize || (count && count > (bsize - off) / stride)) return NULL;
+    return b + off;
+  }
+  return NULL;
+}
 #define OBJECT_INFO(T, P) do { struct T *object_info_ptr = (void *)(P); if (!object_range(w, object_info_ptr, 1, sizeof *object_info_ptr) || !objects_##T(w, object_info_ptr, 0)) return 0; } while (0)
-#define PIPELINE(T) do { struct T *i = (void *)((struct unixcall_mtldevice_newcomputepso *)payload)->info.ptr; \
-  OBJECT_INFO(T, i); obj_handle_t *a = (void *)i->binary_archives_for_lookup.ptr; \
-  if (!object_range(w, a, i->num_binary_archives_for_lookup, sizeof *a)) return 0; \
-  for (uint32_t n = 0; n < i->num_binary_archives_for_lookup; n++) if (!object_field(w, &a[n])) return 0; } while (0)
+#define OBJECT_INFO_RAW(T, RAW) do { uint64_t raw_v_ = (uint64_t)(uintptr_t)(RAW); struct T *object_info_ptr = object_walk_ptr(w, raw_v_, 1, sizeof *object_info_ptr); if (!object_info_ptr || !objects_##T(w, object_info_ptr, 0)) return 0; } while (0)
+#define PIPELINE(T) do { uint64_t info_raw_ = (uint64_t)(uintptr_t)((struct unixcall_mtldevice_newcomputepso *)payload)->info.ptr; \
+  struct T *i = object_walk_ptr(w, info_raw_, 1, sizeof *i); \
+  if (!i || !objects_##T(w, i, 0)) return 0; \
+  if (i->num_binary_archives_for_lookup) { \
+    obj_handle_t *a = object_walk_ptr(w, (uint64_t)(uintptr_t)i->binary_archives_for_lookup.ptr, i->num_binary_archives_for_lookup, sizeof *a); \
+    if (!a) return 0; \
+    for (uint32_t n = 0; n < i->num_binary_archives_for_lookup; n++) if (!object_field(w, &a[n])) return 0; \
+  } } while (0)
 static int objects_walk(struct object_walk *w, uint8_t *payload, int output) {
   uint16_t call = w->call;
   if (call == 0 || call == 1) {
     if (output) return 1;
+    if (w->mode == OBJECT_COLLECT_PENDING || w->mode == OBJECT_CHECK_PENDING)
+      return object_field(w, (void *)payload);
     uint64_t value = *(uint64_t *)payload;
     if (is_vpool(w->h, value))
       return !object_validating(w->mode) || atomic_load_explicit(&((struct vpool *)(uintptr_t)value)->used, memory_order_acquire);
@@ -344,8 +410,8 @@ static int objects_walk(struct object_walk *w, uint8_t *payload, int output) {
   case 34: {
     PIPELINE(WMTRenderPipelineInfo);
     /* Metal aborts the process on a nil vertex function; a nil pipeline only drops draws */
-    struct WMTRenderPipelineInfo *ri = (void *)((struct unixcall_mtldevice_newrenderpso *)payload)->info.ptr;
-    if (object_validating(w->mode) && !ri->vertex_function) {
+    struct WMTRenderPipelineInfo *ri = object_walk_ptr(w, (uint64_t)(uintptr_t)((struct unixcall_mtldevice_newrenderpso *)payload)->info.ptr, 1, sizeof *ri);
+    if (object_validating(w->mode) && (!ri || !ri->vertex_function)) {
       LOG(0, "call 34: render pipeline without a vertex function; refusing call\n");
       return 0;
     }
@@ -353,20 +419,23 @@ static int objects_walk(struct object_walk *w, uint8_t *payload, int output) {
   }
   case 35: PIPELINE(WMTMeshRenderPipelineInfo); break;
   case 131: PIPELINE(WMTTileRenderPipelineInfo); break;
-  case 32: OBJECT_INFO(WMTRenderPassInfo, (void *)(uintptr_t)((struct unixcall_generic_obj_uint64_obj_ret *)payload)->arg); break;
-  case 54: OBJECT_INFO(WMTCaptureInfo, ((struct unixcall_mtlcapturemanager_startcapture *)payload)->info.ptr); break;
-  case 70: OBJECT_INFO(WMTLayerProps, ((struct unixcall_generic_obj_constptr_noret *)payload)->arg.ptr); break;
+  case 32: OBJECT_INFO_RAW(WMTRenderPassInfo, ((struct unixcall_generic_obj_uint64_obj_ret *)payload)->arg); break;
+  case 54: OBJECT_INFO_RAW(WMTCaptureInfo, ((struct unixcall_mtlcapturemanager_startcapture *)payload)->info.ptr); break;
+  case 70: OBJECT_INFO_RAW(WMTLayerProps, ((struct unixcall_generic_obj_constptr_noret *)payload)->arg.ptr); break;
   case 129: {
     struct unixcall_mtlcommandbuffer_blitcommandencoderwithsamplebuffers *p = (void *)payload;
-    struct WMTSampleBufferAttachmentInfo *a = p->attachments.ptr;
-    if (!object_range(w, a, p->num_attachments, sizeof *a)) return 0;
-    for (uint64_t i = 0; i < p->num_attachments; i++) if (!objects_WMTSampleBufferAttachmentInfo(w, &a[i], 0)) return 0;
+    if (p->num_attachments) {
+      struct WMTSampleBufferAttachmentInfo *a = object_walk_ptr(w, (uint64_t)(uintptr_t)p->attachments.ptr, p->num_attachments, sizeof *a);
+      if (!a) return 0;
+      for (uint64_t i = 0; i < p->num_attachments; i++) if (!objects_WMTSampleBufferAttachmentInfo(w, &a[i], 0)) return 0;
+    }
     break;
   }
   case 133: case 134: {
     struct unixcall_mtlresidencyset_addallocations *p = (void *)payload;
-    obj_handle_t *a = (void *)p->allocations.ptr;
-    if (!object_range(w, a, p->count, sizeof *a)) return 0;
+    if (!p->count) break;
+    obj_handle_t *a = object_walk_ptr(w, (uint64_t)(uintptr_t)p->allocations.ptr, p->count, sizeof *a);
+    if (!a) return 0;
     if (object_resolving(w->mode)) {
       uint64_t out_n = 0;
       for (uint64_t i = 0; i < p->count; i++) {
@@ -383,13 +452,17 @@ static int objects_walk(struct object_walk *w, uint8_t *payload, int output) {
   }
   case 36: case 37: case 38: {
     struct wmtcmd_base *prev = NULL;
-    struct wmtcmd_base *c = (void *)((struct unixcall_generic_obj_cmd_noret *)payload)->cmd_head.ptr;
+    uint64_t raw_c = (uint64_t)(uintptr_t)((struct unixcall_generic_obj_cmd_noret *)payload)->cmd_head.ptr;
+    struct wmtcmd_base *c = raw_c ? object_walk_ptr(w, raw_c, 1, sizeof *c) : NULL;
+    if (raw_c && !c) return 0;
     for (uint32_t n = 0; c; n++) {
-      if (n > w->size / sizeof *c || !object_range(w, c, 1, sizeof *c)) return 0;
-      struct wmtcmd_base *next = c->next.ptr;
+      if (n > w->size / sizeof *c) return 0;
+      uint64_t raw_next = (uint64_t)(uintptr_t)c->next.ptr;
+      struct wmtcmd_base *next = raw_next ? object_walk_ptr(w, raw_next, 1, sizeof *next) : NULL;
+      if (raw_next && !next) return 0;
       /* Nop (type 0) carries no objects. DXMT heads every blit/compute/render list with one, but
        * winemetal_unix.c names only the render Nop, so the generated table lacks blit/compute */
-      if (c->type == 0) { prev = c; c = next; continue; }
+      if (c->type == 0) { prev = c; c = next; raw_c = raw_next; continue; }
       int prev_nil = w->saw_nil;
       if (object_resolving(w->mode)) w->saw_nil = 0;
       if ((call == 36 && c->type == WMTBlitCommandEndEncoding) ||
@@ -398,7 +471,7 @@ static int objects_walk(struct object_walk *w, uint8_t *payload, int output) {
         w->saw_end_encoding = 1;
       switch (call - 36) {
 #define CMDS(K) switch (c->type) {
-#define CMD(kind, value, type) case value: OBJECT_INFO(type, c); break;
+#define CMD(kind, value, type) case value: do { struct type *cmd_p_ = object_walk_ptr(w, raw_c, 1, sizeof *cmd_p_); if (!cmd_p_ || !objects_##type(w, cmd_p_, 0)) return 0; } while (0); break;
       case 0: CMDS(BLIT)
 #define WMTR_COMMAND_BLIT
 #include "wmtr_object_cmds.inc"
@@ -428,6 +501,7 @@ static int objects_walk(struct object_walk *w, uint8_t *payload, int output) {
         prev = c;
       }
       c = next;
+      raw_c = raw_next;
     }
     break;
   }

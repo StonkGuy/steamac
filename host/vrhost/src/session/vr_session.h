@@ -175,6 +175,7 @@ public:
 	virtual std::optional<HeadsetInfo> headset() const = 0;
 	// Blocks until it is time to start the next frame; returns the display time it should be rendered for.
 	virtual FrameTiming next_frame_timing() = 0;
+	virtual FrameTiming next_frame_timing(bool /*immediate*/) { return next_frame_timing(); }
 	// Per-eye poses + FOVs at a host time (interpolated/extrapolated from tracking history).
 	virtual bool views_at(ns t, std::array<Pose, 2> & pose, std::array<Fov, 2> & fov) = 0;
 	virtual std::optional<TrackedPose> pose_at(Device, ns t) = 0;

@@ -20,10 +20,11 @@
 #define SVR_VERSION 1
 
 enum svr_op {
-  SVR_HELLO = 1,  /* svr_hello_req   -> svr_hello_rep */
-  SVR_FRAME = 2,  /* svr_frame_req   -> svr_frame_rep: timing + poses + input snapshot */
-  SVR_SUBMIT = 3, /* svr_submit_req  -> svr_ack: both eyes of one frame */
-  SVR_HAPTIC = 4, /* svr_haptic_req  -> svr_ack */
+  SVR_HELLO = 1,      /* svr_hello_req      -> svr_hello_rep */
+  SVR_FRAME = 2,      /* svr_frame_req      -> svr_frame_rep: timing + poses + input snapshot */
+  SVR_SUBMIT = 3,     /* svr_submit_req     -> svr_ack: both eyes of one frame */
+  SVR_HAPTIC = 4,     /* svr_haptic_req     -> svr_ack */
+  SVR_WAIT_FRAME = 5, /* svr_wait_frame_req -> svr_frame_rep: wait for next pacer timing */
 };
 
 struct svr_hdr {
@@ -93,6 +94,8 @@ struct svr_hello_req {
   char app_key[64]; /* OpenVR app key or executable name, for host logs */
 };
 
+#define SVR_HELLO_CAP_WAIT_FRAME 1u /* host supports blocking SVR_WAIT_FRAME */
+
 struct svr_hello_rep {
   struct svr_hdr h;
   uint32_t version;
@@ -102,13 +105,19 @@ struct svr_hello_rep {
   float ipd_m;
   float fov[2][4]; /* per eye: left, right, up, down in radians (OpenXR: left/down negative) */
   uint32_t profile; /* enum svr_profile */
-  uint32_t pad;
+  uint32_t flags;   /* SVR_HELLO_CAP_* (0 on older hosts) */
   char name[64]; /* headset model, e.g. "Quest 3" */
 };
 
 struct svr_frame_req {
   struct svr_hdr h;
   uint64_t last_frame_id; /* frame id the guest last got (0 at start) */
+};
+
+struct svr_wait_frame_req {
+  struct svr_hdr h;
+  uint64_t last_frame_id; /* frame id the guest last got */
+  uint64_t timeout_ns;    /* max host-side wait in ns */
 };
 
 /* svr_frame_rep.flags */

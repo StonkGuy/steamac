@@ -6,12 +6,12 @@
 #include <array>
 #include <cstddef>
 #include <mutex>
+#include <span>
 
 namespace vrhost
 {
-class PoseHistory
+struct PoseHistoryBuffer
 {
-public:
 	static constexpr ns max_extrapolation = 100'000'000; // like WiVRn's max_extrapolation_ns
 	static constexpr size_t max_samples = 64;
 
@@ -19,11 +19,36 @@ public:
 	std::optional<TrackedPose> at(ns t) const;
 	void clear();
 
-private:
-	mutable std::mutex mutex;
 	std::array<TrackedPose, max_samples> samples{}; // sorted ring buffer starting at head
 	size_t head = 0;
 	size_t count = 0;
+};
+
+class PoseHistory
+{
+public:
+	static constexpr ns max_extrapolation = PoseHistoryBuffer::max_extrapolation;
+	static constexpr size_t max_samples = PoseHistoryBuffer::max_samples;
+
+	void add(const TrackedPose &);
+	std::optional<TrackedPose> at(ns t) const;
+	void clear();
+
+private:
+	mutable std::mutex mutex;
+	PoseHistoryBuffer buf;
+};
+
+class PoseHistorySet
+{
+public:
+	void push_all(std::span<const TrackedPose>);
+	std::optional<TrackedPose> at(Device, ns t) const;
+	void clear();
+
+private:
+	mutable std::mutex mutex;
+	std::array<PoseHistoryBuffer, size_t(Device::count)> devices{};
 };
 
 Pose multiply(const Pose & a, const Pose & b); // a * b: b expressed in a's frame

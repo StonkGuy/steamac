@@ -44,7 +44,7 @@ public:
 	}
 
 	// Frame clock, before releasing the frame after `issued` (0: none yet). False when the wait timed out.
-	bool wait(uint64_t issued, ns period, ns now)
+	bool wait(uint64_t issued, ns period, ns now, bool * held_out = nullptr)
 	{
 		if (not n or not issued)
 			return true;
@@ -63,9 +63,13 @@ public:
 				ns t = now_ns(), target = std::min(ar.release_time(issued), bound);
 				if (stop or n != adaptive or t >= target)
 					return stop or t < bound or ar.release_time(issued) <= t;
+				if (held_out)
+					*held_out = true;
 				cv.wait_for(l, std::chrono::nanoseconds(target - t));
 			}
 		}
+		if (last_ready_id + n <= issued and held_out)
+			*held_out = true;
 		return cv.wait_for(l, std::chrono::nanoseconds(std::max(2 * period, max_hold_ns)),
 		                   [&] { return stop or not n or n == adaptive or last_ready_id + n > issued; });
 	}

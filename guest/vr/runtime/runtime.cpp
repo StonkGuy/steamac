@@ -242,13 +242,10 @@ void Runtime::hmd_info(char *name, size_t cap, uint32_t *profile) const {
 }
 
 // caller holds no lock
-bool Runtime::fetch_rep(const std::shared_ptr<Transport> &t, uint64_t last_frame_id, bool *need_view,
-                        svr_frame_rep *rep, int64_t *now_out, int64_t *offset_out) {
-  svr_frame_req req{};
-  req.h = {SVR_FRAME, sizeof(req)};
-  req.last_frame_id = last_frame_id;
+bool Runtime::fetch_frame_common(const std::shared_ptr<Transport> &t, const svr_hdr *req, bool *need_view,
+                                 svr_frame_rep *rep, int64_t *now_out, int64_t *offset_out) {
   *rep = {};
-  int r = t->call(&req.h, &rep->h, sizeof(*rep));
+  int r = t->call(req, &rep->h, sizeof(*rep));
   int64_t now = now_ns();
   if (r || rep->h.op != SVR_FRAME || rep->h.size != sizeof(*rep)) {
     SVR_ERR("frame request failed (%d)", r);
@@ -275,6 +272,23 @@ bool Runtime::fetch_rep(const std::shared_ptr<Transport> &t, uint64_t last_frame
   *now_out = now;
   *offset_out = now - rep->host_now;
   return true;
+}
+
+bool Runtime::fetch_rep(const std::shared_ptr<Transport> &t, uint64_t last_frame_id, bool *need_view,
+                        svr_frame_rep *rep, int64_t *now_out, int64_t *offset_out) {
+  svr_frame_req req{};
+  req.h = {SVR_FRAME, sizeof(req)};
+  req.last_frame_id = last_frame_id;
+  return fetch_frame_common(t, &req.h, need_view, rep, now_out, offset_out);
+}
+
+bool Runtime::wait_frame_rep(const std::shared_ptr<Transport> &t, uint64_t last_frame_id, uint64_t timeout_ns,
+                             bool *need_view, svr_frame_rep *rep, int64_t *now_out, int64_t *offset_out) {
+  svr_wait_frame_req req{};
+  req.h = {SVR_WAIT_FRAME, sizeof(req)};
+  req.last_frame_id = last_frame_id;
+  req.timeout_ns = timeout_ns;
+  return fetch_frame_common(t, &req.h, need_view, rep, now_out, offset_out);
 }
 
 // caller holds no lock
@@ -404,7 +418,7 @@ bool Runtime::wait_frame(vr::TrackedDevicePose_t *render, uint32_t nrender, vr::
   svr_wmtvr_submit to_flush{};
   std::shared_ptr<Transport> flush_t, t;
   PendingAction flush_act = PendingAction::None;
-  bool sec = false, need_view = false;
+  bool sec = false, need_view = false, wait_frame_cap = false;
   uint64_t last_fid = 0;
   float sec_hz = 90.0f;
   {
@@ -416,6 +430,7 @@ bool Runtime::wait_frame(vr::TrackedDevicePose_t *render, uint32_t nrender, vr::
       t = transport_;
       last_fid = frame_.frame_id;
       need_view = !hello_view_;
+      wait_frame_cap = (hello_.flags & SVR_HELLO_CAP_WAIT_FRAME) != 0;
       sec_hz = latest_.refresh_hz > 0 ? latest_.refresh_hz : hello_.refresh_hz > 0 ? hello_.refresh_hz : 90.0f;
     }
     flush_pending_locked(flush_act, to_flush, flush_t);
@@ -451,10 +466,24 @@ bool Runtime::wait_frame(vr::TrackedDevicePose_t *render, uint32_t nrender, vr::
     int64_t period = (int64_t)(1e9f / (rep.refresh_hz > 0 ? rep.refresh_hz : 90.0f));
     int64_t cur = now;
     int64_t give_up = cur + std::max<int64_t>(4 * period, kPacerWaitMaxNs);
-    while ((rep.flags & SVR_FRAME_PACER_LIVE) && !(rep.flags & SVR_FRAME_FROM_PACER) && cur < give_up) {
-      sleep_until(std::max(rep.wake_up + offset, cur + kPacerPollNs));  // when it is due, then polls
-      if (!fetch_rep(t, last_fid, &need_view, &rep, &now, &offset)) return false;
-      cur = now;
+    if (wait_frame_cap) {
+      while ((rep.flags & SVR_FRAME_PACER_LIVE) && !(rep.flags & SVR_FRAME_FROM_PACER) && rep.connected && cur < give_up) {
+        int64_t prev_cur = cur;
+        if (!wait_frame_rep(t, last_fid, static_cast<uint64_t>(give_up - cur), &need_view, &rep, &now, &offset))
+          return false;
+        cur = now;
+        if (!(rep.flags & SVR_FRAME_FROM_PACER) && (rep.flags & SVR_FRAME_PACER_LIVE) && rep.connected &&
+            cur - prev_cur < kPacerPollNs) {
+          sleep_until(std::min(give_up, cur + kPacerPollNs));
+          cur = now_ns();
+        }
+      }
+    } else {
+      while ((rep.flags & SVR_FRAME_PACER_LIVE) && !(rep.flags & SVR_FRAME_FROM_PACER) && cur < give_up) {
+        sleep_until(std::max(rep.wake_up + offset, cur + kPacerPollNs));  // when it is due, then polls
+        if (!fetch_rep(t, last_fid, &need_view, &rep, &now, &offset)) return false;
+        cur = now;
+      }
     }
   }
   std::lock_guard<std::mutex> g(m_);

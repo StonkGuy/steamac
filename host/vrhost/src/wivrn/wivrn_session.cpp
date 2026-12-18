@@ -419,7 +419,7 @@ struct WivrnSession::impl
 	std::atomic<bool> mic_wanted{false}; // set_microphone(); re-sent on every connection
 
 	ClockOffset clock;
-	std::array<PoseHistory, size_t(Device::count)> history;
+	PoseHistorySet history;
 	std::mutex view_mutex;
 	std::array<Pose, 2> view_pose{};  // eye relative to head
 	std::array<Fov, 2> view_fov{};
@@ -456,10 +456,12 @@ struct WivrnSession::impl
 		std::deque<SendJob> queue;
 		std::mutex pool_mutex;
 		std::vector<std::vector<uint8_t>> recycle_pool;
+		std::vector<th::video_stream_data_shard::view_info_t> view_pool;
 		bool running = false;
 		std::thread thread;
 		static constexpr size_t max_queue = 4;
 		static constexpr size_t max_recycle_bufs = 4;
+		static constexpr size_t max_recycle_views = 8;
 		static constexpr size_t max_recycle_bytes = 4u << 20;
 
 		std::vector<uint8_t> take_buf()
@@ -479,6 +481,25 @@ struct WivrnSession::impl
 			std::lock_guard pl(pool_mutex);
 			if (recycle_pool.size() < max_recycle_bufs)
 				recycle_pool.push_back(std::move(buf));
+		}
+		th::video_stream_data_shard::view_info_t take_view()
+		{
+			std::lock_guard pl(pool_mutex);
+			if (view_pool.empty())
+				return {};
+			auto v = std::move(view_pool.back());
+			view_pool.pop_back();
+			return v;
+		}
+		void recycle_view(std::optional<th::video_stream_data_shard::view_info_t> & vi)
+		{
+			if (not vi)
+				return;
+			auto v = std::move(*vi);
+			vi.reset();
+			std::lock_guard pl(pool_mutex);
+			if (view_pool.size() < max_recycle_views)
+				view_pool.push_back(std::move(v));
 		}
 		void start(WivrnSession::impl * o)
 		{
@@ -501,6 +522,7 @@ struct WivrnSession::impl
 			{
 				std::lock_guard pl(pool_mutex);
 				recycle_pool.clear();
+				view_pool.clear();
 			}
 			cv.notify_all();
 			if (thread.joinable())
@@ -515,11 +537,13 @@ struct WivrnSession::impl
 			{
 				std::lock_guard pl(pool_mutex);
 				recycle_pool.clear();
+				view_pool.clear();
 			}
 		}
 		void enqueue(SendJob job)
 		{
 			std::vector<uint8_t> drop_bits[2];
+			std::optional<th::video_stream_data_shard::view_info_t> drop_vi[2];
 			size_t n_drop = 0;
 			{
 				std::lock_guard l(mutex);
@@ -529,19 +553,24 @@ struct WivrnSession::impl
 				{
 					const uint64_t drop_idx = queue.front().shard.frame_idx;
 					owner->idr[queue.front().eye].request();
-					drop_bits[n_drop++] = std::move(queue.front().bits);
+					drop_bits[n_drop] = std::move(queue.front().bits);
+					drop_vi[n_drop++] = std::move(queue.front().shard.view_info);
 					queue.pop_front();
 					if (not queue.empty() and queue.front().shard.frame_idx == drop_idx)
 					{
 						owner->idr[queue.front().eye].request();
-						drop_bits[n_drop++] = std::move(queue.front().bits);
+						drop_bits[n_drop] = std::move(queue.front().bits);
+						drop_vi[n_drop++] = std::move(queue.front().shard.view_info);
 						queue.pop_front();
 					}
 				}
 				queue.push_back(std::move(job));
 			}
 			for (size_t i = 0; i < n_drop; ++i)
+			{
 				recycle_buf(std::move(drop_bits[i]));
+				recycle_view(drop_vi[i]);
+			}
 			cv.notify_one();
 		}
 		void loop()
@@ -570,9 +599,12 @@ struct WivrnSession::impl
 					if (ctl)
 					{
 						bool on_control = not strm or owner->cfg.tcp_only;
+						std::optional<th::video_stream_data_shard::view_info_t> recycled_vi;
 						job.timing.send_begin = owner->clock.to_headset(now_ns());
 						owner->stats.bytes_sent += send_video_shards(ctl, on_control ? nullptr : strm, job.shard, job.bits,
-						                                             job.timing, [this] { return owner->clock.to_headset(now_ns()); });
+						                                             job.timing, [this] { return owner->clock.to_headset(now_ns()); },
+						                                             &recycled_vi);
+						recycle_view(recycled_vi);
 						if (job.eye == 0)
 							owner->stats.frames_sent++;
 						if (job.idr)
@@ -580,6 +612,7 @@ struct WivrnSession::impl
 					}
 				}
 				recycle_buf(std::move(job.bits));
+				recycle_view(job.shard.view_info);
 			}
 		}
 	} video_sender;
@@ -1137,7 +1170,8 @@ void WivrnSession::impl::handle(fh::packets && packet)
 				        return {0, 0, 0};
 			        };
 			        std::array<TrackedPose, size_t(Device::count)> poses{};
-			        size_t n_poses = 0;
+			        std::array<TrackedPose, size_t(Device::count)> valid_poses{};
+			        size_t n_poses = 0, n_valid = 0;
 			        for (auto & dp: pkt.device_poses)
 			        {
 				        bool ok;
@@ -1156,11 +1190,13 @@ void WivrnSession::impl::handle(fh::packets && packet)
 				                .orientation_valid = bool(dp.flags & wivrn::from_headset::orientation_valid) and q_ok,
 				                .position_valid = bool(dp.flags & wivrn::from_headset::position_valid) and pos_fin,
 				        };
-				        if (tp.orientation_valid)
-					        history[size_t(d)].add(tp);
+				        if (tp.orientation_valid and n_valid < valid_poses.size())
+					        valid_poses[n_valid++] = tp;
 				        if (n_poses < poses.size())
 					        poses[n_poses++] = tp;
 			        }
+			        if (n_valid > 0)
+				        history.push_all(std::span(valid_poses.data(), n_valid));
 			        {
 				        std::lock_guard lock(view_mutex);
 				        for (int i = 0; i < 2; ++i)
@@ -1285,8 +1321,7 @@ void WivrnSession::impl::run_connection(wivrn::TCP && tcp)
 		stream = std::move(strm);
 	}
 	clock.reset();
-	for (auto & h: history)
-		h.clear();
+	history.clear();
 	on_headset_info(hi);
 	is_connected = true;
 	if (listener)
@@ -1445,7 +1480,7 @@ void WivrnSession::impl::send_frame_eye(int eye, const Frame & f, uint64_t wire,
 			return; // dropped by the encoder
 		}
 
-		auto & vi = shard.view_info.emplace();
+		auto & vi = shard.view_info.emplace(video_sender.take_view());
 		vi.display_time = clock.to_headset(f.display_time);
 		for (int i = 0; i < 2; ++i)
 		{
@@ -1453,13 +1488,15 @@ void WivrnSession::impl::send_frame_eye(int eye, const Frame & f, uint64_t wire,
 			vi.fov[i] = to_xr(f.fov[i]);
 			if (f.foveation_shared[i] and not f.foveation_shared[i]->x.empty())
 			{
-				vi.foveation[i].x = f.foveation_shared[i]->x;
-				vi.foveation[i].y = f.foveation_shared[i]->y;
+				vi.foveation[i].x.assign(f.foveation_shared[i]->x.begin(), f.foveation_shared[i]->x.end());
+				vi.foveation[i].y.assign(f.foveation_shared[i]->y.begin(), f.foveation_shared[i]->y.end());
 			}
 			else
 			{
-				vi.foveation[i].x = f.foveation[i].x.empty() ? default_foveation[i].x : f.foveation[i].x;
-				vi.foveation[i].y = f.foveation[i].y.empty() ? default_foveation[i].y : f.foveation[i].y;
+				const auto & fx = f.foveation[i].x.empty() ? default_foveation[i].x : f.foveation[i].x;
+				const auto & fy = f.foveation[i].y.empty() ? default_foveation[i].y : f.foveation[i].y;
+				vi.foveation[i].x.assign(fx.begin(), fx.end());
+				vi.foveation[i].y.assign(fy.begin(), fy.end());
 			}
 		}
 		vi.alpha = false;
@@ -1697,9 +1734,7 @@ FrameTiming WivrnSession::next_frame_timing()
 
 std::optional<TrackedPose> WivrnSession::pose_at(Device d, ns t)
 {
-	if (d >= Device::count)
-		return std::nullopt;
-	return p->history[size_t(d)].at(t);
+	return p->history.at(d, t);
 }
 
 bool WivrnSession::views_at(ns t, std::array<Pose, 2> & pose, std::array<Fov, 2> & fov)

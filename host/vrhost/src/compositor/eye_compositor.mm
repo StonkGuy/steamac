@@ -478,16 +478,20 @@ struct EyeCompositor::impl
 	                        CVPixelBufferRef out[2], std::shared_ptr<const FoveationParams> params[2],
 	                        const ComposeFence & fence, AsyncDone done, AsyncDoneFn done_fn, void * done_ctx);
 
+	void drop_idle_entries_locked();
 	void drop_idle_entries();
+	id<MTLTexture> acquire_input_texture_locked(IOSurfaceRef surface, MTLPixelFormat fmt);
 	id<MTLTexture> acquire_input_texture(IOSurfaceRef surface, MTLPixelFormat fmt);
+	bool acquire_output_textures_locked(CVPixelBufferRef out, id<MTLTexture> __strong & luma,
+	                                    id<MTLTexture> __strong & chroma, CVMetalTextureRef planes[2],
+	                                    bool * fallback_out);
 	bool acquire_output_textures(CVPixelBufferRef out, id<MTLTexture> __strong & luma, id<MTLTexture> __strong & chroma,
 	                             CVMetalTextureRef planes[2]);
 	bool prepare_upscale(int e, MTLPixelFormat fmt, uint32_t w, uint32_t h);
 };
 
-void EyeCompositor::impl::drop_idle_entries()
+void EyeCompositor::impl::drop_idle_entries_locked()
 {
-	std::lock_guard l(cache_mutex);
 	for (auto & e: in_cache)
 		if (e.tex && frames - e.frame > kInputIdleFrames)
 			e = InEntry{};
@@ -499,14 +503,19 @@ void EyeCompositor::impl::drop_idle_entries()
 	}
 }
 
-id<MTLTexture> EyeCompositor::impl::acquire_input_texture(IOSurfaceRef surface, MTLPixelFormat fmt)
+void EyeCompositor::impl::drop_idle_entries()
+{
+	std::lock_guard l(cache_mutex);
+	drop_idle_entries_locked();
+}
+
+id<MTLTexture> EyeCompositor::impl::acquire_input_texture_locked(IOSurfaceRef surface, MTLPixelFormat fmt)
 {
 	uint32_t sw = uint32_t(IOSurfaceGetWidth(surface));
 	uint32_t sh = uint32_t(IOSurfaceGetHeight(surface));
 	IOSurfaceID sid = IOSurfaceGetID(surface);
 	if (sid != 0)
 	{
-		std::lock_guard l(cache_mutex);
 		uint64_t stamp = ++cache_stamp;
 		size_t lru = 0;
 		for (size_t i = 0; i < in_cache.size(); i++)
@@ -533,16 +542,29 @@ id<MTLTexture> EyeCompositor::impl::acquire_input_texture(IOSurfaceRef surface, 
 	return [dev newTextureWithDescriptor:d iosurface:surface plane:0];
 }
 
-bool EyeCompositor::impl::acquire_output_textures(CVPixelBufferRef out, id<MTLTexture> __strong & luma,
-                                                  id<MTLTexture> __strong & chroma, CVMetalTextureRef planes[2])
+id<MTLTexture> EyeCompositor::impl::acquire_input_texture(IOSurfaceRef surface, MTLPixelFormat fmt)
 {
+	IOSurfaceID sid = IOSurfaceGetID(surface);
+	if (sid != 0)
+	{
+		std::lock_guard l(cache_mutex);
+		return acquire_input_texture_locked(surface, fmt);
+	}
+	return acquire_input_texture_locked(surface, fmt);
+}
+
+bool EyeCompositor::impl::acquire_output_textures_locked(CVPixelBufferRef out, id<MTLTexture> __strong & luma,
+                                                         id<MTLTexture> __strong & chroma, CVMetalTextureRef planes[2],
+                                                         bool * fallback_out)
+{
+	if (fallback_out)
+		*fallback_out = false;
 	IOSurfaceRef os = CVPixelBufferGetIOSurface(out);
 	IOSurfaceID sid = os ? IOSurfaceGetID(os) : 0;
 	uint32_t lw = uint32_t(CVPixelBufferGetWidthOfPlane(out, 0));
 	uint32_t lh = uint32_t(CVPixelBufferGetHeightOfPlane(out, 0));
 	if (sid != 0)
 	{
-		std::lock_guard l(cache_mutex);
 		uint64_t stamp = ++cache_stamp;
 		size_t lru = 0;
 		for (size_t i = 0; i < out_cache.size(); i++)
@@ -579,11 +601,39 @@ bool EyeCompositor::impl::acquire_output_textures(CVPixelBufferRef out, id<MTLTe
 			return true;
 		}
 	}
+	else
+	{
+		out_stats.misses++;
+	}
+	if (fallback_out)
+	{
+		*fallback_out = true;
+		return true;
+	}
+	for (int pl = 0; pl < 2; pl++)
+	{
+		if (CVMetalTextureCacheCreateTextureFromImage(nullptr, cache, out, nullptr,
+		                                              pl ? MTLPixelFormatRG8Unorm : MTLPixelFormatR8Unorm,
+		                                              CVPixelBufferGetWidthOfPlane(out, pl),
+		                                              CVPixelBufferGetHeightOfPlane(out, pl), pl, &planes[pl]) != kCVReturnSuccess)
+			return false;
+	}
+	luma = CVMetalTextureGetTexture(planes[0]);
+	chroma = CVMetalTextureGetTexture(planes[1]);
+	return luma != nil && chroma != nil;
+}
+
+bool EyeCompositor::impl::acquire_output_textures(CVPixelBufferRef out, id<MTLTexture> __strong & luma,
+                                                  id<MTLTexture> __strong & chroma, CVMetalTextureRef planes[2])
+{
+	bool need_fallback = false;
+	bool res;
 	{
 		std::lock_guard l(cache_mutex);
-		if (sid == 0)
-			out_stats.misses++;
+		res = acquire_output_textures_locked(out, luma, chroma, planes, &need_fallback);
 	}
+	if (!res || !need_fallback)
+		return res;
 	for (int pl = 0; pl < 2; pl++)
 	{
 		if (CVMetalTextureCacheCreateTextureFromImage(nullptr, cache, out, nullptr,
@@ -831,12 +881,13 @@ void EyeCompositor::impl::compose_async_impl(const EyeSource src_in[2], const Ey
 		}
 		const bool sbs = (out[1] == nullptr);
 		frames++;
-		drop_idle_entries();
 
 		id<MTLTexture> in[2]{}, in_raw[2]{};
 		bool input_is_srgb[2]{};
 		EyeSource src[2] = {src_in[0], src_in[1]};
 		bool upscaling[2]{};
+		MTLPixelFormat raw_fmt[2]{}, fmt[2]{};
+		bool srgb[2]{};
 		bool ok = true;
 		const char * used = "";
 
@@ -847,52 +898,92 @@ void EyeCompositor::impl::compose_async_impl(const EyeSource src_in[2], const Ey
 				ok = false;
 				break;
 			}
-			MTLPixelFormat raw_fmt = (MTLPixelFormat)src[e].pixel_format;
-			bool srgb = is_8bit_srgb(raw_fmt) || ((src[e].srgb || opt.force_srgb) && is_8bit_rgba_bgra(raw_fmt));
-			MTLPixelFormat fmt = srgb ? srgb_view(raw_fmt) : raw_fmt;
-			in[e] = acquire_input_texture(src[e].surface, fmt);
-			if (!in[e])
-			{
-				ok = false;
-				break;
-			}
+			raw_fmt[e] = (MTLPixelFormat)src[e].pixel_format;
+			srgb[e] = is_8bit_srgb(raw_fmt[e]) || ((src[e].srgb || opt.force_srgb) && is_8bit_rgba_bgra(raw_fmt[e]));
+			fmt[e] = srgb[e] ? srgb_view(raw_fmt[e]) : raw_fmt[e];
 			upscaling[e] = opt.upscale_w > src[e].w && opt.upscale_h > src[e].h;
 			if (upscaling[e])
 			{
-				ok = prepare_upscale(e, fmt, src[e].w, src[e].h);
+				ok = prepare_upscale(e, fmt[e], src[e].w, src[e].h);
 				if (!ok)
 					break;
-			}
-			else
-			{
-				bool srgb8 = srgb && is_8bit_rgba_bgra(raw_fmt);
-				input_is_srgb[e] = srgb8;
-				in_raw[e] = srgb8 ? acquire_input_texture(src[e].surface, raw_unorm_view(raw_fmt)) : in[e];
-				ok = in_raw[e] != nil;
 			}
 		}
 
 		CVMetalTextureRef planes[2][2] = {};
 		id<MTLTexture> luma[2]{}, chroma[2]{};
+		bool need_fallback[2]{};
 		if (ok)
 		{
-			if (sbs)
+			std::lock_guard l(cache_mutex);
+			drop_idle_entries_locked();
+			for (int e = 0; e < 2 && ok; e++)
 			{
-				if (!acquire_output_textures(out[0], luma[0], chroma[0], planes[0]))
-					ok = false;
-				else
+				in[e] = acquire_input_texture_locked(src[e].surface, fmt[e]);
+				if (!in[e])
 				{
-					luma[1] = luma[0];
-					chroma[1] = chroma[0];
+					ok = false;
+					break;
+				}
+				if (!upscaling[e])
+				{
+					bool srgb8 = srgb[e] && is_8bit_rgba_bgra(raw_fmt[e]);
+					input_is_srgb[e] = srgb8;
+					in_raw[e] = srgb8 ? acquire_input_texture_locked(src[e].surface, raw_unorm_view(raw_fmt[e])) : in[e];
+					ok = in_raw[e] != nil;
 				}
 			}
-			else
+			if (ok)
 			{
-				for (int e = 0; e < 2 && ok; e++)
+				if (sbs)
 				{
-					if (!acquire_output_textures(out[e], luma[e], chroma[e], planes[e]))
+					if (!acquire_output_textures_locked(out[0], luma[0], chroma[0], planes[0], &need_fallback[0]))
 						ok = false;
+					else if (!need_fallback[0])
+					{
+						luma[1] = luma[0];
+						chroma[1] = chroma[0];
+					}
 				}
+				else
+				{
+					for (int e = 0; e < 2 && ok; e++)
+					{
+						if (!acquire_output_textures_locked(out[e], luma[e], chroma[e], planes[e], &need_fallback[e]))
+							ok = false;
+					}
+				}
+			}
+		}
+		if (ok && (need_fallback[0] || (!sbs && need_fallback[1])))
+		{
+			int count = sbs ? 1 : 2;
+			for (int e = 0; e < count && ok; e++)
+			{
+				if (!need_fallback[e])
+					continue;
+				for (int pl = 0; pl < 2; pl++)
+				{
+					if (CVMetalTextureCacheCreateTextureFromImage(nullptr, cache, out[e], nullptr,
+					                                              pl ? MTLPixelFormatRG8Unorm : MTLPixelFormatR8Unorm,
+					                                              CVPixelBufferGetWidthOfPlane(out[e], pl),
+					                                              CVPixelBufferGetHeightOfPlane(out[e], pl), pl, &planes[e][pl]) != kCVReturnSuccess)
+					{
+						ok = false;
+						break;
+					}
+				}
+				if (ok)
+				{
+					luma[e] = CVMetalTextureGetTexture(planes[e][0]);
+					chroma[e] = CVMetalTextureGetTexture(planes[e][1]);
+					ok = luma[e] != nil && chroma[e] != nil;
+				}
+			}
+			if (ok && sbs)
+			{
+				luma[1] = luma[0];
+				chroma[1] = chroma[0];
 			}
 		}
 

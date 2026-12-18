@@ -344,9 +344,10 @@ struct VdSession::impl
 
 	std::mutex pace_mutex;
 	ns next_wake = 0;
+	std::atomic<ns> last_tracking_ns{0};
 	uint64_t frame_id = 0;
 
-	std::array<PoseHistory, size_t(Device::count)> history;
+	PoseHistorySet history;
 	// VD-FACT(clock): FrameMetadata.frame_index echoes the tracking sample's index the frame was rendered with.
 	std::mutex index_mutex;
 	int32_t last_tracking_index = 0;
@@ -722,7 +723,8 @@ struct VdSession::impl
 			// which is seconds of video at Wi-Fi rates (measured: sample -> frame p50 32 ms growing to 1.3 s after
 			// ~15 min at a 100 Mbit/s link). With a small buffer the backlog stays in our one-frame queue, where
 			// submit() skips frames instead (latency stays ~1-2 frames).
-			int buf = int(std::clamp<uint64_t>(uint64_t(cfg.bitrate_bps) / 8 * 30 / 1000, 128 << 10, 1 << 20));
+			uint64_t idr_budget = std::max<uint64_t>(uint64_t(cfg.bitrate_bps) / 8 / 20, 256ull << 10);
+			int buf = int(std::clamp<uint64_t>(std::max<uint64_t>(512ull << 10, 2 * idr_budget), 512 << 10, 2 << 20));
 			setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &buf, sizeof buf);
 		}
 		auto chan = std::make_shared<Channel>(fd);
@@ -834,8 +836,7 @@ struct VdSession::impl
 		}
 		else if (was and not now_connected)
 		{
-			for (auto & hist: history)
-				hist.clear();
+			history.clear();
 			{
 				std::lock_guard lock(index_mutex);
 				have_latest = false;
@@ -1242,8 +1243,8 @@ struct VdSession::impl
 		        ctl(Device::right_grip, 1),
 		        ctl(Device::right_aim, 1),
 		};
-		for (auto & p: poses)
-			history[size_t(p.device)].add(p);
+		history.push_all(poses);
+		last_tracking_ns.store(t, std::memory_order_release);
 		{
 			// the sample's index and its poses change together: a frame names exactly the sample it rendered
 			std::lock_guard lock(index_mutex);
@@ -1404,21 +1405,48 @@ std::optional<HeadsetInfo> VdSession::headset() const
 
 FrameTiming VdSession::next_frame_timing()
 {
+	return next_frame_timing(false);
+}
+
+FrameTiming VdSession::next_frame_timing(bool immediate)
+{
 	ns period = ns(1e9 / p->refresh.load());
 	uint32_t d = p->divisor;
+	ns step = d * period;
 	ns wake;
 	uint64_t id;
 	{
 		std::lock_guard lock(p->pace_mutex);
 		ns now = now_ns();
-		if (p->next_wake == 0 or now - p->next_wake > d * period)
-			p->next_wake = now; // first frame, or the producer fell behind: restart the grid
+		if (p->next_wake == 0 or immediate or now - p->next_wake > step)
+		{
+			p->next_wake = now; // first frame, late AdaptiveRelease wakeup, or producer behind: emit immediately
+		}
+		else if (ns trk_t = p->last_tracking_ns.load(std::memory_order_acquire);
+		         trk_t > 0 and period > 0 and now - trk_t < 4 * step)
+		{
+			// Low-pass PLL anchoring wake_up ~1 ms after Quest FrameData arrival so pose_at reads the fresh sample
+			ns diff = (p->next_wake - trk_t) % period;
+			if (diff < 0)
+				diff += period;
+			if (diff > period / 2)
+				diff -= period;
+			constexpr ns kTargetLead = 1'000'000;
+			ns err = kTargetLead - diff;
+			ns corr = std::clamp(err / 8, -ns(500'000), ns(500'000));
+			p->next_wake += corr;
+			if (p->next_wake < now)
+				p->next_wake = now;
+		}
 		wake = p->next_wake;
-		p->next_wake += d * period;
+		p->next_wake += step;
 		id = ++p->frame_id;
 	}
-	if (ns now = now_ns(); wake > now)
-		std::this_thread::sleep_for(std::chrono::nanoseconds(wake - now));
+	if (not immediate)
+	{
+		if (ns now = now_ns(); wake > now)
+			std::this_thread::sleep_for(std::chrono::nanoseconds(wake - now));
+	}
 	// the caller samples the poses for this frame now (VrPipeline::frame_clock): remember the tracking sample
 	p->remember_view(id, wake + p->cfg.latency_ns);
 	return {.wake_up = wake, .predicted_display = wake + p->cfg.latency_ns, .frame_id = id, .display_period = period, .render_divisor = d};

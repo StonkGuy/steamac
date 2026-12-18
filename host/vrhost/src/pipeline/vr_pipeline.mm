@@ -25,6 +25,10 @@ SessionEncoderSink::SessionEncoderSink(VrSession & session, uint32_t w, uint32_t
         encode_ns_to(encode_ns_to),
         sbs(sbs)
 {
+	NSDictionary * poolAttrs = @{
+		(id)kCVPixelBufferPoolMinimumBufferCountKey: @(sbs ? 4 : 6),
+		(id)kCVPixelBufferPoolMaximumBufferAgeKey: @(30.0),
+	};
 	NSDictionary * attrs = @{
 		(id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange),
 		(id)kCVPixelBufferWidthKey: @(sbs ? w * 2 : w),
@@ -32,7 +36,7 @@ SessionEncoderSink::SessionEncoderSink(VrSession & session, uint32_t w, uint32_t
 		(id)kCVPixelBufferIOSurfacePropertiesKey: @{},
 		(id)kCVPixelBufferMetalCompatibilityKey: @YES,
 	};
-	if (CVPixelBufferPoolCreate(nullptr, nullptr, (__bridge CFDictionaryRef)attrs, &pool) != kCVReturnSuccess)
+	if (CVPixelBufferPoolCreate(nullptr, (__bridge CFDictionaryRef)poolAttrs, (__bridge CFDictionaryRef)attrs, &pool) != kCVReturnSuccess)
 		throw std::runtime_error("CVPixelBufferPoolCreate failed");
 	worker = std::thread([this] { run(); });
 }
@@ -417,9 +421,10 @@ void VrPipeline::frame_clock()
 			std::this_thread::sleep_for(std::chrono::milliseconds(20));
 			continue;
 		}
+		bool held = false;
 		if (in_flight.enabled())
-			in_flight.wait(issued, ns(1e9 / std::max(refresh.load(), 1.0f)), now_ns());
-		FrameTiming t = session.next_frame_timing();
+			in_flight.wait(issued, ns(1e9 / std::max(refresh.load(), 1.0f)), now_ns(), &held);
+		FrameTiming t = session.next_frame_timing(held);
 		issued = t.frame_id;
 		vrl_timing tm{};
 		tm.h = {VRL_TIMING, sizeof tm};

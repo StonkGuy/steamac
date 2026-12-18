@@ -26,6 +26,8 @@ typedef int32_t NTSTATUS;
 
 #define INLINE_IN_MAX (256u << 10) /* larger inputs go through an arena staging block */
 #define INLINE_OUT_MAX (48u << 10) /* reply-slot budget for outputs */
+#define ASYNC_STAGE_MAX (8u << 20)
+#define ASYNC_STAGE_INFLIGHT_CAP (48u << 20)
 
 static int wmtr_log_level = 1;
 /* WMTR_CLIENT_HANDLES=0 turns off client-assigned handles (wmtr_proto.h): pool and encoder creations wait for
@@ -72,8 +74,10 @@ struct range { uint64_t off, size; };
 struct arena_free { struct range *r; int n, cap; };
 static struct arena_blob blobs[WMTR_MAX_BLOBS];
 static struct arena_free blob_free[WMTR_MAX_BLOBS];
+static uint32_t blob_pinned[WMTR_MAX_BLOBS];
 static uint32_t nblobs = 1; /* blob 0 is the ring */
 static pthread_mutex_t arena_lock = PTHREAD_MUTEX_INITIALIZER;
+static _Atomic uint64_t async_stage_inflight;
 /* Trim after a peak: a blob with no live range is "idle". Idle blobs beyond a warm reserve
  * (WMTR_ARENA_KEEP_MB, default 48) that stay idle for WMTR_ARENA_TRIM_MS (default 1000) go back
  * to the host (transport release_blob), so the Mac stops paying for them. Idle staging blobs
@@ -211,19 +215,28 @@ arena_advise_free(void *addr, uint64_t size) {
 #endif
 }
 
-/* returns a range to blob `b`; a blob whose whole size is free becomes idle */
+/* returns a range to blob `b`; a blob whose whole size is free becomes idle.
+ * When `adv_out` is non-NULL and the range crosses 64 KiB via coalescing, returns the
+ * coalesced range in `*adv_out` (without leaving it in `blob_free`) so caller can madvise
+ * outside `arena_lock` and re-insert afterwards. */
 static void
-arena_put_locked(uint32_t b, uint64_t off, uint64_t size) {
+arena_put_locked(uint32_t b, uint64_t off, uint64_t size, int pre_advised, struct range *adv_out) {
   if (!size) return;
   struct arena_free *f = &blob_free[b];
   uint64_t prev_max = 0;
   int idx = range_add(f, off, size, &prev_max);
-  if (blobs[b].base && f->r[idx].size >= (64u << 10)) {
-    /* Advise contiguous freed >= 64 KiB subranges once upon crossing the threshold, or for newly freed large chunks */
-    if (prev_max < (64u << 10))
+  if (!pre_advised && blobs[b].base && f->r[idx].size >= (64u << 10)) {
+    if (prev_max < (64u << 10)) {
+      if (adv_out) {
+        *adv_out = f->r[idx];
+        memmove(&f->r[idx], &f->r[idx + 1], (f->n - idx - 1) * sizeof(*f->r));
+        f->n--;
+        return;
+      }
       arena_advise_free(blobs[b].base + f->r[idx].off, f->r[idx].size);
-    else if (size >= (64u << 10))
+    } else if (size >= (64u << 10) && !adv_out) {
       arena_advise_free(blobs[b].base + off, size);
+    }
   }
   if (!blob_idle_since[b] && f->n == 1 && f->r[0].off == 0 && f->r[0].size == blobs[b].size) {
     blob_idle_since[b] = arena_keep_bytes == UINT64_MAX ? 1 : now_ns();
@@ -235,12 +248,43 @@ arena_put_locked(uint32_t b, uint64_t off, uint64_t size) {
 
 static void
 drain_host_frees_locked(void) {
-  uint64_t h = __atomic_load_n(&R->free_head, __ATOMIC_ACQUIRE), t = __atomic_load_n(&R->free_tail, __ATOMIC_RELAXED);
-  for (; t < h; t++) {
-    struct wmtr_free_entry e = R->free_ring[t % WMTR_FREE_RING];
-    if (e.blob && e.blob < nblobs && blobs[e.blob].base) arena_put_locked(e.blob, e.offset, e.size);
+  for (;;) {
+    uint64_t h = __atomic_load_n(&R->free_head, __ATOMIC_ACQUIRE), t = __atomic_load_n(&R->free_tail, __ATOMIC_RELAXED);
+    if (t >= h) break;
+    struct wmtr_free_entry batch[64];
+    int nb = 0, need_advise = 0;
+    for (; t < h && nb < 64; t++) {
+      struct wmtr_free_entry e = R->free_ring[t % WMTR_FREE_RING];
+      if (!e.blob || e.blob >= nblobs || !blobs[e.blob].base || !e.size) continue;
+      if (blob_kind[e.blob] == BLOB_KIND_STAGE)
+        atomic_fetch_sub_explicit(&async_stage_inflight, e.size, memory_order_relaxed);
+      if (e.size >= (64u << 10)) {
+        blob_pinned[e.blob]++;
+        need_advise = 1;
+        batch[nb++] = e;
+      } else {
+        struct range adv = {0, 0};
+        arena_put_locked(e.blob, e.offset, e.size, 0, &adv);
+        if (adv.size >= (64u << 10)) {
+          blob_pinned[e.blob]++;
+          need_advise = 1;
+          batch[nb++] = (struct wmtr_free_entry){e.blob, (uint32_t)adv.off, (uint32_t)adv.size, 0};
+        }
+      }
+    }
+    __atomic_store_n(&R->free_tail, t, __ATOMIC_RELEASE);
+    if (!need_advise) continue;
+    uint8_t *adv_ptrs[64];
+    for (int i = 0; i < nb; i++) adv_ptrs[i] = blobs[batch[i].blob].base + batch[i].offset;
+    pthread_mutex_unlock(&arena_lock);
+    for (int i = 0; i < nb; i++) arena_advise_free(adv_ptrs[i], batch[i].size);
+    pthread_mutex_lock(&arena_lock);
+    for (int i = 0; i < nb; i++) {
+      uint32_t b = batch[i].blob;
+      if (blob_pinned[b]) blob_pinned[b]--;
+      if (blobs[b].base) arena_put_locked(b, batch[i].offset, batch[i].size, 1, NULL);
+    }
   }
-  __atomic_store_n(&R->free_tail, t, __ATOMIC_RELEASE);
 }
 
 static uint64_t
@@ -277,7 +321,7 @@ arena_trim_locked(void) {
       if (idle_all <= arena_keep_bytes && idle_stage <= stage_keep) break;
       continue;
     }
-    if (!blob_idle_since[b]) continue;
+    if (blob_pinned[b] || !blob_idle_since[b]) continue;
     uint64_t age = now - blob_idle_since[b];
     if (!((over_stage && age >= stage_trim_ns) || (over_total && age >= arena_trim_ns))) continue;
     uint64_t size = blobs[b].size;
@@ -343,7 +387,31 @@ arena_free(uint32_t blob, uint32_t off, uint64_t size) {
   size = (size + WMTR_PAGE - 1) & ~(uint64_t)(WMTR_PAGE - 1);
   pthread_mutex_lock(&arena_lock);
   if (blob >= nblobs || !blobs[blob].base) { pthread_mutex_unlock(&arena_lock); return; }
-  arena_put_locked(blob, off, size);
+  if (size >= (64u << 10)) {
+    uint8_t *addr = blobs[blob].base + off;
+    blob_pinned[blob]++;
+    pthread_mutex_unlock(&arena_lock);
+    arena_advise_free(addr, size);
+    pthread_mutex_lock(&arena_lock);
+    if (blob_pinned[blob]) blob_pinned[blob]--;
+    if (blobs[blob].base) {
+      arena_put_locked(blob, off, size, 1, NULL);
+      arena_trim_locked();
+    }
+    pthread_mutex_unlock(&arena_lock);
+    return;
+  }
+  struct range adv = {0, 0};
+  arena_put_locked(blob, off, size, 0, &adv);
+  if (adv.size >= (64u << 10)) {
+    uint8_t *addr = blobs[blob].base + adv.off;
+    blob_pinned[blob]++;
+    pthread_mutex_unlock(&arena_lock);
+    arena_advise_free(addr, adv.size);
+    pthread_mutex_lock(&arena_lock);
+    if (blob_pinned[blob]) blob_pinned[blob]--;
+    if (blobs[blob].base) arena_put_locked(blob, adv.off, adv.size, 1, NULL);
+  }
   arena_trim_locked();
   pthread_mutex_unlock(&arena_lock);
 }
@@ -366,7 +434,7 @@ arena_maintain(void) {
 #define MAX_OUT 32
 #define MAX_STAGE 8
 struct out_dst { void *dst; uint32_t size; uint8_t *arena; /* non-NULL: output landed in arena */ };
-struct stage { uint32_t blob, off; uint64_t size; };
+struct stage { uint32_t blob, off, field_off; uint64_t size, aligned_size; };
 struct builder {
   uint8_t *buf; uint32_t cap, len; /* payload */
   uint32_t params_size;
@@ -432,11 +500,18 @@ b_in(uint32_t field_off, const void *src, uint64_t size) {
   if (!src) { uint64_t z = 0; memcpy(B.buf + field_off, &z, 8); return UINT32_MAX; }
   if (size > INLINE_IN_MAX && B.n_stage < MAX_STAGE) {
     uint32_t blob, off;
+    uint64_t rounded = (size + WMTR_PAGE - 1) & ~(uint64_t)(WMTR_PAGE - 1);
     uint8_t *p = arena_alloc(size, &blob, &off, 0, BLOB_KIND_STAGE);
     if (p) {
       memcpy(p, src, size);
-      B.stages[B.n_stage++] = (struct stage){blob, off, size};
-      B.force_sync = 1;
+      B.stages[B.n_stage++] = (struct stage){blob, off, field_off, size, rounded};
+      if (size > ASYNC_STAGE_MAX) {
+        B.force_sync = 1;
+      } else if (atomic_load_explicit(&async_stage_inflight, memory_order_relaxed) + rounded > ASYNC_STAGE_INFLIGHT_CAP) {
+        arena_maintain();
+        if (atomic_load_explicit(&async_stage_inflight, memory_order_relaxed) + rounded > ASYNC_STAGE_INFLIGHT_CAP)
+          B.force_sync = 1;
+      }
       b_reloc(field_off, WMTR_REF_ARENA | ((uint64_t)blob << 32) | off);
       return UINT32_MAX;
     }
@@ -459,7 +534,8 @@ b_out(uint32_t field_off, void *dst, uint64_t size, int inout) {
     uint8_t *p = (B.n_stage < MAX_STAGE) ? arena_alloc(size, &blob, &off, 0, BLOB_KIND_STAGE) : NULL;
     if (!p) { B.error = 1; return; }
     if (inout) memcpy(p, dst, size);
-    B.stages[B.n_stage++] = (struct stage){blob, off, size};
+    B.stages[B.n_stage++] = (struct stage){blob, off, field_off, size,
+                                           (size + WMTR_PAGE - 1) & ~(uint64_t)(WMTR_PAGE - 1)};
     B.dsts[B.n_out] = (struct out_dst){dst, (uint32_t)size, p};
     B.outs[B.n_out++] = (struct wmtr_out){0, 0}; /* not copied through the slot */
     b_reloc(field_off, WMTR_REF_ARENA | ((uint64_t)blob << 32) | off);
@@ -531,6 +607,7 @@ is_batchable_async(uint16_t call, uint16_t extra_flags) {
   switch (call) {
   case 30: case 31: case 32:
     return client_handles && (extra_flags & WMTR_F_CLIENT_HANDLE);
+  case 17: case 102:
   case 33:
   case 36: case 37: case 38:
   case 58: case 59:
@@ -609,6 +686,17 @@ send_built_flags_aux(uint16_t call, uint16_t extra_flags, void *params, uint32_t
   int sync = 0;
   if (B.error) { LOG(0, "call %u: request too complex\n", call); b_free_stages(); return STATUS_UNSUCCESSFUL; }
   sync |= B.force_sync;
+  uint64_t async_stage_bytes = 0;
+  if (!sync && B.n_stage > 0) {
+    if ((extra_flags & WMTR_F_CONTROL) || call == 18 || B.n_out > 0 || B.n_stage > MAX_OUT) {
+      sync = 1;
+    } else {
+      for (int i = 0; i < B.n_stage; i++) {
+        B.outs[B.n_out++] = (struct wmtr_out){B.stages[i].field_off, (uint32_t)B.stages[i].aligned_size};
+        async_stage_bytes += B.stages[i].aligned_size;
+      }
+    }
+  }
   int slot = my_slot(); /* async requests carry it too: the host keeps per-thread autorelease state */
   struct wmtr_req_ext hdr = {0};
   hdr.h.call = call;
@@ -624,8 +712,12 @@ send_built_flags_aux(uint16_t call, uint16_t extra_flags, void *params, uint32_t
   uint32_t total = WMTR_ALIGN8(poff + B.len);
   hdr.h.size = total;
   if (total > WMTR_RING_BYTES / 2) { LOG(0, "call %u: request %u bytes too large\n", call, total); b_free_stages(); return STATUS_UNSUCCESSFUL; }
+  if (!sync && async_stage_bytes) {
+    atomic_fetch_add_explicit(&async_stage_inflight, async_stage_bytes, memory_order_relaxed);
+    B.n_stage = 0;
+  }
 
-  if (!sync && is_batchable_async(call, extra_flags) && total <= ASYNC_BATCH_CAP) {
+  if (!sync && !async_stage_bytes && is_batchable_async(call, extra_flags) && total <= ASYNC_BATCH_CAP) {
     if (AB.len + total > ASYNC_BATCH_CAP) batch_flush();
     uint8_t *bdst = AB.buf + AB.len;
     uint32_t hdr_end = (uint32_t)(sizeof hdr + 4u * B.n_reloc + sizeof(struct wmtr_out) * B.n_out);
@@ -853,7 +945,28 @@ static struct drawable_ent drawable_tex[DRAWABLE_N]; /* drawable -> texture/laye
 #define LAYER_PROPS_N 16
 struct layer_prop_ent { uint64_t layer; uint32_t w, h, fmt; int valid; };
 static struct layer_prop_ent layer_props[LAYER_PROPS_N];
+static _Atomic uint32_t layer_props_count;
+static _Atomic uint64_t layer_props_bloom;
 static pthread_mutex_t cache_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static inline uint64_t
+layer_bloom_bit(uint64_t layer) {
+  return layer ? (1ull << (((uint32_t)((layer >> 4) * 0x9E3779B1u)) & 63u)) : 0ull;
+}
+
+static void
+layer_props_sync_meta_locked(void) {
+  uint32_t cnt = 0;
+  uint64_t bloom = 0;
+  for (int i = 0; i < LAYER_PROPS_N; i++) {
+    if (layer_props[i].layer) {
+      cnt++;
+      bloom |= layer_bloom_bit(layer_props[i].layer);
+    }
+  }
+  atomic_store_explicit(&layer_props_bloom, bloom, memory_order_release);
+  atomic_store_explicit(&layer_props_count, cnt, memory_order_release);
+}
 
 static inline struct drawable_ent *
 drawable_slot(obj_handle_t d) {
@@ -895,6 +1008,7 @@ layer_props_set(uint64_t layer, uint32_t w, uint32_t h, uint32_t fmt) {
   for (int i = 0; i < LAYER_PROPS_N; i++) {
     if (layer_props[i].layer == layer) {
       layer_props[i] = (struct layer_prop_ent){layer, w, h, fmt, w && h};
+      layer_props_sync_meta_locked();
       pthread_mutex_unlock(&cache_lock);
       return;
     }
@@ -902,6 +1016,7 @@ layer_props_set(uint64_t layer, uint32_t w, uint32_t h, uint32_t fmt) {
   }
   int slot = empty >= 0 ? empty : (int)(layer % LAYER_PROPS_N);
   layer_props[slot] = (struct layer_prop_ent){layer, w, h, fmt, w && h};
+  layer_props_sync_meta_locked();
   pthread_mutex_unlock(&cache_lock);
 }
 
@@ -989,15 +1104,23 @@ cache_forget(obj_handle_t h) {
   struct dims_ent *e = dims_slot(h);
   struct tex_fmt_ent *fe = tex_fmt_slot(h);
   struct drawable_ent *de = drawable_slot(h);
+  int lp_hit = atomic_load_explicit(&layer_props_count, memory_order_acquire) &&
+               (atomic_load_explicit(&layer_props_bloom, memory_order_acquire) & layer_bloom_bit(h));
+  int hit = (atomic_load_explicit(&e->h, memory_order_relaxed) == h) ||
+            (atomic_load_explicit(&fe->h, memory_order_relaxed) == h) ||
+            (atomic_load_explicit(&de->d, memory_order_relaxed) == h) || lp_hit;
   int dev = 0;
   for (int i = 0; i < ALIGN_DEVS; i++) dev |= atomic_load_explicit(&align_dev[i], memory_order_relaxed) == h;
+  if (!hit && !dev) return;
   int lp = 0;
   pthread_mutex_lock(&cache_lock);
   if (atomic_load_explicit(&e->h, memory_order_relaxed) == h) { atomic_store_explicit(&e->h, 0, memory_order_relaxed); e->w = e->ht = 0; }
   if (atomic_load_explicit(&fe->h, memory_order_relaxed) == h) { atomic_store_explicit(&fe->h, 0, memory_order_relaxed); fe->fmt = 0; }
   if (atomic_load_explicit(&de->d, memory_order_relaxed) == h) { atomic_store_explicit(&de->d, 0, memory_order_relaxed); de->tex = 0; de->layer = 0; }
-  for (int i = 0; i < LAYER_PROPS_N; i++) if (layer_props[i].layer == h) { layer_props[i].valid = 0; layer_props[i].layer = 0; lp = 1; }
-  (void)lp;
+  if (atomic_load_explicit(&layer_props_count, memory_order_relaxed)) {
+    for (int i = 0; i < LAYER_PROPS_N; i++) if (layer_props[i].layer == h) { layer_props[i].valid = 0; layer_props[i].layer = 0; lp = 1; }
+    if (lp) layer_props_sync_meta_locked();
+  }
   if (dev) {
     for (int i = 0; i < ALIGN_N; i++) if (align_cache[i].dev == h) align_cache[i].dev = 0;
     for (int i = 0; i < ALIGN_DEVS; i++) if (atomic_load_explicit(&align_dev[i], memory_order_relaxed) == h) atomic_store_explicit(&align_dev[i], 0, memory_order_relaxed);

@@ -1258,11 +1258,19 @@ int main(void) {
       wmtr_host_get_stats(H, &s1);
       CHECK(display_asked - host_side == (on ? 0 : 100) && s1.sync_requests - s0.sync_requests == (on ? 0u : 100u),
             "100 display questions: %d reached the host, %llu round trips", display_asked - host_side, s1.sync_requests - s0.sync_requests);
-      /* the display changes: the next present publishes it */
+      /* display_publish is throttled to >= 500ms on the same layer unless invalidated */
+      host_side = display_asked;
       display_now = 8;
       present.handle = (obj_handle_t)[q commandBuffer];
       present.arg = (obj_handle_t)drawable; remote(48, &present); remote(39, &flush);
-      CHECK(ASK(layer) == 0 && ANSWER(8u, layer), "display setting after a change: version %llu", dq.version);
+      CHECK(display_asked == host_side, "display_publish throttled within 500ms: asked %d != %d", display_asked, host_side);
+      CHECK(ASK(layer) == 0 && ANSWER(on ? 3u : 8u, layer), "display setting within 500ms: version %llu", dq.version);
+      if (!on) host_side = display_asked;
+      usleep(510000);
+      present.handle = (obj_handle_t)[q commandBuffer];
+      present.arg = (obj_handle_t)drawable; remote(48, &present); remote(39, &flush);
+      CHECK(display_asked == host_side + 1, "display_publish refreshed after 500ms: asked %d != %d", display_asked, host_side + 1);
+      CHECK(ASK(layer) == 0 && ANSWER(8u, layer), "display setting after 500ms: version %llu", dq.version);
       /* WMTUpdateDisplaySetting changes it at once: the client asks the host until the next present */
       struct WMTHDRMetadata um = {0};
       struct unixcall_update_display_setting upd = {.display_id = 1, .colorspace = (enum WMTColorSpace)1, .hdr_metadata = {&um}};

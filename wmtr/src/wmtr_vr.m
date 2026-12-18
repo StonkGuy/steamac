@@ -184,6 +184,8 @@ struct wmtr_vr {
   pthread_mutex_t submit_lock;
   /* newest host state for the guest's polls; under `lock` (the reader thread and the executor both drain) */
   pthread_mutex_t lock;
+  pthread_cond_t timing_cond;
+  int stopping;
   pthread_t reader;
   _Atomic int quit;
   struct vrl_state state;
@@ -462,6 +464,7 @@ drain_releases(struct wmtr_vr *vr) {
     uint64_t val;
   } rel_sigs[32];
   int n_rel_sigs = 0;
+  int wake_timing = 0;
 
   pthread_mutex_lock(&vr->lock);
   union {
@@ -504,16 +507,17 @@ drain_releases(struct wmtr_vr *vr) {
     case VRL_STATE:
       if (n == sizeof u.s) {
         vr->state = u.s;
-        if (!u.s.connected) vr->poll_valid = 0;
+        if (!u.s.connected) { vr->poll_valid = 0; vr->timing.frame_id = 0; wake_timing = 1; }
         atomic_store(&vr->have_state, 1);
       }
       break;
-    case VRL_TIMING: if (n == sizeof u.t) vr->timing = u.t; break;
+    case VRL_TIMING: if (n == sizeof u.t) { vr->timing = u.t; wake_timing = 1; } break;
     case VRL_POSES: if (n == sizeof u.p) vr->poses = u.p; break;
     case VRL_INPUT: if (n == sizeof u.i) vr->input = u.i; break;
     default: break;
     }
   }
+  if (wake_timing) pthread_cond_broadcast(&vr->timing_cond);
   pthread_mutex_unlock(&vr->lock);
 
   for (int i = 0; i < n_rel_sigs; i++) {
@@ -529,6 +533,7 @@ static void *
 reader_main(void *arg) {
   struct wmtr_vr *vr = arg;
   pthread_setname_np("wmtr-vr-link");
+  pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
   while (!atomic_load(&vr->quit)) {
     struct pollfd pf = {vr->fd, POLLIN, 0};
     int r = poll(&pf, 1, 100);
@@ -582,6 +587,60 @@ fill_view(const struct vrl_state *st, float fov[2][4], float *ipd) {
   *ipd = st->ipd_m;
 }
 
+static void
+build_frame_rep_locked(struct wmtr_vr *vr, int connected, const struct vrl_state *st, uint64_t last, int64_t now,
+                       struct svr_frame_rep *r) {
+  float hz = vr && vr->timing.refresh_hz > 0 ? vr->timing.refresh_hz : st && st->refresh_hz > 0 ? st->refresh_hz : 90.0f;
+  int64_t period = (int64_t)(1e9f / hz);
+  int64_t render_period = vr && vr->timing.render_divisor > 1 ? period * vr->timing.render_divisor : period;
+  uint64_t f;
+  int64_t wake, disp;
+  if (vr) {
+    uint64_t hid = vr->timing.frame_id;
+    int64_t hw = vr->timing.wake_up;
+    int64_t win = 4 * period > WMTR_VR_PACER_LIVE_NS ? 4 * period : WMTR_VR_PACER_LIVE_NS;
+    int live = hid && hw > now - win;
+    int fresh = hid && hid != vr->cadence.host_last && hw > now - 4 * period;
+    if (live && !fresh && vr->poll_valid && vr->poll_guest == last && vr->poll_host == hid) {
+      /* Repeated poll while awaiting the live pacer's next frame: do NOT push c->last_wake out by another period. */
+      f = vr->poll_id;
+      wake = vr->poll_wake > now ? vr->poll_wake : now;
+      disp = vr->poll_disp + (wake - vr->poll_wake);
+      r->flags = SVR_FRAME_PACER_LIVE;
+    } else {
+      r->flags = wmtr_vr_frame_cadence(&vr->cadence, hid, hw, vr->timing.predicted_display, last, now,
+                                       period, render_period, &f, &wake, &disp);
+      if ((r->flags & WMTR_VR_FRAME_PACER_LIVE) && !(r->flags & WMTR_VR_FRAME_FROM_PACER)) {
+        vr->poll_valid = 1;
+        vr->poll_guest = last;
+        vr->poll_host = hid;
+        vr->poll_id = f;
+        vr->poll_wake = wake;
+        vr->poll_disp = disp;
+      } else {
+        vr->poll_valid = 0;
+      }
+    }
+  } else {
+    struct wmtr_vr_cadence none = {0};
+    r->flags = wmtr_vr_frame_cadence(&none, 0, 0, 0, last, now, period, render_period, &f, &wake, &disp);
+  }
+  r->frame_id = f; r->host_now = now; r->wake_up = wake; r->predicted_display = disp;
+  r->refresh_hz = hz;
+  r->connected = connected;
+  if (st) r->profile = st->profile, fill_view(st, r->fov, &r->ipd_m);
+  if (vr && vr->poses.time) {
+    memcpy(r->pose, vr->poses.pose, sizeof r->pose);
+    r->pose_time = vr->poses.time;
+  } else {
+    r->pose_time = disp;
+  }
+  if (vr && vr->input.time) {
+    memcpy(r->input, vr->input.value, sizeof r->input);
+    if (vr->input.profile) r->profile = vr->input.profile;
+  }
+}
+
 static int
 query_locked(struct wmtr_vr *vr, void *buf, uint32_t size) {
   struct svr_hdr *q = buf;
@@ -598,6 +657,7 @@ query_locked(struct wmtr_vr *vr, void *buf, uint32_t size) {
     struct svr_hello_rep r = {.h = {SVR_HELLO, sizeof r}};
     r.version = SVR_VERSION;
     r.connected = connected;
+    r.flags = vr ? SVR_HELLO_CAP_WAIT_FRAME : 0u;
     if (st) {
       r.eye_width = st->eye_width, r.eye_height = st->eye_height, r.refresh_hz = st->refresh_hz, r.profile = st->profile;
       fill_view(st, r.fov, &r.ipd_m);
@@ -611,56 +671,41 @@ query_locked(struct wmtr_vr *vr, void *buf, uint32_t size) {
     if (q->size != sizeof(struct svr_frame_req) || size < sizeof(struct svr_frame_rep)) return STATUS_INVALID_PARAMETER;
     uint64_t last = ((struct svr_frame_req *)buf)->last_frame_id;
     struct svr_frame_rep r = {.h = {SVR_FRAME, sizeof r}};
+    build_frame_rep_locked(vr, connected, st, last, now_ns(), &r);
+    memcpy(buf, &r, sizeof r);
+    return STATUS_SUCCESS;
+  }
+  case SVR_WAIT_FRAME: {
+    if (q->size != sizeof(struct svr_wait_frame_req) || size < sizeof(struct svr_frame_rep)) return STATUS_INVALID_PARAMETER;
+    const struct svr_wait_frame_req *wr = buf;
+    uint64_t last = wr->last_frame_id;
+    uint64_t timeout_ns = wr->timeout_ns;
+    if (timeout_ns > 150000000ull) timeout_ns = 150000000ull;
     int64_t now = now_ns();
-    float hz = vr && vr->timing.refresh_hz > 0 ? vr->timing.refresh_hz : st && st->refresh_hz > 0 ? st->refresh_hz : 90.0f;
-    int64_t period = (int64_t)(1e9f / hz);
-    int64_t render_period = vr && vr->timing.render_divisor > 1 ? period * vr->timing.render_divisor : period;
-    uint64_t f;
-    int64_t wake, disp;
-    if (vr) {
-      uint64_t hid = vr->timing.frame_id;
-      int64_t hw = vr->timing.wake_up;
-      int64_t win = 4 * period > WMTR_VR_PACER_LIVE_NS ? 4 * period : WMTR_VR_PACER_LIVE_NS;
-      int live = hid && hw > now - win;
-      int fresh = hid && hid != vr->cadence.host_last && hw > now - 4 * period;
-      if (live && !fresh && vr->poll_valid && vr->poll_guest == last && vr->poll_host == hid) {
-        /* Repeated poll while awaiting the live pacer's next frame: do NOT push c->last_wake out by another period. */
-        f = vr->poll_id;
-        wake = vr->poll_wake > now ? vr->poll_wake : now;
-        disp = vr->poll_disp + (wake - vr->poll_wake);
-        r.flags = SVR_FRAME_PACER_LIVE;
-      } else {
-        r.flags = wmtr_vr_frame_cadence(&vr->cadence, hid, hw, vr->timing.predicted_display, last, now,
-                                        period, render_period, &f, &wake, &disp);
-        if ((r.flags & WMTR_VR_FRAME_PACER_LIVE) && !(r.flags & WMTR_VR_FRAME_FROM_PACER)) {
-          vr->poll_valid = 1;
-          vr->poll_guest = last;
-          vr->poll_host = hid;
-          vr->poll_id = f;
-          vr->poll_wake = wake;
-          vr->poll_disp = disp;
-        } else {
-          vr->poll_valid = 0;
-        }
+    if (vr && timeout_ns > 0 && !vr->stopping && !atomic_load(&vr->quit) && connected) {
+      int64_t deadline = now + (int64_t)timeout_ns;
+      for (;;) {
+        float hz = vr->timing.refresh_hz > 0 ? vr->timing.refresh_hz : st && st->refresh_hz > 0 ? st->refresh_hz : 90.0f;
+        int64_t period = (int64_t)(1e9f / hz);
+        uint64_t hid = vr->timing.frame_id;
+        int64_t hw = vr->timing.wake_up;
+        int64_t win = 4 * period > WMTR_VR_PACER_LIVE_NS ? 4 * period : WMTR_VR_PACER_LIVE_NS;
+        int live = hid && hw > now - win;
+        int fresh = hid && hid != vr->cadence.host_last && hw > now - 4 * period;
+        if (fresh || !live) break;
+        int64_t rem = deadline - now;
+        if (rem <= 0) break;
+        struct timespec ts = {(time_t)(rem / 1000000000ll), (long)(rem % 1000000000ll)};
+        pthread_cond_timedwait_relative_np(&vr->timing_cond, &vr->lock, &ts);
+        now = now_ns();
+        connected = vr->state.connected != 0;
+        st = connected ? &vr->state : NULL;
+        if (vr->stopping || atomic_load(&vr->quit) || !connected) break;
       }
-    } else {
-      struct wmtr_vr_cadence none = {0};
-      r.flags = wmtr_vr_frame_cadence(&none, 0, 0, 0, last, now, period, render_period, &f, &wake, &disp);
     }
-    r.frame_id = f, r.host_now = now, r.wake_up = wake, r.predicted_display = disp;
-    r.refresh_hz = hz;
-    r.connected = connected;
-    if (st) r.profile = st->profile, fill_view(st, r.fov, &r.ipd_m);
-    if (vr && vr->poses.time) {
-      memcpy(r.pose, vr->poses.pose, sizeof r.pose);
-      r.pose_time = vr->poses.time;
-    } else {
-      r.pose_time = disp;
-    }
-    if (vr && vr->input.time) {
-      memcpy(r.input, vr->input.value, sizeof r.input);
-      if (vr->input.profile) r.profile = vr->input.profile;
-    }
+    struct svr_frame_rep r = {.h = {SVR_FRAME, sizeof r}};
+    build_frame_rep_locked(vr, connected, st, last, now, &r);
+    if (!connected || vr->stopping || atomic_load(&vr->quit)) r.flags &= ~SVR_FRAME_PACER_LIVE;
     memcpy(buf, &r, sizeof r);
     return STATUS_SUCCESS;
   }
@@ -1393,6 +1438,7 @@ wmtr_vr_create(int link_fd, const char *mach_name) {
   int on = 1;
   setsockopt(link_fd, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof on);
   pthread_mutex_init(&vr->submit_lock, NULL);
+  pthread_cond_init(&vr->timing_cond, NULL);
   pthread_mutexattr_t ma;
   pthread_mutexattr_init(&ma);
   pthread_mutexattr_settype(&ma, PTHREAD_MUTEX_RECURSIVE);
@@ -1434,9 +1480,19 @@ wmtr_vr_connect(const char *path, const char *mach_name) {
 }
 
 void
+wmtr_vr_cancel_waits(struct wmtr_vr *vr) {
+  if (!vr) return;
+  pthread_mutex_lock(&vr->lock);
+  vr->stopping = 1;
+  pthread_cond_broadcast(&vr->timing_cond);
+  pthread_mutex_unlock(&vr->lock);
+}
+
+void
 wmtr_vr_destroy(struct wmtr_vr *vr) {
   if (!vr) return;
   atomic_store(&vr->quit, 1);
+  wmtr_vr_cancel_waits(vr);
   pthread_join(vr->reader, NULL);
   for (int i = 0; i < 2000 && atomic_load(&vr->inflight); i++) usleep(1000);
   struct vr_gate *gate = vr->gate;
@@ -1482,6 +1538,7 @@ wmtr_vr_destroy(struct wmtr_vr *vr) {
   if (vr->service) mach_port_deallocate(mach_task_self(), vr->service);
   [vr->device release];
   pthread_mutex_destroy(&vr->submit_lock);
+  pthread_cond_destroy(&vr->timing_cond);
   pthread_mutex_destroy(&vr->lock);
   free(vr);
 }

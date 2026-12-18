@@ -70,7 +70,7 @@ enum VRHost {
     /// (VRControl), the total bitrate and, unless the headset's own size is used, the size per eye; the codec
     /// unless automatic; pairing on request; the game for the headset's app list (WiVRn's "Start app").
     static func hostArgs(_ o: Options, controlSocket: String = VRControl.socketPath) -> [String] {
-        var a = ["--control-socket", controlSocket, "--frames-in-flight", "auto", "--bitrate", String(o.vrBitrateMbps * 1_000_000)]
+        var a = ["--control-socket", controlSocket, "--frames-in-flight", "auto", "--fast-encode", "--bitrate", String(o.vrBitrateMbps * 1_000_000)]
         if !o.vrEyeSize.isEmpty { a += ["--size", o.vrEyeSize] }
         if o.vrCodec != .automatic { a += ["--codec", o.vrCodec.rawValue] }
         if o.vrPairOnRequest { a.append("--pair-on-request") }
@@ -82,8 +82,8 @@ enum VRHost {
         if o.vrForceSRGB { a.append("--force-srgb") }
         if o.vrKeyframeInterval > 0 { a += ["--keyframe-interval", String(format: "%g", o.vrKeyframeInterval)] }
         if o.vrTCPOnly { a.append("--tcp-only") }
-        // Virtual Desktop: its own pairing (no PIN) and spacewarp as set on the headset
-        if o.vrVirtualDesktop { a += ["--adapter", "vd", "--vd-ssw", "headset"] }
+        // Virtual Desktop: its own pairing (no PIN), spacewarp as set on the headset, and SBS encoding
+        if o.vrVirtualDesktop { a += ["--adapter", "vd", "--vd-ssw", "headset", "--vd-sbs"] }
         if o.vrGameAppID > 0 { a += ["--app", "\(o.vrGameAppID)=\(gameName(o.vrGameAppID, known: o.vrGameName))"] }
         return a
     }
@@ -253,7 +253,8 @@ enum VRSelfTest {
               "tracker app maps to steamac.vr_companion=<id> only with VR on")
         var enc = Options()
         check(VRHost.hostArgs(enc, controlSocket: "/s") == ["--control-socket", "/s", "--frames-in-flight", "auto",
-                                                            "--bitrate", "50000000", "--pair-on-request", "--app", "438100=VRChat"],
+                                                            "--fast-encode", "--bitrate", "50000000", "--pair-on-request",
+                                                            "--app", "438100=VRChat"],
               "default host arguments: \(VRHost.hostArgs(enc, controlSocket: "/s"))")
         enc.vrBitrateMbps = 80
         enc.vrEyeSize = "1440x1584"
@@ -276,7 +277,7 @@ enum VRSelfTest {
               "quality/codec/stream arguments: \(q)")
         enc.vrVirtualDesktop = true
         let vdArgs = Array(VRHost.hostArgs(enc, controlSocket: "/s").drop { $0 != "--tcp-only" })
-        check(vdArgs == ["--tcp-only", "--adapter", "vd", "--vd-ssw", "headset", "--app", "620=Portal 2"],
+        check(vdArgs == ["--tcp-only", "--adapter", "vd", "--vd-ssw", "headset", "--vd-sbs", "--app", "620=Portal 2"],
               "Virtual Desktop arguments: \(vdArgs)")
         let presets = LauncherSettings.VRPreset.allCases
         check(presets.allSatisfy { $0.renderScale == 1 } && presets.map(\.bitrateMbps) == [30, 40, 50, 80] && LauncherSettings.VRPreset.high.bitrateMbps == LauncherSettings.vrDefaultBitrateMbps

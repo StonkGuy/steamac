@@ -86,6 +86,7 @@ public:
 	bool connected() const override;
 	std::optional<HeadsetInfo> headset() const override;
 	FrameTiming next_frame_timing() override;
+	FrameTiming next_frame_timing(bool immediate) override;
 	bool views_at(ns t, std::array<Pose, 2> & pose, std::array<Fov, 2> & fov) override;
 	std::optional<TrackedPose> pose_at(Device, ns t) override;
 	bool prefers_sbs() const override;

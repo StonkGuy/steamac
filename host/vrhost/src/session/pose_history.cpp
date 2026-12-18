@@ -103,9 +103,8 @@ static std::array<float, 4> integrate(const std::array<float, 4> & q, const std:
 	return normalize(qmul(dq, qn));
 }
 
-void PoseHistory::add(const TrackedPose & p)
+void PoseHistoryBuffer::add(const TrackedPose & p)
 {
-	std::lock_guard lock(mutex);
 	auto at_idx = [&](size_t i) -> TrackedPose & { return samples[(head + i) % max_samples]; };
 	if (count == 0)
 	{
@@ -165,14 +164,13 @@ void PoseHistory::add(const TrackedPose & p)
 	++count;
 }
 
-void PoseHistory::clear()
+void PoseHistoryBuffer::clear()
 {
-	std::lock_guard lock(mutex);
 	head = 0;
 	count = 0;
 }
 
-std::optional<TrackedPose> PoseHistory::at(ns t) const
+std::optional<TrackedPose> PoseHistoryBuffer::at(ns t) const
 {
 	enum class Mode
 	{
@@ -183,51 +181,48 @@ std::optional<TrackedPose> PoseHistory::at(ns t) const
 	};
 	Mode mode;
 	TrackedPose a{}, b{};
+	if (count == 0)
+		return std::nullopt;
+	auto at_idx = [&](size_t i) -> const TrackedPose & { return samples[(head + i) % max_samples]; };
+	const TrackedPose & first = at_idx(0);
+	const TrackedPose & last = at_idx(count - 1);
+	if (t == last.time)
 	{
-		std::lock_guard lock(mutex);
-		if (count == 0)
-			return std::nullopt;
-		auto at_idx = [&](size_t i) -> const TrackedPose & { return samples[(head + i) % max_samples]; };
-		const TrackedPose & first = at_idx(0);
-		const TrackedPose & last = at_idx(count - 1);
-		if (t == last.time)
+		a = last;
+		mode = Mode::exact;
+	}
+	else if (t > last.time)
+	{
+		a = last;
+		mode = Mode::after;
+	}
+	else if (t <= first.time)
+	{
+		a = first;
+		mode = (t == first.time) ? Mode::exact : Mode::before;
+	}
+	else
+	{
+		size_t lo = 0, hi = count - 1;
+		while (lo < hi)
 		{
-			a = last;
+			size_t mid = lo + (hi - lo) / 2;
+			if (at_idx(mid).time < t)
+				lo = mid + 1;
+			else
+				hi = mid;
+		}
+		const TrackedPose & cur = at_idx(lo);
+		if (cur.time == t)
+		{
+			a = cur;
 			mode = Mode::exact;
-		}
-		else if (t > last.time)
-		{
-			a = last;
-			mode = Mode::after;
-		}
-		else if (t <= first.time)
-		{
-			a = first;
-			mode = (t == first.time) ? Mode::exact : Mode::before;
 		}
 		else
 		{
-			size_t lo = 0, hi = count - 1;
-			while (lo < hi)
-			{
-				size_t mid = lo + (hi - lo) / 2;
-				if (at_idx(mid).time < t)
-					lo = mid + 1;
-				else
-					hi = mid;
-			}
-			const TrackedPose & cur = at_idx(lo);
-			if (cur.time == t)
-			{
-				a = cur;
-				mode = Mode::exact;
-			}
-			else
-			{
-				a = at_idx(lo - 1);
-				b = cur;
-				mode = Mode::interp;
-			}
+			a = at_idx(lo - 1);
+			b = cur;
+			mode = Mode::interp;
 		}
 	}
 
@@ -308,5 +303,48 @@ std::optional<TrackedPose> PoseHistory::at(ns t) const
 		r.angular_velocity[i] = av_a[i] + f * (av_b[i] - av_a[i]);
 	}
 	return r;
+}
+
+void PoseHistory::add(const TrackedPose & p)
+{
+	std::lock_guard lock(mutex);
+	buf.add(p);
+}
+
+std::optional<TrackedPose> PoseHistory::at(ns t) const
+{
+	std::lock_guard lock(mutex);
+	return buf.at(t);
+}
+
+void PoseHistory::clear()
+{
+	std::lock_guard lock(mutex);
+	buf.clear();
+}
+
+void PoseHistorySet::push_all(std::span<const TrackedPose> poses)
+{
+	std::lock_guard lock(mutex);
+	for (const auto & p: poses)
+	{
+		if (size_t(p.device) < devices.size())
+			devices[size_t(p.device)].add(p);
+	}
+}
+
+std::optional<TrackedPose> PoseHistorySet::at(Device d, ns t) const
+{
+	if (size_t(d) >= devices.size())
+		return std::nullopt;
+	std::lock_guard lock(mutex);
+	return devices[size_t(d)].at(t);
+}
+
+void PoseHistorySet::clear()
+{
+	std::lock_guard lock(mutex);
+	for (auto & d: devices)
+		d.clear();
 }
 } // namespace vrhost
