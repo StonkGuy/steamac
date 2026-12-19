@@ -1586,36 +1586,64 @@ enum MainMenu {
 }
 
 /// Static low-power placeholder shown over the VM view while a VR headset is connected and
-/// `vrHideDesktop` is enabled. Zero animations; exposes a "Show Preview" button to temporarily resume.
+/// `vrHideDesktop` is enabled. Zero animations; styled to match `PauseOverlayView`.
 final class VRPreviewPausedView: NSView {
     var onShowPreview: (() -> Void)?
-    private let label = NSTextField(labelWithString: String(localized: "VR headset connected — desktop preview paused"))
+    private let card = NSView()
+    private let label = NSTextField(labelWithString: String(localized: "VR headset connected"))
+    private let detail = NSTextField(labelWithString: String(localized: "Desktop preview is paused to save GPU overhead."))
     private let button = NSButton(title: String(localized: "Show Preview"), target: nil, action: nil)
 
     override init(frame: NSRect) {
         super.init(frame: frame)
         wantsLayer = true
         layer = CALayer()
-        layer?.backgroundColor = NSColor(srgbRed: 0.09, green: 0.10, blue: 0.13, alpha: 1.0).cgColor
+        layer?.backgroundColor = OverlayView.color(0x0e1116)
         autoresizingMask = [.width, .height]
 
-        label.font = NSFont.systemFont(ofSize: 15, weight: .medium)
-        label.textColor = NSColor(white: 0.85, alpha: 1.0)
+        card.wantsLayer = true
+        card.layer = CALayer()
+        card.layer?.backgroundColor = OverlayView.color(0x171a21, 0.92)
+        card.layer?.cornerRadius = 12
+        card.layer?.borderColor = OverlayView.color(0x66c0f4, 0.22)
+        card.layer?.borderWidth = 1
+        card.layer?.shadowColor = OverlayView.color(0x000000)
+        card.layer?.shadowOpacity = 0.5
+        card.layer?.shadowOffset = CGSize(width: 0, height: -2)
+        card.translatesAutoresizingMaskIntoConstraints = false
+
+        label.font = NSFont.systemFont(ofSize: 15, weight: .semibold)
+        label.textColor = NSColor(white: 0.94, alpha: 1.0)
         label.alignment = .center
         label.translatesAutoresizingMaskIntoConstraints = false
+
+        detail.font = NSFont.systemFont(ofSize: 12, weight: .regular)
+        detail.textColor = NSColor(white: 0.72, alpha: 1.0)
+        detail.alignment = .center
+        detail.translatesAutoresizingMaskIntoConstraints = false
 
         button.bezelStyle = .rounded
         button.target = self
         button.action = #selector(showPreviewPressed)
         button.translatesAutoresizingMaskIntoConstraints = false
 
-        addSubview(label)
-        addSubview(button)
+        card.addSubview(label)
+        card.addSubview(detail)
+        card.addSubview(button)
+        addSubview(card)
         NSLayoutConstraint.activate([
-            label.centerXAnchor.constraint(equalTo: centerXAnchor),
-            label.centerYAnchor.constraint(equalTo: centerYAnchor, constant: -16),
-            button.centerXAnchor.constraint(equalTo: centerXAnchor),
-            button.topAnchor.constraint(equalTo: label.bottomAnchor, constant: 12),
+            card.centerXAnchor.constraint(equalTo: centerXAnchor),
+            card.centerYAnchor.constraint(equalTo: centerYAnchor),
+            card.widthAnchor.constraint(greaterThanOrEqualToConstant: 360),
+            label.topAnchor.constraint(equalTo: card.topAnchor, constant: 22),
+            label.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 28),
+            label.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -28),
+            detail.topAnchor.constraint(equalTo: label.bottomAnchor, constant: 6),
+            detail.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 28),
+            detail.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -28),
+            button.topAnchor.constraint(equalTo: detail.bottomAnchor, constant: 16),
+            button.centerXAnchor.constraint(equalTo: card.centerXAnchor),
+            button.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -20),
         ])
     }
 

@@ -23,7 +23,7 @@ enum L10nSelfTest {
          "MetalFX upscale", "Frame rate cap",
          "Retina resolution with 1.0× render scale leaves little room for MetalFX upscaling; lower the game's resolution or turn Retina resolution off.",
          "Discard MSAA after resolve", "Quit Streamer", "Adaptive bitrate",
-         "Pause desktop preview while in VR", "VR headset connected — desktop preview paused", "Show Preview"]
+         "Pause desktop preview while in VR", "VR headset connected", "Desktop preview is paused to save GPU overhead.", "Show Preview"]
     }
 
     static func run() -> Never {

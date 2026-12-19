@@ -364,7 +364,7 @@ struct VRTab: View {
             Section {
                 Toggle(isOn: $settings.vrEnabled) {
                     Label2(title: "VR (experimental)",
-                           detail: String(localized: "DXMT path only: starts the bundled steamac-vrhost with the VM, which streams games' VR eye images to a standalone headset running the WiVRn v26.9 client on the same network. Games run with the guest's OpenVR runtime; start them in VR mode (below, or from the headset's app list). steamac-vrhost is GPL-3.0 software; see the licences in the app.")
+                           detail: String(localized: "DXMT path only: starts the bundled steamac-vrhost with the VM, which streams games' VR eye images to a standalone headset running WiVRn v26.9 or Virtual Desktop (1.34.25+) on the same network. Games run with the guest's OpenVR runtime; start them in VR mode (below, or from the headset's app list). steamac-vrhost is GPL-3.0 software; see the licences in the app.")
                                + (VRHost.path == nil ? " " + String(localized: "Not included in this build.") : ""),
                            now: false, key: .vrEnabled)
                 }
@@ -376,6 +376,9 @@ struct VRTab: View {
                     detail: model.hostRunning ? nil
                         : settings.vrEnabled ? String(localized: "VR is on: the host starts with the VM (DXMT graphics path).")
                         : String(localized: "Turn on VR above, then start the VM."))
+                if settings.vrVirtualDesktop && model.officialVDStreamerRunning {
+                    vdStreamerConflictRow
+                }
                 if let h = l.headset { row("Headset", h) }
                 if let b = l.battery { row("Headset battery", b) }
                 if let s = l.stream { row("Stream", s) }
@@ -538,24 +541,14 @@ struct VRTab: View {
                            now: false, key: .vrEyeSize)
                 }
                 row("Refresh rate", l.refresh ?? String(localized: "Chosen by the headset"),
-                    detail: String(localized: "Set in the WiVRn app on the headset (as are its resolution scale and microphone); the host encodes at that rate."))
+                    detail: String(localized: "Set in WiVRn or Virtual Desktop on the headset (as are its resolution scale and microphone); the host encodes at that rate."))
                 Toggle(isOn: $settings.vrVirtualDesktop) {
                     Label2(title: "Use Virtual Desktop",
-                           detail: String(localized: "Stream to the Virtual Desktop app on the headset instead of WiVRn. Needs Virtual Desktop Streamer for macOS installed in Applications and signed in to the same account as the headset."),
+                           detail: String(localized: "Stream to the Virtual Desktop app (1.34.25+) on the headset instead of WiVRn. Install and sign in to Virtual Desktop Streamer for macOS once, then quit it so ports 38810–38850 are free."),
                            now: false, key: .vrVirtualDesktop)
                 }
                 if settings.vrVirtualDesktop && model.officialVDStreamerRunning {
-                    HStack(alignment: .firstTextBaseline) {
-                        Label {
-                            Text("Virtual Desktop Streamer is running and uses the same network ports (38810–38850).")
-                        } icon: {
-                            Image(systemName: "exclamationmark.triangle")
-                        }
-                        .font(.caption)
-                        .foregroundStyle(.orange)
-                        Spacer()
-                        Button("Quit Streamer") { model.quitOfficialVDStreamer() }
-                    }
+                    vdStreamerConflictRow
                 }
                 Picker(selection: $settings.vrSpacewarp) {
                     Text("Headset setting").tag(LauncherSettings.VRSpacewarp.headset)
@@ -563,7 +556,7 @@ struct VRTab: View {
                     Text("Off").tag(LauncherSettings.VRSpacewarp.off)
                 } label: {
                     Label2(title: "SpaceWarp (half rate)",
-                           detail: String(localized: "Renders and encodes at half the headset's refresh rate so the headset synthesizes intermediate frames (reduces GPU load in heavy worlds). Headset setting lets Virtual Desktop choose."),
+                           detail: String(localized: "Renders and encodes at half the headset's refresh rate so the headset synthesizes intermediate frames (reduces GPU load in heavy worlds). Headset setting lets Virtual Desktop choose automatically; Off disables half-rate locking."),
                            now: false, key: .vrSpacewarp)
                 }
                 Toggle(isOn: $settings.vrTCPOnly) {
@@ -629,6 +622,11 @@ struct VRTab: View {
                      text: String(localized: "Install WiVRn v26.9 (WiVRn-release.apk from the release page) with adb in developer mode, and turn off automatic updates for WiVRn: a newer client does not connect."))
                 hint(.steamFrame, l.family, title: "Steam Frame",
                      text: String(localized: "Build WiVRn's Linux client from the v26.9 tag (client on, server off) and connect to this Mac by IP address, port 9757."))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Virtual Desktop (Quest, Pico, Vive XR)")
+                    Text(verbatim: String(localized: "Install Virtual Desktop Streamer for macOS in Applications, sign in to the same account as your headset, then quit the Streamer app. Turn on Use Virtual Desktop above, restart the VM, and connect to this Mac from the headset."))
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
                 Link("WiVRn v26.9 release", destination: Self.wivrnRelease)
             } header: { Text("Headset setup") } footer: {
                 Text("steamac-vrhost is GPL-3.0 software based on WiVRn; its licence and source are listed in the app's licences.")
@@ -643,6 +641,21 @@ struct VRTab: View {
     private var eyeSizes: [String] {
         LauncherSettings.vrEyeSizes + (settings.vrEyeSize.isEmpty || LauncherSettings.vrEyeSizes.contains(settings.vrEyeSize)
                                        ? [] : [settings.vrEyeSize])
+    }
+
+    @ViewBuilder
+    private var vdStreamerConflictRow: some View {
+        HStack(alignment: .firstTextBaseline) {
+            Label {
+                Text("Virtual Desktop Streamer is running and uses the same network ports (38810–38850).")
+            } icon: {
+                Image(systemName: "exclamationmark.triangle")
+            }
+            .font(.caption)
+            .foregroundStyle(.orange)
+            Spacer()
+            Button("Quit Streamer") { model.quitOfficialVDStreamer() }
+        }
     }
 
     private func row(_ title: LocalizedStringKey, _ value: String, detail: String? = nil) -> some View {
