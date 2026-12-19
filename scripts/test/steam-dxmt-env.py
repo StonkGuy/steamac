@@ -14,6 +14,7 @@ FAKE_PROTON = """#!/bin/sh
 printf 'ARGV0=%s\\n' "$0" > "$PROTON_OUT"
 printf 'ARGS=%s\\n' "$*" >> "$PROTON_OUT"
 printf 'SWAPCHAIN=%s\\n' "${DXMT_METALFX_SPATIAL_SWAPCHAIN-<unset>}" >> "$PROTON_OUT"
+printf 'MSAA_DISCARD=%s\\n' "${DXMT_MSAA_DISCARD_AFTER_RESOLVE-<unset>}" >> "$PROTON_OUT"
 printf 'DXMT_CONFIG=%s\\n' "${DXMT_CONFIG-<unset>}" >> "$PROTON_OUT"
 """
 
@@ -42,8 +43,10 @@ class DxmtEnvTests(unittest.TestCase):
         self.out.unlink(missing_ok=True)
         env = dict(os.environ, HOME=str(self.root), PROTON_OUT=str(self.out))
         for k in ("STEAM_COMPAT_APP_ID", "SteamAppId", "STEAM_COMPAT_DATA_PATH",
-                  "DXMT_CONFIG", "DXMT_METALFX_SPATIAL_SWAPCHAIN", "STEAMAC_GAME_PROFILES"):
+                  "DXMT_CONFIG", "DXMT_METALFX_SPATIAL_SWAPCHAIN", "DXMT_MSAA_DISCARD_AFTER_RESOLVE",
+                  "STEAMAC_GAME_PROFILES", "STEAMAC_CMDLINE"):
             env.pop(k, None)
+        env["STEAMAC_CMDLINE"] = str(self.root / "no-cmdline")
         if extra_env:
             for k, v in extra_env.items():
                 if v is None:
@@ -155,6 +158,46 @@ class DxmtEnvTests(unittest.TestCase):
         self.write_profiles({"570": {"gfx": "dxmt", "dxmt_upscale": 2.0, "dxmt_fps": 40}})
         out, _ = self.run_env("waitforexitandrun", "game.exe", extra_env={"SteamAppId": "570"})
         self.assertEqual(out["DXMT_CONFIG"], "d3d11.metalSpatialUpscaleFactor=2.0;d3d11.preferredMaxFrameRate=40")
+
+    def test_msaa_discard_cmdline_injection_and_overrides(self):
+        cmdline = self.root / "cmdline"
+        self.profiles.unlink(missing_ok=True)
+
+        # Absent cmdline file -> unset
+        out, _ = self.run_env("waitforexitandrun", "game.exe")
+        self.assertEqual(out["MSAA_DISCARD"], "<unset>")
+
+        # steamac.dxmt_msaa_discard=1 injects even without game-profiles.json or appid
+        cmdline.write_text("console=hvc0 steamac.dxmt_msaa_discard=1 quiet\n")
+        out, _ = self.run_env("waitforexitandrun", "game.exe", extra_env={"STEAMAC_CMDLINE": str(cmdline)})
+        self.assertEqual(out["MSAA_DISCARD"], "1")
+
+        # =0 leaves it unset
+        cmdline.write_text("console=hvc0 steamac.dxmt_msaa_discard=0\n")
+        out, _ = self.run_env("waitforexitandrun", "game.exe", extra_env={"STEAMAC_CMDLINE": str(cmdline)})
+        self.assertEqual(out["MSAA_DISCARD"], "<unset>")
+
+        # Last cmdline token wins
+        cmdline.write_text("steamac.dxmt_msaa_discard=1 steamac.dxmt_msaa_discard=0\n")
+        out, _ = self.run_env("waitforexitandrun", "game.exe", extra_env={"STEAMAC_CMDLINE": str(cmdline)})
+        self.assertEqual(out["MSAA_DISCARD"], "<unset>")
+
+        cmdline.write_text("steamac.dxmt_msaa_discard=0 steamac.dxmt_msaa_discard=1\n")
+        out, _ = self.run_env("waitforexitandrun", "game.exe", extra_env={"STEAMAC_CMDLINE": str(cmdline)})
+        self.assertEqual(out["MSAA_DISCARD"], "1")
+
+        # Explicit user env DXMT_MSAA_DISCARD_AFTER_RESOLVE=0 is preserved
+        out, _ = self.run_env(
+            "waitforexitandrun", "game.exe",
+            extra_env={"STEAMAC_CMDLINE": str(cmdline), "DXMT_MSAA_DISCARD_AFTER_RESOLVE": "0"},
+        )
+        self.assertEqual(out["MSAA_DISCARD"], "0")
+
+        # Non-launch verbs skip injection
+        for verb in ("getcompatpath", "getnativepath"):
+            with self.subTest(verb=verb):
+                out, _ = self.run_env(verb, "/", extra_env={"STEAMAC_CMDLINE": str(cmdline)})
+                self.assertEqual(out["MSAA_DISCARD"], "<unset>")
 
 
 if __name__ == "__main__":

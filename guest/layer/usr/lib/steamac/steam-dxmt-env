@@ -38,10 +38,27 @@ def format_upscale(value):
     return str(float(value))
 
 
+def msaa_discard_enabled():
+    path = Path(os.environ.get("STEAMAC_CMDLINE") or "/proc/cmdline")
+    try:
+        tokens = path.read_text().split()
+    except OSError:
+        return False
+    enabled = False
+    for token in tokens:
+        if token == "steamac.dxmt_msaa_discard=1":
+            enabled = True
+        elif token.startswith("steamac.dxmt_msaa_discard="):
+            enabled = False
+    return enabled
+
+
 def apply_profile_env():
     verb = sys.argv[2] if len(sys.argv) > 2 else ""
     if verb in SKIP_VERBS:
         return
+    if msaa_discard_enabled():
+        os.environ.setdefault("DXMT_MSAA_DISCARD_AFTER_RESOLVE", "1")
     appid = resolve_appid()
     if not appid:
         return

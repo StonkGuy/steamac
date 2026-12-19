@@ -1,3 +1,4 @@
+import AppKit
 import CKrun
 import Darwin
 import Foundation
@@ -14,6 +15,42 @@ import Foundation
 enum VRHost {
     static let executable = "steamac-vrhost"
     static let envKeys = ["WMTR_VR_FD", "WMTR_VR_MACH_NAME"]
+    static let vdStreamerBundleID = "com.virtualdesktop.streamer"
+
+    static func isOfficialVDStreamerRunning() -> Bool {
+        !NSRunningApplication.runningApplications(withBundleIdentifier: vdStreamerBundleID).isEmpty
+    }
+
+    static func quitOfficialVDStreamer(completion: @escaping @Sendable (Bool) -> Void) {
+        let apps = NSRunningApplication.runningApplications(withBundleIdentifier: vdStreamerBundleID)
+        guard !apps.isEmpty else {
+            Task { @MainActor in completion(true) }
+            return
+        }
+        for app in apps { _ = app.terminate() }
+        DispatchQueue.global(qos: .userInitiated).async {
+            let deadline = Date().addingTimeInterval(1.5)
+            while Date() < deadline {
+                if NSRunningApplication.runningApplications(withBundleIdentifier: vdStreamerBundleID).isEmpty {
+                    Task { @MainActor in completion(true) }
+                    return
+                }
+                Thread.sleep(forTimeInterval: 0.05)
+            }
+            for app in NSRunningApplication.runningApplications(withBundleIdentifier: vdStreamerBundleID) {
+                _ = app.forceTerminate()
+            }
+            let forceDeadline = Date().addingTimeInterval(0.5)
+            while Date() < forceDeadline {
+                if NSRunningApplication.runningApplications(withBundleIdentifier: vdStreamerBundleID).isEmpty {
+                    break
+                }
+                Thread.sleep(forTimeInterval: 0.05)
+            }
+            let gone = NSRunningApplication.runningApplications(withBundleIdentifier: vdStreamerBundleID).isEmpty
+            Task { @MainActor in completion(gone) }
+        }
+    }
 
     struct Running {
         let pid: pid_t
@@ -54,6 +91,9 @@ enum VRHost {
             log("vr: off, \(reason)")
             return
         }
+        if o.vrVirtualDesktop && isOfficialVDStreamerRunning() {
+            log("vr: Virtual Desktop Streamer is running and holds ports 38810-38850; quit it before starting VR")
+        }
         let audioFD = sound ? audioRegion(ctx: ctx) : -1
         defer { if audioFD >= 0 { close(audioFD) } } // mapped by libkrun, inherited by the host
         do {
@@ -71,6 +111,7 @@ enum VRHost {
     /// unless automatic; pairing on request; the game for the headset's app list (WiVRn's "Start app").
     static func hostArgs(_ o: Options, controlSocket: String = VRControl.socketPath) -> [String] {
         var a = ["--control-socket", controlSocket, "--frames-in-flight", "auto", "--fast-encode", "--bitrate", String(o.vrBitrateMbps * 1_000_000)]
+        if o.vrAdaptiveBitrate { a.append("--adaptive-bitrate") }
         if !o.vrEyeSize.isEmpty { a += ["--size", o.vrEyeSize] }
         if o.vrCodec != .automatic { a += ["--codec", o.vrCodec.rawValue] }
         if o.vrPairOnRequest { a.append("--pair-on-request") }
@@ -257,9 +298,12 @@ enum VRSelfTest {
               "tracker app maps to steamac.vr_companion=<id> only with VR on")
         var enc = Options()
         check(VRHost.hostArgs(enc, controlSocket: "/s") == ["--control-socket", "/s", "--frames-in-flight", "auto",
-                                                            "--fast-encode", "--bitrate", "50000000", "--pair-on-request",
-                                                            "--app", "438100=VRChat"],
+                                                            "--fast-encode", "--bitrate", "50000000", "--adaptive-bitrate",
+                                                            "--pair-on-request", "--app", "438100=VRChat"],
               "default host arguments: \(VRHost.hostArgs(enc, controlSocket: "/s"))")
+        enc.vrAdaptiveBitrate = false
+        check(!VRHost.hostArgs(enc, controlSocket: "/s").contains("--adaptive-bitrate"),
+              "adaptive bitrate off omits --adaptive-bitrate")
         enc.vrBitrateMbps = 80
         enc.vrEyeSize = "1440x1584"
         enc.vrCodec = .h264
@@ -303,18 +347,19 @@ enum VRSelfTest {
         check(VRHost.launchInVR(438100) && !VRHost.launchInVR(0) && sent == ["launch-vr 438100"], "launch-vr request: \(sent)")
         VRHost.guestSend = nil
         // the relay: first reply = baseline, a newer start request starts the game, the PIN only while pairing
-        func reply(_ enc: String, _ pin: String, _ seq: UInt64?) -> VRRelay.Reply {
-            VRRelay.Reply(encryption: enc, pin: pin, app_request: seq.map { .init(id: "438100", seq: $0) })
+        func reply(_ enc: String, _ pin: String, _ seq: UInt64?, state: String? = nil) -> VRRelay.Reply {
+            VRRelay.Reply(state: state, encryption: enc, pin: pin, app_request: seq.map { .init(id: "438100", seq: $0) })
         }
-        let r0 = VRRelay.actions(reply("enabled", "", 3), lastSeq: nil)
-        let r1 = VRRelay.actions(reply("pairing", "123456", 4), lastSeq: 3)
+        let r0 = VRRelay.actions(reply("enabled", "", 3, state: "waiting"), lastSeq: nil)
+        let r1 = VRRelay.actions(reply("pairing", "123456", 4, state: "connected"), lastSeq: 3)
         let r2 = VRRelay.actions(nil, lastSeq: 4)
-        check(r0.start == nil && r0.seq == 3 && r0.pin == nil && r1.start == 438100 && r1.seq == 4 && r1.pin == "123456"
-              && r2.start == nil && r2.seq == 4 && r2.pin == nil, "relay actions: \(r0) \(r1) \(r2)")
+        check(r0.start == nil && r0.seq == 3 && r0.pin == nil && !r0.connected
+              && r1.start == 438100 && r1.seq == 4 && r1.pin == "123456" && r1.connected
+              && r2.start == nil && r2.seq == 4 && r2.pin == nil && !r2.connected, "relay actions: \(r0) \(r1) \(r2)")
         // an adapter without PIN pairing (Virtual Desktop) leaves encryption/pin out; its Games-tab pick still starts
-        let vd = try? JSONDecoder().decode(VRRelay.Reply.self, from: Data(#"{"app_request":{"id":"438100","seq":2}}"#.utf8))
+        let vd = try? JSONDecoder().decode(VRRelay.Reply.self, from: Data(#"{"state":"connected","app_request":{"id":"438100","seq":2}}"#.utf8))
         let r3 = VRRelay.actions(vd, lastSeq: 1)
-        check(r3.start == 438100 && r3.seq == 2 && r3.pin == nil, "relay actions without encryption/pin: \(r3)")
+        check(r3.start == 438100 && r3.seq == 2 && r3.pin == nil && r3.connected, "relay actions without encryption/pin: \(r3)")
         // the guest's installed VR apps (list-vr-apps answer) become the host's "apps" request
         check(VRRelay.vrApps("vr-apps 438100 2370570") == [438100, 2370570] && VRRelay.vrApps("vr-apps") == []
               && VRRelay.vrApps("vr-appsx 1") == nil && VRRelay.vrApps("progress 5") == nil
@@ -382,19 +427,21 @@ enum VRSelfTest {
 final class VRRelay {
     struct Reply: Decodable {
         struct AppRequest: Decodable { var id: String; var seq: UInt64 }
+        var state: String?
         var encryption: String?   // WiVRn's; absent from adapters without PIN pairing
         var pin: String?
         var app_request: AppRequest?
     }
 
-    /// What one status reply asks for: the app to start (a new request since `lastSeq`) and the PIN to show.
-    nonisolated static func actions(_ r: Reply?, lastSeq: UInt64?) -> (start: Int?, seq: UInt64?, pin: String?) {
-        guard let r else { return (nil, lastSeq, nil) }
+    /// What one status reply asks for: the app to start (a new request since `lastSeq`), the PIN to show, and headset connection state.
+    nonisolated static func actions(_ r: Reply?, lastSeq: UInt64?) -> (start: Int?, seq: UInt64?, pin: String?, connected: Bool) {
+        guard let r else { return (nil, lastSeq, nil, false) }
+        let connected = r.state == "connected"
         let pin = r.encryption == "pairing" && !(r.pin ?? "").isEmpty ? r.pin : nil
-        guard let a = r.app_request else { return (nil, lastSeq, pin) }
+        guard let a = r.app_request else { return (nil, lastSeq, pin, connected) }
         // the first reply only sets the baseline: a request from before this launcher run is not repeated
         let start = lastSeq != nil && a.seq > lastSeq! ? Int(a.id) : nil
-        return (start, a.seq, pin)
+        return (start, a.seq, pin, connected)
     }
 
     /// Steam app ids of a guest `vr-apps <id>...` line; nil for any other line.
@@ -419,12 +466,17 @@ final class VRRelay {
     private var appsDone = false
     private var lastSeq: UInt64?
     private var shownPIN: String?
+    private var headsetConnected = false
     private var busy = false
     private let socketPath: String
+    private let onHeadsetConnected: ((Bool) -> Void)?
     private let onPIN: (String?) -> Void
 
-    init(socketPath: String = VRControl.socketPath, onPIN: @escaping (String?) -> Void) {
+    init(socketPath: String = VRControl.socketPath,
+         onHeadsetConnected: ((Bool) -> Void)? = nil,
+         onPIN: @escaping (String?) -> Void) {
         self.socketPath = socketPath
+        self.onHeadsetConnected = onHeadsetConnected
         self.onPIN = onPIN
         Self.current = self
         timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
@@ -488,6 +540,10 @@ final class VRRelay {
                 if a.pin != self.shownPIN {
                     self.shownPIN = a.pin
                     self.onPIN(a.pin)
+                }
+                if a.connected != self.headsetConnected {
+                    self.headsetConnected = a.connected
+                    self.onHeadsetConnected?(a.connected)
                 }
             }
         }

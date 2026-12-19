@@ -1566,6 +1566,12 @@ private struct AdvancedTab: View {
                         }
                     }
                 }
+                Toggle(isOn: $settings.dxmtMsaaDiscard) {
+                    Label2(title: "Discard MSAA after resolve",
+                           detail: String(localized: "DXMT only: skips writing resolved MSAA surfaces back to memory on Apple Silicon GPUs for higher Desktop and VR frame rates. Set DXMT_MSAA_DISCARD_AFTER_RESOLVE=0 in a game's launch options to disable it per game."),
+                           now: false, key: .dxmtMsaaDiscard)
+                }
+                .disabled(!settings.wmtr)
             }
             Section {
                 HStack {

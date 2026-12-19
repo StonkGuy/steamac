@@ -91,6 +91,7 @@ static void usage()
 	        "  --codec auto|hevc|h264  video codec (default auto: HEVC when the headset has it; self-test hevc)\n"
 	        "  --app ID=NAME       offer an app in the headset's app list (VD: Games tab, Steam app ids); picks show in the control status\n"
 	        "  --bitrate BPS       total bitrate (default 50000000)\n"
+	        "  --adaptive-bitrate  enable AIMD adaptive bitrate control\n"
 	        "  self-test tuning:   --layout eyes|serial|sbs  --prioritize-speed  --max-frame-delay N  --qp N\n"
 	        "                      --no-low-latency-rc  --csv (one summary line)\n"
 	        "  --adapter wivrn|vd  headset protocol (default wivrn)\n"
@@ -390,13 +391,15 @@ struct VdOptions
 	bool encrypt = true;
 	bool sbs = false;
 	bool fast_encode = false;
+	bool adaptive_bitrate = false;
 	float render_scale = 0; // 0 = the VD adapter's default
 };
 
 static Adapter make_vd(const VdOptions & o, uint32_t w, uint32_t h, uint32_t bitrate, bool pair,
                        std::vector<std::pair<std::string, std::string>> applications)
 {
-	VdConfig cfg{.encrypt_local = o.encrypt, .sbs = o.sbs, .fast_encode = o.fast_encode, .pairing = pair, .bitrate_bps = bitrate, .width = w, .height = h,
+	VdConfig cfg{.encrypt_local = o.encrypt, .sbs = o.sbs, .fast_encode = o.fast_encode, .adaptive_bitrate = o.adaptive_bitrate,
+	             .pairing = pair, .bitrate_bps = bitrate, .width = w, .height = h,
 	             .spacewarp = o.spacewarp, .applications = std::move(applications), .log = log_line};
 	if (o.render_scale > 0)
 		cfg.render_scale = o.render_scale;
@@ -770,6 +773,8 @@ int main(int argc, char ** argv)
 			cfg.bitrate_bps = std::stoul(next());
 			bitrate_given = true;
 		}
+		else if (a == "--adaptive-bitrate")
+			cfg.adaptive_bitrate = vd_opts.adaptive_bitrate = true;
 		else if (a == "--adapter")
 		{
 			adapter_name = next();

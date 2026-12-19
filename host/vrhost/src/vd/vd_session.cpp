@@ -2,6 +2,7 @@
 #include "vd/vd_session.h"
 
 #include "encoder/vt_encoder.h"
+#include "session/adaptive_bitrate.h"
 #include "session/clock.h"
 #include "session/pose_history.h"
 #include "session/thread_qos.h"
@@ -333,6 +334,9 @@ struct VdSession::impl
 	// only submit() takes it: creating a VideoToolbox session can take seconds when the hardware encoder is busy,
 	// and the accept/control threads must not wait behind it (they request a rebuild with reset_encoders)
 	std::mutex encode_mutex;
+	std::mutex abr_mutex;
+	AdaptiveBitrate abr;
+	uint32_t encoder_bitrate_bps = 0; // under encode_mutex
 	std::atomic<bool> reset_encoders{false};
 	std::atomic<uint64_t> format_gen{0};
 	uint64_t encoded_frames = 0; // under encode_mutex
@@ -579,6 +583,7 @@ struct VdSession::impl
 	{
 		random_bytes(connection_id);
 		cfg.bitrate_bps = std::min(cfg.bitrate_bps, max_bitrate_bps);
+		abr = AdaptiveBitrate(cfg.bitrate_bps, cfg.adaptive_bitrate);
 		if (not cfg.discovery_key)
 			cfg.encrypt_local = false; // no record = no channel key for the headset
 		pairing = cfg.discovery_key and (cfg.pairing or accounts.list().empty());
@@ -926,6 +931,10 @@ struct VdSession::impl
 			case Msg::force_key_frame:
 				stats.idr_requests++;
 				idr_pending = true;
+				{
+					std::lock_guard al(abr_mutex);
+					abr.on_congestion(now_ns());
+				}
 				return;
 			case Msg::restart_stream:
 				stats.idr_requests++;
@@ -1008,6 +1017,16 @@ struct VdSession::impl
 		log("vd: headset asks to start game " + id + (known ? "" : " (not offered, ignored)"));
 	}
 
+	uint32_t effective_bitrate_locked(bool ssw_headset) const
+	{
+		uint32_t bitrate = cfg.bitrate_bps;
+		if (auto bw = mobile.number(key_measured_bandwidth); bw and *bw > 0)
+			bitrate = std::min(bitrate, uint32_t(std::min(*bw, double(max_bitrate_bps))));
+		if (not ssw_headset)
+			bitrate /= 2;
+		return std::max<uint32_t>(bitrate, 1'000'000u); // VD-FACT(bitrate): the official producer halves the target while SSW is off
+	}
+
 	// Headset description from its mobile + user settings (VD-FACT(settings-keys, preset-sizes, fov, ipd, bitrate)).
 	void apply_headset()
 	{
@@ -1067,13 +1086,11 @@ struct VdSession::impl
 			h.max_bitrate_bps = max_bitrate_bps;
 			bool ssw_headset = mobile.boolean(key_spacewarp).value_or(false);
 			ssw_logged = ssw_headset;
-			uint32_t bitrate = cfg.bitrate_bps;
-			if (auto bw = mobile.number(key_measured_bandwidth); bw and *bw > 0)
-				bitrate = std::min(bitrate, uint32_t(std::min(*bw, double(max_bitrate_bps))));
-			if (not ssw_headset)
-				bitrate /= 2;
-			bitrate = std::max<uint32_t>(bitrate, 1'000'000u); // VD-FACT(bitrate): the official producer halves the target while SSW is off
-			h.bitrate_bps = bitrate;
+			h.bitrate_bps = effective_bitrate_locked(ssw_headset);
+			{
+				std::lock_guard al(abr_mutex);
+				abr.set_ceiling(h.bitrate_bps);
+			}
 			annexb_out = mobile.boolean(key_annexb).value_or(true);
 			bool ssw = cfg.spacewarp == VdConfig::Spacewarp::on or (cfg.spacewarp == VdConfig::Spacewarp::headset and ssw_headset);
 			d = ssw ? 2 : 1;
@@ -1489,7 +1506,12 @@ void VdSession::submit(const Frame & f)
 	if (p->network_behind())
 	{
 		p->stats.frames_dropped++;
-		if (ns now = now_ns(); now - p->last_drop_log > 1'000'000'000)
+		ns now = now_ns();
+		{
+			std::lock_guard al(p->abr_mutex);
+			p->abr.on_congestion(now);
+		}
+		if (now - p->last_drop_log > 1'000'000'000)
 		{
 			p->last_drop_log = now;
 			p->log("vd: the headset is not reading the video channel fast enough: frames skipped (" +
@@ -1531,18 +1553,36 @@ void VdSession::submit(const Frame & f)
 	const bool sbs = p->cfg.sbs;
 	uint32_t d = p->divisor;
 	int streams = sbs ? 1 : 2;
+	uint32_t target_bps = bitrate_bps;
+	{
+		std::lock_guard al(p->abr_mutex);
+		if (p->abr.enabled())
+			target_bps = p->abr.current_bps();
+	}
+	bool created_encoder = false;
 	for (int e = 0; e < streams; ++e)
 		if (not p->encoders[e])
+		{
 			p->encoders[e] = std::make_unique<VtEncoder>(EncoderConfig{
 			        .codec = is_hevc ? EncoderConfig::Codec::hevc : EncoderConfig::Codec::h264,
 			        .width = sbs ? eye_width * 2 : eye_width,
 			        .height = eye_height,
 			        .fps = preferred_refresh_rate / d,
-			        .bitrate_bps = sbs ? bitrate_bps : bitrate_bps / 2,
+			        .bitrate_bps = sbs ? target_bps : target_bps / 2,
 			        .low_latency_rc = not p->cfg.fast_encode,
 			        .prioritize_speed = p->cfg.fast_encode,
 			        .max_frame_delay = p->cfg.fast_encode ? 1 : -1,
 			});
+			created_encoder = true;
+		}
+	if (not created_encoder and p->encoder_bitrate_bps != target_bps)
+	{
+		const uint32_t per_stream = sbs ? target_bps : target_bps / 2;
+		for (int e = 0; e < streams; ++e)
+			if (p->encoders[e])
+				p->encoders[e]->set_bitrate(per_stream);
+	}
+	p->encoder_bitrate_bps = target_bps;
 	std::array<CVPixelBufferRef, 2> buf{};
 	for (int e = 0; e < streams; ++e)
 	{
@@ -1643,6 +1683,36 @@ void VdSession::submit(const Frame & f)
 			p->last_drop_log = now;
 			p->log("vd: the headset is not reading the video channel fast enough: frames dropped (" +
 			       std::to_string(p->stats.frames_dropped.load()) + " so far), key frame next");
+		}
+		std::optional<uint32_t> next_bps;
+		{
+			std::lock_guard al(p->abr_mutex);
+			next_bps = p->abr.on_congestion(now);
+		}
+		if (next_bps)
+		{
+			const uint32_t per_stream = sbs ? *next_bps : *next_bps / 2;
+			for (int e = 0; e < streams; ++e)
+				if (p->encoders[e])
+					p->encoders[e]->set_bitrate(per_stream);
+			p->encoder_bitrate_bps = *next_bps;
+		}
+	}
+	else
+	{
+		int64_t frame_budget_ns = preferred_refresh_rate > 0 ? int64_t(1e9 / preferred_refresh_rate) * int64_t(d) : 0;
+		std::optional<uint32_t> next_bps;
+		{
+			std::lock_guard al(p->abr_mutex);
+			next_bps = p->abr.on_frame_encoded(now, encode_ns, frame_budget_ns);
+		}
+		if (next_bps)
+		{
+			const uint32_t per_stream = sbs ? *next_bps : *next_bps / 2;
+			for (int e = 0; e < streams; ++e)
+				if (p->encoders[e])
+					p->encoders[e]->set_bitrate(per_stream);
+			p->encoder_bitrate_bps = *next_bps;
 		}
 	}
 }
@@ -1769,6 +1839,21 @@ uint32_t VdSession::bitrate_bps() const
 {
 	auto h = headset();
 	return h and h->bitrate_bps ? h->bitrate_bps : p->cfg.bitrate_bps;
+}
+
+void VdSession::set_bitrate(uint32_t bps)
+{
+	bps = std::clamp(bps, 1'000'000u, vd::max_bitrate_bps);
+	uint32_t eff = bps;
+	{
+		std::lock_guard mlock(p->m);
+		p->cfg.bitrate_bps = bps;
+		eff = p->mobile.empty() ? bps : p->effective_bitrate_locked(p->mobile.boolean(key_spacewarp).value_or(false));
+		if (p->info)
+			p->info->bitrate_bps = eff;
+	}
+	std::lock_guard al(p->abr_mutex);
+	p->abr.set_ceiling(eff);
 }
 
 const VdStats & VdSession::stats() const

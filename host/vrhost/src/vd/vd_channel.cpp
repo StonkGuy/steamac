@@ -406,6 +406,9 @@ static int bind_any(int type, uint16_t port, uint16_t & bound)
 	{
 		int e = errno;
 		close(fd);
+		if (e == EADDRINUSE)
+			throw std::runtime_error("vd: port " + std::to_string(port) +
+			                         " is already in use (quit Virtual Desktop Streamer before starting)");
 		throw std::runtime_error("vd: bind port " + std::to_string(port) + ": " + strerror(e));
 	}
 	socklen_t len = sizeof a;

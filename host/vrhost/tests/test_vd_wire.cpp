@@ -831,5 +831,38 @@ int main()
 		CHECK(store.list().size() == 2);
 		::unlink(acct_path.c_str());
 	}
+
+	// Port conflict on listen_tcp / bind_udp names Virtual Desktop Streamer.
+	{
+		uint16_t tcp_port = 0, dummy = 0;
+		int fd = listen_tcp(0, tcp_port);
+		REQUIRE(fd >= 0 and tcp_port > 0);
+		bool threw = false;
+		try
+		{
+			(void)listen_tcp(tcp_port, dummy);
+		}
+		catch (const std::runtime_error & e)
+		{
+			threw = std::string(e.what()).find("Virtual Desktop Streamer") != std::string::npos;
+		}
+		close(fd);
+		CHECK(threw);
+
+		uint16_t udp_port = 0;
+		int ufd = bind_udp(0, udp_port);
+		REQUIRE(ufd >= 0 and udp_port > 0);
+		bool udp_threw = false;
+		try
+		{
+			(void)bind_udp(udp_port, dummy);
+		}
+		catch (const std::runtime_error & e)
+		{
+			udp_threw = std::string(e.what()).find("Virtual Desktop Streamer") != std::string::npos;
+		}
+		close(ufd);
+		CHECK(udp_threw);
+	}
 	return test_result("vd_wire");
 }

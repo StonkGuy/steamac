@@ -147,7 +147,7 @@ add_custom_command(TARGET steamac-vrhost POST_BUILD
 option(VRHOST_TESTS "Build the tests" ON)
 if(VRHOST_TESTS)
 enable_testing()
-foreach(t protocol annexb pose_history encoder loopback pacer frames_in_flight adaptive_release crypto audio control vd_wire vd_loopback vd_key vd_stream vd_games wivrn_shards)
+foreach(t protocol annexb pose_history encoder loopback pacer frames_in_flight adaptive_release adaptive_bitrate crypto audio control vd_wire vd_loopback vd_key vd_stream vd_games wivrn_shards)
 	add_executable(test_${t} tests/test_${t}.cpp)
 	target_link_libraries(test_${t} PRIVATE vrhost-core)
 	add_test(NAME ${t} COMMAND test_${t})

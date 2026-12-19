@@ -57,6 +57,10 @@ final class WindowController: NSObject, NSWindowDelegate {
     var onWakeRequest: ((String) -> Void)?
     /// "Resuming…" chip after a suspend, until the guest's next frame.
     let resumeChip: ResumeChipView
+    /// Static low-power placeholder shown when VR headset is connected and `vrHideDesktop` is enabled.
+    let vrPreviewPausedView: VRPreviewPausedView
+    private var vrHeadsetConnected = false
+    private var vrPreviewOverrideShow = false
     /// Buttons whose press was swallowed (it resumed a paused game or woke the guest): their
     /// release is too.
     private var swallowedButtons = Set<UInt16>()
@@ -166,6 +170,7 @@ final class WindowController: NSObject, NSWindowDelegate {
         pauseView = PauseOverlayView(frame: rect)
         sleepView = PauseOverlayView(frame: rect, style: .sleeping)
         resumeChip = ResumeChipView(frame: rect)
+        vrPreviewPausedView = VRPreviewPausedView(frame: rect)
         settings = LauncherSettings.shared
         super.init()
         window.title = title
@@ -203,6 +208,10 @@ final class WindowController: NSObject, NSWindowDelegate {
         view.addSubview(sleepView)
         resumeChip.frame = view.bounds
         view.addSubview(resumeChip)
+        vrPreviewPausedView.frame = view.bounds
+        vrPreviewPausedView.isHidden = true
+        vrPreviewPausedView.onShowPreview = { [weak self] in self?.setVRPreviewOverrideShow(true) }
+        view.addSubview(vrPreviewPausedView)
         updateTitle()
         // @Published fires before the change: evaluate on the next main-queue turn.
         subscriptions.append(settings.$followWindowSize.dropFirst().receive(on: DispatchQueue.main).sink { [weak self] on in
@@ -234,6 +243,30 @@ final class WindowController: NSObject, NSWindowDelegate {
         subscriptions.append(settings.$frameInterpolation.dropFirst().removeDuplicates().receive(on: DispatchQueue.main).sink { [weak self] _ in
             self?.syncFXConfig()
         })
+        subscriptions.append(settings.$vrHideDesktop.dropFirst().removeDuplicates().receive(on: DispatchQueue.main).sink { [weak self] _ in
+            guard let self else { return }
+            self.vrPreviewOverrideShow = false
+            self.updateVRPreviewPaused()
+        })
+    }
+
+    func setVRHeadsetConnected(_ connected: Bool) {
+        guard connected != vrHeadsetConnected else { return }
+        vrHeadsetConnected = connected
+        if !connected { vrPreviewOverrideShow = false }
+        updateVRPreviewPaused()
+    }
+
+    private func setVRPreviewOverrideShow(_ overrideShow: Bool) {
+        vrPreviewOverrideShow = overrideShow
+        updateVRPreviewPaused()
+    }
+
+    private func updateVRPreviewPaused() {
+        let shouldPause = vrHeadsetConnected && settings.vrHideDesktop && !vrPreviewOverrideShow
+        view.vrPreviewPaused = shouldPause
+        vrPreviewPausedView.isHidden = !shouldPause
+        refreshHostCursor()
     }
 
     func show() {
@@ -1151,7 +1184,7 @@ extension WindowController {
             return
         }
         var hide = Self.hostCursorShouldBeHidden(mouseMode: mouseMode, captured: captured)
-            && !bootOrShutdown && !overlay.shown && !pauseView.shown && !guestAsleep
+            && !bootOrShutdown && !overlay.shown && !pauseView.shown && !guestAsleep && vrPreviewPausedView.isHidden
             && window.isKeyWindow && inPicture(at: location)
         if hide, let sup = view.superview {
             hide = view.hitTest(sup.convert(location, from: nil)) === view
@@ -1549,5 +1582,48 @@ enum MainMenu {
         let i = NSMenuItem(title: String(localized: title), action: action, keyEquivalent: key)
         i.target = target
         return i
+    }
+}
+
+/// Static low-power placeholder shown over the VM view while a VR headset is connected and
+/// `vrHideDesktop` is enabled. Zero animations; exposes a "Show Preview" button to temporarily resume.
+final class VRPreviewPausedView: NSView {
+    var onShowPreview: (() -> Void)?
+    private let label = NSTextField(labelWithString: String(localized: "VR headset connected — desktop preview paused"))
+    private let button = NSButton(title: String(localized: "Show Preview"), target: nil, action: nil)
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        wantsLayer = true
+        layer = CALayer()
+        layer?.backgroundColor = NSColor(srgbRed: 0.09, green: 0.10, blue: 0.13, alpha: 1.0).cgColor
+        autoresizingMask = [.width, .height]
+
+        label.font = NSFont.systemFont(ofSize: 15, weight: .medium)
+        label.textColor = NSColor(white: 0.85, alpha: 1.0)
+        label.alignment = .center
+        label.translatesAutoresizingMaskIntoConstraints = false
+
+        button.bezelStyle = .rounded
+        button.target = self
+        button.action = #selector(showPreviewPressed)
+        button.translatesAutoresizingMaskIntoConstraints = false
+
+        addSubview(label)
+        addSubview(button)
+        NSLayoutConstraint.activate([
+            label.centerXAnchor.constraint(equalTo: centerXAnchor),
+            label.centerYAnchor.constraint(equalTo: centerYAnchor, constant: -16),
+            button.centerXAnchor.constraint(equalTo: centerXAnchor),
+            button.topAnchor.constraint(equalTo: label.bottomAnchor, constant: 12),
+        ])
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override var isOpaque: Bool { true }
+
+    @objc private func showPreviewPressed() {
+        onShowPreview?()
     }
 }

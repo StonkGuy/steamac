@@ -52,6 +52,7 @@ struct WivrnConfig
 	bool prioritize_speed = false;
 	bool fast_encode = false;
 	bool half_rate = false; // render at half the display refresh rate (render_divisor = 2)
+	bool adaptive_bitrate = false;
 	// Video codec: automatic = HEVC when the headset lists it, else H.264 (WiVRn's default choice for these clients).
 	enum class Codec
 	{

@@ -7,6 +7,7 @@
 #include "wivrn/wivrn_session.h"
 
 #include "encoder/vt_encoder.h"
+#include "session/adaptive_bitrate.h"
 #include "session/clock.h"
 #include "session/thread_qos.h"
 #include "wivrn/dnssd_publisher.h"
@@ -427,6 +428,8 @@ struct WivrnSession::impl
 	// encoder state
 	mutable std::mutex encode_mutex;          // encoder (re)creation
 	std::array<std::mutex, 2> eye_mutex; // per-eye encode
+	std::mutex abr_mutex;
+	AdaptiveBitrate abr;
 	std::array<std::unique_ptr<VtEncoder>, 2> encoders;
 	struct DefaultFoveation
 	{
@@ -704,7 +707,8 @@ struct WivrnSession::impl
 	void handshake(control_socket & ctl, stream_socket & strm, fh::headset_info_packet & out);
 	void on_headset_info(const fh::headset_info_packet &);
 	void handle(fh::packets && packet);
-	void send_frame_eye(int eye, const Frame & f, uint64_t wire, CVPixelBufferRef buf);
+	void apply_abr_bitrate();
+	void send_frame_eye(int eye, const Frame & f, uint64_t wire, CVPixelBufferRef buf, int64_t * encode_ns_out = nullptr);
 
 	~impl()
 	{
@@ -1054,6 +1058,12 @@ void WivrnSession::impl::on_headset_info(const fh::headset_info_packet & hi)
 	codec = hevc ? EncoderConfig::Codec::hevc : EncoderConfig::Codec::h264;
 	{
 		std::scoped_lock lock(encode_mutex, eye_mutex[0], eye_mutex[1]);
+		uint32_t bps = cfg.bitrate_bps;
+		{
+			std::lock_guard al(abr_mutex);
+			abr.set_ceiling(bps);
+			bps = abr.current_bps();
+		}
 		for (int i = 0; i < 2; ++i)
 		{
 			encoders[i] = std::make_unique<VtEncoder>(EncoderConfig{
@@ -1061,7 +1071,7 @@ void WivrnSession::impl::on_headset_info(const fh::headset_info_packet & hi)
 			        .width = h.eye_width,
 			        .height = h.eye_height,
 			        .fps = cfg.half_rate ? h.preferred_refresh_rate * 0.5f : h.preferred_refresh_rate,
-			        .bitrate_bps = cfg.bitrate_bps / 2,
+			        .bitrate_bps = bps / 2,
 			        .low_latency_rc = not cfg.fast_encode,
 			        .prioritize_speed = cfg.prioritize_speed or cfg.fast_encode,
 			        .max_frame_delay = cfg.fast_encode ? 1 : -1,
@@ -1229,6 +1239,16 @@ void WivrnSession::impl::handle(fh::packets && packet)
 			        {
 				        stats.idr_requests++;
 				        log("IDR needed on stream " + std::to_string(pkt.stream_index) + " (frame " + std::to_string(pkt.frame_index) + " lost)");
+				        std::optional<uint32_t> next_bps;
+				        {
+					        std::lock_guard al(abr_mutex);
+					        next_bps = abr.on_congestion(now_ns());
+				        }
+				        if (next_bps)
+				        {
+					        apply_abr_bitrate();
+					        log("abr: bitrate -> " + std::to_string(*next_bps / 1'000'000) + " Mbit/s");
+				        }
 			        }
 		        }
 		        else if constexpr (std::is_same_v<T, fh::inputs>)
@@ -1247,6 +1267,10 @@ void WivrnSession::impl::handle(fh::packets && packet)
 			        if (pkt.bitrate_bps)
 			        {
 				        std::scoped_lock lock(encode_mutex, eye_mutex[0], eye_mutex[1]);
+				        {
+					        std::lock_guard al(abr_mutex);
+					        abr.set_ceiling(pkt.bitrate_bps);
+				        }
 				        for (auto & e: encoders)
 					        if (e)
 						        e->set_bitrate(pkt.bitrate_bps / 2);
@@ -1439,7 +1463,20 @@ void WivrnSession::impl::accept_loop()
 	}
 }
 
-void WivrnSession::impl::send_frame_eye(int eye, const Frame & f, uint64_t wire, CVPixelBufferRef buf)
+void WivrnSession::impl::apply_abr_bitrate()
+{
+	std::scoped_lock lock(encode_mutex, eye_mutex[0], eye_mutex[1]);
+	uint32_t current;
+	{
+		std::lock_guard al(abr_mutex);
+		current = abr.current_bps();
+	}
+	for (auto & e: encoders)
+		if (e)
+			e->set_bitrate(current / 2);
+}
+
+void WivrnSession::impl::send_frame_eye(int eye, const Frame & f, uint64_t wire, CVPixelBufferRef buf, int64_t * encode_ns_out)
 {
 	VtEncoder * enc;
 	bool idr_frame;
@@ -1502,6 +1539,8 @@ void WivrnSession::impl::send_frame_eye(int eye, const Frame & f, uint64_t wire,
 		vi.alpha = false;
 	}
 	stats.last_encode_ns = out.encode_end - out.encode_begin;
+	if (encode_ns_out)
+		*encode_ns_out = out.encode_end - out.encode_begin;
 
 	th::video_stream_data_shard::timing_info_t timing{
 	        .encode_begin = clock.to_headset(out.encode_begin),
@@ -1518,6 +1557,7 @@ WivrnSession::WivrnSession(WivrnConfig cfg) :
         p(std::make_unique<impl>())
 {
 	p->cfg = std::move(cfg);
+	p->abr = AdaptiveBitrate(p->cfg.bitrate_bps, p->cfg.adaptive_bitrate);
 	p->keys = std::make_unique<KnownKeys>(p->cfg.known_keys_file.empty() ? KnownKeys::default_dir() / "known_keys"
 	                                                                     : std::filesystem::path(p->cfg.known_keys_file));
 	if (p->cfg.encryption == WivrnConfig::Encryption::pairing)
@@ -1646,6 +1686,10 @@ uint32_t WivrnSession::bitrate_bps() const
 void WivrnSession::set_bitrate(uint32_t bps)
 {
 	std::scoped_lock lock(p->encode_mutex, p->eye_mutex[0], p->eye_mutex[1]);
+	{
+		std::lock_guard al(p->abr_mutex);
+		p->abr.set_ceiling(bps);
+	}
 	p->cfg.bitrate_bps = bps;
 	for (auto & e: p->encoders)
 		if (e)
@@ -1770,20 +1814,33 @@ void WivrnSession::submit(const Frame & f)
 	// Both eyes are encoded concurrently (two VideoToolbox sessions); the media engine serialises them partly, but
 	// the second eye no longer waits for the first eye's send. Each eye's error has its own slot (both eyes can fail
 	// at once, e.g. both encoders' watchdogs); the first is returned and rethrown after both complete.
+	int64_t encode_ns[2]{};
 	std::exception_ptr err = p->eye_worker.run_parallel(
 	        [&] {
 		        if (buf[1])
-			        p->send_frame_eye(1, f, wire, buf[1]);
+			        p->send_frame_eye(1, f, wire, buf[1], &encode_ns[1]);
 	        },
 	        [&] {
 		        if (buf[0])
-			        p->send_frame_eye(0, f, wire, buf[0]);
+			        p->send_frame_eye(0, f, wire, buf[0], &encode_ns[0]);
 	        });
 	for (auto b: buf)
 		if (b)
 			CVPixelBufferRelease(b);
 	if (err)
 		std::rethrow_exception(err);
+	if (int64_t max_enc = std::max(encode_ns[0], encode_ns[1]); max_enc > 0)
+	{
+		float hz = p->refresh.load();
+		int64_t frame_budget_ns = hz > 0 ? int64_t(1e9 / hz) * (p->cfg.half_rate ? 2 : 1) : 0;
+		std::optional<uint32_t> next_bps;
+		{
+			std::lock_guard al(p->abr_mutex);
+			next_bps = p->abr.on_frame_encoded(now_ns(), max_enc, frame_budget_ns);
+		}
+		if (next_bps)
+			p->apply_abr_bitrate();
+	}
 }
 
 bool WivrnSession::test_delay_encoder_outputs(int frames, uint32_t ms)

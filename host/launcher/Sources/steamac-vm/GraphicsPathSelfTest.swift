@@ -42,6 +42,23 @@ enum GraphicsPathSelfTest {
         check(Options.frameLatencyArg(false) == nil, "frame latency off must add no kernel key")
         check(Options().frameLatency == false, "frame latency must default off")
         log("selftest-graphics-path: frame latency \(Options.frameLatencyArg(true)?.key ?? "-")=\(Options.frameLatencyArg(true)?.value ?? "off")")
+        check(Options().dxmtMsaaDiscard == true, "dxmtMsaaDiscard must default on")
+        check(Options.dxmtMsaaDiscardArg(wmtr: true, enabled: true)?.key == "steamac.dxmt_msaa_discard"
+              && Options.dxmtMsaaDiscardArg(wmtr: true, enabled: true)?.value == "1",
+              "dxmtMsaaDiscard on with wmtr must map to steamac.dxmt_msaa_discard=1")
+        check(Options.dxmtMsaaDiscardArg(wmtr: true, enabled: false)?.key == "steamac.dxmt_msaa_discard"
+              && Options.dxmtMsaaDiscardArg(wmtr: true, enabled: false)?.value == "0",
+              "dxmtMsaaDiscard off with wmtr must map to steamac.dxmt_msaa_discard=0")
+        check(Options.dxmtMsaaDiscardArg(wmtr: false, enabled: true) == nil
+              && Options.dxmtMsaaDiscardArg(wmtr: false, enabled: false) == nil,
+              "dxmtMsaaDiscard without wmtr must add no kernel key")
+        check(Options.kernelArg("steamac.dxmt_msaa_discard", "1", unlessSetIn: "console=hvc0 steamac.dxmt_msaa_discard=0").isEmpty,
+              "an explicit --cmdline steamac.dxmt_msaa_discard= must win")
+        for (argv, want) in [(["--dxmt-msaa-discard"], true), (["--no-dxmt-msaa-discard"], false),
+                             (["--no-dxmt-msaa-discard", "--dxmt-msaa-discard"], true),
+                             (["--dxmt-msaa-discard", "--no-dxmt-msaa-discard"], false)] {
+            check((try? Options.parse(["steamac-vm"] + argv))?.dxmtMsaaDiscard == want, "\(argv) must give dxmtMsaaDiscard \(want)")
+        }
         check(Options().experimentalGameSupport == false, "experimental game support must default off")
         for on in [true, false] {
             let a = Options.experimentalGameSupportArg(on)

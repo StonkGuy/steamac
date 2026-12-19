@@ -37,6 +37,7 @@ struct VdConfig
 	bool encrypt_local = true;               // AES stream wrapper on the LAN (needs discovery_key)
 	bool sbs = false;                        // single side-by-side stereo encoder (stream_count = 1)
 	bool fast_encode = false;                // low_latency_rc = false + prioritize_speed + max_frame_delay = 1
+	bool adaptive_bitrate = false;
 	std::string accounts_file;               // empty = KnownKeys::default_dir()/vd_accounts
 	bool pairing = false;                    // allow a new account now (also when none is allowed yet)
 	std::string computer_name;               // empty = host name
@@ -108,6 +109,7 @@ public:
 	bool encrypted() const; // AES stream wrapper on the LAN
 	std::string accounts_file() const;
 	uint32_t bitrate_bps() const;
+	void set_bitrate(uint32_t bps);
 	const VdStats & stats() const;
 	// Streamer-side settings the host publishes (JSON), and a change of one (sent to the headset).
 	std::string streamer_settings() const;
@@ -136,6 +138,11 @@ public:
 	std::vector<Peer> paired() const override;
 	int unpair(const std::string & name) override;
 	uint32_t bitrate_bps() const override { return s.bitrate_bps(); }
+	bool set_bitrate(uint32_t bps) override
+	{
+		s.set_bitrate(bps);
+		return true;
+	}
 	Counters counters() const override;
 	AppRequest app_request() const override { return s.app_request(); }
 	bool set_installed_apps(const std::vector<uint64_t> & ids) override

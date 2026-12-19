@@ -184,6 +184,22 @@ enum GameLayerSelfTest {
               "removeGameLayer must detach game layer cleanly")
         view.gameLayersVisible = false
         check(overlay != nil && (overlay?.animationKeys()?.isEmpty ?? true), "cursor hiding implicitly animated")
+        // vrPreviewPaused: forces shouldSkipScanoutDraw and hides game layers; clearing restores both.
+        view.vrPreviewPaused = true
+        check(view.shouldSkipScanoutDraw, "vrPreviewPaused = true must force shouldSkipScanoutDraw")
+        view.vrPreviewPaused = false
+        check(!view.shouldSkipScanoutDraw, "vrPreviewPaused = false must clear shouldSkipScanoutDraw when uncovered")
+        let vrGame = CAMetalLayer()
+        vrGame.isOpaque = true
+        view.attachGameLayer(vrGame)
+        view.gameLayersVisible = true
+        check(!vrGame.isHidden, "game layer visible before vrPreviewPaused")
+        view.vrPreviewPaused = true
+        check(vrGame.isHidden && view.shouldSkipScanoutDraw, "vrPreviewPaused = true must hide game layers and skip scanout")
+        view.vrPreviewPaused = false
+        check(!vrGame.isHidden, "vrPreviewPaused = false must restore visible game layers")
+        view.removeGameLayer(vrGame)
+        view.gameLayersVisible = false
         if !MetalHUD.loaded {
             let hudLoaded = (0..<_dyld_image_count()).contains { index in
                 _dyld_get_image_name(index).map { String(cString: $0).hasSuffix("/libMTLHud.dylib") } ?? false

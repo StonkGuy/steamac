@@ -153,6 +153,7 @@ final class VRPanelModel: ObservableObject {
     @Published private(set) var status: VRStatus?
     @Published private(set) var headsets: [VRPairedHeadset] = []
     @Published private(set) var lastError: String?
+    @Published private(set) var officialVDStreamerRunning = false
 
     let socketPath: String
     /// `nil` = VRHost.path (the bundled executable); the self-test passes its own.
@@ -168,6 +169,7 @@ final class VRPanelModel: ObservableObject {
     var hostRunning: Bool { status != nil }
 
     func start() {
+        officialVDStreamerRunning = VRHost.isOfficialVDStreamerRunning()
         refresh()
         timer?.invalidate()
         timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
@@ -181,6 +183,7 @@ final class VRPanelModel: ObservableObject {
     }
 
     func refresh() {
+        officialVDStreamerRunning = VRHost.isOfficialVDStreamerRunning()
         guard !busy else { return }
         busy = true
         let path = socketPath, exe = executable()
@@ -202,6 +205,14 @@ final class VRPanelModel: ObservableObject {
 
     /// Total bitrate of the running host (Settings > VR "Bitrate" applies at once; the next start reads the setting).
     func setBitrate(_ mbps: Int) { if hostRunning { send("bitrate \(mbps)") } }
+
+    func quitOfficialVDStreamer() {
+        VRHost.quitOfficialVDStreamer { [weak self] _ in
+            Task { @MainActor in
+                self?.officialVDStreamerRunning = VRHost.isOfficialVDStreamerRunning()
+            }
+        }
+    }
 
     /// Unpair one headset ("" = all): through the host when it runs, else the executable.
     func unpair(_ name: String) {
@@ -498,6 +509,11 @@ struct VRTab: View {
                     }
                 }
                 .onChange(of: settings.vrBitrateMbps) { _, mbps in model.setBitrate(mbps) }
+                Toggle(isOn: $settings.vrAdaptiveBitrate) {
+                    Label2(title: "Adaptive bitrate",
+                           detail: String(localized: "Lowers stream bitrate temporarily when frames drop or GPU encoding approaches the refresh budget, then ramps back up automatically."),
+                           now: false, key: .vrAdaptiveBitrate)
+                }
                 Picker(selection: $settings.vrKeyframeInterval) {
                     Text("When needed").tag(0.0)
                     ForEach(LauncherSettings.vrKeyframeIntervals.dropFirst(), id: \.self) { s in
@@ -528,6 +544,19 @@ struct VRTab: View {
                            detail: String(localized: "Stream to the Virtual Desktop app on the headset instead of WiVRn. Needs Virtual Desktop Streamer for macOS installed in Applications and signed in to the same account as the headset."),
                            now: false, key: .vrVirtualDesktop)
                 }
+                if settings.vrVirtualDesktop && model.officialVDStreamerRunning {
+                    HStack(alignment: .firstTextBaseline) {
+                        Label {
+                            Text("Virtual Desktop Streamer is running and uses the same network ports (38810–38850).")
+                        } icon: {
+                            Image(systemName: "exclamationmark.triangle")
+                        }
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        Spacer()
+                        Button("Quit Streamer") { model.quitOfficialVDStreamer() }
+                    }
+                }
                 Picker(selection: $settings.vrSpacewarp) {
                     Text("Headset setting").tag(LauncherSettings.VRSpacewarp.headset)
                     Text("On (half rate)").tag(LauncherSettings.VRSpacewarp.on)
@@ -541,6 +570,11 @@ struct VRTab: View {
                     Label2(title: "TCP only",
                            detail: String(localized: "Sends the video over TCP instead of UDP, for networks that drop UDP. Adds latency when packets are lost."),
                            now: false, key: .vrTCPOnly)
+                }
+                Toggle(isOn: $settings.vrHideDesktop) {
+                    Label2(title: "Pause desktop preview while in VR",
+                           detail: String(localized: "Stops drawing the desktop VM window while a VR headset is connected to save GPU and display overhead. A Show Preview button remains available in the window."),
+                           now: true, key: .vrHideDesktop)
                 }
             } header: { Text("Stream") }
 

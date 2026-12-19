@@ -177,7 +177,8 @@ enum SettingsSelfTest {
             SteamControllerRouting.selfCheck(), GenericHIDRouting.selfCheck(), PadPort.coalesceSelfCheck(),
             Ext4Probe.selfCheck(), DiskShrinker.selfCheck(), CreateDiskWindowController.firstRunSelfCheck(),
             CreateDiskModel.phaseSelfCheck(), sharedLibrarySelfCheck(), profileDXMTSelfCheck(),
-            experimentalGameSupportCheck(), vrSpacewarpSelfCheck(), GameSessionTracker.selfCheck(), MemoryReclaim.selfCheck(),
+            dxmtMsaaDiscardSelfCheck(), experimentalGameSupportCheck(), vrSpacewarpSelfCheck(),
+            GameSessionTracker.selfCheck(), MemoryReclaim.selfCheck(),
         ].flatMap { $0 }
         var lowDPI = Options()
         lowDPI.dpi = 50
@@ -863,6 +864,44 @@ enum SettingsSelfTest {
         s.resetAll()
         check(s.vrSpacewarp == .headset && LauncherSettings().vrSpacewarp == .headset, "reset did not restore headset")
         log("selftest-settings: vrSpacewarp: \(failures.isEmpty ? "ok" : failures.joined(separator: ", "))")
+        return failures
+    }
+
+    private static func dxmtMsaaDiscardSelfCheck() -> [String] {
+        var failures: [String] = []
+        func check(_ ok: Bool, _ what: String) { if !ok { failures.append("dxmtMsaaDiscard: \(what)") } }
+        let domain = "\(LauncherSettings.defaultDomain).selftest-msaa-\(getpid())"
+        let previous = ProcessInfo.processInfo.environment["STEAMAC_DEFAULTS_DOMAIN"]
+        setenv("STEAMAC_DEFAULTS_DOMAIN", domain, 1)
+        defer {
+            if let previous { setenv("STEAMAC_DEFAULTS_DOMAIN", previous, 1) } else { unsetenv("STEAMAC_DEFAULTS_DOMAIN") }
+            UserDefaults.standard.removePersistentDomain(forName: domain)
+        }
+        let s = LauncherSettings()
+        check(s.dxmtMsaaDiscard, "default is not on")
+        check(LauncherSettings.Key.dxmtMsaaDiscard.nextStart, "not a next-start key")
+        s.noteBoot(overrides: [:], autoCapture: nil)
+        s.dxmtMsaaDiscard = false
+        check(s.restartPending, "change does not ask for a restart")
+        check(!LauncherSettings().dxmtMsaaDiscard, "off not persisted")
+        check(s.set("dxmtMsaaDiscard", "on") && s.dxmtMsaaDiscard, "set on failed")
+        check(LauncherSettings().dxmtMsaaDiscard, "on not persisted")
+        check(!s.set("dxmtMsaaDiscard", "maybe"), "accepted non-boolean value")
+        s.dxmtMsaaDiscard = true
+        do {
+            var o = try Options.parse(["steamac-vm", "--no-dxmt-msaa-discard"])
+            let ov = o.applySettings(s)
+            check(!o.dxmtMsaaDiscard && ov[.dxmtMsaaDiscard] == "--no-dxmt-msaa-discard",
+                  "--no-dxmt-msaa-discard did not override saved setting")
+            var d = try Options.parse(["steamac-vm"])
+            let dov = d.applySettings(s)
+            check(d.dxmtMsaaDiscard && dov[.dxmtMsaaDiscard] == nil, "saved setting not applied without flag")
+        } catch {
+            check(false, "\(error)")
+        }
+        s.resetAll()
+        check(s.dxmtMsaaDiscard && LauncherSettings().dxmtMsaaDiscard, "reset did not restore on")
+        log("selftest-settings: dxmtMsaaDiscard: \(failures.isEmpty ? "ok" : failures.joined(separator: ", "))")
         return failures
     }
 }

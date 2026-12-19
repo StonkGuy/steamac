@@ -938,6 +938,22 @@
         }
       }
     },
+    "Adaptive bitrate" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Адаптивный битрейт"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "自适应比特率"
+          }
+        }
+      }
+    },
     "Additional controllers" : {
       "localizations" : {
         "ru" : {
@@ -2671,6 +2687,22 @@
         }
       }
     },
+    "Discard MSAA after resolve" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Сбрасывать MSAA после разрешения"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "解析后丢弃 MSAA"
+          }
+        }
+      }
+    },
     "DPI: %lld" : {
       "localizations" : {
         "ru" : {
@@ -2715,6 +2747,22 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "关闭“允许 DXMT”时，DXMT 不会生效。"
+          }
+        }
+      }
+    },
+    "DXMT only: skips writing resolved MSAA surfaces back to memory on Apple Silicon GPUs for higher Desktop and VR frame rates. Set DXMT_MSAA_DISCARD_AFTER_RESOLVE=0 in a game's launch options to disable it per game." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Только для DXMT: не записывает разрешённые поверхности MSAA обратно в память на GPU Apple Silicon, повышая частоту кадров в режиме рабочего стола и в VR. Чтобы отключить для отдельной игры, задайте DXMT_MSAA_DISCARD_AFTER_RESOLVE=0 в её параметрах запуска."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "仅限 DXMT：在 Apple Silicon GPU 上跳过将解析后的 MSAA 表面写回内存，以提高桌面和 VR 帧率。如需为单个游戏禁用，可在其启动选项中设置 DXMT_MSAA_DISCARD_AFTER_RESOLVE=0。"
           }
         }
       }
@@ -5512,6 +5560,22 @@
         }
       }
     },
+    "Lowers stream bitrate temporarily when frames drop or GPU encoding approaches the refresh budget, then ramps back up automatically." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Временно снижает битрейт потока при потере кадров или приближении кодирования на GPU к бюджету кадра, а затем автоматически повышает его обратно."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "当发生丢帧或 GPU 编码时间接近刷新周期预算时，临时降低串流比特率，并在之后自动恢复。"
+          }
+        }
+      }
+    },
     "Mac Input Monitoring Settings…" : {
       "localizations" : {
         "ru" : {
@@ -6617,6 +6681,22 @@
         }
       }
     },
+    "Pause desktop preview while in VR" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Приостанавливать предпросмотр рабочего стола в VR"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "在 VR 中暂停桌面预览"
+          }
+        }
+      }
+    },
     "PIN" : {
       "localizations" : {
         "ru" : {
@@ -7158,6 +7238,22 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "替换或移动 FX Steam Launcher 前，请将其完全退出，然后打开“应用程序”中的副本。"
+          }
+        }
+      }
+    },
+    "Quit Streamer" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Завершить Streamer"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "退出 Streamer"
           }
         }
       }
@@ -8080,6 +8176,22 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "运行良好"
+          }
+        }
+      }
+    },
+    "Show Preview" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Показать предпросмотр"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "显示预览"
           }
         }
       }
@@ -10069,6 +10181,22 @@
         }
       }
     },
+    "Stops drawing the desktop VM window while a VR headset is connected to save GPU and display overhead. A Show Preview button remains available in the window." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Прекращает отрисовку окна рабочего стола ВМ при подключённой VR-гарнитуре, снижая нагрузку на GPU и экран. В окне остаётся кнопка «Показать предпросмотр»."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "在连接 VR 头显时停止绘制桌面虚拟机窗口，以减少 GPU 和显示开销。窗口中仍会保留“显示预览”按钮。"
+          }
+        }
+      }
+    },
     "Stream" : {
       "localizations" : {
         "ru" : {
@@ -11572,6 +11700,22 @@
         }
       }
     },
+    "Virtual Desktop Streamer is running and uses the same network ports (38810–38850)." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Virtual Desktop Streamer запущен и использует те же сетевые порты (38810–38850)."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Virtual Desktop Streamer 正在运行并占用了相同的网络端口（38810–38850）。"
+          }
+        }
+      }
+    },
     "VM CPU %@ cores" : {
       "localizations" : {
         "ru" : {
@@ -11680,6 +11824,22 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "VR（实验性）"
+          }
+        }
+      }
+    },
+    "VR headset connected — desktop preview paused" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "VR-гарнитура подключена — предпросмотр рабочего стола приостановлен"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "VR 头显已连接 — 桌面预览已暂停"
           }
         }
       }

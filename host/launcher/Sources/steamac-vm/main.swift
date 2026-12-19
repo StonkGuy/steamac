@@ -756,9 +756,11 @@ do {
     if options.vr {
         VRHost.guestSend = { progressPort.send($0) }
         vrRelay = MainActor.assumeIsolated {
-            VRRelay { [weak wc] pin in
+            VRRelay(onHeadsetConnected: { [weak wc] connected in
+                wc?.setVRHeadsetConnected(connected)
+            }, onPIN: { [weak wc] pin in
                 wc?.window.subtitle = pin.map { String(localized: "VR pairing PIN \($0)") } ?? ""
-            }
+            })
         }
     }
     withExtendedLifetime((presenter, gamepad, progressPort, keyboardLayouts, supervisorWatch, perfSubscription, gamePause, suspender, clipboard,

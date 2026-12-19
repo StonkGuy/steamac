@@ -372,7 +372,7 @@ final class VMView: NSView {
     private func refreshSkipScanoutDraw() {
         let covered = promotedGameLayer != nil
             || (gameLayersVisible && !streamCaptureActive && activeGameLayer != nil)
-        let skip = covered && !streamCaptureActive
+        let skip = (covered || vrPreviewPaused) && !streamCaptureActive
         let wasSkipping = skipScanoutLock.withLock { state -> Bool in
             let old = state
             state = skip
@@ -385,6 +385,20 @@ final class VMView: NSView {
             } else {
                 redraw()
             }
+        }
+    }
+
+    @objc dynamic var vrPreviewPaused = false {
+        didSet {
+            guard oldValue != vrPreviewPaused else { return }
+            Self.applyGameLayers(visible: gameLayersVisible && !vrPreviewPaused, layers: allGameLayers, parent: metalLayer)
+            updateGameLayerPromotion()
+            updateStreamLayers()
+            Self.applyHUD(metalHUD, gameVisible: gameLayersVisible && !vrPreviewPaused, main: metalLayer,
+                          gameLayers: allGameLayers, mainAttached: hudAttached)
+            refreshSkipScanoutDraw()
+            controller?.refreshHostCursor()
+            updateCursorLayer()
         }
     }
 
@@ -775,7 +789,7 @@ final class VMView: NSView {
         if (layer.backgroundColor?.alpha ?? 0) < 1 { layer.backgroundColor = NSColor.black.cgColor }
         Self.alignGameLayer(layer, scale: metalLayer.contentsScale, bounds: metalLayer.bounds)
         layer.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
-        layer.isHidden = !gameLayersVisible
+        layer.isHidden = !(gameLayersVisible && !vrPreviewPaused)
         if layer.superlayer !== metalLayer && promotedGameLayer !== layer {
             metalLayer.addSublayer(layer)
         }
@@ -810,9 +824,9 @@ final class VMView: NSView {
     private func syncTrackingAndPolicies() {
         updateStreamLayers()
         updateGameLayerPromotion()
-        Self.applyHUD(metalHUD, gameVisible: gameLayersVisible, main: metalLayer,
+        Self.applyHUD(metalHUD, gameVisible: gameLayersVisible && !vrPreviewPaused, main: metalLayer,
                       gameLayers: allGameLayers, mainAttached: hudAttached)
-        let tracking = gameLayersVisible && activeGameLayer != nil
+        let tracking = gameLayersVisible && !vrPreviewPaused && activeGameLayer != nil
         if cursorTracking != tracking {
             cursorTracking = tracking
             guestCursorVisible = false
@@ -831,6 +845,7 @@ final class VMView: NSView {
     func updateGameLayerPromotion() {
         let games = allGameLayers
         let canPromote = gameLayersVisible
+            && !vrPreviewPaused
             && games.count == 1
             && attachedGameLayers.count == 1
             && !streamCaptureActive
@@ -888,7 +903,7 @@ final class VMView: NSView {
         if attachedGameLayers.contains(where: { $0 === layer }) {
             layer.frame = metalLayer.bounds
             layer.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
-            layer.isHidden = !gameLayersVisible
+            layer.isHidden = !(gameLayersVisible && !vrPreviewPaused)
             metalLayer.addSublayer(layer)
         }
         CATransaction.commit()
@@ -1039,12 +1054,12 @@ final class VMView: NSView {
 
     @objc dynamic var gameLayersVisible = false {
         didSet {
-            Self.applyGameLayers(visible: gameLayersVisible, layers: allGameLayers, parent: metalLayer)
+            Self.applyGameLayers(visible: gameLayersVisible && !vrPreviewPaused, layers: allGameLayers, parent: metalLayer)
             updateGameLayerPromotion()
             updateStreamLayers()
-            Self.applyHUD(metalHUD, gameVisible: gameLayersVisible, main: metalLayer,
+            Self.applyHUD(metalHUD, gameVisible: gameLayersVisible && !vrPreviewPaused, main: metalLayer,
                           gameLayers: allGameLayers, mainAttached: hudAttached)
-            let tracking = gameLayersVisible && activeGameLayer != nil
+            let tracking = gameLayersVisible && !vrPreviewPaused && activeGameLayer != nil
             if cursorTracking != tracking {
                 cursorTracking = tracking
                 guestCursorVisible = false
@@ -1086,7 +1101,7 @@ final class VMView: NSView {
 
     @objc dynamic var metalHUD = false {
         didSet {
-            Self.applyHUD(metalHUD, gameVisible: gameLayersVisible, main: metalLayer,
+            Self.applyHUD(metalHUD, gameVisible: gameLayersVisible && !vrPreviewPaused, main: metalLayer,
                           gameLayers: allGameLayers, mainAttached: hudAttached)
         }
     }
