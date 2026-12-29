@@ -1,0 +1,85 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ProbabilityEngineer
+ <38498804+ProbabilityEngineer@users.noreply.github.com>
+Date: Wed, 18 Nov 2026 00:40:36 +0000
+Subject: [PATCH 133/135] d3d11: free idle MetalFX temporal scalers when a new
+ one is made
+
+The temporal scaler cache kept every scaler for the life of the context.
+Each holds history textures at the output size, so every new input or
+output size (a game's supersampling or window size changing) added
+hundreds of MB: seven sizes took Elite Dangerous from 9.5 to 13.3 GB of
+GPU memory.
+
+Each entry now records the TemporalUpscale call it was last used on.
+When a new scaler is made, entries unused for 60 calls are dropped. That
+is far longer than any frame still in flight, and the queued op keeps its
+own reference until it is encoded.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit d9f75187966df419f0e2967b56f8534201320ec9)
+---
+ src/d3d11/d3d11_context_impl.cpp | 21 +++++++++++++++++++--
+ 1 file changed, 19 insertions(+), 2 deletions(-)
+
+diff --git a/src/d3d11/d3d11_context_impl.cpp b/src/d3d11/d3d11_context_impl.cpp
+index bd43534c57f30158526f1e664dfe87f20dab3348..6f6d98262155e906d99a91193e5a1b7b21873f3e 100644
+--- a/src/d3d11/d3d11_context_impl.cpp
++++ b/src/d3d11/d3d11_context_impl.cpp
+@@ -5981,6 +5981,8 @@ class MTLD3D11ContextExt : public IMTLD3D11ContextExt1 {
+     uint32_t output_height;
+     Rc<TemporalScaler> scaler;
+     Rc<Texture> mv_downscaled;
++    // The TemporalUpscale call count when this entry was last used.
++    uint64_t last_used = 0;
+   };
+ public:
+   MTLD3D11ContextExt(MTLD3D11DeviceContextImplBase<ContextInternalState> *context) : ctx_(context){};
+@@ -6041,6 +6043,8 @@ public:
+     Rc<TemporalScaler> scaler;
+     Rc<Texture> mv_downscaled;
+ 
++    const uint64_t call = ++scaler_calls_;
++
+     for(CachedTemporalScaler& entry: scaler_cache_) {
+       if(pDesc->AutoExposure != entry.auto_exposure) continue;
+       if(input->width() != entry.input_width) continue;
+@@ -6055,6 +6059,7 @@ public:
+ 
+       scaler = entry.scaler;
+       mv_downscaled = entry.mv_downscaled;
++      entry.last_used = call;
+       break;
+     }
+ 
+@@ -6103,9 +6108,19 @@ public:
+         mv_downscaled->rename(mv_downscaled->allocate(flags));
+       }
+       scaler = scaler_entry.scaler;
++      scaler_entry.last_used = call;
++      // A scaler holds history textures at the output size, hundreds of MB at
++      // 4K. Each new input or output size (the game's supersampling or window
++      // size changing) makes a new one, so keeping every scaler for the life
++      // of the context grows memory by gigabytes. When a new scaler is made,
++      // drop the cached ones not used for kScalerIdleCalls calls. That is far
++      // longer than any frame still in flight, so no command buffer that
++      // encoded a dropped scaler is still pending (the queued op also holds
++      // its own reference until it is encoded).
++      std::erase_if(scaler_cache_, [call](const CachedTemporalScaler &entry) {
++        return call - entry.last_used >= kScalerIdleCalls;
++      });
+       scaler_cache_.push_back(std::move(scaler_entry));
+-      // to simplify implementation, the created scalers are never destroyed
+-      // as they are not expected to be created frequently
+     }
+ 
+     ctx_->InvalidateCurrentPass();
+@@ -6191,6 +6206,8 @@ private:
+ 
+   MTLD3D11DeviceContextImplBase<ContextInternalState> *ctx_;
+   std::vector<CachedTemporalScaler> scaler_cache_;
++  uint64_t scaler_calls_ = 0;
++  static constexpr uint64_t kScalerIdleCalls = 60;
+ };
+ 
+ struct used_dynamic_buffer {

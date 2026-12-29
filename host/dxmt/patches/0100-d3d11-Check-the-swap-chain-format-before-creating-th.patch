@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Alexander=20Thei=C3=9Fen?= <alex@theissen.io>
 Date: Mon, 19 Oct 2026 11:40:17 +0800
-Subject: [PATCH 100/128] d3d11: Check the swap chain format before creating
+Subject: [PATCH 100/135] d3d11: Check the swap chain format before creating
  the Metal layer.
 
 DXMT's D3D11 swap chain took every format the Metal layer can display,

@@ -1,0 +1,232 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Alexander=20Thei=C3=9Fen?= <alex@theissen.io>
+Date: Fri, 23 Oct 2026 13:10:20 +0800
+Subject: [PATCH 129/135] winemetal: Fix the shared event listener's start and
+ destroy races.
+
+SharedEventListener_start runs on the listener thread a command queue
+creates, and SharedEventListener_destroy on the thread that destroys the
+queue, so a device released right after its creation could call destroy
+before or during start:
+
+- destroy before start had published its run loop did nothing, and start
+  then ran a run loop that nothing would stop. The queue's join of the
+  listener thread never returned, and the structure leaked.
+- destroy between the publication and CFRunLoopRun stopped a run loop
+  that was not running yet, which CFRunLoopStop ignores, so the same hang
+  followed, and it freed the structure that start was still using.
+- destroy freed the structure while Metal could still call notification
+  blocks that read it, and a block that came before start spun until the
+  run loop appeared, forever if it never did.
+
+Guard the state with a mutex and count references: the owner, the
+listener thread and each pending notification hold one, and the last one
+frees the structure. destroy marks the listener stopped and stops the run
+loop with a block queued on it, which runs even when it is queued before
+CFRunLoopRun starts; start returns at once when destroy came first.
+destroy does not wait for the listener thread, which may already be gone
+at process exit; the owner joins it. A notification waits for the run
+loop instead of spinning, and is dropped once the listener is stopped.
+start also releases the dummy run loop source it added, which leaked.
+
+(cherry picked from commit 0cd8b76e9a2e8cdc83f6e28e598f78f2a51ed7fe)
+(cherry picked from commit 08a936cc1e97ce3bf5a0c90a7529ec35c40e2142)
+---
+ src/winemetal/unix/winemetal_unix.c | 140 ++++++++++++++++++++++------
+ 1 file changed, 113 insertions(+), 27 deletions(-)
+
+diff --git a/src/winemetal/unix/winemetal_unix.c b/src/winemetal/unix/winemetal_unix.c
+index 213aaa7a1b994e43ef1b0f33c3ce128c429cf9eb..3bab10f6df39396e74d6494f24b34efae4f3c355 100644
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -1,4 +1,6 @@
+ #include <stdatomic.h>
++#include <stdbool.h>
++#include <pthread.h>
+ #include <dlfcn.h>
+ #include <errno.h>
+ #include <limits.h>
+@@ -3459,35 +3461,76 @@ _MTLSharedEvent_signalValue(void *obj) {
+ 
+ #ifndef DXMT_NATIVE
+ 
++/*
++ * A listener is shared by the PE thread that owns it (create and destroy),
++ * the PE thread that runs its run loop (start), and Metal's notification
++ * blocks, which run on a dispatch queue at any time, also after destroy.
++ * The mutex guards run_loop, stop_requested and shared_listener; the cond
++ * wakes notification blocks that wait for the run loop. The structure is
++ * freed when the last reference goes: one is the owner's (dropped by
++ * destroy), one the start thread's, and each pending notification holds
++ * one. destroy never waits for the start thread, since that thread may
++ * already be gone at process exit; the owner joins it on the PE side.
++ */
+ typedef struct {
+-  _Atomic(CFRunLoopRef) runloop_ref;
++  pthread_mutex_t mutex;
++  pthread_cond_t cond;
++  /* The listener thread's run loop, retained; NULL before start publishes
++   * it and after CFRunLoopRun returned. */
++  CFRunLoopRef run_loop;
++  bool stop_requested;
++  atomic_uint refcount;
+   MTLSharedEventListener *shared_listener;
+ } *shared_event_listener_t;
+ 
+ extern NTSTATUS NtSetEvent(void *handle, void *prev_state);
+ 
++static void
++shared_event_listener_release(shared_event_listener_t q) {
++  if (atomic_fetch_sub(&q->refcount, 1) == 1) {
++    pthread_cond_destroy(&q->cond);
++    pthread_mutex_destroy(&q->mutex);
++    free(q);
++  }
++}
++
+ static NTSTATUS
+ _MTLSharedEvent_setWin32EventAtValue(void *obj) {
+   struct unixcall_mtlsharedevent_setevent *params = obj;
+-  void *nt_event_handle = (shared_event_listener_t)params->event_handle;
++  void *nt_event_handle = (void *)params->event_handle;
+   shared_event_listener_t q = (shared_event_listener_t)params->shared_event_listener;
++  MTLSharedEventListener *listener;
++
++  pthread_mutex_lock(&q->mutex);
++  if (q->stop_requested) {
++    pthread_mutex_unlock(&q->mutex);
++    return STATUS_SUCCESS;
++  }
++  listener = [q->shared_listener retain];
++  atomic_fetch_add(&q->refcount, 1);
++  pthread_mutex_unlock(&q->mutex);
++
+   [(id<MTLSharedEvent>)params->shared_event
+-      notifyListener:q->shared_listener
++      notifyListener:listener
+              atValue:params->value
+                block:^(id<MTLSharedEvent> _e, uint64_t _v) {
+-                 // NOTE: must ensure no more notification comes after listener been destroyed.
+-                 while (!atomic_load_explicit(&q->runloop_ref, memory_order_acquire)) {
+-#if defined(__x86_64__)
+-                   _mm_pause();
+-#elif defined(__aarch64__)
+-          __asm__ __volatile__("yield");
+-#endif
++                 /* NtSetEvent needs a Wine thread, so hand it to the
++                  * listener's run loop. A notification may come before the
++                  * run loop is published; wait for it then. Once the
++                  * listener is being destroyed, drop the notification. */
++                 pthread_mutex_lock(&q->mutex);
++                 while (!q->run_loop && !q->stop_requested)
++                   pthread_cond_wait(&q->cond, &q->mutex);
++                 if (q->run_loop && !q->stop_requested) {
++                   CFRunLoopPerformBlock(q->run_loop, kCFRunLoopCommonModes, ^{
++                     NtSetEvent(nt_event_handle, NULL);
++                   });
++                   CFRunLoopWakeUp(q->run_loop);
+                  }
+-                 CFRunLoopPerformBlock(q->runloop_ref, kCFRunLoopCommonModes, ^{
+-                   NtSetEvent(nt_event_handle, NULL);
+-                 });
+-                 CFRunLoopWakeUp(q->runloop_ref);
++                 pthread_mutex_unlock(&q->mutex);
++                 shared_event_listener_release(q);
+                }];
++  [listener release];
+   return STATUS_SUCCESS;
+ }
+ 
+@@ -3495,14 +3538,38 @@ static NTSTATUS
+ _SharedEventListener_start(void *obj) {
+   struct unixcall_generic_obj_noret *params = obj;
+   shared_event_listener_t q = (shared_event_listener_t)params->handle;
+-  CFRunLoopRef uninited = NULL;
+-  if (q && atomic_compare_exchange_strong(&q->runloop_ref, &uninited, CFRunLoopGetCurrent())) {
+-    /* Add a dummy source so the runloop stays running */
+-    CFRunLoopSourceContext source_context = {0};
+-    CFRunLoopSourceRef source = CFRunLoopSourceCreate(NULL, 0, &source_context);
+-    CFRunLoopAddSource(q->runloop_ref, source, kCFRunLoopCommonModes);
++  CFRunLoopRef run_loop;
++  CFRunLoopSourceContext source_context = {0};
++  CFRunLoopSourceRef source;
++
++  if (!q)
++    return STATUS_SUCCESS;
++
++  pthread_mutex_lock(&q->mutex);
++  if (q->stop_requested) {
++    /* destroy came first: nothing will ever stop a run loop started now. */
++    pthread_mutex_unlock(&q->mutex);
++    shared_event_listener_release(q);
++    return STATUS_SUCCESS;
++  }
++  run_loop = CFRunLoopGetCurrent();
++  /* Add a dummy source so the runloop stays running */
++  source = CFRunLoopSourceCreate(NULL, 0, &source_context);
++  CFRunLoopAddSource(run_loop, source, kCFRunLoopCommonModes);
++  CFRelease(source);
++  q->run_loop = (CFRunLoopRef)CFRetain(run_loop);
++  pthread_cond_broadcast(&q->cond);
++  /* destroy stops the run loop with a block queued on it, which runs even
++   * when it is queued before CFRunLoopRun starts, unlike CFRunLoopStop. */
++  while (!q->stop_requested) {
++    pthread_mutex_unlock(&q->mutex);
+     CFRunLoopRun();
++    pthread_mutex_lock(&q->mutex);
+   }
++  q->run_loop = NULL;
++  pthread_mutex_unlock(&q->mutex);
++  CFRelease(run_loop);
++  shared_event_listener_release(q);
+   return STATUS_SUCCESS;
+ }
+ 
+@@ -3511,7 +3578,12 @@ _SharedEventListener_create(void *obj) {
+   struct unixcall_generic_obj_ret *params = obj;
+   shared_event_listener_t q = malloc(sizeof(*q));
+   if (q) {
+-    q->runloop_ref = NULL;
++    pthread_mutex_init(&q->mutex, NULL);
++    pthread_cond_init(&q->cond, NULL);
++    q->run_loop = NULL;
++    q->stop_requested = false;
++    /* The owner's reference and the start thread's. */
++    atomic_init(&q->refcount, 2);
+     q->shared_listener = [[MTLSharedEventListener alloc] init];
+   }
+   params->ret = (obj_handle_t)q;
+@@ -3522,13 +3594,27 @@ static NTSTATUS
+ _SharedEventListener_destroy(void *obj) {
+   struct unixcall_generic_obj_noret *params = obj;
+   shared_event_listener_t q = (shared_event_listener_t)params->handle;
+-  if (q && q->runloop_ref) {
+-    CFRunLoopStop(q->runloop_ref);
+-    q->runloop_ref = NULL;
+-    [q->shared_listener release];
+-    q->shared_listener = nil;
+-    free(q);
++  MTLSharedEventListener *listener;
++
++  if (!q)
++    return STATUS_SUCCESS;
++
++  pthread_mutex_lock(&q->mutex);
++  q->stop_requested = true;
++  if (q->run_loop) {
++    CFRunLoopPerformBlock(q->run_loop, kCFRunLoopCommonModes, ^{
++      CFRunLoopStop(CFRunLoopGetCurrent());
++    });
++    CFRunLoopWakeUp(q->run_loop);
+   }
++  listener = q->shared_listener;
++  q->shared_listener = nil;
++  /* Wake notifications waiting for a run loop; they are dropped now. */
++  pthread_cond_broadcast(&q->cond);
++  pthread_mutex_unlock(&q->mutex);
++
++  [listener release];
++  shared_event_listener_release(q);
+   return STATUS_SUCCESS;
+ }
+ 

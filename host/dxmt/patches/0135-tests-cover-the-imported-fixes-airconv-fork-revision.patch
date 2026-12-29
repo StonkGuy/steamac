@@ -1,0 +1,280 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 01:24:32 +0100
+Subject: [PATCH 135/135] tests: cover the imported fixes; airconv: fork
+ revision 6; STEAMAC-README: row 27
+
+shared-event-listener runs winemetal's own listener code: before the fix the listener thread of a queue that is destroyed right after its creation never ended.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ STEAMAC-README.md                             |   1 +
+ src/airconv/airconv_public.h                  |   2 +-
+ src/airconv/darwin/meson.build                |   6 +-
+ src/airconv/packed_variant_list.hpp           |   2 +-
+ .../{gw2 => regression}/airconv_gs_vertex.zsh |   2 +-
+ tests/regression/extract_listener.py          |  11 ++
+ tests/regression/meson.build                  |   8 ++
+ .../packed_variant_list.cpp}                  |   3 -
+ tests/regression/shared_event_listener.m      | 121 ++++++++++++++++++
+ 9 files changed, 147 insertions(+), 9 deletions(-)
+ rename tests/{gw2 => regression}/airconv_gs_vertex.zsh (98%)
+ create mode 100644 tests/regression/extract_listener.py
+ rename tests/{gw2/packed_variant_list_test.cpp => regression/packed_variant_list.cpp} (84%)
+ create mode 100644 tests/regression/shared_event_listener.m
+
+diff --git a/STEAMAC-README.md b/STEAMAC-README.md
+index 65ff1f767debbb2c10d342d9f2515714a658a5fc..b1595f6503a80e907897a410358244de8a9883f5 100644
+--- a/STEAMAC-README.md
++++ b/STEAMAC-README.md
+@@ -55,6 +55,7 @@ original author and names its source commit; a follow-up commit of ours adapts i
+ | 24 | dxmt: wake the queue threads until they exit | steamac | fxgl/steamac host/dxmt 0028 | exit hang: a lost notify left the encode/finish threads asleep in ~CommandQueue; notify until both leave |
+ | 25 | d3d11: a stalled event query commits its own chunk once | StonkGuy | problem described in Orbiters-cc/dxmt ed73857, own implementation | a poll with `DONOTFLUSH` no longer splits the frame at every look, PERF |
+ | 26 | 29 Direct3D 11 fixes (`-x` names each source commit) | athei | athei/dxmt `macos-patched` | crashes and use after free (device and deferred context teardown, keyed mutex events, staging renames, open queries of a command list), leaks (shared textures, D3D10 views, EDR reads), calls that Metal aborts on (3D depth textures, sRGB copies, clear depth), resolve/clear/strip-adjacency correctness; found with Wine's d3d11 tests. Fork revision 5 |
++| 27 | six fixes from other forks (`-x` names each source commit) | athei, osy, Jan Drlý, Feifan He, Gigi, ProbabilityEngineer | athei/dxmt, jdrly/dxmt, g-cqd/dxmt, ProbabilityEngineer/dxmt, 3Shain/dxmt 0df8610 | a device released right after its creation could hang on its listener thread; geometry-shader draws without an index buffer crashed the converter; render target views of buffers (Frostbite) no longer fail; no draw with a failed internal pipeline; shader variant lists and idle MetalFX scalers are freed. Fork revision 6 |
+ 
+ PERF rows: kept or dropped on the measurement in "Performance" below.
+ 
+diff --git a/src/airconv/airconv_public.h b/src/airconv/airconv_public.h
+index a581ca261d76575320cd85dc6f9761f8647b0bd9..b389138950552f5583fe866ad139f085f78921b7 100644
+--- a/src/airconv/airconv_public.h
++++ b/src/airconv/airconv_public.h
+@@ -9,7 +9,7 @@
+ /* Codegen revisions of this fork on top of upstream's AIRCONV_VERSION (bump with each fork change to airconv's
+    output). Only the shader cache version mixes it in, above upstream's range, so a cache written by this fork never
+    shares a version with an upstream build: upstream keeps numbering AIRCONV_VERSION on its own. */
+-#define AIRCONV_FORK_REVISION 5
++#define AIRCONV_FORK_REVISION 6
+ #define AIRCONV_CACHE_VERSION (AIRCONV_VERSION | (AIRCONV_FORK_REVISION << 16))
+ 
+ #ifdef __cplusplus
+diff --git a/src/airconv/darwin/meson.build b/src/airconv/darwin/meson.build
+index 5162022aeaab0d2468daf22342a82950b0d06819..c40250325cd3ff402430025fbe37011b3c8fcf71 100644
+--- a/src/airconv/darwin/meson.build
++++ b/src/airconv/darwin/meson.build
+@@ -44,9 +44,9 @@ airconv_cli_darwin = executable('airconv', airconv_src + airconv_cli_src,
+   native              : dxmt_crossbuild
+ )
+ 
+-# gw2 (#161): the vertex stage of a geometry-shader draw without an index buffer, converted by the
++# The vertex stage of a geometry-shader draw without an index buffer, converted by the
+ # airconv above (no Metal device needed)
+-test('airconv-gs-vertex', find_program('../../../tests/gw2/airconv_gs_vertex.zsh'),
++test('airconv-gs-vertex', find_program('../../../tests/regression/airconv_gs_vertex.zsh'),
+   args  : [ airconv_cli_darwin, meson.current_build_dir() / 'airconv-gs-vertex' ],
+-  suite : [ 'gw2' ]
++  suite : [ 'regression' ]
+ )
+diff --git a/src/airconv/packed_variant_list.hpp b/src/airconv/packed_variant_list.hpp
+index 68f3e1465f9f0d9fb765128e1c83987dee835208..007c6ff676766b4c86145038b670dbf0f87afd46 100644
+--- a/src/airconv/packed_variant_list.hpp
++++ b/src/airconv/packed_variant_list.hpp
+@@ -92,7 +92,7 @@ public:
+ 
+   PackedVariantList(const PackedVariantList &) = delete;
+   PackedVariantList &operator=(const PackedVariantList &copy) {
+-    // gw2 (#191): preserve the source on self-assignment and release the old storage
++    // Preserve the source on self-assignment and release the old storage
+     if (this == &copy)
+       return *this;
+ 
+diff --git a/tests/gw2/airconv_gs_vertex.zsh b/tests/regression/airconv_gs_vertex.zsh
+similarity index 98%
+rename from tests/gw2/airconv_gs_vertex.zsh
+rename to tests/regression/airconv_gs_vertex.zsh
+index cd86b9ce33b2bc6c951f3f54d578c216fc322043..d00baa0126584817417963f85cdb2ea484c25ebb 100755
+--- a/tests/gw2/airconv_gs_vertex.zsh
++++ b/tests/regression/airconv_gs_vertex.zsh
+@@ -2,7 +2,7 @@
+ # gw2 (jdrly/dxmt #161): the vertex stage of a geometry-shader draw without an index buffer. Run by
+ # meson (test airconv-gs-vertex, suite gw2) with the native airconv it builds:
+ #
+-#   tests/gw2/airconv_gs_vertex.zsh <airconv> <scratch dir>
++#   tests/regression/airconv_gs_vertex.zsh <airconv> <scratch dir>
+ #
+ # The shaders are test_geometry_shader's vs_code and gs_code from Wine's dlls/d3d11/tests/d3d11.c
+ # (Wine 11.21, LGPL 2.1 or later): a pass-through VS and a GS that turns a point into a quad. GW2
+diff --git a/tests/regression/extract_listener.py b/tests/regression/extract_listener.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..6a7d0556ec09c57a9616864b2cae0a1261ca155e
+--- /dev/null
++++ b/tests/regression/extract_listener.py
+@@ -0,0 +1,11 @@
++"""Copies the Wine variant of winemetal's shared event listener out of winemetal_unix.c, so its test runs the real code."""
++import sys
++
++source, output = sys.argv[1:]
++lines = open(source, encoding="utf-8").read().split("\n")
++declared = next(i for i, line in enumerate(lines) if line.startswith("} *shared_event_listener_t;"))
++start = max(i for i in range(declared) if lines[i].startswith("typedef struct"))
++destroy = next(i for i, line in enumerate(lines) if line.startswith("_SharedEventListener_destroy("))
++end = next(i for i in range(destroy, len(lines)) if lines[i] == "}")
++with open(output, "w", encoding="utf-8") as f:
++    f.write("\n".join(lines[start:end + 1]) + "\n")
+diff --git a/tests/regression/meson.build b/tests/regression/meson.build
+index 6a499c3c06f9a1856adc8dca3d36e8365dbeebe1..635b0218ec2b00dcbef09f011540d371b0261fbf 100644
+--- a/tests/regression/meson.build
++++ b/tests/regression/meson.build
+@@ -10,6 +10,8 @@ test('reference-ownership', executable('reference-ownership', 'reference_ownersh
+      include_directories: inc))
+ test('shader-bitcode-cleanup', executable('shader-bitcode-cleanup', 'shader_bitcode_cleanup.cpp',
+      include_directories: [inc, include_directories('../../src/airconv')]))
++test('packed-variant-list', executable('packed-variant-list', 'packed_variant_list.cpp',
++     include_directories: include_directories('../../src/airconv')))
+ test('command-buffer-finish', executable('command-buffer-finish', 'command_buffer_finish.cpp',
+      include_directories: inc))
+ test('airconv-cache-version', executable('airconv-cache-version', 'airconv_cache_version.cpp',
+@@ -223,6 +225,12 @@ if host_machine.system() == 'darwin' and add_languages('objcpp', required: false
+        include_directories: inc, dependencies: metal_dep, override_options: ['cpp_std=c++20']),
+        args: [meson.current_source_dir() / '../../src/winemetal/unix/winemetal_unix.c'],
+        env: ['MTL_DEBUG_LAYER=1'])
++  if add_languages('objc', required: false, native: false)
++    listener_inc = custom_target('shared-event-listener-inc', input: '../../src/winemetal/unix/winemetal_unix.c',
++         output: 'shared_event_listener.inc', command: [find_program('python3'), files('extract_listener.py'), '@INPUT@', '@OUTPUT@'])
++    test('shared-event-listener', executable('shared-event-listener', 'shared_event_listener.m', listener_inc,
++         include_directories: inc, dependencies: dependency('appleframeworks', modules: ['Metal', 'Foundation'])), timeout: 120)
++  endif
+   test('w8-binary-archive-metal', executable('w8-binary-archive-metal', 'w8_binary_archive_metal.mm',
+        include_directories: inc, dependencies: metal_dep, override_options: ['cpp_std=c++20']))
+ endif
+diff --git a/tests/gw2/packed_variant_list_test.cpp b/tests/regression/packed_variant_list.cpp
+similarity index 84%
+rename from tests/gw2/packed_variant_list_test.cpp
+rename to tests/regression/packed_variant_list.cpp
+index 3d1c363f1e53de08151cd7e02d7fa37a38df66ed..5adf9a9275f966c909e242d8d79ecf8b5bcac096 100644
+--- a/tests/gw2/packed_variant_list_test.cpp
++++ b/tests/regression/packed_variant_list.cpp
+@@ -1,6 +1,3 @@
+-// gw2-test: pure
+-// gw2-build: clang++ -std=c++20 -fno-exceptions -Isrc/airconv tests/gw2/packed_variant_list_test.cpp -o $OUT
+-
+ #include <cassert>
+ #include <cstdint>
+ #include <cstdlib>
+diff --git a/tests/regression/shared_event_listener.m b/tests/regression/shared_event_listener.m
+new file mode 100644
+index 0000000000000000000000000000000000000000..b72c8294884e1bca67a04fe005252678ecca349d
+--- /dev/null
++++ b/tests/regression/shared_event_listener.m
+@@ -0,0 +1,121 @@
++// The shared event listener of a command queue, created and destroyed as a device that is released right after its
++// creation does: destroy may come before, during or after start. The listener thread must always end, and a notification
++// that is still pending must not touch a freed listener.
++#import <CoreFoundation/CoreFoundation.h>
++#import <Metal/Metal.h>
++#include <pthread.h>
++#include <stdatomic.h>
++#include <stdbool.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <unistd.h>
++#if defined(__x86_64__)
++#include <immintrin.h>
++#endif
++#define WINEMETAL_API
++#include "winemetal_thunks.h"
++
++typedef int NTSTATUS;
++#define STATUS_SUCCESS 0
++
++static atomic_uint events_set;
++NTSTATUS
++NtSetEvent(void *handle, void *prev_state) {
++  (void)handle, (void)prev_state;
++  atomic_fetch_add(&events_set, 1);
++  return STATUS_SUCCESS;
++}
++
++#include "shared_event_listener.inc"
++
++struct listener_thread {
++  obj_handle_t handle;
++  atomic_bool ended;
++};
++
++static void *
++run_listener(void *arg) {
++  struct listener_thread *thread = arg;
++  struct unixcall_generic_obj_noret params = {thread->handle};
++  _SharedEventListener_start(&params);
++  atomic_store(&thread->ended, true);
++  return NULL;
++}
++
++static void
++notify_at(id<MTLSharedEvent> event, obj_handle_t listener, uint64_t value) {
++  struct unixcall_mtlsharedevent_setevent params = {0};
++  params.shared_event = (obj_handle_t)event;
++  params.shared_event_listener = listener;
++  params.event_handle = (uint64_t)1;
++  params.value = value;
++  _MTLSharedEvent_setWin32EventAtValue(&params);
++}
++
++static bool
++wait_until(bool (^done)(void)) {
++  for (int i = 0; i < 5000; ++i) {
++    if (done())
++      return true;
++    usleep(1000);
++  }
++  return false;
++}
++
++int
++main(void) {
++  id<MTLDevice> device = MTLCreateSystemDefaultDevice();
++  if (!device) {
++    puts("no Metal device");
++    return 77;
++  }
++  id<MTLSharedEvent> event = [device newSharedEvent];
++
++  // A notification arrives while the listener runs.
++  {
++    struct unixcall_generic_obj_ret created;
++    _SharedEventListener_create(&created);
++    struct listener_thread thread = {created.ret, false};
++    struct listener_thread *shared = &thread;
++    pthread_t id;
++    pthread_create(&id, NULL, run_listener, shared);
++    notify_at(event, created.ret, 1);
++    event.signaledValue = 1;
++    if (!wait_until(^bool { return atomic_load(&events_set) == 1; })) {
++      puts("FAIL: the notification did not arrive");
++      return 1;
++    }
++    struct unixcall_generic_obj_noret params = {created.ret};
++    _SharedEventListener_destroy(&params);
++    if (!wait_until(^bool { return atomic_load(&shared->ended); })) {
++      puts("FAIL: the listener thread did not end after a notification");
++      return 1;
++    }
++    pthread_join(id, NULL);
++  }
++
++  // destroy races with start.
++  for (int i = 0; i < 4000; ++i) {
++    struct unixcall_generic_obj_ret created;
++    _SharedEventListener_create(&created);
++    struct listener_thread thread = {created.ret, false};
++    struct listener_thread *shared = &thread;
++    if (i % 4 == 3)
++      notify_at(event, created.ret, 2 + i);
++    pthread_t id;
++    pthread_create(&id, NULL, run_listener, shared);
++    for (volatile int spin = 0; spin < (i % 64) * 400; ++spin)
++      ;
++    struct unixcall_generic_obj_noret params = {created.ret};
++    _SharedEventListener_destroy(&params);
++    if (i % 4 == 3)
++      event.signaledValue = 2 + i;
++    if (!wait_until(^bool { return atomic_load(&shared->ended); })) {
++      printf("FAIL: the listener thread of round %d did not end\n", i);
++      return 1;
++    }
++    pthread_join(id, NULL);
++  }
++  puts("PASS");
++  return 0;
++}

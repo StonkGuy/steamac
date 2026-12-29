@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Alexander=20Thei=C3=9Fen?= <alex@theissen.io>
 Date: Thu, 24 Dec 2026 15:17:11 -0600
-Subject: [PATCH 120/128] dxmt: Give the 4:2:2 formats their size.
+Subject: [PATCH 120/135] dxmt: Give the 4:2:2 formats their size.
 
 R8G8_B8G8 and G8R8_G8B8 have 4 bytes for two texels. One table had 4 bytes for
 each texel, so updates read twice the row, and the other had 1, so initial data

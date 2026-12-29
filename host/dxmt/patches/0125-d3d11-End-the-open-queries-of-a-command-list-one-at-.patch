@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Alexander=20Thei=C3=9Fen?= <alex@theissen.io>
 Date: Sat, 26 Dec 2026 19:02:14 -0600
-Subject: [PATCH 125/128] d3d11: End the open queries of a command list one at
+Subject: [PATCH 125/135] d3d11: End the open queries of a command list one at
  a time.
 
 FinishCommandList ended the occlusion queries that were still open in a loop
