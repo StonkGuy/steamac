@@ -700,17 +700,31 @@ fn staged_blob_put_uses_short_write_lock() {
     assert_eq!(blob_files(dir.path()), 1);
     assert_eq!(s.get("ns", b"staged").unwrap(), Some(big));
 
-    // Staged temp files and moved blob files are cleaned up if the batch rolls back
+    // Staged temp files and moved blob files are cleaned up if the batch rolls back. The writer has
+    // taken its batch once "plug" is staged and then waits for the write lock, so the two puts after
+    // it are one batch; the second one fails it.
     let ext = index(dir.path());
-    ext.execute_batch("CREATE TRIGGER fail_del BEFORE DELETE ON entries BEGIN SELECT RAISE(ABORT, 'fail'); END;")
-        .unwrap();
-    let rollback_big = value(INLINE_MAX + 4096, 9);
-    s.put("ns", b"will_rollback", &rollback_big).unwrap();
-    assert!(!s.clear(), "batch containing put + failing clear must roll back");
+    ext.execute_batch(
+        "CREATE TRIGGER fail_put BEFORE INSERT ON entries WHEN NEW.key = CAST('poison' AS BLOB)
+             BEGIN SELECT RAISE(ABORT, 'fail'); END;
+         BEGIN IMMEDIATE;",
+    )
+    .unwrap();
+    s.put("ns", b"plug", &value(INLINE_MAX + 1024, 7)).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while fs::read_dir(&tmp_dir).unwrap().count() == 0 {
+        assert!(Instant::now() < deadline, "plug was not staged");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    s.put("ns", b"will_rollback", &value(INLINE_MAX + 4096, 9)).unwrap();
+    s.put("ns", b"poison", b"x").unwrap();
+    ext.execute_batch("COMMIT;").unwrap();
+    s.flush(); // false when it shares the batch that fails
     assert_eq!(fs::read_dir(&tmp_dir).unwrap().count(), 0, "tmp/ must be clean after rollback");
-    assert_eq!(blob_files(dir.path()), 1, "rolled-back blob file must be deleted");
+    assert_eq!(blob_files(dir.path()), 2, "rolled-back blob file must be deleted");
     assert_eq!(s.get("ns", b"will_rollback").unwrap(), None);
-    ext.execute_batch("DROP TRIGGER fail_del;").unwrap();
+    assert!(s.get("ns", b"plug").unwrap().is_some());
+    ext.execute_batch("DROP TRIGGER fail_put;").unwrap();
 }
 
 #[test]
