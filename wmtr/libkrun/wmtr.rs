@@ -10,6 +10,14 @@
 //! fence of this EXECBUFFER completes when the reply slot or event queue reaches `seq`). Every WAIT
 //! of an EXECBUFFER applies to its fence; WAITs of an EXECBUFFER without a fence are dropped.
 //!
+//! Blob numbers are unique among live blobs. When the guest releases an arena blob, its
+//! CTX_DETACH_RESOURCE reaches `detach` before RESOURCE_UNREF closes the descriptor. Detach forgets
+//! the blob and replaces this context's shared-memory mapping with fresh anonymous memory, so the
+//! shm pages can be freed after the VMM unmaps and unrefs it. The old address range stays reserved:
+//! a later blob of the same size is mapped over it, otherwise it is kept until context teardown. The
+//! released number can be created again. The client must release only idle arenas with no live ranges
+//! or host buffers. Blob 0 is the ring and is never released before the executor is destroyed.
+//!
 //! Each (context, ring) is an in-order timeline for libkrun and the guest: signalling a fence
 //! retires every earlier fence on its ring. Reply slots share rings (slot < 62 waits on ring
 //! 1 + slot, events and slots >= 62 on ring 63, as the guest maps them), so fences on a ring
@@ -30,12 +38,17 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::OnceLock;
 
+use crate::resource::RutabagaResource;
 use crate::rutabaga_core::RutabagaComponent;
 use crate::rutabaga_core::RutabagaContext;
-use crate::rutabaga_core::RutabagaResource;
-use crate::rutabaga_os::FromRawDescriptor;
-use crate::rutabaga_os::SafeDescriptor;
+use magma_gpu::util::Error as MagmaGpuError;
+use magma_gpu::util::FromRawDescriptor;
+use magma_gpu::util::Handle as MagmaGpuHandle;
+use magma_gpu::util::OwnedDescriptor;
+use magma_gpu::util::MAGMA_GPU_HANDLE_TYPE_MEM_SHM;
+
 use crate::rutabaga_utils::*;
+use crate::RutabagaHandle;
 
 pub const RUTABAGA_CAPSET_WMTR: u32 = 30;
 
@@ -43,7 +56,7 @@ const WMTR_VGPU_RING: u32 = 1;
 const WMTR_VGPU_KICK: u32 = 2;
 const WMTR_VGPU_WAIT: u32 = 3;
 const CMD_SIZE: usize = 24;
-/// Blob ids are wmtr blob numbers 0..MAX_BLOBS (0 is the ring); each id is created once.
+/// Blob ids are wmtr blob numbers 0..MAX_BLOBS (0 is the ring); only live ids must be unique.
 const MAX_BLOBS: u64 = 1024;
 const MAX_BLOBS_USIZE: usize = MAX_BLOBS as usize;
 /// Largest blob, advertised to the guest as max_blob in the capset (below 4 GiB so
@@ -58,7 +71,7 @@ const WMTR_HOST_ABI_VERSION: u32 = 2;
 /// Oldest library ABI accepted: ABI 2 only appends optional (nullable) ops to ABI 1.
 const WMTR_HOST_ABI_MIN: u32 = 1;
 
-/// Callbacks the context gives the executor (`struct wmtr_host_ops` in wmtr_host.h, ABI 1).
+/// Callbacks the context gives the executor (`struct wmtr_host_ops` in wmtr_host.h).
 ///
 /// Contract for the library: callbacks may run on any executor or dispatch thread until
 /// `wmtr_host_destroy` returns, and never after; `wmtr_host_destroy` stops and joins everything
@@ -137,12 +150,25 @@ unsafe fn bind_host_lib(name: &str, sym: impl Fn(&str) -> *mut c_void) -> Option
         return None;
     }
     let (mut ring_bytes, mut data, mut slots, mut slot) = (0, 0, 0, 0);
-    std::mem::transmute::<*mut c_void, HostLayout>(l)(&mut ring_bytes, &mut data, &mut slots, &mut slot);
-    let opt = |s: &str| if version >= 2 { Some(sym(s)).filter(|p| !p.is_null()) } else { None };
+    std::mem::transmute::<*mut c_void, HostLayout>(l)(
+        &mut ring_bytes,
+        &mut data,
+        &mut slots,
+        &mut slot,
+    );
+    let opt = |s: &str| {
+        if version >= 2 {
+            Some(sym(s)).filter(|p| !p.is_null())
+        } else {
+            None
+        }
+    };
     Some(HostLib {
         ring_bytes,
-        create_view: opt("wmtr_present_create_view").map(|p| std::mem::transmute::<*mut c_void, ViewCreate>(p)),
-        release_view: opt("wmtr_present_release_view").map(|p| std::mem::transmute::<*mut c_void, ViewRelease>(p)),
+        create_view: opt("wmtr_present_create_view")
+            .map(|p| std::mem::transmute::<*mut c_void, ViewCreate>(p)),
+        release_view: opt("wmtr_present_release_view")
+            .map(|p| std::mem::transmute::<*mut c_void, ViewRelease>(p)),
         map_path: opt("wmtr_map_path").map(|p| std::mem::transmute::<*mut c_void, MapPath>(p)),
         create: std::mem::transmute::<*mut c_void, HostCreate>(c),
         kick: std::mem::transmute::<*mut c_void, HostVoid>(k),
@@ -195,7 +221,11 @@ struct Waiter {
 }
 
 fn ring_for_slot(slot: u32) -> usize {
-    if slot < 62 { 1 + slot as usize } else { 63 }
+    if slot < 62 {
+        1 + slot as usize
+    } else {
+        63
+    }
 }
 
 struct Waiters {
@@ -384,32 +414,43 @@ impl RutabagaContext for WmtrContext {
         &mut self,
         resource_id: u32,
         resource_create_blob: ResourceCreateBlob,
+        _iovec_opt: Option<Vec<RutabagaIovec>>,
         _handle_opt: Option<RutabagaHandle>,
     ) -> RutabagaResult<RutabagaResource> {
         // Checked before narrowing: blob_id is a u64 and 1 << 32 must not alias the ring (blob 0).
         let id = resource_create_blob.blob_id;
         let size = resource_create_blob.size;
         if id >= MAX_BLOBS || size == 0 || size > MAX_BLOB_SIZE {
-            return Err(RutabagaError::SpecViolation("wmtr: bad blob"));
+            return Err(MagmaGpuError::WithContext("wmtr: bad blob").into());
         }
         let blob = id as u32;
         if self.shared.blob(blob).is_some() {
-            return Err(RutabagaError::SpecViolation("wmtr: blob id in use"));
+            return Err(MagmaGpuError::WithContext("wmtr: blob id in use").into());
         }
         let reuse = self
             .freed_maps
             .iter()
             .position(|&(_, sz)| sz == size)
             .map(|idx| self.freed_maps.swap_remove(idx));
-        let name = CString::new(format!("/wmtr.{}.{}.{}", std::process::id(), resource_id, blob)).unwrap();
+        let name = CString::new(format!(
+            "/wmtr.{}.{}.{}",
+            std::process::id(),
+            resource_id,
+            blob
+        ))
+        .unwrap();
         // SAFETY: plain POSIX shm calls; every result is checked. Never munmap before Drop.
         let (fd, ptr, tracked_already) = unsafe {
-            let fd = libc::shm_open(name.as_ptr(), libc::O_RDWR | libc::O_CREAT | libc::O_EXCL, 0o600);
+            let fd = libc::shm_open(
+                name.as_ptr(),
+                libc::O_RDWR | libc::O_CREAT | libc::O_EXCL,
+                0o600,
+            );
             if fd < 0 {
                 if let Some(slot) = reuse {
                     self.freed_maps.push(slot);
                 }
-                return Err(RutabagaError::SpecViolation("wmtr: shm_open failed"));
+                return Err(MagmaGpuError::WithContext("wmtr: shm_open failed").into());
             }
             libc::shm_unlink(name.as_ptr());
             if libc::ftruncate(fd, size as libc::off_t) != 0 {
@@ -417,7 +458,7 @@ impl RutabagaContext for WmtrContext {
                 if let Some(slot) = reuse {
                     self.freed_maps.push(slot);
                 }
-                return Err(RutabagaError::SpecViolation("wmtr: ftruncate failed"));
+                return Err(MagmaGpuError::WithContext("wmtr: ftruncate failed").into());
             }
             if let Some((va, _)) = reuse {
                 let p = libc::mmap(
@@ -442,7 +483,7 @@ impl RutabagaContext for WmtrContext {
                     );
                     if p2 == libc::MAP_FAILED {
                         libc::close(fd);
-                        return Err(RutabagaError::SpecViolation("wmtr: mmap failed"));
+                        return Err(MagmaGpuError::WithContext("wmtr: mmap failed").into());
                     }
                     (fd, p2 as usize, false)
                 }
@@ -457,7 +498,7 @@ impl RutabagaContext for WmtrContext {
                 );
                 if p == libc::MAP_FAILED {
                     libc::close(fd);
-                    return Err(RutabagaError::SpecViolation("wmtr: mmap failed"));
+                    return Err(MagmaGpuError::WithContext("wmtr: mmap failed").into());
                 }
                 (fd, p as usize, false)
             }
@@ -468,13 +509,16 @@ impl RutabagaContext for WmtrContext {
         }
         self.resource_blobs.insert(resource_id, (blob, ptr, size));
         // SAFETY: fd is a fresh descriptor we own.
-        let os_handle = unsafe { SafeDescriptor::from_raw_descriptor(fd) };
+        let os_handle = unsafe { OwnedDescriptor::from_raw_descriptor(fd.into()) };
         Ok(RutabagaResource {
             resource_id,
-            handle: Some(Arc::new(RutabagaHandle {
-                os_handle,
-                handle_type: RUTABAGA_MEM_HANDLE_TYPE_SHM,
-            })),
+            handle: Some(Arc::new(
+                MagmaGpuHandle {
+                    os_handle,
+                    handle_type: MAGMA_GPU_HANDLE_TYPE_MEM_SHM,
+                }
+                .into(),
+            )),
             blob: true,
             blob_mem: resource_create_blob.blob_mem,
             blob_flags: resource_create_blob.blob_flags,
@@ -489,13 +533,18 @@ impl RutabagaContext for WmtrContext {
         })
     }
 
-    fn submit_cmd(&mut self, commands: &mut [u8], _fence_ids: &[u64]) -> RutabagaResult<()> {
+    fn submit_cmd(
+        &mut self,
+        commands: &mut [u8],
+        _fence_ids: &[u64],
+        _shareable_fences: Vec<MagmaGpuHandle>,
+    ) -> RutabagaResult<()> {
         // libkrun creates an EXECBUFFER's fence right after submitting it, also when the submit
         // failed: WAITs left from an EXECBUFFER without a fence, or from a refused one, must not
         // hold that fence or a later one.
         self.pending.clear();
         if commands.len() % CMD_SIZE != 0 {
-            return Err(RutabagaError::SpecViolation("wmtr: partial command"));
+            return Err(MagmaGpuError::WithContext("wmtr: partial command").into());
         }
         let result = self.run_commands(commands);
         if result.is_err() {
@@ -541,7 +590,10 @@ impl RutabagaContext for WmtrContext {
         }
     }
 
-    fn context_create_fence(&mut self, fence: RutabagaFence) -> RutabagaResult<()> {
+    fn context_create_fence(
+        &mut self,
+        fence: RutabagaFence,
+    ) -> RutabagaResult<Option<MagmaGpuHandle>> {
         let wait = std::mem::take(&mut self.pending);
         // Enqueue and check under the waiter lock: the executor publishes progress before it
         // takes this lock in cb_wake, so a reply cannot slip between the push and the check.
@@ -565,7 +617,7 @@ impl RutabagaContext for WmtrContext {
         for fence in ready {
             self.shared.fence_handler.call(fence);
         }
-        Ok(())
+        Ok(None)
     }
 
     fn component_type(&self) -> RutabagaComponentType {
@@ -582,21 +634,28 @@ impl WmtrContext {
             match ty {
                 WMTR_VGPU_RING => {
                     if !self.host().is_null() {
-                        return Err(RutabagaError::SpecViolation("wmtr: ring already started"));
+                        return Err(MagmaGpuError::WithContext("wmtr: ring already started").into());
                     }
                     let ring = match self.shared.blob(0) {
                         Some((p, n)) if n >= self.shared.lib.ring_bytes => p,
                         // the guest sizes blob 0; the executor reads and writes the ring at fixed
                         // offsets up to its layout, so a shorter blob never reaches it
-                        Some(_) => return Err(RutabagaError::SpecViolation("wmtr: ring blob too small")),
-                        None => return Err(RutabagaError::SpecViolation("wmtr: no ring blob")),
+                        Some(_) => {
+                            return Err(
+                                MagmaGpuError::WithContext("wmtr: ring blob too small").into()
+                            )
+                        }
+                        None => return Err(MagmaGpuError::WithContext("wmtr: no ring blob").into()),
                     };
                     let ctx = Arc::as_ptr(&self.shared) as *mut c_void;
                     // SAFETY: ring is our mapping of blob 0; ops and ctx outlive the executor
                     // (destroyed in Drop before they are freed).
-                    let h = unsafe { (self.shared.lib.create)(ring as *mut c_void, &*self.ops, ctx) };
+                    let h =
+                        unsafe { (self.shared.lib.create)(ring as *mut c_void, &*self.ops, ctx) };
                     if h.is_null() {
-                        return Err(RutabagaError::SpecViolation("wmtr: executor start failed"));
+                        return Err(
+                            MagmaGpuError::WithContext("wmtr: executor start failed").into()
+                        );
                     }
                     *self.shared.host.lock().unwrap() = h as usize;
                     // A reply published before the handle was stored read progress 0 in its
@@ -611,7 +670,7 @@ impl WmtrContext {
                     }
                 }
                 WMTR_VGPU_WAIT => self.pending.push((slot, seq)),
-                _ => return Err(RutabagaError::SpecViolation("wmtr: unknown command")),
+                _ => return Err(MagmaGpuError::WithContext("wmtr: unknown command").into()),
             }
         }
         Ok(())
@@ -769,7 +828,11 @@ mod tests {
         unsafe { ((*ops).wake)(ctx, slot) };
     }
 
-    unsafe extern "C" fn create(ring: *mut c_void, ops: *const WmtrHostOps, ctx: *mut c_void) -> *mut c_void {
+    unsafe extern "C" fn create(
+        ring: *mut c_void,
+        ops: *const WmtrHostOps,
+        ctx: *mut c_void,
+    ) -> *mut c_void {
         *FAKE.lock().unwrap() = Some(Fake { ops, ctx, ring });
         ring
     }
@@ -791,11 +854,15 @@ mod tests {
         if DESTROYING.load(Ordering::SeqCst) != 0 {
             LATE.fetch_add(1, Ordering::SeqCst);
         }
-        PROGRESS.get(slot as usize).map_or(0, |p| p.load(Ordering::SeqCst))
+        PROGRESS
+            .get(slot as usize)
+            .map_or(0, |p| p.load(Ordering::SeqCst))
     }
 
     fn component(done: Arc<Mutex<Vec<u64>>>) -> (Wmtr, RutabagaFenceHandler) {
-        let handler = RutabagaFenceHandler::new(move |f: RutabagaFence| done.lock().unwrap().push(f.fence_id));
+        let handler = RutabagaFenceHandler::new(move |f: RutabagaFence| {
+            done.lock().unwrap().push(f.fence_id)
+        });
         let lib = HostLib {
             create,
             kick,
@@ -806,7 +873,13 @@ mod tests {
             release_view: None,
             map_path: None,
         };
-        (Wmtr { lib, fence_handler: handler.clone() }, handler)
+        (
+            Wmtr {
+                lib,
+                fence_handler: handler.clone(),
+            },
+            handler,
+        )
     }
 
     fn cmd(ty: u32, slot: u32, seq: u64) -> Vec<u8> {
@@ -819,11 +892,21 @@ mod tests {
     }
 
     fn blob(id: u64, size: u64) -> ResourceCreateBlob {
-        ResourceCreateBlob { blob_mem: 2, blob_flags: 3, blob_id: id, size }
+        ResourceCreateBlob {
+            blob_mem: 2,
+            blob_flags: 3,
+            blob_id: id,
+            size,
+        }
     }
 
     fn fence(id: u64, ring_idx: u8) -> RutabagaFence {
-        RutabagaFence { flags: RUTABAGA_FLAG_INFO_RING_IDX, fence_id: id, ctx_id: 1, ring_idx }
+        RutabagaFence {
+            flags: RUTABAGA_FLAG_INFO_RING_IDX,
+            fence_id: id,
+            ctx_id: 1,
+            ring_idx,
+        }
     }
 
     #[test]
@@ -839,35 +922,51 @@ mod tests {
         let done = Arc::new(Mutex::new(Vec::new()));
         let (comp, handler) = component(done.clone());
         assert_eq!(comp.get_capset(RUTABAGA_CAPSET_WMTR, 1).len(), 16);
-        let mut ctx = comp.create_context(1, RUTABAGA_CAPSET_WMTR, None, handler).unwrap();
+        let mut ctx = comp
+            .create_context(1, RUTABAGA_CAPSET_WMTR, None, handler)
+            .unwrap();
 
         // the ring blob is shared memory the guest maps through the SHM handle
-        let res = ctx.context_create_blob(1, blob(0, 65536), None).unwrap();
-        let handle = res.handle.as_ref().unwrap();
-        assert_eq!(handle.handle_type, RUTABAGA_MEM_HANDLE_TYPE_SHM);
+        let res = ctx
+            .context_create_blob(1, blob(0, 65536), None, None)
+            .unwrap();
+        let handle = res.handle.as_ref().unwrap().as_mesa_handle().unwrap();
+        assert_eq!(handle.handle_type, MAGMA_GPU_HANDLE_TYPE_MEM_SHM);
         assert_eq!(res.size, 65536);
 
-        ctx.submit_cmd(&mut cmd(WMTR_VGPU_RING, 0, 0), &[]).unwrap();
-        assert!(FAKE.lock().unwrap().as_ref().is_some_and(|f| !f.ring.is_null()));
+        ctx.submit_cmd(&mut cmd(WMTR_VGPU_RING, 0, 0), &[], Vec::new())
+            .unwrap();
+        assert!(FAKE
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|f| !f.ring.is_null()));
 
         // WAIT slot 5 seq 1 (ring 6) before any reply: the fence stays pending
-        ctx.submit_cmd(&mut cmd(WMTR_VGPU_WAIT, SLOT, 1), &[]).unwrap();
+        ctx.submit_cmd(&mut cmd(WMTR_VGPU_WAIT, SLOT, 1), &[], Vec::new())
+            .unwrap();
         ctx.context_create_fence(fence(77, 6)).unwrap();
-        assert!(done.lock().unwrap().is_empty(), "fence completed before the reply");
+        assert!(
+            done.lock().unwrap().is_empty(),
+            "fence completed before the reply"
+        );
 
         // the reply completes it
-        ctx.submit_cmd(&mut cmd(WMTR_VGPU_KICK, 0, 0), &[]).unwrap();
+        ctx.submit_cmd(&mut cmd(WMTR_VGPU_KICK, 0, 0), &[], Vec::new())
+            .unwrap();
         assert_eq!(*done.lock().unwrap(), vec![77]);
 
         // a WAIT already satisfied completes at once
-        ctx.submit_cmd(&mut cmd(WMTR_VGPU_WAIT, SLOT, 1), &[]).unwrap();
+        ctx.submit_cmd(&mut cmd(WMTR_VGPU_WAIT, SLOT, 1), &[], Vec::new())
+            .unwrap();
         ctx.context_create_fence(fence(78, 6)).unwrap();
         // a fence on a ring without a WAIT completes at once
         ctx.context_create_fence(fence(79, 0)).unwrap();
         assert_eq!(*done.lock().unwrap(), vec![77, 78, 79]);
 
         // a WAIT that never gets its reply is completed when the context goes away
-        ctx.submit_cmd(&mut cmd(WMTR_VGPU_WAIT, SLOT, 100), &[]).unwrap();
+        ctx.submit_cmd(&mut cmd(WMTR_VGPU_WAIT, SLOT, 100), &[], Vec::new())
+            .unwrap();
         ctx.context_create_fence(fence(80, 6)).unwrap();
         assert_eq!(done.lock().unwrap().len(), 3);
         drop(ctx);
@@ -879,19 +978,28 @@ mod tests {
     #[test]
     fn rejects_malformed_requests() {
         let (comp, handler) = component(Arc::new(Mutex::new(Vec::new())));
-        let mut ctx = comp.create_context(2, RUTABAGA_CAPSET_WMTR, None, handler).unwrap();
-        assert!(ctx.context_create_blob(1, blob(0, 0), None).is_err());
-        assert!(ctx.context_create_blob(1, blob(1024, 4096), None).is_err());
-        assert!(ctx.context_create_blob(1, blob(1, MAX_BLOB_SIZE + 1), None).is_err());
+        let mut ctx = comp
+            .create_context(2, RUTABAGA_CAPSET_WMTR, None, handler)
+            .unwrap();
+        assert!(ctx.context_create_blob(1, blob(0, 0), None, None).is_err());
+        assert!(ctx
+            .context_create_blob(1, blob(1024, 4096), None, None)
+            .is_err());
+        assert!(ctx
+            .context_create_blob(1, blob(1, MAX_BLOB_SIZE + 1), None, None)
+            .is_err());
         // RING before blob 0 exists, then an unknown command
-        assert!(ctx.submit_cmd(&mut cmd(WMTR_VGPU_RING, 0, 0), &[]).is_err());
-        assert!(ctx.submit_cmd(&mut cmd(9, 0, 0), &[]).is_err());
+        assert!(ctx
+            .submit_cmd(&mut cmd(WMTR_VGPU_RING, 0, 0), &[], Vec::new())
+            .is_err());
+        assert!(ctx.submit_cmd(&mut cmd(9, 0, 0), &[], Vec::new()).is_err());
         // KICK without an executor is ignored
-        ctx.submit_cmd(&mut cmd(WMTR_VGPU_KICK, 0, 0), &[]).unwrap();
+        ctx.submit_cmd(&mut cmd(WMTR_VGPU_KICK, 0, 0), &[], Vec::new())
+            .unwrap();
         // a command cut short is refused, not silently dropped
         let mut partial = cmd(WMTR_VGPU_KICK, 0, 0);
         partial.extend_from_slice(&[0; 8]);
-        assert!(ctx.submit_cmd(&mut partial, &[]).is_err());
+        assert!(ctx.submit_cmd(&mut partial, &[], Vec::new()).is_err());
     }
 
     unsafe extern "C" fn layout(ring: *mut u64, data: *mut u64, slots: *mut u64, slot: *mut u64) {
@@ -901,7 +1009,12 @@ mod tests {
     unsafe extern "C" fn abi_current() -> u32 {
         WMTR_HOST_ABI_VERSION
     }
-    extern "C" fn view_create(_c: *mut c_void, _hwnd: u64, _dev: *mut c_void, _layer: *mut u64) -> u64 {
+    extern "C" fn view_create(
+        _c: *mut c_void,
+        _hwnd: u64,
+        _dev: *mut c_void,
+        _layer: *mut u64,
+    ) -> u64 {
         1
     }
     extern "C" fn view_release(_c: *mut c_void, _view: u64) {}
@@ -919,14 +1032,23 @@ mod tests {
         let _serial = serial();
         let done = Arc::new(Mutex::new(Vec::new()));
         let (comp, handler) = component(done.clone());
-        let mut ctx = comp.create_context(4, RUTABAGA_CAPSET_WMTR, None, handler).unwrap();
-        ctx.context_create_blob(1, blob(0, 65536), None).unwrap();
-        ctx.submit_cmd(&mut cmd(WMTR_VGPU_RING, 0, 0), &[]).unwrap();
-        ctx.submit_cmd(&mut cmd(WMTR_VGPU_WAIT, SLOT, 1), &[]).unwrap();
+        let mut ctx = comp
+            .create_context(4, RUTABAGA_CAPSET_WMTR, None, handler)
+            .unwrap();
+        ctx.context_create_blob(1, blob(0, 65536), None, None)
+            .unwrap();
+        ctx.submit_cmd(&mut cmd(WMTR_VGPU_RING, 0, 0), &[], Vec::new())
+            .unwrap();
+        ctx.submit_cmd(&mut cmd(WMTR_VGPU_WAIT, SLOT, 1), &[], Vec::new())
+            .unwrap();
         ctx.context_create_fence(fence(40, 6)).unwrap();
         assert!(done.lock().unwrap().is_empty());
         drop(ctx);
-        assert_eq!(LATE.load(Ordering::SeqCst), 0, "progress called during destroy");
+        assert_eq!(
+            LATE.load(Ordering::SeqCst),
+            0,
+            "progress called during destroy"
+        );
         assert!(FAKE.lock().unwrap().is_none(), "executor not destroyed");
         assert_eq!(*done.lock().unwrap(), vec![40]);
     }
@@ -937,7 +1059,9 @@ mod tests {
         let table = |abi: Option<HostAbiVersion>, with_progress: bool, with_layout: bool| {
             move |s: &str| -> *mut c_void {
                 match s {
-                    "wmtr_host_abi_version" => abi.map_or(std::ptr::null_mut(), |f| f as *mut c_void),
+                    "wmtr_host_abi_version" => {
+                        abi.map_or(std::ptr::null_mut(), |f| f as *mut c_void)
+                    }
                     "wmtr_host_create" => create as *mut c_void,
                     "wmtr_host_kick" => kick as *mut c_void,
                     "wmtr_host_destroy" => destroy as *mut c_void,
@@ -953,10 +1077,22 @@ mod tests {
         unsafe {
             let lib = bind_host_lib("test", table(Some(abi_current), true, true));
             assert_eq!(lib.map(|l| l.ring_bytes), Some(65536));
-            assert!(bind_host_lib("test", table(None, true, true)).is_none(), "unversioned library");
-            assert!(bind_host_lib("test", table(Some(abi_next), true, true)).is_none(), "other ABI");
-            assert!(bind_host_lib("test", table(Some(abi_current), false, true)).is_none(), "partial API");
-            assert!(bind_host_lib("test", table(Some(abi_current), true, false)).is_none(), "no ring layout");
+            assert!(
+                bind_host_lib("test", table(None, true, true)).is_none(),
+                "unversioned library"
+            );
+            assert!(
+                bind_host_lib("test", table(Some(abi_next), true, true)).is_none(),
+                "other ABI"
+            );
+            assert!(
+                bind_host_lib("test", table(Some(abi_current), false, true)).is_none(),
+                "partial API"
+            );
+            assert!(
+                bind_host_lib("test", table(Some(abi_current), true, false)).is_none(),
+                "no ring layout"
+            );
             // ABI 2 binds the optional ops the library exports and leaves the missing one None
             let l = lib.unwrap();
             assert!(l.create_view.is_some() && l.release_view.is_some() && l.map_path.is_none());
@@ -965,8 +1101,14 @@ mod tests {
             assert!(l.create_view.is_none() && l.release_view.is_none() && l.map_path.is_none());
         }
         // ABI 2 appends three nullable callbacks to ABI 1's two (struct wmtr_host_ops order)
-        assert_eq!(std::mem::size_of::<WmtrHostOps>(), 5 * std::mem::size_of::<usize>());
-        assert_eq!(std::mem::offset_of!(WmtrHostOps, create_view), 2 * std::mem::size_of::<usize>());
+        assert_eq!(
+            std::mem::size_of::<WmtrHostOps>(),
+            5 * std::mem::size_of::<usize>()
+        );
+        assert_eq!(
+            std::mem::offset_of!(WmtrHostOps, create_view),
+            2 * std::mem::size_of::<usize>()
+        );
     }
 
     /// Each blob id is created once and only below MAX_BLOBS: a reused id or one that truncates to
@@ -976,17 +1118,161 @@ mod tests {
         // resource ids differ from the other tests' (shm names are per pid/resource/blob)
         let (comp, handler) = component(Arc::new(Mutex::new(Vec::new())));
         let mut ctx = comp.new_context(handler);
-        ctx.context_create_blob(11, blob(0, 65536), None).unwrap();
+        ctx.context_create_blob(11, blob(0, 65536), None, None)
+            .unwrap();
         let ring = ctx.shared.blob(0).unwrap();
-        assert!(ctx.context_create_blob(12, blob(0, 65536), None).is_err());
-        assert!(ctx.context_create_blob(13, blob(1 << 32, 4096), None).is_err());
-        assert!(ctx.context_create_blob(14, blob(u64::MAX, 4096), None).is_err());
+        assert!(ctx
+            .context_create_blob(12, blob(0, 65536), None, None)
+            .is_err());
+        assert!(ctx
+            .context_create_blob(13, blob(1 << 32, 4096), None, None)
+            .is_err());
+        assert!(ctx
+            .context_create_blob(14, blob(u64::MAX, 4096), None, None)
+            .is_err());
         assert_eq!(ctx.shared.blob(0).unwrap(), ring);
         assert_eq!(ctx.maps.len(), 1);
         // the last valid id works; the guest is told the size limit
-        ctx.context_create_blob(15, blob(MAX_BLOBS - 1, 4096), None).unwrap();
+        ctx.context_create_blob(15, blob(MAX_BLOBS - 1, 4096), None, None)
+            .unwrap();
         let caps = comp.get_capset(RUTABAGA_CAPSET_WMTR, 1);
-        assert_eq!(u64::from_le_bytes(caps[8..16].try_into().unwrap()), MAX_BLOB_SIZE);
+        assert_eq!(
+            u64::from_le_bytes(caps[8..16].try_into().unwrap()),
+            MAX_BLOB_SIZE
+        );
+    }
+
+    fn footprint() -> u64 {
+        // SAFETY: an all-zero rusage_info_v2 is a valid out-parameter.
+        let mut usage: libc::rusage_info_v2 = unsafe { std::mem::zeroed() };
+        // SAFETY: usage has the type and size written by RUSAGE_INFO_V2.
+        let rc = unsafe {
+            libc::proc_pid_rusage(
+                std::process::id() as i32,
+                libc::RUSAGE_INFO_V2,
+                &mut usage as *mut _ as *mut libc::rusage_info_t,
+            )
+        };
+        assert_eq!(rc, 0);
+        usage.ri_phys_footprint
+    }
+
+    fn resolve(ctx: &WmtrContext, blob: u32) -> (*mut u8, u64) {
+        let mut size = 0;
+        let ptr = cb_blob_ptr(Arc::as_ptr(&ctx.shared) as *mut c_void, blob, &mut size);
+        (ptr as *mut u8, size)
+    }
+
+    /// Detach removes the executor's mapping of the shm object; unref drops the last descriptor.
+    /// The physical pages must then leave the footprint, without waiting for context teardown.
+    #[test]
+    fn detach_releases_the_blob_memory() {
+        let _serial = serial();
+        let (comp, handler) = component(Arc::new(Mutex::new(Vec::new())));
+        let mut ctx = comp.new_context(handler);
+        let size = 64 << 20;
+        let resource = ctx
+            .context_create_blob(81, blob(3, size), None, None)
+            .unwrap();
+        let (ptr, bytes) = resolve(&ctx, 3);
+        assert!(!ptr.is_null());
+        assert_eq!(bytes, size);
+        // SAFETY: ptr is the context's writable mapping of size bytes.
+        unsafe { std::ptr::write_bytes(ptr, 0x5a, size as usize) };
+        let before = footprint();
+        ctx.detach(&resource);
+        drop(resource); // the VMM's unref closes its descriptor
+        let after = footprint();
+        assert!(
+            before >= after + size * 9 / 10,
+            "footprint {} -> {} MiB after releasing a {} MiB blob",
+            before >> 20,
+            after >> 20,
+            size >> 20
+        );
+    }
+
+    /// Stale executor addresses remain readable and writable, but resolve no longer finds the blob.
+    #[test]
+    fn detach_stops_resolving_and_reserves_address() {
+        let (comp, handler) = component(Arc::new(Mutex::new(Vec::new())));
+        let mut ctx = comp.new_context(handler);
+        let resource = ctx
+            .context_create_blob(82, blob(4, 16384), None, None)
+            .unwrap();
+        let (ptr, size) = resolve(&ctx, 4);
+        // SAFETY: ptr is our writable mapping of size bytes.
+        unsafe { std::ptr::write_bytes(ptr, 0x5a, size as usize) };
+        ctx.detach(&resource);
+        assert!(resolve(&ctx, 4).0.is_null(), "released blob still resolves");
+        assert_eq!(
+            ctx.maps,
+            vec![(ptr as usize, size)],
+            "address range must stay reserved"
+        );
+        // SAFETY: detach keeps the range mapped as fresh anonymous memory until context teardown.
+        unsafe {
+            assert!(std::slice::from_raw_parts(ptr, size as usize)
+                .iter()
+                .all(|&b| b == 0));
+            ptr.write_volatile(0xa5);
+            assert_eq!(ptr.read_volatile(), 0xa5);
+        }
+        ctx.detach(&resource); // repeated detach is harmless
+    }
+
+    #[test]
+    fn released_blob_number_can_be_created_again() {
+        let (comp, handler) = component(Arc::new(Mutex::new(Vec::new())));
+        let mut ctx = comp.new_context(handler);
+        let resource = ctx
+            .context_create_blob(83, blob(5, 16384), None, None)
+            .unwrap();
+        let old = resolve(&ctx, 5);
+        ctx.detach(&resource);
+        drop(resource);
+        let again = ctx
+            .context_create_blob(84, blob(5, 32768), None, None)
+            .unwrap();
+        let current = resolve(&ctx, 5);
+        assert!(!current.0.is_null());
+        assert_ne!(current.0, old.0, "old range must stay reserved");
+        assert_eq!(current.1, 32768);
+        assert!(
+            ctx.context_create_blob(85, blob(5, 16384), None, None)
+                .is_err(),
+            "live duplicate"
+        );
+        ctx.detach(&again);
+        assert!(resolve(&ctx, 5).0.is_null());
+    }
+
+    #[test]
+    fn ring_survives_detach() {
+        let _serial = serial();
+        let (comp, handler) = component(Arc::new(Mutex::new(Vec::new())));
+        let mut ctx = comp.new_context(handler);
+        let ring = ctx
+            .context_create_blob(86, blob(0, 65536), None, None)
+            .unwrap();
+        let original = resolve(&ctx, 0);
+        // SAFETY: blob 0 is a writable mapping of 65536 bytes.
+        unsafe { original.0.write_volatile(0x5a) };
+        ctx.submit_cmd(&mut cmd(WMTR_VGPU_RING, 0, 0), &[], Vec::new())
+            .unwrap();
+        ctx.detach(&ring);
+        drop(ring);
+        assert_eq!(resolve(&ctx, 0), original);
+        // SAFETY: the ring mapping survives detach and unref until the executor is destroyed.
+        unsafe { assert_eq!(original.0.read_volatile(), 0x5a) };
+        assert!(ctx
+            .context_create_blob(87, blob(0, 65536), None, None)
+            .is_err());
+        ctx.submit_cmd(&mut cmd(WMTR_VGPU_KICK, 0, 0), &[], Vec::new())
+            .unwrap();
+        assert_eq!(KICKS.load(Ordering::SeqCst), 1);
+        drop(ctx);
+        assert!(FAKE.lock().unwrap().is_none());
     }
 
     /// RING on a blob 0 smaller than the executor's ring layout is refused before the executor is
@@ -995,10 +1281,18 @@ mod tests {
     fn short_ring_is_refused() {
         let _serial = serial();
         let (comp, handler) = component(Arc::new(Mutex::new(Vec::new())));
-        let mut ctx = comp.create_context(5, RUTABAGA_CAPSET_WMTR, None, handler).unwrap();
-        ctx.context_create_blob(51, blob(0, 16384), None).unwrap();
-        assert!(ctx.submit_cmd(&mut cmd(WMTR_VGPU_RING, 0, 0), &[]).is_err());
-        assert!(FAKE.lock().unwrap().is_none(), "executor started on a short ring");
+        let mut ctx = comp
+            .create_context(5, RUTABAGA_CAPSET_WMTR, None, handler)
+            .unwrap();
+        ctx.context_create_blob(51, blob(0, 16384), None, None)
+            .unwrap();
+        assert!(ctx
+            .submit_cmd(&mut cmd(WMTR_VGPU_RING, 0, 0), &[], Vec::new())
+            .is_err());
+        assert!(
+            FAKE.lock().unwrap().is_none(),
+            "executor started on a short ring"
+        );
         drop(ctx);
     }
 
@@ -1010,20 +1304,28 @@ mod tests {
         let _serial = serial();
         let done = Arc::new(Mutex::new(Vec::new()));
         let (comp, handler) = component(done.clone());
-        let mut ctx = comp.create_context(3, RUTABAGA_CAPSET_WMTR, None, handler).unwrap();
-        ctx.context_create_blob(1, blob(0, 65536), None).unwrap();
-        ctx.submit_cmd(&mut cmd(WMTR_VGPU_RING, 0, 0), &[]).unwrap();
+        let mut ctx = comp
+            .create_context(3, RUTABAGA_CAPSET_WMTR, None, handler)
+            .unwrap();
+        ctx.context_create_blob(1, blob(0, 65536), None, None)
+            .unwrap();
+        ctx.submit_cmd(&mut cmd(WMTR_VGPU_RING, 0, 0), &[], Vec::new())
+            .unwrap();
 
-        ctx.submit_cmd(&mut cmd(WMTR_VGPU_WAIT, 0, 1), &[]).unwrap();
+        ctx.submit_cmd(&mut cmd(WMTR_VGPU_WAIT, 0, 1), &[], Vec::new())
+            .unwrap();
         ctx.context_create_fence(fence(10, 1)).unwrap();
         // slot 62 seq 0 already holds, but ring 1 still has fence 10 pending
-        ctx.submit_cmd(&mut cmd(WMTR_VGPU_WAIT, 62, 0), &[]).unwrap();
+        ctx.submit_cmd(&mut cmd(WMTR_VGPU_WAIT, 62, 0), &[], Vec::new())
+            .unwrap();
         ctx.context_create_fence(fence(11, 1)).unwrap();
         ctx.context_create_fence(fence(12, 1)).unwrap();
         // the event queue and slots >= 64 share ring 63 the same way
-        ctx.submit_cmd(&mut cmd(WMTR_VGPU_WAIT, 64, 1), &[]).unwrap();
+        ctx.submit_cmd(&mut cmd(WMTR_VGPU_WAIT, 64, 1), &[], Vec::new())
+            .unwrap();
         ctx.context_create_fence(fence(20, 63)).unwrap();
-        ctx.submit_cmd(&mut cmd(WMTR_VGPU_WAIT, 70, 0), &[]).unwrap();
+        ctx.submit_cmd(&mut cmd(WMTR_VGPU_WAIT, 70, 0), &[], Vec::new())
+            .unwrap();
         ctx.context_create_fence(fence(21, 63)).unwrap();
         // another ring is independent
         ctx.context_create_fence(fence(30, 2)).unwrap();
@@ -1046,16 +1348,23 @@ mod tests {
         let _serial = serial();
         let done = Arc::new(Mutex::new(Vec::new()));
         let (comp, handler) = component(done.clone());
-        let mut ctx = comp.create_context(6, RUTABAGA_CAPSET_WMTR, None, handler).unwrap();
-        ctx.context_create_blob(1, blob(0, 65536), None).unwrap();
-        ctx.submit_cmd(&mut cmd(WMTR_VGPU_RING, 0, 0), &[]).unwrap();
+        let mut ctx = comp
+            .create_context(6, RUTABAGA_CAPSET_WMTR, None, handler)
+            .unwrap();
+        ctx.context_create_blob(1, blob(0, 65536), None, None)
+            .unwrap();
+        ctx.submit_cmd(&mut cmd(WMTR_VGPU_RING, 0, 0), &[], Vec::new())
+            .unwrap();
 
         let mut both = cmd(WMTR_VGPU_WAIT, 0, 1);
         both.extend(cmd(WMTR_VGPU_WAIT, 62, 1));
-        ctx.submit_cmd(&mut both, &[]).unwrap();
+        ctx.submit_cmd(&mut both, &[], Vec::new()).unwrap();
         ctx.context_create_fence(fence(60, 1)).unwrap();
         reply(62);
-        assert!(done.lock().unwrap().is_empty(), "fence completed before slot 0 replied");
+        assert!(
+            done.lock().unwrap().is_empty(),
+            "fence completed before slot 0 replied"
+        );
         reply(0);
         assert_eq!(*done.lock().unwrap(), vec![60]);
         drop(ctx);
@@ -1068,18 +1377,23 @@ mod tests {
         let _serial = serial();
         let done = Arc::new(Mutex::new(Vec::new()));
         let (comp, handler) = component(done.clone());
-        let mut ctx = comp.create_context(7, RUTABAGA_CAPSET_WMTR, None, handler).unwrap();
-        ctx.context_create_blob(1, blob(0, 65536), None).unwrap();
-        ctx.submit_cmd(&mut cmd(WMTR_VGPU_RING, 0, 0), &[]).unwrap();
+        let mut ctx = comp
+            .create_context(7, RUTABAGA_CAPSET_WMTR, None, handler)
+            .unwrap();
+        ctx.context_create_blob(1, blob(0, 65536), None, None)
+            .unwrap();
+        ctx.submit_cmd(&mut cmd(WMTR_VGPU_RING, 0, 0), &[], Vec::new())
+            .unwrap();
 
         // no fence for this one
-        ctx.submit_cmd(&mut cmd(WMTR_VGPU_WAIT, SLOT, 100), &[]).unwrap();
-        ctx.submit_cmd(&mut Vec::new(), &[]).unwrap();
+        ctx.submit_cmd(&mut cmd(WMTR_VGPU_WAIT, SLOT, 100), &[], Vec::new())
+            .unwrap();
+        ctx.submit_cmd(&mut Vec::new(), &[], Vec::new()).unwrap();
         ctx.context_create_fence(fence(70, 6)).unwrap();
         // refused after its WAIT
         let mut refused = cmd(WMTR_VGPU_WAIT, SLOT, 100);
         refused.extend(cmd(9, 0, 0));
-        assert!(ctx.submit_cmd(&mut refused, &[]).is_err());
+        assert!(ctx.submit_cmd(&mut refused, &[], Vec::new()).is_err());
         ctx.context_create_fence(fence(71, 6)).unwrap();
         assert_eq!(*done.lock().unwrap(), vec![70, 71]);
         drop(ctx);
@@ -1087,7 +1401,11 @@ mod tests {
 
     /// The executor replies from inside wmtr_host_create, before the context has stored its
     /// handle (so that wake reads progress 0).
-    unsafe extern "C" fn create_replying(ring: *mut c_void, ops: *const WmtrHostOps, ctx: *mut c_void) -> *mut c_void {
+    unsafe extern "C" fn create_replying(
+        ring: *mut c_void,
+        ops: *const WmtrHostOps,
+        ctx: *mut c_void,
+    ) -> *mut c_void {
         *FAKE.lock().unwrap() = Some(Fake { ops, ctx, ring });
         reply(SLOT);
         ring
@@ -1101,64 +1419,18 @@ mod tests {
         let done = Arc::new(Mutex::new(Vec::new()));
         let (mut comp, handler) = component(done.clone());
         comp.lib.create = create_replying;
-        let mut ctx = comp.create_context(8, RUTABAGA_CAPSET_WMTR, None, handler).unwrap();
-        ctx.context_create_blob(1, blob(0, 65536), None).unwrap();
-        ctx.submit_cmd(&mut cmd(WMTR_VGPU_WAIT, SLOT, 1), &[]).unwrap();
+        let mut ctx = comp
+            .create_context(8, RUTABAGA_CAPSET_WMTR, None, handler)
+            .unwrap();
+        ctx.context_create_blob(1, blob(0, 65536), None, None)
+            .unwrap();
+        ctx.submit_cmd(&mut cmd(WMTR_VGPU_WAIT, SLOT, 1), &[], Vec::new())
+            .unwrap();
         ctx.context_create_fence(fence(90, 6)).unwrap();
-        ctx.submit_cmd(&mut cmd(WMTR_VGPU_RING, 0, 0), &[]).unwrap();
+        ctx.submit_cmd(&mut cmd(WMTR_VGPU_RING, 0, 0), &[], Vec::new())
+            .unwrap();
         assert_eq!(*done.lock().unwrap(), vec![90]);
         drop(ctx);
-    }
-
-    fn footprint() -> u64 {
-        // SAFETY: an all-zero rusage_info_v2 is a valid out-parameter.
-        let mut ri: libc::rusage_info_v2 = unsafe { std::mem::zeroed() };
-        // SAFETY: ri is a rusage_info_v2, the size flavor RUSAGE_INFO_V2 writes.
-        let rc = unsafe {
-            libc::proc_pid_rusage(
-                std::process::id() as i32,
-                libc::RUSAGE_INFO_V2,
-                &mut ri as *mut _ as *mut libc::rusage_info_t,
-            )
-        };
-        assert_eq!(rc, 0);
-        ri.ri_phys_footprint
-    }
-
-    /// An arena blob the guest releases (detach, then the VMM's unref drops the fd) leaves this
-    /// process's footprint and the executor's blob table; the ring blob stays; the number can be
-    /// created again. Blobs are plain shared memory: no executor involved.
-    #[test]
-    fn detach_releases_the_blob_memory() {
-        let (comp, handler) = component(Arc::new(Mutex::new(Vec::new())));
-        let mut ctx = comp.new_context(handler);
-        let blob_ptr = |c: &WmtrContext, b: u32| {
-            let mut n = 0u64;
-            (cb_blob_ptr(Arc::as_ptr(&c.shared) as *mut c_void, b, &mut n) as *mut u8, n)
-        };
-        let size: u64 = 64 << 20;
-        let ring = ctx.context_create_blob(61, blob(0, 1 << 20), None).unwrap();
-        let res = ctx.context_create_blob(62, blob(3, size), None).unwrap();
-        let (p, n) = blob_ptr(&ctx, 3);
-        assert!(!p.is_null() && n == size);
-        // SAFETY: p is the context's mapping of `size` bytes.
-        unsafe { std::ptr::write_bytes(p, 0x5a, size as usize) };
-        let before = footprint();
-        ctx.detach(&res);
-        drop(res); // the VMM's unref closes the last descriptor
-        let after = footprint();
-        assert!(
-            before >= after + size * 9 / 10,
-            "footprint {} -> {} MiB after releasing a {} MiB blob",
-            before >> 20,
-            after >> 20,
-            size >> 20
-        );
-        assert!(blob_ptr(&ctx, 3).0.is_null(), "released blob still resolves for the executor");
-        ctx.detach(&ring);
-        assert!(!blob_ptr(&ctx, 0).0.is_null(), "detaching the ring must not drop it");
-        let _again = ctx.context_create_blob(63, blob(3, size), None).unwrap();
-        assert_eq!(blob_ptr(&ctx, 3).1, size);
     }
 
     #[test]
@@ -1166,13 +1438,17 @@ mod tests {
         let (comp, handler) = component(Arc::new(Mutex::new(Vec::new())));
         let mut ctx = comp.new_context(handler);
         let size: u64 = 1 << 20;
-        let r1 = ctx.context_create_blob(71, blob(1, size), None).unwrap();
+        let r1 = ctx
+            .context_create_blob(71, blob(1, size), None, None)
+            .unwrap();
         let p1 = ctx.shared.blob(1).unwrap().0;
         assert_eq!(ctx.maps.len(), 1);
         ctx.detach(&r1);
         drop(r1);
 
-        let r2 = ctx.context_create_blob(72, blob(2, size), None).unwrap();
+        let r2 = ctx
+            .context_create_blob(72, blob(2, size), None, None)
+            .unwrap();
         let p2 = ctx.shared.blob(2).unwrap().0;
         assert_eq!(p2, p1, "detached VA of same size should be reused");
         assert_eq!(ctx.maps.len(), 1, "VA reuse must not grow self.maps");
@@ -1180,10 +1456,16 @@ mod tests {
         drop(r2);
 
         for i in 0..24u64 {
-            let r = ctx.context_create_blob(100 + i as u32, blob(10 + i, size), None).unwrap();
+            let r = ctx
+                .context_create_blob(100 + i as u32, blob(10 + i, size), None, None)
+                .unwrap();
             ctx.detach(&r);
         }
-        assert_eq!(ctx.maps.len(), 1, "repeated VA reuse must keep self.maps bounded");
+        assert_eq!(
+            ctx.maps.len(),
+            1,
+            "repeated VA reuse must keep self.maps bounded"
+        );
     }
 
     #[test]
@@ -1191,17 +1473,24 @@ mod tests {
         let _serial = serial();
         let done = Arc::new(Mutex::new(Vec::new()));
         let (comp, handler) = component(done.clone());
-        let mut ctx = comp.create_context(9, RUTABAGA_CAPSET_WMTR, None, handler).unwrap();
-        ctx.context_create_blob(1, blob(0, 65536), None).unwrap();
-        ctx.submit_cmd(&mut cmd(WMTR_VGPU_RING, 0, 0), &[]).unwrap();
+        let mut ctx = comp
+            .create_context(9, RUTABAGA_CAPSET_WMTR, None, handler)
+            .unwrap();
+        ctx.context_create_blob(1, blob(0, 65536), None, None)
+            .unwrap();
+        ctx.submit_cmd(&mut cmd(WMTR_VGPU_RING, 0, 0), &[], Vec::new())
+            .unwrap();
 
         // Slots 62 and 63 map to ring 63 (matching WMTR_CLIENT_SLOTS = 62).
-        ctx.submit_cmd(&mut cmd(WMTR_VGPU_WAIT, 62, 1), &[]).unwrap();
+        ctx.submit_cmd(&mut cmd(WMTR_VGPU_WAIT, 62, 1), &[], Vec::new())
+            .unwrap();
         ctx.context_create_fence(fence(100, 63)).unwrap();
-        ctx.submit_cmd(&mut cmd(WMTR_VGPU_WAIT, 63, 1), &[]).unwrap();
+        ctx.submit_cmd(&mut cmd(WMTR_VGPU_WAIT, 63, 1), &[], Vec::new())
+            .unwrap();
         ctx.context_create_fence(fence(101, 63)).unwrap();
         // Custom ring (>= 64) still wakes cleanly.
-        ctx.submit_cmd(&mut cmd(WMTR_VGPU_WAIT, 10, 1), &[]).unwrap();
+        ctx.submit_cmd(&mut cmd(WMTR_VGPU_WAIT, 10, 1), &[], Vec::new())
+            .unwrap();
         ctx.context_create_fence(fence(102, 70)).unwrap();
         assert!(done.lock().unwrap().is_empty());
 

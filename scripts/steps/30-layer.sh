@@ -4,20 +4,22 @@
 # overlay (lowerdir=<layer>/usr:<rootfs>/usr), see guest/initramfs/init.
 # Contents: guest/layer/usr (steamac files) + work/out/mesa-venus/usr (Venus
 # ICDs, the patched zink GL stack and the x86_64 fault reporter from
-# guest/mesa; required unless ALLOW_NO_VENUS=1) + the fx-progress-agent binary
-# built by step 25 from guest/progress-agent.
+# guest/mesa; required unless ALLOW_NO_VENUS=1) + the direct Neptune payload
+# from guest/neptune + the fx-progress-agent binary built by step 25.
 set -euo pipefail
-. /src/scripts/config.env
+REPO=$(cd "$(dirname "$0")/../.." && pwd)
+WORK=${STEAMAC_WORK:-$REPO/work}
+. "$REPO/scripts/config.env"
 
-OUT=/work/out/steamac-layer.img
-VENUS=/work/out/mesa-venus
+OUT=$WORK/out/steamac-layer.img
+VENUS=$WORK/out/mesa-venus
 ST=$(mktemp -d)
 trap 'rm -rf "$ST"' EXIT
 
-cp -a /src/guest/layer/usr "$ST/usr"
+cp -a "$REPO/guest/layer/usr" "$ST/usr"
 install -d "$ST/usr/lib/steamac/fex-eac"
 for file in build-fex.sh install-fex-tool.sh; do
-    install -m 0755 "/src/fex-eac/$file" "$ST/usr/lib/steamac/fex-eac/$file"
+    install -m 0755 "$REPO/fex-eac/$file" "$ST/usr/lib/steamac/fex-eac/$file"
 done
 
 if [[ -d $VENUS/usr ]]; then
@@ -35,9 +37,9 @@ else
 fi
 
 # DXMT for the launcher's D3D11 on Metal setting (steam-gfx-path): DXMT's PE dlls (Wine builtins:
-# d3d11, dxgi, d3d10core, winemetal) and the wmtr guest client winemetal.so, staged in /work/out/dxmt by
-# host/dxmt/build.sh. Optional: without it the layer offers only the Vulkan path.
-DXMT=/work/out/dxmt
+# d3d11, dxgi, d3d10core, winemetal) and the wmtr guest client winemetal.so, staged in $WORK/out/dxmt by
+# host/dxmt/build.sh. Optional: without it the layer does not offer DXMT.
+DXMT=$WORK/out/dxmt
 dxmt_info=ABSENT
 for arch in x86_64 aarch64; do
     if [[ -f $DXMT/$arch-unix/winemetal.so ]]; then
@@ -55,9 +57,9 @@ fi
 
 # VR (steam-vr-path, the launcher's "VR (experimental)"): Proton's vrclient_x64 rebuilt with
 # guest/proton-vrclient/patches (PE dll + unixlib) and the guest/vr OpenVR runtime (build-sniper.sh), staged in
-# /work/out/vr as x86_64-windows/vrclient_x64.dll, x86_64-unix/vrclient_x64.so, runtime/bin/linux64/vrclient.so.
+# $WORK/out/vr as x86_64-windows/vrclient_x64.dll, x86_64-unix/vrclient_x64.so, runtime/bin/linux64/vrclient.so.
 # Optional: without it the VR setting leaves Proton stock.
-VR=/work/out/vr
+VR=$WORK/out/vr
 if [[ -f $VR/runtime/bin/linux64/vrclient.so && -f $VR/x86_64-windows/vrclient_x64.dll && -f $VR/x86_64-unix/vrclient_x64.so ]]; then
     # steam-vr-path keeps VR off without the VR link in the DXMT payload: do not ship that combination
     grep -aq wmtr_vr_call "$ST/usr/lib/steamac/dxmt/x86_64-unix/winemetal.so" 2>/dev/null \
@@ -75,10 +77,21 @@ else
     vr_info=ABSENT
 fi
 
+# Only the direct Neptune client for D3D11/12; no Dozen or host framework files.
+NEPTUNE=$WORK/out/neptune-payload
+neptune_target=$ST/usr/lib/steamac/neptune-payload
+for f in x86_64-windows/{d3d11,dxgi,d3d12,nptunix}.dll aarch64-windows/nptunix.dll aarch64-unix/nptunix.so; do
+    [[ -f $NEPTUNE/$f && -s $NEPTUNE/$f && ! -L $NEPTUNE/$f ]] \
+        || { echo "[layer] missing or invalid $NEPTUNE/$f: run guest/neptune/build.sh" >&2; exit 1; }
+    install -D -m 0644 "$NEPTUNE/$f" "$neptune_target/$f"
+done
+neptune_info=$(cd "$neptune_target" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -c1-16)
+echo "[layer] included Neptune from $NEPTUNE ($neptune_info)"
+
 # Fossilize's replayer for steam-shader-precache (pipelines compiled into the Mac's caches while no
-# game runs), staged in /work/out/fossilize by guest/fossilize/build.sh. Optional: without it the
+# game runs), staged in $WORK/out/fossilize by guest/fossilize/build.sh. Optional: without it the
 # service exits at once.
-FOSSILIZE=/work/out/fossilize
+FOSSILIZE=$WORK/out/fossilize
 fossilize_info=ABSENT
 if [[ -x $FOSSILIZE/usr/lib/steamac/fossilize-replay ]]; then
     install -m 0755 "$FOSSILIZE/usr/lib/steamac/fossilize-replay" "$ST/usr/lib/steamac/fossilize-replay"
@@ -90,7 +103,7 @@ fi
     && [[ -L $ST/usr/lib/systemd/user/gamescope-session.target.wants/steamac-shader-precache.service ]] \
     || { echo "[layer] steam-shader-precache (script, steamac-shader-precache.service, gamescope wants) missing" >&2; exit 1; }
 
-AGENT=/work/cache/progress-agent/fx-progress-agent
+AGENT=$WORK/cache/progress-agent/${STEAMAC_GUEST_MODE:-docker}/fx-progress-agent
 [[ -x $AGENT ]] || { echo "[layer] $AGENT missing: run step 25 (scripts/build-image.sh layer does)" >&2; exit 1; }
 install -m 0755 "$AGENT" "$ST/usr/lib/steamac/fx-progress-agent"
 for target in gamescope-session.target plasma-session.target; do
@@ -141,6 +154,10 @@ grep -q 'fx-progress-agent sleep suspend$' "$ST/usr/lib/systemd/system/systemd-s
     && grep -q '^PathExists=/home/steamos/.local/share/steamac/reclaim-request$' \
         "$ST/usr/lib/systemd/system/fx-reclaim-memory.path" \
     || { echo "[layer] fx-reclaim-memory (reclaim-memory script / path+service / multi-user wants) missing" >&2; exit 1; }
+# Out of memory: the guard ends the game instead of letting the VM stand still.
+[[ -L $ST/usr/lib/systemd/system/multi-user.target.wants/fx-memory-guard.service ]] \
+    && grep -q 'fx-progress-agent memory-guard$' "$ST/usr/lib/systemd/system/fx-memory-guard.service" \
+    || { echo "[layer] fx-memory-guard.service (multi-user wants) missing" >&2; exit 1; }
 
 # Once per boot: drop the boot's clean page cache so free page reporting returns it to the Mac.
 [[ -L $ST/usr/lib/systemd/system/timers.target.wants/steamac-mem-trim.timer ]] \
@@ -188,19 +205,22 @@ grep -q 'ExecStartPre=-/usr/lib/steamac/steam-vr-path' "$ST/usr/lib/systemd/user
     || { echo "[layer] steam-vr-path (steam.service ExecStartPre) missing" >&2; exit 1; }
 grep -q 'ExecStartPre=-/usr/lib/steamac/steam-frame-latency' "$ST/usr/lib/systemd/user/steam.service.d/50-steamac.conf" \
     || { echo "[layer] steam-frame-latency (steam.service ExecStartPre) missing" >&2; exit 1; }
+[[ -x $ST/usr/lib/steamac/stage-d3dmetal-tool.py ]] \
+    && grep -Fxq 'ExecStartPre=-/usr/lib/steamac/stage-d3dmetal-tool.py --boot' "$ST/usr/lib/systemd/user/steam.service.d/50-steamac.conf" \
+    || { echo "[layer] D3DMetal staging script or steam.service ExecStartPre missing" >&2; exit 1; }
 
 # Manager drop-ins must survive staging (including the Venus merge). The
 # initramfs mounts this /usr before starting PID 1; no /etc modification needed.
 for manager in system user; do
     conf=usr/lib/systemd/$manager.conf.d/99-steamac-vcpu-affinity.conf
-    cmp "/src/guest/layer/$conf" "$ST/$conf" \
+    cmp "$REPO/guest/layer/$conf" "$ST/$conf" \
         || { echo "[layer] $conf missing or overwritten" >&2; exit 1; }
 done
 
 # layer-release: content hash (excluding itself) so a boot log identifies the layer.
 tree_hash=$(cd "$ST" && find usr -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -c1-16)
 cat > "$ST/usr/lib/steamac/layer-release" <<EOF
-steamac-layer content=$tree_hash rootfs-pin=$STEAMOS_BUILDID venus=$venus_info dxmt=$dxmt_info vr=$vr_info fossilize=$fossilize_info
+steamac-layer content=$tree_hash rootfs-pin=$STEAMOS_BUILDID venus=$venus_info dxmt=$dxmt_info vr=$vr_info neptune=$neptune_info fossilize=$fossilize_info
 EOF
 
 # Directory/file modes come from the repo checkout; normalise and make root-owned.
@@ -215,5 +235,6 @@ mkfs.erofs -b 4096 -zlz4hc -T "$epoch" -U 5fea1f2a-0c6b-4d5e-9a1e-0000000000a1 -
 if command -v dump.erofs >/dev/null; then
     dump.erofs "$OUT.tmp" | grep -Eq 'blocksize: +4096$' || { echo "[layer] $OUT.tmp: block size is not 4096" >&2; exit 1; }
 fi
+cp "${AGENT%/*}/rustc-version" "$OUT.rustc-version"
 mv "$OUT.tmp" "$OUT"
 echo "[layer] $OUT: $(stat -c %s "$OUT") bytes; $(cat "$ST/usr/lib/steamac/layer-release")"

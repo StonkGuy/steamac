@@ -14,7 +14,7 @@ verified with a synthetic Quest 3 client in the VM, not yet with the headset.
 
 | you need | notes |
 |---|---|
-| the DXMT graphics path | VR is available only with Settings > Advanced > Graphics path *DXMT* |
+| the DXMT graphics path | VR is available only with Settings > 3D > DXMT > **Allow DXMT** on |
 | the patched FEX and VRChat's launch options | as for flat play: see `fex-eac/README.md` |
 | a headset with the **WiVRn v26.9** client | Meta Quest 3 verified. Quest 2/3S/Pro and Pico use the same client but are untested. Other WiVRn versions cannot connect |
 | Mac and headset on the same network | allow `steamac-vrhost` in System Settings > Privacy & Security > Local Network when macOS asks |

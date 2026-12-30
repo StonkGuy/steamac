@@ -8,8 +8,8 @@
 
 The launcher sends crash reports and a few errors to the developers' own Sentry server
 (`sentry.fxgam.es`, sentry-cocoa 9.30.0 SDK via SwiftPM). Enabled by default; disable it with the
-**Send crash reports and diagnostics** checkbox in Settings → General, or in the setup
-assistant's Set Up step (at first launch and from Settings → Advanced → Create New Disk…) (the “What is sent” link displays the list below). When disabled,
+**Send crash reports and diagnostics** checkbox in Settings → Help and Diagnostics, or in the setup
+assistant's Set Up step (at first launch and from Settings → SteamOS → Create New Disk…) (the “What is sent” link displays the list below). When disabled,
 the SDK does not start at all and makes no network connections (reports already saved on disk remain
 there and are not sent). For one launch: `--no-crash-reports` or `STEAMAC_SENTRY=0`.
 
@@ -63,13 +63,18 @@ What is sent:
   second shutdown request) is a requested exit, not a report: the VM process exits with status 3, which
   the supervisor recognizes without the `user-exit` marker file (with the Mac's disk full the marker
   could not be written, STEAMAC-15);
-  The kernel's memory-kill flag is reported separately from the SIGKILL's unknown source (its absence does
-  not mean Force Quit), with the peak footprint relative to VM and Mac memory and the highest sampled
+  Reports include the kernel's exit reason (numeric namespace and code, when available) separately from
+  the memory-kill flag. When macOS supplies SIGKILL sender details, only a category (such as the VM
+  itself, a system UI process, or another process) is reported, not the PID or raw process name.
+  This does not establish why the signal was sent. Reports also include the peak
+  footprint relative to VM and Mac memory and the highest sampled
   memory pressure, not only the levels macOS announced (STEAMAC-S).
   `memory_history` adds up to two minutes of pre-exit VM footprint and host memory samples (every
   10 s); the separate report-time snapshot is labelled post-exit because VM memory is already freed.
-  GPU-fatal and SIGKILL reports add the VM process's recent GPU/heartbeat history and process, Metal,
-  Vulkan-allocation and shared-memory snapshots; these counters overlap and are not a sum. A second
+  GPU-fatal and SIGKILL reports include the age of the last GPU poll at report time. Times in the
+  GPU/heartbeat history are relative to that poll. The reports also include process, Metal,
+  Vulkan-allocation and shared-memory snapshots. With KosmicKrisp these include shader compilation
+  counts and the largest sampled Metal command allocator pair. These numbers overlap; do not add them. A second
   VM refused because its disk is in use exits with status 4: the explanation, no report.
 - Every event includes the last ~200 lines of launcher stderr as breadcrumbs (`[steamac-vm]`,
   `[mvk-*]`, libkrun/virglrenderer warnings, startup stages) and tags: version
@@ -80,7 +85,9 @@ What is sent:
   `development` — `work/out/steamac-vm` outside the bundle; macOS, Mac model, GPU, vCPU/RAM, display
   mode, build UUIDs of libkrun / virglrenderer / MoltenVK, `MVK_PATCH_REVISION`, kernel version,
   SteamOS BUILD_ID and layer release (from initramfs lines), the `appid` of the game in guest focus
-  (while it is in focus), and a random installation ID.
+  (while it is in focus), its reported graphics path (`game_gfx`: `vulkan`, `dxmt` or `gptk`) when
+  known, whether this boot allows GPTK (`gptk`: `allowed` or `off`), and a random installation ID.
+  Allowing GPTK does not mean the game uses it. The framework path is not a tag.
 
 Not sent: guest console (hvc0), user and computer names (`/Users/<name>` → `~`, name and hostname are
 redacted), IP address (`sendDefaultPii=false`, the server does not expose IP addresses), locale/time
@@ -91,7 +98,7 @@ VM process.
 Testing: `--sentry-test-event` (a test event from the supervisor and VM process; the VM process also
 sends a pending crash report and exits), `--sentry-test-crash abort|segv|metal|panic|kill|term|shader`
 (the VM process crashes: `abort()` inside a C call, `EXC_BAD_ACCESS` in `memset`, Metal assert, Rust
-panic in `krun_start_enter` due to an overly long kernel command line — `panic` requires `--kernel`
+panic in `krun_vmm_builder_build` due to an overly long kernel command line — `panic` requires `--kernel`
 and, if necessary, `--initrd`; `kill`/`term` — the VM process kills itself with SIGKILL (`vm-killed`
 report) or SIGTERM (no report or window); `shader` — prints an example MoltenVK compilation error
 with `[mvk-msl]` and a vkr line, then exits). These events have `environment=development` and the
@@ -111,7 +118,7 @@ Releases update themselves in the app (Sparkle); every other build checks GitHub
 offers the DMG. Both use the same window next to the VM window (not over it if there is room on screen;
 without taking focus — the keyboard and captured mouse remain with the VM), the app menu's **Check for
 Updates…** item (“Update Available: X.Y…” with a New badge once a version was found), and the **Check for
-updates at startup** checkbox in Settings → General (effective immediately).
+updates at startup** checkbox in Settings → Launcher (effective immediately).
 
 **In-app updates (releases).** A release (`dist.sh` puts the feed and its EdDSA public key into
 Info.plist) runs [Sparkle](https://sparkle-project.org) 2.10.1 (`Contents/Frameworks/Sparkle.framework`,
@@ -180,8 +187,8 @@ to everyone at <https://fxgl.github.io/steamac/games.html> (`docs/games.html`).
 The guest agent watches Steam's game scopes (`app-steam-app<appid>-*.scope`, the same cgroups
 **Pause the game** freezes) on its 1 s heartbeat and reports `game-start <appid>`, `game-mem <appid>
 <anon_kib> <guest_used_kib>` every 5 s (the game's anonymous memory and the guest's used memory),
-`game-proton <appid> <version>` (the prefix's `compatdata/<appid>/version`), immediately followed by
-`game-gfx <appid> dxmt|vulkan` (the actual graphics path), and `game-exit <appid>`;
+`game-proton <appid> <version>` (from `version` in the active Proton prefix), immediately followed by
+`game-gfx <appid> dxmt|vulkan|gptk` (the actual graphics path), and `game-exit <appid>`;
 `game <appid> <name>` follows the first `game-start` or focus of an app id per boot. The launcher
 (`GameStats.swift`) makes one report per game run: how long it ran and had focus (not paused, VM
 not suspended), whether a window ever appeared and after how long (a run without one is a failed
@@ -196,26 +203,37 @@ Frame rate uses only DXMT present intervals from wmtr if the game run has at lea
 across its focused periods. Otherwise it uses the guest's scanout-0 flush intervals (libkrun's `present_frame`,
 the same flushes `--perf-stats` reports).
 
-New session and rating reports use schema `v:2`, with optional `gfx` (`vulkan` or `dxmt`) and `env`
+New session and rating reports use schema `v:2`, with optional `gfx` (`vulkan`, `dxmt` or `gptk`) and `env`
 (the allowlisted launch words described in “Per-game profiles”, at most 256 characters). The actual
 graphics path comes from `game-gfx`; ratings use the last session's graphics path and launch words.
 The service still accepts v1 (including previously saved sessions), storing its `gfx`/`env` as NULL.
 Invalid v2 assignments are rejected with HTTP 400; valid ones are sorted by name, last duplicate wins.
 
 Every report is kept on this Mac (`~/Library/Application Support/es.fxgam.steamac/game-stats.json`,
-20 sessions per game) and listed in **Settings → Games**. Session reports and ratings are uploaded
+20 sessions per game) and listed in **Settings → My Games**. Session reports and ratings are uploaded
 only when **Share game statistics** is on. After the first game with a window, the launcher asks
 once in a window beside the VM window that does not take the keyboard or the captured mouse
-(**Share** / **Don't Share**); the switch in Settings → Games changes it at any time. While it is on,
+(**Share** / **Don't Share**); in **Settings → My Games**, expand **Statistics sharing** to change it at any time. While it is on,
 finished sessions and ratings go to the statistics service (`POST /v1/sessions`, `POST /v1/ratings`),
 sessions recorded earlier included. For a game whose **Share** box is off, no sessions are uploaded
-and any shared rating is withdrawn (`"rating": "none"`). Uploads go one at a time; HTTP 400/413
-drops a report, anything else is retried after 10 minutes, at the next session end or the next boot.
+and the launcher requests withdrawal of any shared rating (`"rating": "none"`). The request omits
+the title, graphics path and launch options. The service ignores optional fields on withdrawals
+from older launchers too.
 
-Recommendation lookups are separate from uploads. Opening **Settings → Games** never fetches
+Uploads go one at a time. On HTTP 400 or 413 the launcher stops retrying that report. If a rating
+change or withdrawal fails this way, the previous rating can still be public. Use **Retry Rating
+Change** in the game’s card under **Settings → My Games**, with global sharing on. You can leave the game's **Share** box
+off to retry a withdrawal. Other failures are retried after 10 minutes, at the next session end
+or at the next boot.
+
+Opening a game’s details requests player statistics only if both sharing switches are on. Otherwise **Compare with players** makes a one-time request without enabling sharing. Only the Steam App ID is sent for this comparison. The launcher matches the chip locally.
+
+At game launch, if global and per-game sharing are both on, the launcher requests a recommendation using the same Steam App ID and Mac hardware limits as a manual lookup. Opening **Settings → My Games** never fetches
 recommendations. Clicking **Get Recommendation** or **Retry** sends the game's Steam App ID and
 this Mac's RAM, GPU core count and performance core count to the statistics service, even if sharing
-is off.
+is off. The answer's rating counts also feed that game's
+[Mac compatibility badge](settings.md#mac-compatibility-badge) until the launcher quits; the
+badge sends nothing of its own and otherwise uses only your rating stored on this Mac.
 
 Privacy: no name, user or computer name, Steam account, files or arbitrary typed text (only the
 allowlisted graphics launch words above are shared); the install ID is a
@@ -224,22 +242,22 @@ service uses the client address only as a transient rate-limit key and never sto
 
 The page publishes aggregates only, never single sessions, and lists the chips each game was tested
 on. Configurations group by chip, RAM, Vulkan driver, graphics path and launch words (`gfx`/`env`;
-`wmtr` is retained for compatibility). For old rows, NULL `gfx` means `vulkan` when `wmtr=0`,
-but unknown when `wmtr=1`: permission to use DXMT does not prove a game used it.
+`wmtr` is retained for compatibility). A missing `gfx` counts as Vulkan only for v1 reports with
+`wmtr=0`. In v2 it stays unknown even with DXMT disabled, since the game could have used GPTK.
 Its **My Mac** filter keeps only reports from Macs that are not better than the visitor's (GPU cores,
 RAM and performance cores each at most the given value; the API's `max_gpu_cores`, `max_ram_gb`,
 `max_pcores`): what runs there should run here. **Open Statistics Page** in the launcher passes this
 Mac's values (`?chip=…&gpu=…&ram=…&pcores=…`) and turns the filter on; the page remembers them.
 
 `GET /v1/games/<appid>` also returns `recommended` (or `null` if no profile qualifies).
+GPTK counts in statistics but is never recommended automatically: it requires a local Apple framework.
 It groups `(driver, gfx, env)` across all chips within the same My Mac filters, requiring at least
 two distinct installations across sessions or ratings and at least one “well” or “issues” rating: a
 window appearing is not evidence that the game plays (an error dialog opens one too, STEAMAC-C5);
 unknown graphics paths cannot win. Score = `(well + 0.5 × issues) / total ratings`; ties favor higher
 `launch_rate`, then lower `early_exit_rate`, with missing rates last and deterministic
 driver/graphics/env ordering after that. The result includes driver, graphics path, launch words,
-install/session counts, ratings, median average FPS and launch rate. The site and launcher show
-the recommendation, but it is never applied automatically.
+install/session counts, ratings, median average FPS and launch rate. Automatic can use the recommended graphics after the game exits. Launch options require **Apply**.
 
 Service: `services/game-stats` — a Cloudflare Worker with a D1 database (strict validation,
 idempotent session IDs, 30 POSTs per minute per address, a daily cap per install, aggregates
@@ -255,7 +273,9 @@ npx wrangler deploy                            # prints https://steamac-game-sta
 ```
 For an existing deployment, migration `0002_profiles.sql` adds `gfx`/`env` to sessions and ratings
 and updates the grouping indexes while preserving v1 data; `0003_responses.sql` adds the response
-cache table. Run `npx wrangler d1 migrations apply steamac-game-stats --remote` **before**
+cache table. `0004_gptk.sql` allows `gptk` in sessions and ratings without relabeling historical reports.
+`0005_unknown_gfx.sql` updates the grouping indexes for reports without a recorded graphics path.
+Run `npx wrangler d1 migrations apply steamac-game-stats --remote` **before**
 `npx wrangler deploy`.
 
 The Worker URL goes into `host/launcher/Info.plist` (`SteamacGameStatsURL`) and `docs/assets/games.js`

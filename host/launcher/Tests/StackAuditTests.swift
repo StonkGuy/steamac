@@ -2,6 +2,7 @@
 // VRHost.wait, and ShaderStore (fetchRows buffer growth, ShadersModel async coalescing).
 // Run via `swiftc` with stubbed external launcher types/modules.
 
+import CKrun
 import Combine
 import Darwin
 import Foundation
@@ -19,9 +20,14 @@ func log(_ message: String) {
     _ = message
 }
 
-struct KrunError: Error {
-    let call: String
-    let code: Int32
+// VM.swift's libkrun call helpers; no test makes a libkrun call.
+func krunHandle(_ name: String, _ call: (UnsafeMutablePointer<KrunError?>) -> UnsafeMutableRawPointer?) throws
+    -> UnsafeMutableRawPointer { throw OptionError(name) }
+
+func krunSoundSymbol<T>(_ name: String, _: T.Type) -> T? { nil }
+
+func withKrunString<T>(_ string: String, _ body: (KrunStr) throws -> T) rethrows -> T {
+    try string.withCString { try body(KrunStr(data: $0, len: string.utf8.count)) }
 }
 
 final class LauncherSettings {
@@ -39,6 +45,7 @@ struct Options {
     var vr = false
     var graphicsPath: GraphicsPath = .dxmt
     var vrBitrateMbps = 50
+    var vrAdaptiveBitrate = true
     var vrEyeSize = ""
     var vrCodec: VRCodec = .automatic
     var vrPairOnRequest = true
@@ -457,16 +464,13 @@ func testShaderStoreBufferGrowthAndCoalescing() {
             state.lock.unlock()
             return isCleared ? [] : [(namespace: "dxmt", usage: ShaderStore.Usage(entries: 7, bytes: 700))]
         },
-        clear: {
+        setBudget: { _ in // evicts everything
             state.lock.lock()
             if Thread.isMainThread { state.allOffMain = false }
             state.cleared = true
             state.lock.unlock()
             state.clearFinished.signal()
-            return true
-        },
-        clearApp: { _ in true },
-        setBudget: { _ in }
+        }
     )
 
     MainActor.assumeIsolated {
@@ -487,19 +491,19 @@ func testShaderStoreBufferGrowthAndCoalescing() {
         check(countAfterCoalesce == 2 && model.stats.entries == 7 && model.apps.count == 1 && model.paths.count == 1,
               "ShadersModel coalesced 10 overlapping refresh() calls into 2 executions (count=\(countAfterCoalesce))")
 
-        // Mutation (clear) supersedes an earlier in-flight refresh via generation guard
+        // Mutation (setBudget) supersedes an earlier in-flight refresh via generation guard
         state.lock.lock()
         state.refreshCalls = 0
         state.blockFirstRefresh = true
         state.lock.unlock()
         model.refresh()
         _ = state.firstStarted.wait(timeout: .now() + 2)
-        model.clear()
+        model.setBudget(gib: 1)
         state.releaseFirst.signal()
         _ = state.clearFinished.wait(timeout: .now() + 2)
         RunLoop.main.run(until: Date().addingTimeInterval(0.08))
-        check(model.stats.entries == 0 && model.apps.isEmpty && model.paths.isEmpty && !model.isMutating,
-              "ShadersModel clear() updated state off-MainActor without stale overwrite")
+        check(model.stats.entries == 0 && model.apps.isEmpty && model.paths.isEmpty,
+              "ShadersModel setBudget() updated state off-MainActor without stale overwrite")
     }
     state.lock.lock()
     check(state.allOffMain, "ShadersModel ran all backend queries/mutations off @MainActor")

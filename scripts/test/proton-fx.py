@@ -1,15 +1,26 @@
 #!/usr/bin/env python3
-"""Unit tests for guest/proton-fx/proton-fx PE stub patching and safe staging."""
-import json
-import os
+"""The x64 code guest/proton-fx/proton-fx puts into PE entry stubs. Staging, receipts and removal
+need Linux: guest/proton-fx/test/test_filesystem.py."""
+import importlib.machinery
+import importlib.util
 from pathlib import Path
 import struct
-import subprocess
-import tempfile
+import sys
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "guest/proton-fx/proton-fx"
+sys.dont_write_bytecode = True
+_loader = importlib.machinery.SourceFileLoader("proton_fx", str(SCRIPT))
+_spec = importlib.util.spec_from_loader(_loader.name, _loader)
+fx = importlib.util.module_from_spec(_spec)
+_loader.exec_module(fx)
+
+TID = bytes.fromhex("404a40b9c0035fd6")
+PID = bytes.fromhex("404240b9c0035fd6")
+GERR = bytes.fromhex("406a40b9c0035fd6")
+SERR = bytes.fromhex("406a00b9c0035fd6")
+TLS = bytes.fromhex("1ffc00715f6a00b988000054484e208b")
 
 
 def make_arm64x_pe(stubs_and_bodies):
@@ -45,94 +56,45 @@ def make_arm64x_pe(stubs_and_bodies):
 
 
 class ProtonFxTests(unittest.TestCase):
-    def _make_stock(self, root, k32_bodies, kb_bodies, bad_link=False):
-        stock = root / "stock"
-        dll_dir = stock / "files/lib/wine/aarch64-windows"
-        dll_dir.mkdir(parents=True, exist_ok=True)
-        (stock / "version").write_text("1700000000 experimental-10.0-20261201\n")
-        (dll_dir / "kernel32.dll").write_bytes(make_arm64x_pe(k32_bodies))
-        (dll_dir / "kernelbase.dll").write_bytes(make_arm64x_pe(kb_bodies))
-        if bad_link:
-            outside = root / "outside"
-            outside.write_text("secret")
-            (stock / "escape").symlink_to(outside)
-        return stock
+    def patched(self, dll, bodies):
+        image = bytearray(make_arm64x_pe(bodies))
+        note = dict(fx.PATCHES)[dll](image, dll)
+        return bytes(image), note
 
-    def _run(self, stock, tool, *args):
-        env = os.environ.copy()
-        env["PROTON_FX_STOCK"] = str(stock)
-        env["PROTON_FX_TOOL"] = str(tool)
-        return subprocess.run([str(SCRIPT), *args], env=env, capture_output=True, text=True)
+    def test_core_and_extended_teb_stubs(self):
+        k32, note = self.patched("kernel32.dll", [TID, PID, GERR, SERR])
+        self.assertEqual(k32[0x200:0x209], bytes.fromhex("658b042548000000c3"))
+        self.assertEqual(k32[0x210:0x219], bytes.fromhex("658b042540000000c3"))
+        self.assertEqual(k32[0x220:0x229], bytes.fromhex("658b042568000000c3"))
+        self.assertEqual(k32[0x230:0x239], bytes.fromhex("65890c2568000000c3"))
+        for name in ("GetCurrentThreadId", "GetCurrentProcessId", "GetLastError", "SetLastError"):
+            self.assertIn(name, note)
 
-    def test_build_patches_core_and_extended_teb_stubs(self):
-        tid = bytes.fromhex("404a40b9c0035fd6")
-        pid = bytes.fromhex("404240b9c0035fd6")
-        gerr = bytes.fromhex("406a40b9c0035fd6")
-        serr = bytes.fromhex("406a00b9c0035fd6")
-        tls = bytes.fromhex("1ffc00715f6a00b988000054484e208b")
-        with tempfile.TemporaryDirectory() as td:
-            td = Path(td)
-            stock = self._make_stock(td, [tid, pid, gerr, serr], [tls, pid, gerr, serr])
-            tool = td / "compat/proton-exp-arm64-fx"
-            res = self._run(stock, tool, "build")
-            self.assertEqual(res.returncode, 0, res.stderr)
-            self.assertTrue((tool / "proton-fx.json").is_file())
-            k32 = (tool / "files/lib/wine/aarch64-windows/kernel32.dll").read_bytes()
-            kb = (tool / "files/lib/wine/aarch64-windows/kernelbase.dll").read_bytes()
-            self.assertEqual(k32[0x200:0x209], bytes.fromhex("658b042548000000c3"))
-            self.assertEqual(k32[0x210:0x219], bytes.fromhex("658b042540000000c3"))
-            self.assertEqual(k32[0x220:0x229], bytes.fromhex("658b042568000000c3"))
-            self.assertEqual(k32[0x230:0x239], bytes.fromhex("65890c2568000000c3"))
-            # TlsGetValue stub jumps to cave at 0x200 + (0x40 rounded up = 0x40) = 0x240, VirtualSize grown.
-            self.assertEqual(kb[0x200], 0xE9)
-            self.assertEqual(kb[0x240:0x243], bytes.fromhex("83f940"))
-            pe = struct.unpack_from("<I", kb, 0x3C)[0]
-            table = pe + 24 + struct.unpack_from("<H", kb, pe + 20)[0]
-            vsize = struct.unpack_from("<I", kb, table + 8)[0]
-            self.assertGreaterEqual(vsize, 0x40 + 30)
+        # TlsGetValue's stub jumps to the padding at 0x200 + 0x40, and the section is grown over it.
+        kb, _ = self.patched("kernelbase.dll", [TLS, PID, GERR, SERR])
+        self.assertEqual(kb[0x200:0x205], b"\xe9" + struct.pack("<i", 0x240 - 0x205))
+        self.assertEqual(kb[0x240:0x243], bytes.fromhex("83f940"))
+        self.assertEqual(kb[0x210:0x219], bytes.fromhex("658b042540000000c3"))
+        slow = 0x240 + fx.X64_TLS_SLOW_JMP_AT
+        self.assertEqual(slow + 5 + struct.unpack_from("<i", kb, slow + 1)[0], 0x1200)
+        table = 0x80 + 24 + 0x10
+        self.assertGreaterEqual(struct.unpack_from("<I", kb, table + 8)[0], 0x40 + 30)
 
-            st = self._run(stock, tool, "status")
-            self.assertEqual(st.returncode, 0)
-            self.assertIn("[current]", st.stdout)
-            rm = self._run(stock, tool, "remove")
-            self.assertEqual(rm.returncode, 0, rm.stderr)
-            self.assertFalse(tool.exists())
+    def test_missing_or_ambiguous_optional_stubs_are_left_alone(self):
+        original = make_arm64x_pe([TID, PID, PID])
+        image, note = self.patched("kernel32.dll", [TID, PID, PID])
+        self.assertEqual(image[0x210:0x230], original[0x210:0x230])
+        self.assertNotIn("GetCurrentProcessId", note)
 
-    def test_refuses_remove_and_overwrite_without_receipt(self):
-        tid = bytes.fromhex("404a40b9c0035fd6")
-        tls = bytes.fromhex("1ffc00715f6a00b988000054484e208b")
-        with tempfile.TemporaryDirectory() as td:
-            td = Path(td)
-            stock = self._make_stock(td, [tid], [tls])
-            tool = td / "unowned"
-            tool.mkdir()
-            marker = tool / "keep.txt"
-            marker.write_text("user data")
-            rm = self._run(stock, tool, "remove")
-            self.assertNotEqual(rm.returncode, 0)
-            self.assertIn("receipt", rm.stderr)
-            self.assertTrue(marker.exists())
-            bd = self._run(stock, tool, "build")
-            self.assertNotEqual(bd.returncode, 0)
-            self.assertIn("receipt", bd.stderr)
-            self.assertTrue(marker.exists())
+    def test_missing_core_stub_is_refused(self):
+        for dll in ("kernel32.dll", "kernelbase.dll"):
+            with self.assertRaises(fx.PatchError):
+                self.patched(dll, [bytes.fromhex("deadbeefcafebabe"), PID])
 
-    def test_refuses_missing_core_stub_and_escaping_symlink(self):
-        tid = bytes.fromhex("404a40b9c0035fd6")
-        tls = bytes.fromhex("1ffc00715f6a00b988000054484e208b")
-        with tempfile.TemporaryDirectory() as td:
-            td = Path(td)
-            stock = self._make_stock(td, [bytes.fromhex("deadbeefcafebabe")], [tls])
-            tool = td / "compat/proton-exp-arm64-fx"
-            bd = self._run(stock, tool, "build")
-            self.assertNotEqual(bd.returncode, 0)
-            self.assertFalse(tool.exists())
-
-            stock2 = self._make_stock(td, [tid], [tls], bad_link=True)
-            bd2 = self._run(stock2, tool, "build")
-            self.assertNotEqual(bd2.returncode, 0)
-            self.assertIn("links outside", bd2.stderr)
-            self.assertFalse(tool.exists())
+    def test_patched_image_gets_a_new_identity(self):
+        # FEX keys its code maps on the PE header.
+        image, _ = self.patched("kernel32.dll", [TID])
+        self.assertNotEqual(image[0x88:0x8C], make_arm64x_pe([TID])[0x88:0x8C])
 
 
 if __name__ == "__main__":

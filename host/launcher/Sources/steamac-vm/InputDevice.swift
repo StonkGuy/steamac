@@ -1,6 +1,5 @@
 import CKrun
 import Darwin
-import Foundation
 import os
 
 struct AbsAxis {
@@ -11,19 +10,18 @@ struct AbsAxis {
     var res: Int32 = 0
 }
 
-/// A virtio-input device backed by libkrun's krun_input_config / krun_input_event_provider
-/// vtables. Events are queued from any thread; libkrun's input worker drains them after it
-/// sees the ready pipe become readable (its epoll emulation is level-triggered kqueue).
+/// A virtio-input device backed by libkrun's input backend and event source vtables.
+/// Events are queued from any thread. The input worker drains them when the pipe is readable.
 final class InputDevice {
     let name: String
     let serial: String
-    let ids: krun_input_device_ids
+    let ids: KrunInputDeviceIds
     let properties: [UInt16]
     let capabilities: [UInt16: [UInt16]]   // EV type -> codes
     let absInfo: [UInt16: AbsAxis]
 
     private var lock = os_unfair_lock()
-    private var queue: [krun_input_event]
+    private var queue: [KrunInputEvent]
     private var head = 0
     private var count = 0
     private var active = false
@@ -33,7 +31,7 @@ final class InputDevice {
     static let capacity = 4096
     private static let mask = capacity - 1
 
-    init(name: String, serial: String, ids: krun_input_device_ids, properties: [UInt16] = [],
+    init(name: String, serial: String, ids: KrunInputDeviceIds, properties: [UInt16] = [],
          capabilities: [UInt16: [UInt16]], absInfo: [UInt16: AbsAxis] = [:]) {
         precondition(InputDevice.capacity > 0 && (InputDevice.capacity & InputDevice.mask) == 0)
         self.name = name
@@ -42,7 +40,7 @@ final class InputDevice {
         self.properties = properties
         self.capabilities = capabilities
         self.absInfo = absInfo
-        queue = Array(repeating: krun_input_event(), count: InputDevice.capacity)
+        queue = Array(repeating: KrunInputEvent(), count: InputDevice.capacity)
         var fds: [Int32] = [0, 0]
         guard pipe(&fds) == 0 else { fatal("pipe: \(String(cString: strerror(errno)))") }
         readFd = fds[0]
@@ -60,13 +58,6 @@ final class InputDevice {
 
     // MARK: producer side
 
-    /// Queue a batch of events followed by SYN_REPORT, so SYN groups never get split. Dropped
-    /// (whole batch) if the guest driver is not active yet or the queue cannot fit it, but not
-    /// before evicting room: a key/button release is never dropped (losing one leaves the guest
-    /// thinking the key is still held). Whole older SYN groups that hold no release (relative
-    /// motion, key/button presses) are evicted oldest-first; a queued release is never evicted, so
-    /// if the oldest group already holds one the batch is dropped rather than split. An incoming
-    /// batch whose own release cannot fit evicts without that guarantee instead of dropping it.
     @inline(__always)
     private func signalWake() {
         var b: UInt8 = 1
@@ -91,49 +82,44 @@ final class InputDevice {
         return count + needed <= InputDevice.capacity
     }
 
-    func send(_ e0: (UInt16, UInt16, Int32)) {
-        os_unfair_lock_lock(&lock)
-        guard prepareLocked(needed: 2) else {
-            os_unfair_lock_unlock(&lock)
-            return
+    typealias Event = (UInt16, UInt16, Int32)
+
+    /// Pointer motion and individual buttons need no temporary array.
+    func send(_ first: Event, _ second: Event? = nil) {
+        enqueue(second == nil ? 1 : 2) {
+            push(KrunInputEvent(type_: first.0, code: first.1, value: first.2))
+            if let second {
+                push(KrunInputEvent(type_: second.0, code: second.1, value: second.2))
+            }
         }
-        let shouldWake = !wakeSignaled
-        if shouldWake { wakeSignaled = true }
-        push(krun_input_event(type: e0.0, code: e0.1, value: UInt32(bitPattern: e0.2)))
-        push(krun_input_event(type: EV.SYN, code: SYN.REPORT, value: 0))
-        if shouldWake { signalWake() }
-        os_unfair_lock_unlock(&lock)
     }
 
-    func send(_ e0: (UInt16, UInt16, Int32), _ e1: (UInt16, UInt16, Int32)) {
-        os_unfair_lock_lock(&lock)
-        guard prepareLocked(needed: 3) else {
-            os_unfair_lock_unlock(&lock)
-            return
-        }
-        let shouldWake = !wakeSignaled
-        if shouldWake { wakeSignaled = true }
-        push(krun_input_event(type: e0.0, code: e0.1, value: UInt32(bitPattern: e0.2)))
-        push(krun_input_event(type: e1.0, code: e1.1, value: UInt32(bitPattern: e1.2)))
-        push(krun_input_event(type: EV.SYN, code: SYN.REPORT, value: 0))
-        if shouldWake { signalWake() }
-        os_unfair_lock_unlock(&lock)
-    }
-
-    func send(_ events: [(UInt16, UInt16, Int32)]) {
+    func send(_ events: [Event]) {
         guard !events.isEmpty else { return }
-        let needed = events.count + 1
+        enqueue(events.count) {
+            for (type, code, value) in events {
+                push(KrunInputEvent(type_: type, code: code, value: value))
+            }
+        }
+    }
+
+    /// Queue a batch of events followed by SYN_REPORT, so SYN groups never get split. Dropped
+    /// (whole batch) if the guest driver is not active yet or the queue cannot fit it, but not
+    /// before evicting room: a key/button release is never dropped (losing one leaves the guest
+    /// thinking the key is still held). Whole older SYN groups that hold no release (relative
+    /// motion, key/button presses) are evicted oldest-first; a queued release is never evicted, so
+    /// if the oldest group already holds one the batch is dropped rather than split. An incoming
+    /// batch whose own release cannot fit evicts without that guarantee instead of dropping it.
+    private func enqueue(_ size: Int, _ appendEvents: () -> Void) {
         os_unfair_lock_lock(&lock)
-        guard prepareLocked(needed: needed) else {
+        guard prepareLocked(needed: size + 1) else {
             os_unfair_lock_unlock(&lock)
             return
         }
         let shouldWake = !wakeSignaled
         if shouldWake { wakeSignaled = true }
-        for (type, code, value) in events {
-            push(krun_input_event(type: type, code: code, value: UInt32(bitPattern: value)))
-        }
-        push(krun_input_event(type: EV.SYN, code: SYN.REPORT, value: 0))
+        appendEvents()
+        push(KrunInputEvent(type_: EV.SYN, code: SYN.REPORT, value: 0))
         if shouldWake { signalWake() }
         os_unfair_lock_unlock(&lock)
     }
@@ -156,10 +142,10 @@ final class InputDevice {
         while scanned < count && (count - groupStart) > targetRemaining {
             let e = queue[(head &+ scanned) & InputDevice.mask]
             scanned += 1
-            if protectReleases && e.type == EV.KEY && e.value == 0 {
+            if protectReleases && e.type_ == EV.KEY && e.value == 0 {
                 break
             }
-            if e.type == EV.SYN && e.code == SYN.REPORT && e.value == 0 {
+            if e.type_ == EV.SYN && e.code == SYN.REPORT && e.value == 0 {
                 groupStart = scanned
             }
         }
@@ -172,16 +158,16 @@ final class InputDevice {
         }
     }
 
-    private func push(_ e: krun_input_event) {
+    private func push(_ e: KrunInputEvent) {
         queue[(head &+ count) & InputDevice.mask] = e
         count += 1
     }
 
     // MARK: consumer side (libkrun input worker thread)
 
-    fileprivate func activate() {
+    private func setActive(_ active: Bool) {
         os_unfair_lock_lock(&lock)
-        active = true
+        self.active = active
         head = 0
         count = 0
         wakeSignaled = false
@@ -189,15 +175,15 @@ final class InputDevice {
         os_unfair_lock_unlock(&lock)
     }
 
-    fileprivate func nextEvent(_ out: UnsafeMutablePointer<krun_input_event>) -> Int32 {
+    private func nextEvent() -> KrunInputEvent? {
         os_unfair_lock_lock(&lock)
         guard count > 0 else {
             wakeSignaled = false
             drainPipe()
             os_unfair_lock_unlock(&lock)
-            return 0
+            return nil
         }
-        out.pointee = queue[head]
+        let event = queue[head]
         head = (head &+ 1) & InputDevice.mask
         count -= 1
         if count == 0 && wakeSignaled {
@@ -205,7 +191,7 @@ final class InputDevice {
             drainPipe()
         }
         os_unfair_lock_unlock(&lock)
-        return 1
+        return event
     }
 
     private func drainPipe() {
@@ -236,22 +222,18 @@ final class InputDevice {
 
         func drainAll(_ dev: InputDevice) -> [(UInt16, UInt16, Int32)] {
             var out: [(UInt16, UInt16, Int32)] = []
-            var e = krun_input_event()
-            while dev.nextEvent(&e) == 1 {
-                out.append((e.type, e.code, Int32(bitPattern: e.value)))
-            }
+            while let e = dev.nextEvent() { out.append((e.type_, e.code, e.value)) }
             return out
         }
 
         // 1. Advance `head` near capacity end so queued batches wrap across `capacity` via `& mask`.
         let wrapDev = InputDevices.mouse()
-        wrapDev.activate()
+        wrapDev.setActive(true)
         for i in 0..<1900 {
             wrapDev.send([(EV.REL, REL.X, Int32(i))]) // 1900 * 2 = 3800 events
         }
-        var tmp = krun_input_event()
         for _ in 0..<3500 {
-            _ = wrapDev.nextEvent(&tmp)
+            _ = wrapDev.nextEvent()
         }
         // Now head == 3500, count == 300. Fill past capacity 4096 across wraparound.
         for i in 0..<1900 {
@@ -267,10 +249,10 @@ final class InputDevice {
 
         // 2. Protected single-pass eviction stops before a group containing a release (value == 0).
         let protDev = InputDevices.keyboard()
-        protDev.activate()
+        protDev.setActive(true)
         // Advance head so this also tests non-zero head wrap.
         for _ in 0..<2500 { protDev.send([(EV.KEY, KEY.A, 1)]) }
-        for _ in 0..<5000 { _ = protDev.nextEvent(&tmp) }
+        for _ in 0..<5000 { _ = protDev.nextEvent() }
         // Group 0..9: 10 release-free groups (20 events total).
         for i in 0..<10 { protDev.send([(EV.KEY, KEY.B, Int32(i + 1))]) }
         // Group 10: a key release (must be preserved by protected eviction).
@@ -292,7 +274,7 @@ final class InputDevice {
 
         // 3. Unconditional fallback when release sits at head and batch needs room.
         let fbDev = InputDevices.keyboard()
-        fbDev.activate()
+        fbDev.setActive(true)
         fbDev.send([(EV.KEY, KEY.E, 0)]) // release right at head (2 events)
         for i in 0..<2047 { fbDev.send([(EV.KEY, KEY.F, Int32(i + 1))]) } // +4094 = 4096
         fbDev.send([(EV.KEY, KEY.G, 1), (EV.KEY, KEY.G, 0)]) // needs 3 slots -> drops head release + next group (4 slots)
@@ -308,7 +290,7 @@ final class InputDevice {
 
         // 4. Oversized batch (> capacity) is dropped without wiping queued protected releases.
         let bigDev = InputDevices.keyboard()
-        bigDev.activate()
+        bigDev.setActive(true)
         let oversized = [(UInt16, UInt16, Int32)](repeating: (EV.KEY, KEY.A, 1), count: capacity)
         bigDev.send(oversized) // needed = capacity + 1 > capacity
         check(bigDev.count == 0 && drainAll(bigDev).isEmpty, "oversized batch dropped cleanly on empty queue")
@@ -322,48 +304,39 @@ final class InputDevice {
         return failures
     }
 
-    // MARK: config queries (libkrun device thread). Never fail: libkrun before 1.19.7 loses the
-    // guest's select byte after an error (InputConfig::invalidate), so unsupported
-    // selections answer "0 bytes" instead.
+    // MARK: config queries (libkrun device thread)
 
-    private static func writeBitmap(_ codes: [UInt16], _ buf: UnsafeMutablePointer<UInt8>?, _ len: Int) -> Int32 {
-        guard let buf, let maxCode = codes.max() else { return 0 }
-        let bytes = min(Int(maxCode) / 8 + 1, len)
+    private static func writeBitmap(_ codes: [UInt16], _ buffer: KrunBytesMut) -> UInt8 {
+        guard let buf = buffer.data, let maxCode = codes.max() else { return 0 }
+        let bytes = min(Int(maxCode) / 8 + 1, buffer.len, Int(UInt8.max))
         for i in 0..<bytes { buf[i] = 0 }
         for c in codes where Int(c) / 8 < bytes {
             buf[Int(c) / 8] |= UInt8(1 << (c % 8))
         }
-        return Int32(bytes)
+        return UInt8(bytes)
     }
 
-    private static func writeString(_ s: String, _ buf: UnsafeMutablePointer<UInt8>?, _ len: Int) -> Int32 {
-        guard let buf else { return 0 }
-        let bytes = Array(s.utf8.prefix(len))
+    private static func writeString(_ s: String, _ buffer: KrunBytesMut) -> UInt8 {
+        guard let buf = buffer.data else { return 0 }
+        let bytes = s.utf8.prefix(min(buffer.len, Int(UInt8.max)))
         for (i, b) in bytes.enumerated() { buf[i] = b }
-        return Int32(bytes.count)
+        return UInt8(bytes.count)
     }
 
-    fileprivate func queryCapabilities(_ type: UInt8, _ buf: UnsafeMutablePointer<UInt8>?, _ len: Int) -> Int32 {
+    private func queryCapabilities(_ type: UInt8, _ buffer: KrunBytesMut) -> UInt8 {
         if UInt16(type) == EV.REP {
             // Advertise EV_REP (1 zero byte, like QEMU): guest input core does soft autorepeat.
-            guard capabilities[EV.REP] != nil, let buf, len >= 1 else { return 0 }
+            guard capabilities[EV.REP] != nil, let buf = buffer.data, buffer.len >= 1 else { return 0 }
             buf[0] = 0
             return 1
         }
         guard let codes = capabilities[UInt16(type)] else { return 0 }
-        return InputDevice.writeBitmap(codes, buf, len)
+        return InputDevice.writeBitmap(codes, buffer)
     }
 
-    fileprivate func queryAbs(_ axis: UInt8, _ out: UnsafeMutablePointer<krun_input_absinfo>?) -> Int32 {
-        guard let out else { return 0 }
-        if let a = absInfo[UInt16(axis)] {
-            out.pointee = krun_input_absinfo(min: UInt32(bitPattern: a.min), max: UInt32(bitPattern: a.max),
-                                             fuzz: UInt32(bitPattern: a.fuzz), flat: UInt32(bitPattern: a.flat),
-                                             res: UInt32(bitPattern: a.res))
-        } else {
-            out.pointee = krun_input_absinfo()
-        }
-        return 0
+    private func queryAbs(_ axis: UInt8) -> KrunInputAbsInfo {
+        guard let a = absInfo[UInt16(axis)] else { return KrunInputAbsInfo() }
+        return KrunInputAbsInfo(min: a.min, max: a.max, fuzz: a.fuzz, flat: a.flat, res: a.res)
     }
 
     // MARK: C vtables
@@ -372,58 +345,68 @@ final class InputDevice {
         Unmanaged<InputDevice>.fromOpaque(p!).takeUnretainedValue()
     }
 
-    /// Register with libkrun. The device is retained for the process lifetime.
-    func attach(ctx: UInt32) throws {
-        let me = Unmanaged.passRetained(self).toOpaque()
+    // libkrun borrows each immutable vtable for the lifetime of its handles.
+    private static let backendVtable: UnsafePointer<KrunInputBackendVtable> = {
+        let vtable = UnsafeMutablePointer<KrunInputBackendVtable>.allocate(capacity: 1)
+        vtable.initialize(to: KrunInputBackendVtable(
+            _num_slots: 7, _reserved1: 0, _reserved2: 0,
+            drop: { Unmanaged<InputDevice>.fromOpaque($0!).release() },
+            device_name: { inst, buf, result, _ in
+                result?.pointee = writeString(dev(inst).name, buf)
+                return 0
+            },
+            serial_number: { inst, buf, result, _ in
+                result?.pointee = writeString(dev(inst).serial, buf)
+                return 0
+            },
+            device_ids: { inst, ids, _ in
+                ids?.pointee = dev(inst).ids
+                return 0
+            },
+            event_capabilities: { inst, type, buf, result, _ in
+                result?.pointee = dev(inst).queryCapabilities(type, buf)
+                return 0
+            },
+            abs_info: { inst, axis, info, _ in
+                info?.pointee = dev(inst).queryAbs(axis)
+                return 0
+            },
+            properties: { inst, buf, result, _ in
+                result?.pointee = writeBitmap(dev(inst).properties, buf)
+                return 0
+            },
+            create_event_source: { inst, _ in
+                let device = dev(inst)
+                device.setActive(true)
+                return krun_vtable_handle_new(UInt32(KRUN_INPUT_EVENT_SOURCE_TYPE_TAG), sourceVtable,
+                                              Unmanaged.passRetained(device).toOpaque())
+            }
+        ))
+        return UnsafePointer(vtable)
+    }()
 
-        var config = krun_input_config()
-        config.features = UInt64(KRUN_INPUT_CONFIG_FEATURE_QUERY)
-        config.create_userdata = me
-        config.create = { instance, userdata, _ in
-            instance?.pointee = UnsafeMutableRawPointer(mutating: userdata)
-            return 0
-        }
-        config.vtable.destroy = { _ in 0 }
-        config.vtable.query_device_name = { inst, buf, len in
-            InputDevice.writeString(InputDevice.dev(inst).name, buf, len)
-        }
-        config.vtable.query_serial_name = { inst, buf, len in
-            InputDevice.writeString(InputDevice.dev(inst).serial, buf, len)
-        }
-        config.vtable.query_device_ids = { inst, ids in
-            ids?.pointee = InputDevice.dev(inst).ids
-            return 0
-        }
-        config.vtable.query_event_capabilities = { inst, type, buf, len in
-            InputDevice.dev(inst).queryCapabilities(type, buf, len)
-        }
-        config.vtable.query_abs_info = { inst, axis, info in
-            InputDevice.dev(inst).queryAbs(axis, info)
-        }
-        config.vtable.query_properties = { inst, buf, len in
-            InputDevice.writeBitmap(InputDevice.dev(inst).properties, buf, len)
-        }
+    private static let sourceVtable: UnsafePointer<KrunInputEventSourceVtable> = {
+        let vtable = UnsafeMutablePointer<KrunInputEventSourceVtable>.allocate(capacity: 1)
+        vtable.initialize(to: KrunInputEventSourceVtable(
+            _num_slots: 2, _reserved1: 0, _reserved2: 0,
+            drop: { inst in
+                Unmanaged<InputDevice>.fromOpaque(inst!).takeRetainedValue().setActive(false)
+            },
+            notification_event: { inst, _ in krun_event_rx_from_fd(dev(inst).readFd, 0, 0) },
+            next_event: { inst, present, out, _ in
+                let event = dev(inst).nextEvent()
+                present?.pointee = event != nil
+                if let event { out?.pointee = event }
+                return 0
+            }
+        ))
+        return UnsafePointer(vtable)
+    }()
 
-        var events = krun_input_event_provider()
-        events.features = UInt64(KRUN_INPUT_EVENT_PROVIDER_FEATURE_QUEUE)
-        events.create_userdata = me
-        events.create = { instance, userdata, _ in
-            // Called on libkrun's input worker thread when the guest driver activates the device.
-            let p = UnsafeMutableRawPointer(mutating: userdata)
-            InputDevice.dev(p).activate()
-            instance?.pointee = p
-            return 0
-        }
-        events.vtable.destroy = { _ in 0 }
-        events.vtable.get_ready_efd = { inst in InputDevice.dev(inst).readFd }
-        events.vtable.next_event = { inst, out in
-            guard let out else { return KRUN_INPUT_ERR_INVALID_PARAM }
-            return InputDevice.dev(inst).nextEvent(out)
-        }
-
-        let r = krun_add_input_device(ctx, &config, MemoryLayout<krun_input_config>.size,
-                                      &events, MemoryLayout<krun_input_event_provider>.size)
-        if r < 0 { throw KrunError(call: "krun_add_input_device(\(name))", code: r) }
+    func attach(to devices: KrunMmioDeviceManager) {
+        let backend = krun_vtable_handle_new(UInt32(KRUN_INPUT_BACKEND_TYPE_TAG), Self.backendVtable,
+                                             Unmanaged.passRetained(self).toOpaque())
+        krun_mmio_device_manager_add(devices, krun_input_device_new(backend))
     }
 }
 
@@ -441,20 +424,20 @@ enum InputDevices {
 
     static func keyboard() -> InputDevice {
         InputDevice(name: "steamac virtio keyboard", serial: "steamac-kbd",
-                    ids: krun_input_device_ids(bustype: BUS.VIRTUAL, vendor: 0x1af4, product: 0x0001, version: 1),
+                    ids: KrunInputDeviceIds(bustype: BUS.VIRTUAL, vendor: 0x1af4, product: 0x0001, version: 1),
                     capabilities: [EV.KEY: Keymap.allCodes, EV.REP: []])
     }
 
     static func tablet() -> InputDevice {
         InputDevice(name: "steamac virtio tablet", serial: "steamac-tablet",
-                    ids: krun_input_device_ids(bustype: BUS.VIRTUAL, vendor: 0x1af4, product: 0x0003, version: 1),
+                    ids: KrunInputDeviceIds(bustype: BUS.VIRTUAL, vendor: 0x1af4, product: 0x0003, version: 1),
                     capabilities: [EV.KEY: tabletButtons, EV.REL: wheels, EV.ABS: [ABS.X, ABS.Y], EV.MSC: [MSC_SCAN]],
                     absInfo: [ABS.X: AbsAxis(min: 0, max: absMax), ABS.Y: AbsAxis(min: 0, max: absMax)])
     }
 
     static func mouse() -> InputDevice {
         InputDevice(name: "steamac virtio mouse", serial: "steamac-mouse",
-                    ids: krun_input_device_ids(bustype: BUS.VIRTUAL, vendor: 0x1af4, product: 0x0002, version: 1),
+                    ids: KrunInputDeviceIds(bustype: BUS.VIRTUAL, vendor: 0x1af4, product: 0x0002, version: 1),
                     capabilities: [EV.KEY: mouseButtons, EV.REL: [REL.X, REL.Y] + wheels])
     }
 }

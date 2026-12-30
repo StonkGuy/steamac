@@ -12,7 +12,7 @@
 # catalog with the code), reports untranslated keys and compiles both catalogs to
 # work/out/<lang>.lproj (next to the dev binary) and the .app's Resources (bundle.sh).
 #
-# libkrun (v1.19.8 C API, built with GPU=1 INPUT=1 BLK=1 NET=1) is taken from
+# libkrun (v2 C API) is taken from
 # $KRUN_PREFIX (default: work/out/host, produced by host/libkrun). The binary's rpath is
 # @executable_path/host/lib (= work/out/host/lib) first, then $KRUN_PREFIX/lib.
 set -euo pipefail
@@ -22,10 +22,9 @@ ROOT=$(cd "$HERE/../.." && pwd)
 OUT="$ROOT/work/out"
 KRUN_PREFIX="${KRUN_PREFIX:-$OUT/host}"
 
-for h in libkrun.h libkrun_display.h libkrun_input.h; do
-    [[ -f "$KRUN_PREFIX/include/$h" ]] || { echo "missing $KRUN_PREFIX/include/$h (build host/libkrun first or set KRUN_PREFIX)" >&2; exit 1; }
+for path in include/libkrun.h include/libkrun_steamac_gpu.h lib/libkrun.2.dylib; do
+    [[ -f "$KRUN_PREFIX/$path" ]] || { echo "missing $KRUN_PREFIX/$path (build host/libkrun first or set KRUN_PREFIX)" >&2; exit 1; }
 done
-ls "$KRUN_PREFIX"/lib/libkrun*.dylib >/dev/null 2>&1 || { echo "missing $KRUN_PREFIX/lib/libkrun*.dylib" >&2; exit 1; }
 
 # Info.plist embedded into the binary (-sectcreate) and copied into the .app by bundle.sh, plus the
 # build identity crash reports use (CrashReporting): SteamacGitCommit (release name
@@ -35,6 +34,8 @@ ls "$KRUN_PREFIX"/lib/libkrun*.dylib >/dev/null 2>&1 || { echo "missing $KRUN_PR
 # CFBundleShortVersionString: Sparkle orders updates by it (SparkleUpdates; 1.9.10 > 1.9.9).
 PLIST="$HERE/.build/Info.plist"
 mkdir -p "$HERE/.build"
+artifacts() { python3 "$ROOT/scripts/guest-artifacts.py" "$@"; }
+launcher_inputs=$(artifacts begin launcher)
 commit=$(git -C "$ROOT" rev-parse --short=10 HEAD 2>/dev/null || echo unknown)
 # MoltenVK's revision comes from its provenance file. It is absent when MoltenVK was not
 # rebuilt here (the dylib was seeded into work/out by another build or restored from a backup):
@@ -58,6 +59,12 @@ version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$PLIST
 fork=$(/usr/libexec/PlistBuddy -c 'Print :SteamacForkRelease' "$PLIST.new" 2>/dev/null || true)
 /usr/libexec/PlistBuddy -c "Add :CFBundleVersion string $version${fork:+.$fork}" "$PLIST.new"
 
+# Interposes one libSystem call for the whole process (voucher_guard.c). dyld honours that only in a
+# library linked at launch, so it is a dylib of its own, needed although nothing refers to it.
+GUARD="$HERE/.build/libsteamac_voucher_guard.dylib"
+clang -O2 -Wall -Wextra -Werror -arch arm64 -mmacosx-version-min=15.0 -fvisibility=hidden -dynamiclib \
+    -install_name @rpath/libsteamac_voucher_guard.dylib -o "$GUARD" "$HERE/voucher-guard/voucher_guard.c"
+
 SWIFT_FLAGS=(
     -c release
     --package-path "$HERE"
@@ -68,6 +75,7 @@ SWIFT_FLAGS=(
     -Xlinker -rpath -Xlinker @executable_path/host/lib
     -Xlinker -rpath -Xlinker @executable_path/Frameworks
     -Xlinker -rpath -Xlinker "$KRUN_PREFIX/lib"
+    -Xlinker -needed_library -Xlinker "$GUARD"
     -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker "$PLIST"
     -Xswiftc -emit-localized-strings -Xswiftc -emit-localized-strings-path -Xswiftc "$HERE/.build/stringsdata"
 )
@@ -92,6 +100,7 @@ else
     # extracted keys it lacks) and l10n.py compiles the tables itself.
     echo "warning: xcstringstool not found (needs Xcode): Localizable.xcstrings not synced" >&2
 fi
+strings_inputs=$(artifacts begin strings)
 python3 "$HERE/l10n.py" check --stringsdata "$HERE/.build/stringsdata"
 python3 "$HERE/l10n.py" compile "$HERE/.build/l10n"
 
@@ -102,9 +111,10 @@ DSYMS="$OUT/dSYMs"
 rm -rf "$DSYMS.new"
 mkdir -p "$DSYMS.new"
 dsymutil "$BIN" -o "$DSYMS.new/steamac-vm.dSYM"
-for lib in libkrun.1.dylib libvirglrenderer.1.dylib libMoltenVK.dylib libvulkan_kosmickrisp.dylib; do
-    [[ -f "$KRUN_PREFIX/lib/$lib" ]] || continue
-    dsymutil "$KRUN_PREFIX/lib/$lib" -o "$DSYMS.new/$lib.dSYM" 2>&1 | grep -v 'no debug symbols in executable' >&2 || true
+for component in lib/{libkrun.2,libvirglrenderer.1,libMoltenVK,libvulkan_kosmickrisp,libd3dmetal-native}.dylib \
+                 libexec/virgl_render_server; do
+    [[ -f "$KRUN_PREFIX/$component" ]] || continue
+    dsymutil "$KRUN_PREFIX/$component" -o "$DSYMS.new/${component##*/}.dSYM" 2>&1 | grep -v 'no debug symbols in executable' >&2 || true
 done
 rm -rf "$DSYMS"
 mv "$DSYMS.new" "$DSYMS"
@@ -115,24 +125,28 @@ cp -f "$BIN" "$tmp"
 
 # Make the libkrun reference rpath-relative even if the dylib's install name is absolute.
 ref=$(otool -L "$tmp" | awk '/libkrun[.0-9]*\.dylib/ {print $1; exit}')
-[[ -n "$ref" ]] || { echo "steamac-vm does not link libkrun?" >&2; exit 1; }
+[[ ${ref##*/} == libkrun.2.dylib ]] || { echo "steamac-vm must link libkrun.2.dylib" >&2; exit 1; }
 if [[ "$ref" != @rpath/* ]]; then
     install_name_tool -change "$ref" "@rpath/$(basename "$ref")" "$tmp"
 fi
 
 codesign --force --sign - --entitlements "$HERE/steamac-vm.entitlements" "$tmp"
 mv -f "$tmp" "$OUT/steamac-vm"
-# Bundle.main of the bare dev binary resolves its .lproj directories next to it.
+# Bundle.main of the bare dev binary resolves resources next to it.
+cp "$HERE/ShortcutBadge.png" "$OUT/"
 for lproj in "$HERE/.build/l10n"/*.lproj; do
     [[ -d $lproj ]] || continue
     rm -rf "$OUT/$(basename "$lproj")"
     cp -R "$lproj" "$OUT/"
 done
+artifacts finish strings "$strings_inputs"
 # Sparkle.framework (SwiftPM binary target, linked by every build): the dev binary loads it from
 # work/out/Frameworks; bundle.sh embeds this copy.
 rm -rf "$OUT/Frameworks/Sparkle.framework"
 mkdir -p "$OUT/Frameworks"
 ditto "$(dirname "$BIN")/Sparkle.framework" "$OUT/Frameworks/Sparkle.framework"
+install -m 755 "$GUARD" "$OUT/Frameworks/"
+artifacts finish launcher "$launcher_inputs"
 
 "$HERE/fetch-gvproxy.sh"
 "$HERE/fetch-desync.sh"

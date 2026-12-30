@@ -293,34 +293,37 @@ class GameSetupTests(unittest.TestCase):
         (payload / "x86_64-unix/winemetal.so").write_bytes(b"x86-64 winemetal")
         self.env["STEAMAC_DXMT_DIR"] = str(payload)
 
-        def compat(mode):
-            result = subprocess.run([sys.executable, "-B", str(COMPAT), mode], env=self.env, text=True, capture_output=True)
+        def compat():
+            result = subprocess.run([sys.executable, "-B", str(COMPAT)], env=self.env, text=True, capture_output=True)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+        def mapped():
+            return compat_fixture["compat"].mappings(compat_fixture["vdf_entries"](config.read_text()))
 
         # Boot 1: DXMT with VRChat profile selects DXMT -> steam-compat-default maps 438100
         self.cmdline.write_text("steamac.fex_eac=1 steamac.gfx=dxmt")
         self.dxmt_profile("438100")
         self.hook()
-        compat("dxmt")
-        mappings = compat_fixture["compat"].mappings(config.read_text())
+        compat()
+        mappings = mapped()
         self.assertEqual(mappings["438100"]["name"], "proton_10")
 
         # Boot 2: switch to Vulkan -> steam-fex-eac runs first and reclaims 438100 back to proton_experimental
         self.cmdline.write_text("steamac.fex_eac=1 steamac.gfx=vulkan")
         self.hook()
-        compat("vulkan")
-        mappings = compat_fixture["compat"].mappings(config.read_text())
+        compat()
+        mappings = mapped()
         self.assertEqual(mappings["438100"]["name"], "proton_experimental")
 
         # Boot 3: back to DXMT, then drop VRChat's DXMT profile -> also reclaims to proton_experimental
         self.cmdline.write_text("steamac.fex_eac=1 steamac.gfx=dxmt")
         self.hook()
-        compat("dxmt")
-        self.assertEqual(compat_fixture["compat"].mappings(config.read_text())["438100"]["name"], "proton_10")
+        compat()
+        self.assertEqual(mapped()["438100"]["name"], "proton_10")
         self.dxmt_profile()
         self.hook()
-        compat("dxmt")
-        self.assertEqual(compat_fixture["compat"].mappings(config.read_text())["438100"]["name"], "proton_experimental")
+        compat()
+        self.assertEqual(mapped()["438100"]["name"], "proton_experimental")
 
     def test_keeping_user_tool_still_sets_missing_launch_options(self):
         self.vrchat_installed('"438100" { "name" "proton_10" "config" "" "priority" "250" } ')

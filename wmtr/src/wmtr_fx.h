@@ -1,5 +1,5 @@
 /* D2D overlay view wrapper, zero-pass TBDR Metal cursor fusion (SDR/HDR),
- * and MetalFX SpatialScaler + 2x FrameInterpolator integration for wmtr_host. */
+ * and MetalFX SpatialScaler integration for wmtr_host. Generated frames: the launcher's CFrameGeneration. */
 #ifndef WMTR_FX_H
 #define WMTR_FX_H
 
@@ -32,11 +32,6 @@ static os_unfair_lock fx_lock = OS_UNFAIR_LOCK_INIT;
 static _Atomic uint64_t fx_cfg_gen = 1;
 static _Atomic uint32_t fx_live_contexts = 0;
 static _Atomic uint32_t fx_edr_bits = 0x3f800000u; /* 1.0f */
-static _Atomic uint32_t fx_panel_fps_bits = 0x42700000u; /* 60.0f */
-static _Atomic int fx_fi_cfg_enabled = 0;
-static double fx_ema_gpu_wait = 0.0;
-static double fx_ema_gpu_exec = 0.0;
-static uint64_t fx_gpu_samples = 0;
 
 static void fx_context_attach(void) {
   atomic_fetch_add_explicit(&fx_live_contexts, 1u, memory_order_relaxed);
@@ -60,80 +55,44 @@ static float fx_get_edr_scale(void) {
   return (isfinite(s) && s >= 1.0f) ? s : 1.0f;
 }
 
-static void fx_set_panel_fps(float fps) {
-  if (!isfinite(fps) || fps < 24.0f || fps > 240.0f) return;
-  uint32_t b;
-  memcpy(&b, &fps, sizeof b);
-  atomic_store_explicit(&fx_panel_fps_bits, b, memory_order_relaxed);
+/* A frame generator (CFrameGeneration, attached to the layer by the launcher) copies from and into the layer's
+ * drawables, but DXMT makes its layers framebufferOnly (dxgi.framebufferOnly). Open such a layer while a generator
+ * is attached and close it again afterwards. The mark is on the layer: it was framebufferOnly before. */
+static char fx_opened_key;
+static _Atomic uint32_t fx_opened_layers; /* nonzero: some layer may carry the mark */
+
+static void fx_layer_mark_opened(CAMetalLayer *layer) {
+  if (objc_getAssociatedObject(layer, &fx_opened_key)) return;
+  objc_setAssociatedObject(layer, &fx_opened_key, @YES, OBJC_ASSOCIATION_RETAIN);
+  atomic_fetch_add_explicit(&fx_opened_layers, 1u, memory_order_relaxed);
 }
 
-static float fx_get_panel_fps(void) {
-  uint32_t b = atomic_load_explicit(&fx_panel_fps_bits, memory_order_relaxed);
-  float fps = 60.0f;
-  memcpy(&fps, &b, sizeof fps);
-  return (isfinite(fps) && fps >= 24.0f && fps <= 240.0f) ? fps : 60.0f;
+static int fx_layer_clear_opened(CAMetalLayer *layer) {
+  if (!atomic_load_explicit(&fx_opened_layers, memory_order_relaxed) || !objc_getAssociatedObject(layer, &fx_opened_key)) return 0;
+  objc_setAssociatedObject(layer, &fx_opened_key, nil, OBJC_ASSOCIATION_RETAIN);
+  atomic_fetch_sub_explicit(&fx_opened_layers, 1u, memory_order_relaxed);
+  return 1;
 }
 
-static _Atomic int fx_fg_mode_cache = -1;
-
-static int fx_framegen_mode(void) {
-  int v = atomic_load_explicit(&fx_fg_mode_cache, memory_order_relaxed);
-  if (v >= 0) return v;
-  const char *m = getenv("WMTR_FRAMEGEN_MODE");
-  if (!m || !*m || !strcmp(m, "adaptive")) v = 1;
-  else if (!strcmp(m, "off") || !strcmp(m, "0")) v = 0;
-  else if (!strcmp(m, "force") || !strcmp(m, "1")) v = 2;
-  else v = 1;
-  atomic_store_explicit(&fx_fg_mode_cache, v, memory_order_relaxed);
-  return v;
-}
-
-static int fx_cfg_fi_enabled(void) {
-  return atomic_load_explicit(&fx_fi_cfg_enabled, memory_order_relaxed);
-}
-
-static void fx_record_gpu_timing(double qwait_s, double gexec_s) {
-  if (!isfinite(qwait_s) || qwait_s < 0.0) qwait_s = 0.0;
-  if (!isfinite(gexec_s) || gexec_s < 0.0) gexec_s = 0.0;
-  os_unfair_lock_lock(&fx_lock);
-  if (fx_gpu_samples == 0) {
-    fx_ema_gpu_wait = qwait_s;
-    fx_ema_gpu_exec = gexec_s;
-  } else {
-    fx_ema_gpu_wait = fx_ema_gpu_wait * 0.8 + qwait_s * 0.2;
-    fx_ema_gpu_exec = fx_ema_gpu_exec * 0.8 + gexec_s * 0.2;
+/* before nextDrawable; capturing: the launcher keeps the layer open for the stream */
+static void fx_layer_open_for_framegen(CAMetalLayer *layer, int generating, int capturing) {
+  if (generating) {
+    if (!layer.framebufferOnly) return;
+    fx_layer_mark_opened(layer);
+    layer.framebufferOnly = NO;
+  } else if (!capturing && fx_layer_clear_opened(layer)) {
+    layer.framebufferOnly = YES;
   }
-  fx_gpu_samples++;
-  os_unfair_lock_unlock(&fx_lock);
 }
 
-#ifdef WMTR_TESTING
-__attribute__((visibility("default"))) int wmtr_debug_fx_framegen_mode(void) { return fx_framegen_mode(); }
-__attribute__((visibility("default"))) void wmtr_debug_fx_reset_framegen_mode(void) {
-  atomic_store_explicit(&fx_fg_mode_cache, -1, memory_order_relaxed);
-}
-__attribute__((visibility("default"))) void wmtr_debug_fx_set_gpu_timing(double qwait_s, uint64_t samples) {
-  os_unfair_lock_lock(&fx_lock);
-  fx_ema_gpu_wait = qwait_s;
-  fx_gpu_samples = samples;
-  os_unfair_lock_unlock(&fx_lock);
-}
-__attribute__((visibility("default"))) double wmtr_debug_fx_ema_gpu_wait(void) {
-  os_unfair_lock_lock(&fx_lock);
-  double v = fx_ema_gpu_wait;
-  os_unfair_lock_unlock(&fx_lock);
-  return v;
-}
-#endif
 static struct {
   int spatial;
-  int frame_interp;
   float upscale_cap;
   float render_scale;
   uint32_t backing_w, backing_h;
   float backing_scale;
   float view_w, view_h;
-} fx_cfg = {0, 0, 0.0f, 1.0f, 0, 0, 1.0f, 0.0f, 0.0f};
+} fx_cfg = {0, 0.0f, 1.0f, 0, 0, 1.0f, 0.0f, 0.0f};
 
 static os_unfair_lock cursor_lock = OS_UNFAIR_LOCK_INIT;
 static struct {
@@ -207,89 +166,47 @@ static os_unfair_lock fx_caps_lock = OS_UNFAIR_LOCK_INIT;
 static struct {
   void *dev;
   uint8_t sp_ok;
-  uint8_t fi_ok;
 } fx_caps[8];
 static uint32_t fx_n_caps;
-static Class fx_sp_cls, fx_fi_cls;
+static Class fx_sp_cls;
 static dispatch_once_t fx_cls_once;
 
-static inline void
-fx_init_classes(void) {
-  dispatch_once(&fx_cls_once, ^{
-    fx_sp_cls = NSClassFromString(@"MTLFXSpatialScalerDescriptor");
-    fx_fi_cls = NSClassFromString(@"MTLFXFrameInterpolatorDescriptor");
-  });
-}
-
-static void
-fx_device_caps(id<MTLDevice> dev, int *sp_out, int *fi_out) {
-  fx_init_classes();
-  if (!dev) {
-    if (sp_out) *sp_out = (fx_sp_cls != Nil);
-    if (fi_out) *fi_out = (fx_fi_cls != Nil);
-    return;
-  }
+/* MetalFX is linked weakly (macOS 15): its classes are looked up */
+static int
+fx_spatial_supported(id<MTLDevice> dev) {
+  dispatch_once(&fx_cls_once, ^{ fx_sp_cls = NSClassFromString(@"MTLFXSpatialScalerDescriptor"); });
+  if (!dev) return fx_sp_cls != Nil;
   os_unfair_lock_lock(&fx_caps_lock);
   for (uint32_t i = 0; i < fx_n_caps; i++) {
     if (fx_caps[i].dev == (void *)dev) {
-      if (sp_out) *sp_out = fx_caps[i].sp_ok;
-      if (fi_out) *fi_out = fx_caps[i].fi_ok;
+      int ok = fx_caps[i].sp_ok;
       os_unfair_lock_unlock(&fx_caps_lock);
-      return;
+      return ok;
     }
   }
   os_unfair_lock_unlock(&fx_caps_lock);
   int sp_ok = (fx_sp_cls != Nil) &&
               (![(id)fx_sp_cls respondsToSelector:@selector(supportsDevice:)] ||
                ((BOOL (*)(id, SEL, id))objc_msgSend)((id)fx_sp_cls, @selector(supportsDevice:), dev) ? 1 : 0);
-  int fi_ok = (fx_fi_cls != Nil) &&
-              [(id)fx_fi_cls respondsToSelector:@selector(supportsDevice:)] &&
-              ((BOOL (*)(id, SEL, id))objc_msgSend)((id)fx_fi_cls, @selector(supportsDevice:), dev) ? 1 : 0;
   os_unfair_lock_lock(&fx_caps_lock);
-  for (uint32_t i = 0; i < fx_n_caps; i++) {
-    if (fx_caps[i].dev == (void *)dev) {
-      if (sp_out) *sp_out = fx_caps[i].sp_ok;
-      if (fi_out) *fi_out = fx_caps[i].fi_ok;
-      os_unfair_lock_unlock(&fx_caps_lock);
-      return;
-    }
-  }
-  if (fx_n_caps < 8) {
+  int known = 0;
+  for (uint32_t i = 0; i < fx_n_caps; i++) known |= fx_caps[i].dev == (void *)dev;
+  if (!known && fx_n_caps < 8) {
     fx_caps[fx_n_caps].dev = (void *)dev;
     fx_caps[fx_n_caps].sp_ok = (uint8_t)sp_ok;
-    fx_caps[fx_n_caps].fi_ok = (uint8_t)fi_ok;
     fx_n_caps++;
   }
   os_unfair_lock_unlock(&fx_caps_lock);
-  if (sp_out) *sp_out = sp_ok;
-  if (fi_out) *fi_out = fi_ok;
-}
-
-static int
-fx_fi_supported_on_device(id<MTLDevice> dev) {
-  if (!dev) return 0;
-  int fi_ok = 0;
-  fx_device_caps(dev, NULL, &fi_ok);
-  return fi_ok;
-}
-
-__attribute__((visibility("default"))) int
-wmtr_fx_frame_interpolation_supported(void) {
-  id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
-  if (!dev) return 0;
-  int ok = fx_fi_supported_on_device(dev);
-  [dev release];
-  return ok;
+  return sp_ok;
 }
 
 __attribute__((visibility("default"))) void
-wmtr_fx_configure(int spatial, int frame_interp, float upscale_cap, float render_scale) {
+wmtr_fx_configure(int spatial, int reserved, float upscale_cap, float render_scale) {
+  (void)reserved;
   os_unfair_lock_lock(&fx_lock);
   fx_cfg.spatial = spatial ? 1 : 0;
-  fx_cfg.frame_interp = frame_interp ? 1 : 0;
   fx_cfg.upscale_cap = upscale_cap > 0.0f ? upscale_cap : 0.0f;
   fx_cfg.render_scale = (render_scale > 0.0f && render_scale <= 1.0f) ? render_scale : 1.0f;
-  atomic_store_explicit(&fx_fi_cfg_enabled, fx_cfg.frame_interp, memory_order_relaxed);
   atomic_fetch_add_explicit(&fx_cfg_gen, 1, memory_order_release);
   os_unfair_lock_unlock(&fx_lock);
 }
@@ -369,8 +286,6 @@ struct fx_dev_cache {
   uint32_t n_psos;
   id<MTLTexture> cursor_tex;
   uint64_t cursor_tex_gen;
-  id<MTLTexture> dummy_depth, dummy_motion;
-  MTLTextureUsage dummy_depth_usage, dummy_motion_usage;
 };
 
 static struct fx_dev_cache fx_devs[4];
@@ -436,56 +351,6 @@ fx_pso_for_locked(struct fx_dev_cache *dc, MTLPixelFormat pf) {
   }
   dc->n_psos++;
   return e;
-}
-
-static void
-fx_ensure_dummies_locked(struct fx_dev_cache *dc, id<MTLCommandQueue> q, MTLTextureUsage d_usage, MTLTextureUsage m_usage,
-                         id<MTLCommandBuffer> *dummy_cb_out) {
-  if (dummy_cb_out) *dummy_cb_out = nil;
-  if (!dc || !dc->dev) return;
-  d_usage |= MTLTextureUsageShaderRead;
-  m_usage |= MTLTextureUsageShaderRead;
-  if (dc->dummy_depth && (dc->dummy_depth_usage & d_usage) == d_usage &&
-      dc->dummy_motion && (dc->dummy_motion_usage & m_usage) == m_usage)
-    return;
-
-  [dc->dummy_depth release]; dc->dummy_depth = nil;
-  [dc->dummy_motion release]; dc->dummy_motion = nil;
-
-  MTLTextureDescriptor *dd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Float width:16 height:16 mipmapped:NO];
-  dd.storageMode = MTLStorageModePrivate;
-  dd.usage = d_usage;
-  dc->dummy_depth = [dc->dev newTextureWithDescriptor:dd];
-  dc->dummy_depth_usage = d_usage;
-
-  MTLTextureDescriptor *md = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRG16Float width:16 height:16 mipmapped:NO];
-  md.storageMode = MTLStorageModePrivate;
-  md.usage = m_usage;
-  dc->dummy_motion = [dc->dev newTextureWithDescriptor:md];
-  dc->dummy_motion_usage = m_usage;
-
-  id<MTLCommandQueue> cq = q ? [q retain] : [dc->dev newCommandQueue];
-  size_t dbpr = 16 * 4, dsz = dbpr * 16;
-  size_t mbpr = 16 * 4, msz = mbpr * 16;
-  id<MTLBuffer> buf = [dc->dev newBufferWithLength:dsz + msz options:MTLResourceStorageModeShared];
-  if (buf && cq && dc->dummy_depth && dc->dummy_motion) {
-    float *dp = (float *)buf.contents;
-    for (size_t i = 0; i < 16 * 16; i++) dp[i] = 0.5f;
-    memset((uint8_t *)buf.contents + dsz, 0, msz);
-    id<MTLCommandBuffer> cb = [cq commandBuffer];
-    id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
-    [be copyFromBuffer:buf sourceOffset:0 sourceBytesPerRow:dbpr sourceBytesPerImage:dsz
-            sourceSize:MTLSizeMake(16, 16, 1) toTexture:dc->dummy_depth destinationSlice:0 destinationLevel:0
-     destinationOrigin:MTLOriginMake(0, 0, 0)];
-    [be copyFromBuffer:buf sourceOffset:dsz sourceBytesPerRow:mbpr sourceBytesPerImage:msz
-            sourceSize:MTLSizeMake(16, 16, 1) toTexture:dc->dummy_motion destinationSlice:0 destinationLevel:0
-     destinationOrigin:MTLOriginMake(0, 0, 0)];
-    [be endEncoding];
-    [cb commit];
-    if (dummy_cb_out && cb) *dummy_cb_out = [cb retain];
-  }
-  [buf release];
-  [cq release];
 }
 
 struct cursor_draw_params {
@@ -959,7 +824,7 @@ patha_forget_obj(uint64_t obj) {
   os_unfair_lock_unlock(&cursor_lock);
 }
 
-/* ---------------- Per-layer MetalFX SpatialScaler + 2x FrameInterpolator state ---------------- */
+/* ---------------- Per-layer MetalFX SpatialScaler state ---------------- */
 struct fx_layer_state {
   _Atomic uint32_t refs;
   CAMetalLayer *layer;
@@ -967,24 +832,13 @@ struct fx_layer_state {
   uint32_t guest_w, guest_h;
   MTLPixelFormat guest_pf;
   uint32_t out_w, out_h;
-  uint32_t fi_w, fi_h;
-  int spatial_active, fi_active;
-  int want_sp, want_fi;
+  int spatial_active;
+  int want_sp;
   id<MTLTexture> color_slot[3];
   _Atomic int slot_busy[3];
-  id<MTLTexture> scaled_slot[3]; /* when spatial_active && fi_active */
-  id<MTLTexture> spatial_out;    /* when spatial_active && !fi_active */
-  id<MTLTexture> interp_tmp;     /* allocated ONLY when fi_w/fi_h != drawable_w/drawable_h (letterboxed) */
+  id<MTLTexture> spatial_out;
   id<MTLFXSpatialScaler> scaler;
-  id fi;
-  uint32_t cur_idx, prev_idx;
-  uint64_t frames_since_reset;
-  double last_present_t;
-  double ema_frame_dt;
-  uint64_t dt_samples;
-  int fi_bypass_active;
-  double fi_cooldown_until;
-  _Atomic int inflight_real_cbs;
+  uint32_t cur_idx;
   /* Last applied call 70 properties to suppress redundant main-queue work */
   int has_props, has_applied;
   uint64_t last_cfg_gen;
@@ -1006,23 +860,11 @@ struct cb_fx_ent {
 };
 static struct cb_fx_ent cb_fx_map[64];
 
-struct fx_pending_real {
-  uint64_t cb;
-  CAMetalLayer *layer;
-  id<MTLCommandQueue> queue;
-  id<MTLTexture> src_tex;
-  struct fx_layer_state *fl;
-  uint32_t cur_idx;
-  int drawable_matches_view;
-  double half_dt;
-};
-static struct fx_pending_real *fx_pending;
-static uint32_t fx_n_pending, fx_cap_pending;
 static _Atomic uint32_t fx_active_cb_count;
 
 static inline void
 fx_sync_active_cb_count_locked(void) {
-  uint32_t c = fx_n_pending;
+  uint32_t c = 0;
   for (int i = 0; i < 64; i++) if (cb_fx_map[i].cb) c++;
   atomic_store_explicit(&fx_active_cb_count, c, memory_order_release);
 }
@@ -1037,18 +879,10 @@ static void
 fx_layer_release_resources_locked(struct fx_layer_state *fl) {
   for (int i = 0; i < 3; i++) {
     [fl->color_slot[i] release]; fl->color_slot[i] = nil;
-    [fl->scaled_slot[i] release]; fl->scaled_slot[i] = nil;
     atomic_store_explicit(&fl->slot_busy[i], 0, memory_order_relaxed);
   }
   [fl->spatial_out release]; fl->spatial_out = nil;
-  [fl->interp_tmp release]; fl->interp_tmp = nil;
   [fl->scaler release]; fl->scaler = nil;
-  [fl->fi release]; fl->fi = nil;
-  fl->frames_since_reset = 0;
-  fl->last_present_t = 0.0;
-  fl->dt_samples = 0;
-  fl->fi_bypass_active = 0;
-  fl->fi_cooldown_until = 0.0;
 }
 
 static void
@@ -1071,7 +905,6 @@ fx_layer_get_locked(CAMetalLayer *layer, int create) {
   struct fx_layer_state *fl = calloc(1, sizeof *fl);
   atomic_init(&fl->refs, 1u);
   fl->layer = [layer retain];
-  fl->ema_frame_dt = 1.0 / 60.0;
   fx_layers[fx_n_layers++] = fl;
   return fl;
 }
@@ -1086,25 +919,13 @@ fx_layer_destroy(CAMetalLayer *layer) {
     uint32_t n_rel = 0;
     int more = 0;
     os_unfair_lock_lock(&fx_lock);
-    for (uint32_t j = 0; j < fx_n_pending;) {
-      if (fx_pending[j].layer == layer || (fx_pending[j].fl && fx_pending[j].fl->layer == layer)) {
-        if (n_rel + 3 > 32 || n_drop + 1 > 16) { more = 1; break; }
-        rel_objs[n_rel++] = fx_pending[j].layer;
-        rel_objs[n_rel++] = fx_pending[j].queue;
-        rel_objs[n_rel++] = fx_pending[j].src_tex;
-        to_drop[n_drop++] = fx_pending[j].fl;
-        fx_pending[j] = fx_pending[--fx_n_pending];
-      } else j++;
-    }
-    if (!more) {
-      for (int j = 0; j < 64; j++) {
-        if (cb_fx_map[j].cb && (cb_fx_map[j].layer == layer || (cb_fx_map[j].fl && cb_fx_map[j].fl->layer == layer))) {
-          if (n_rel + 2 > 32 || n_drop + 1 > 16) { more = 1; break; }
-          rel_objs[n_rel++] = cb_fx_map[j].layer;
-          rel_objs[n_rel++] = cb_fx_map[j].drawable;
-          to_drop[n_drop++] = cb_fx_map[j].fl;
-          memset(&cb_fx_map[j], 0, sizeof cb_fx_map[j]);
-        }
+    for (int j = 0; j < 64; j++) {
+      if (cb_fx_map[j].cb && (cb_fx_map[j].layer == layer || (cb_fx_map[j].fl && cb_fx_map[j].fl->layer == layer))) {
+        if (n_rel + 2 > 32 || n_drop + 1 > 16) { more = 1; break; }
+        rel_objs[n_rel++] = cb_fx_map[j].layer;
+        rel_objs[n_rel++] = cb_fx_map[j].drawable;
+        to_drop[n_drop++] = cb_fx_map[j].fl;
+        memset(&cb_fx_map[j], 0, sizeof cb_fx_map[j]);
       }
     }
     if (!more) {
@@ -1115,11 +936,6 @@ fx_layer_destroy(CAMetalLayer *layer) {
           fx_layers[i] = fx_layers[--fx_n_layers];
           break;
         }
-      }
-      if (!more && fx_n_layers == 0) {
-        fx_ema_gpu_wait = 0.0;
-        fx_ema_gpu_exec = 0.0;
-        fx_gpu_samples = 0;
       }
     }
     fx_sync_active_cb_count_locked();
@@ -1133,7 +949,7 @@ fx_layer_destroy(CAMetalLayer *layer) {
 static void
 fx_cleanup_if_idle(void) {
   os_unfair_lock_lock(&fx_lock);
-  if (atomic_load_explicit(&fx_live_contexts, memory_order_acquire) == 0 && fx_n_layers == 0 && fx_n_pending == 0) {
+  if (atomic_load_explicit(&fx_live_contexts, memory_order_acquire) == 0 && fx_n_layers == 0) {
     for (int j = 0; j < 64; j++) {
       if (cb_fx_map[j].cb) {
         [cb_fx_map[j].layer release];
@@ -1142,7 +958,6 @@ fx_cleanup_if_idle(void) {
         memset(&cb_fx_map[j], 0, sizeof cb_fx_map[j]);
       }
     }
-    free(fx_pending); fx_pending = NULL; fx_n_pending = fx_cap_pending = 0;
     for (uint32_t i = 0; i < fx_n_devs; i++) {
       for (uint32_t k = 0; k < fx_devs[i].n_psos; k++) {
         [fx_devs[i].psos[k].quad_pso release];
@@ -1152,14 +967,9 @@ fx_cleanup_if_idle(void) {
       [fx_devs[i].quad_fs release]; [fx_devs[i].quad_vs release];
       [fx_devs[i].lib release];
       [fx_devs[i].cursor_tex release];
-      [fx_devs[i].dummy_depth release];
-      [fx_devs[i].dummy_motion release];
       [fx_devs[i].dev release];
     }
     fx_n_devs = 0;
-    fx_ema_gpu_wait = 0.0;
-    fx_ema_gpu_exec = 0.0;
-    fx_gpu_samples = 0;
   }
   fx_sync_active_cb_count_locked();
   os_unfair_lock_unlock(&fx_lock);
@@ -1176,13 +986,6 @@ fx_cleanup_all_layers(void) {
       memset(&cb_fx_map[j], 0, sizeof cb_fx_map[j]);
     }
   }
-  for (uint32_t i = 0; i < fx_n_pending; i++) {
-    [fx_pending[i].layer release];
-    [fx_pending[i].queue release];
-    [fx_pending[i].src_tex release];
-    fx_layer_release(fx_pending[i].fl);
-  }
-  free(fx_pending); fx_pending = NULL; fx_n_pending = fx_cap_pending = 0;
   for (uint32_t i = 0; i < fx_n_layers; i++) {
     fx_layer_release(fx_layers[i]);
   }
@@ -1196,20 +999,15 @@ fx_cleanup_all_layers(void) {
     [fx_devs[i].quad_fs release]; [fx_devs[i].quad_vs release];
     [fx_devs[i].lib release];
     [fx_devs[i].cursor_tex release];
-    [fx_devs[i].dummy_depth release];
-    [fx_devs[i].dummy_motion release];
     [fx_devs[i].dev release];
   }
   fx_n_devs = 0;
-  fx_ema_gpu_wait = 0.0;
-  fx_ema_gpu_exec = 0.0;
-  fx_gpu_samples = 0;
   fx_sync_active_cb_count_locked();
   os_unfair_lock_unlock(&fx_lock);
 }
 
 static void
-fx_compute_target_locked(id<MTLDevice> dev, uint32_t gw, uint32_t gh, uint32_t *tw_out, uint32_t *th_out, int *spatial_out, int *fi_out) {
+fx_compute_target_locked(id<MTLDevice> dev, uint32_t gw, uint32_t gh, uint32_t *tw_out, uint32_t *th_out, int *spatial_out) {
   uint32_t bw = fx_cfg.backing_w, bh = fx_cfg.backing_h;
   uint32_t tw = gw, th = gh;
   if (gw >= 64 && gh >= 64 && bw >= 64 && bh >= 64) {
@@ -1227,140 +1025,54 @@ fx_compute_target_locked(id<MTLDevice> dev, uint32_t gw, uint32_t gh, uint32_t *
   float sx = gw ? (float)tw / (float)gw : 1.0f;
   float sy = gh ? (float)th / (float)gh : 1.0f;
   int under_cap = fx_cfg.upscale_cap <= 0.0f || fmaxf(sx, sy) <= fx_cfg.upscale_cap;
-  Class spCls = fx_sp_cls;
-  int sp_ok = 0, fi_ok = 0;
-  fx_device_caps(dev, &sp_ok, &fi_ok);
   /* Prevent double-upscaling if DXMT's own SpatialScaler already upscaled guest_w/h to target. */
-  int can_sp = spatial_cfg && under_cap && sp_ok &&
+  int can_sp = spatial_cfg && under_cap && fx_spatial_supported(dev) &&
                gw >= 64 && gh >= 64 && tw >= gw && th >= gh && (tw > gw || th > gh);
-  int can_fi = fx_cfg.frame_interp && fi_ok && fx_framegen_mode() != 0 &&
-               gw >= 64 && gh >= 64;
-  (void)spCls;
   *tw_out = can_sp ? tw : gw;
   *th_out = can_sp ? th : gh;
   *spatial_out = can_sp;
-  *fi_out = can_fi;
 }
 
 static void
 fx_rebuild_layer_locked(struct fx_layer_state *fl, id<MTLDevice> dev, uint32_t gw, uint32_t gh, MTLPixelFormat pf,
-                        uint32_t out_w, uint32_t out_h, uint32_t drawable_w, uint32_t drawable_h,
-                        MTLTextureUsage drawable_usage, int want_sp, int want_fi, id<MTLCommandBuffer> *dummy_cb_out) {
-  if (dummy_cb_out) *dummy_cb_out = nil;
-  int cur_direct_ok = (fl->fi_active && fl->fi &&
-                       fl->fi_w == drawable_w && fl->fi_h == drawable_h &&
-                       (drawable_usage & [fl->fi outputTextureUsage]) == [fl->fi outputTextureUsage]);
-  int cur_need_tmp = fl->fi_active && !cur_direct_ok;
+                        uint32_t out_w, uint32_t out_h, int want_sp) {
   int same = fl->dev == dev && fl->guest_w == gw && fl->guest_h == gh && fl->guest_pf == pf &&
-             fl->out_w == out_w && fl->out_h == out_h &&
-             fl->want_sp == want_sp && fl->want_fi == want_fi &&
-             ((cur_need_tmp && fl->interp_tmp != nil) || (!cur_need_tmp && fl->interp_tmp == nil));
-  if (same && (fl->color_slot[0] || (!fl->spatial_active && !fl->fi_active))) return;
+             fl->out_w == out_w && fl->out_h == out_h && fl->want_sp == want_sp;
+  if (same && (fl->color_slot[0] || !fl->spatial_active)) return;
 
   fx_layer_release_resources_locked(fl);
-  fx_ema_gpu_wait = 0.0;
-  fx_ema_gpu_exec = 0.0;
-  fx_gpu_samples = 0;
   if (fl->dev != dev) { [fl->dev release]; fl->dev = [dev retain]; }
   fl->guest_w = gw; fl->guest_h = gh; fl->guest_pf = pf;
   fl->out_w = out_w; fl->out_h = out_h;
-  fl->want_sp = want_sp; fl->want_fi = want_fi;
-  fl->fi_w = gw; fl->fi_h = gh;
-  fl->spatial_active = 0; fl->fi_active = 0;
-  if (!dev || (!want_sp && !want_fi) || gw < 64 || gh < 64) return;
+  fl->want_sp = want_sp;
+  fl->spatial_active = 0;
+  if (!dev || !want_sp || gw < 64 || gh < 64 || !fx_spatial_supported(dev) || !fx_sp_cls) return;
 
-  MTLTextureUsage color_usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
-  MTLTextureUsage mid_usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
-
-  int sp_cap_ok = 0, fi_cap_ok = 0;
-  fx_device_caps(dev, &sp_cap_ok, &fi_cap_ok);
-  id<MTLFXSpatialScaler> sp = nil;
-  if (want_sp && sp_cap_ok && fx_sp_cls) {
-    Class spCls = fx_sp_cls;
-    id desc = [[spCls alloc] init];
-      ((void (*)(id, SEL, MTLPixelFormat))objc_msgSend)(desc, @selector(setColorTextureFormat:), pf);
-      ((void (*)(id, SEL, MTLPixelFormat))objc_msgSend)(desc, @selector(setOutputTextureFormat:), pf);
-      ((void (*)(id, SEL, NSUInteger))objc_msgSend)(desc, @selector(setInputWidth:), gw);
-      ((void (*)(id, SEL, NSUInteger))objc_msgSend)(desc, @selector(setInputHeight:), gh);
-      ((void (*)(id, SEL, NSUInteger))objc_msgSend)(desc, @selector(setOutputWidth:), out_w);
-      ((void (*)(id, SEL, NSUInteger))objc_msgSend)(desc, @selector(setOutputHeight:), out_h);
-      NSInteger mode = (pf == MTLPixelFormatRGBA16Float) ? 2 : 0;
-      ((void (*)(id, SEL, NSInteger))objc_msgSend)(desc, @selector(setColorProcessingMode:), mode);
-      sp = ((id<MTLFXSpatialScaler> (*)(id, SEL, id))objc_msgSend)(desc, @selector(newSpatialScalerWithDevice:), dev);
-      [desc release];
-      if (sp) {
-        color_usage |= [sp colorTextureUsage];
-        mid_usage |= [sp outputTextureUsage];
-        fl->scaler = sp;
-        fl->spatial_active = 1;
-      }
-  }
-
-  uint32_t fi_w = fl->spatial_active ? out_w : gw;
-  uint32_t fi_h = fl->spatial_active ? out_h : gh;
-  fl->fi_w = fi_w;
-  fl->fi_h = fi_h;
-
-  id fi = nil;
-  if (want_fi && fi_cap_ok && fx_fi_cls) {
-    Class fiCls = fx_fi_cls;
-      id desc = [[fiCls alloc] init];
-      ((void (*)(id, SEL, MTLPixelFormat))objc_msgSend)(desc, @selector(setColorTextureFormat:), pf);
-      ((void (*)(id, SEL, MTLPixelFormat))objc_msgSend)(desc, @selector(setOutputTextureFormat:), pf);
-      ((void (*)(id, SEL, MTLPixelFormat))objc_msgSend)(desc, @selector(setDepthTextureFormat:), MTLPixelFormatR32Float);
-      ((void (*)(id, SEL, MTLPixelFormat))objc_msgSend)(desc, @selector(setMotionTextureFormat:), MTLPixelFormatRG16Float);
-      if ([desc respondsToSelector:@selector(setUITextureFormat:)])
-        ((void (*)(id, SEL, MTLPixelFormat))objc_msgSend)(desc, @selector(setUITextureFormat:), MTLPixelFormatInvalid);
-      ((void (*)(id, SEL, NSUInteger))objc_msgSend)(desc, @selector(setInputWidth:), 16);
-      ((void (*)(id, SEL, NSUInteger))objc_msgSend)(desc, @selector(setInputHeight:), 16);
-      ((void (*)(id, SEL, NSUInteger))objc_msgSend)(desc, @selector(setOutputWidth:), fi_w);
-      ((void (*)(id, SEL, NSUInteger))objc_msgSend)(desc, @selector(setOutputHeight:), fi_h);
-      if ([desc respondsToSelector:@selector(setRequiresPrevColorTexture:)])
-        ((void (*)(id, SEL, BOOL))objc_msgSend)(desc, @selector(setRequiresPrevColorTexture:), YES);
-      fi = ((id (*)(id, SEL, id))objc_msgSend)(desc, @selector(newFrameInterpolatorWithDevice:), dev);
-      [desc release];
-      if (fi) {
-        if (fl->spatial_active) mid_usage |= [fi colorTextureUsage];
-        else color_usage |= [fi colorTextureUsage];
-        fl->fi = fi;
-        fl->fi_active = 1;
-        struct fx_dev_cache *dc = fx_dev_for_locked(dev);
-        fx_ensure_dummies_locked(dc, nil, [fi depthTextureUsage], [fi motionTextureUsage], dummy_cb_out);
-      }
-  }
-  int need_interp_tmp = (fl->fi_active && fl->fi) &&
-                        (fi_w != drawable_w || fi_h != drawable_h ||
-                         ((drawable_usage & [fl->fi outputTextureUsage]) != [fl->fi outputTextureUsage]));
-
-  if (!fl->spatial_active && !fl->fi_active) return;
+  id desc = [[fx_sp_cls alloc] init];
+  ((void (*)(id, SEL, MTLPixelFormat))objc_msgSend)(desc, @selector(setColorTextureFormat:), pf);
+  ((void (*)(id, SEL, MTLPixelFormat))objc_msgSend)(desc, @selector(setOutputTextureFormat:), pf);
+  ((void (*)(id, SEL, NSUInteger))objc_msgSend)(desc, @selector(setInputWidth:), gw);
+  ((void (*)(id, SEL, NSUInteger))objc_msgSend)(desc, @selector(setInputHeight:), gh);
+  ((void (*)(id, SEL, NSUInteger))objc_msgSend)(desc, @selector(setOutputWidth:), out_w);
+  ((void (*)(id, SEL, NSUInteger))objc_msgSend)(desc, @selector(setOutputHeight:), out_h);
+  NSInteger mode = (pf == MTLPixelFormatRGBA16Float) ? 2 : 0;
+  ((void (*)(id, SEL, NSInteger))objc_msgSend)(desc, @selector(setColorProcessingMode:), mode);
+  id<MTLFXSpatialScaler> sp = ((id<MTLFXSpatialScaler> (*)(id, SEL, id))objc_msgSend)(desc, @selector(newSpatialScalerWithDevice:), dev);
+  [desc release];
+  if (!sp) return;
+  fl->scaler = sp;
+  fl->spatial_active = 1;
 
   for (int i = 0; i < 3; i++) {
     MTLTextureDescriptor *cd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:pf width:gw height:gh mipmapped:NO];
     cd.storageMode = MTLStorageModePrivate;
-    cd.usage = color_usage;
+    cd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | [sp colorTextureUsage];
     fl->color_slot[i] = [dev newTextureWithDescriptor:cd];
   }
-  if (fl->spatial_active) {
-    if (fl->fi_active) {
-      for (int i = 0; i < 3; i++) {
-        MTLTextureDescriptor *sd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:pf width:out_w height:out_h mipmapped:NO];
-        sd.storageMode = MTLStorageModePrivate;
-        sd.usage = mid_usage;
-        fl->scaled_slot[i] = [dev newTextureWithDescriptor:sd];
-      }
-    } else {
-      MTLTextureDescriptor *sd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:pf width:out_w height:out_h mipmapped:NO];
-      sd.storageMode = MTLStorageModePrivate;
-      sd.usage = mid_usage;
-      fl->spatial_out = [dev newTextureWithDescriptor:sd];
-    }
-  }
-  if (fl->fi_active && need_interp_tmp) {
-    MTLTextureDescriptor *fd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:pf width:fi_w height:fi_h mipmapped:NO];
-    fd.storageMode = MTLStorageModePrivate;
-    fd.usage = MTLTextureUsageShaderRead | [fl->fi outputTextureUsage];
-    fl->interp_tmp = [dev newTextureWithDescriptor:fd];
-  }
+  MTLTextureDescriptor *sd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:pf width:out_w height:out_h mipmapped:NO];
+  sd.storageMode = MTLStorageModePrivate;
+  sd.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget | [sp outputTextureUsage];
+  fl->spatial_out = [dev newTextureWithDescriptor:sd];
 }
 
 static void
@@ -1409,46 +1121,11 @@ cb_fx_take_locked(uint64_t cb, struct cb_fx_ent *out) {
 }
 
 static void
-fx_push_pending_locked(struct fx_pending_real ent) {
-  if (fx_n_pending == fx_cap_pending) {
-    uint32_t nc = fx_cap_pending ? fx_cap_pending * 2 : 16;
-    struct fx_pending_real *p = realloc(fx_pending, nc * sizeof *p);
-    if (!p) {
-      [ent.layer release]; [ent.queue release]; [ent.src_tex release];
-      if (ent.fl) {
-        atomic_store_explicit(&ent.fl->slot_busy[ent.cur_idx], 0, memory_order_release);
-        fx_layer_release(ent.fl);
-      }
-      return;
-    }
-    fx_pending = p;
-    fx_cap_pending = nc;
-  }
-  fx_pending[fx_n_pending++] = ent;
-  fx_sync_active_cb_count_locked();
-}
-
-static int
-fx_pop_pending_locked(uint64_t cb, struct fx_pending_real *out) {
-  for (uint32_t i = 0; i < fx_n_pending; i++) {
-    if (fx_pending[i].cb == cb) {
-      *out = fx_pending[i];
-      fx_pending[i] = fx_pending[--fx_n_pending];
-      fx_sync_active_cb_count_locked();
-      return 1;
-    }
-  }
-  return 0;
-}
-
-static void
 fx_drop_cb(uint64_t cb) {
   if (!cb || !atomic_load_explicit(&fx_active_cb_count, memory_order_acquire)) return;
   struct cb_fx_ent cbe = {0};
-  struct fx_pending_real pr = {0};
   os_unfair_lock_lock(&fx_lock);
   int had_cb = cb_fx_take_locked(cb, &cbe);
-  int had_pr = fx_pop_pending_locked(cb, &pr);
   os_unfair_lock_unlock(&fx_lock);
   if (had_cb) {
     if (cbe.fl && cbe.cur_idx < 3)
@@ -1456,14 +1133,6 @@ fx_drop_cb(uint64_t cb) {
     [cbe.layer release];
     [cbe.drawable release];
     fx_layer_release(cbe.fl);
-  }
-  if (had_pr) {
-    if (pr.fl && pr.cur_idx < 3)
-      atomic_store_explicit(&pr.fl->slot_busy[pr.cur_idx], 0, memory_order_release);
-    [pr.layer release];
-    [pr.queue release];
-    [pr.src_tex release];
-    fx_layer_release(pr.fl);
   }
 }
 

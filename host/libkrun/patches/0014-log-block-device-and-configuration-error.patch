@@ -1,0 +1,24 @@
+From: steamac <steamac@local>
+Date: Sun, 1 Nov 2026 12:00:00 +0000
+Subject: [PATCH] libkrun: identify block device initialization failures (STEAMAC-15)
+
+Log the block id and path before initialization, and preserve the concrete
+BlockConfigError in the failure line rather than reducing every failure to
+an unexplained -EINVAL. The identity line uses stderr because the launcher's
+default warn filter suppresses info. No extra disk opens or changed error semantics.
+---
+diff --git a/src/libkrun/src/api/device_builders.rs b/src/libkrun/src/api/device_builders.rs
+index 2f9dd87732397d17761b486be3be6b7d2d37c987..3006262504d872864adc9c0c5bb65fd7a548b152 100644
+--- a/src/libkrun/src/api/device_builders.rs
++++ b/src/libkrun/src/api/device_builders.rs
+@@ -1838,6 +1838,10 @@ impl<'vmm> AttachDevice<'vmm> for BlockDevice {
+     ) -> Result<(), ConfigurationError> {
+         use devices::virtio::CacheType;
+
++        eprintln!(
++            "virtio-blk: configuring {}: {}",
++            self.id, self.disk_image_path.display()
++        );
+         let block = devices::virtio::Block::new(
+             self.id,
+             None,

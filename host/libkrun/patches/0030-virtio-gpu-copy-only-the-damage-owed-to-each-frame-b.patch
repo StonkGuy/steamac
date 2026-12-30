@@ -1,0 +1,624 @@
+From: steamac <steamac@local>
+Date: Thu, 8 Oct 2026 19:51:57 +0300
+Subject: [PATCH] virtio-gpu: copy only the damage owed to each frame buffer
+
+RESOURCE_FLUSH copied the whole scanout (every row, full width) into the
+display frame, so a cursor-sized flush still copied the entire surface.
+
+The display backend rotates through several frame buffers, so copying only
+the current flush's rectangle would leave stale regions in the others.
+Track the damage per frame buffer: a flush adds its rectangle to every
+known buffer, and the buffer that is written receives everything it owes.
+The whole image is copied when a buffer is written for the first time,
+after a failed read, and after a reconfigure or disable.
+
+Buffers are told apart by address: with libkrun 2.0.0 the launcher's frame
+id is the scanout id, one outstanding frame per scanout. A flush whose
+frame could not be allocated stays owed. copy_blob_rows copies a rectangle
+at its own offset, and read_2d_resource transfers the same rectangle, so
+both kinds of scanout present only what changed.
+
+The display backend must keep a buffer's contents and address until the
+scanout is reconfigured or disabled.
+
+Upstream state: libkrun 2.0.0 and steamac 1.14.1 pass the damage to the
+backend as a hint, but still copy the whole image.
+
+Tests: virtio::gpu (rectangle copy and bounds, damage per buffer, failed
+frames, reconfigure).
+---
+ src/devices/src/virtio/gpu/virtio_gpu.rs | 451 ++++++++++++++++++++++++++++---
+ 1 file changed, 417 insertions(+), 34 deletions(-)
+
+diff --git a/src/devices/src/virtio/gpu/virtio_gpu.rs b/src/devices/src/virtio/gpu/virtio_gpu.rs
+index 47e5d6df3613099a020b650cfda9dd0845b0c0d2..805425c5dda19f1418e34e42996395afe6ad98ec 100644
+--- a/src/devices/src/virtio/gpu/virtio_gpu.rs
++++ b/src/devices/src/virtio/gpu/virtio_gpu.rs
+@@ -337,27 +337,72 @@ pub struct VirtioGpuScanout {
+     blob: Option<BlobScanout>,
+ }
+ 
+-/// Copies `rows` rows of `dst.len() / rows` bytes, the first one at `offset` and
+-/// each next one `stride` bytes further, out of memory made of the host regions
+-/// `(address, length)` laid end to end. Returns false if the rows run past the
+-/// end of the regions unless the backing has a zero-filled tail.
++/// A half-open pixel rectangle `[x0, x1) x [y0, y1)`.
++#[derive(Copy, Clone, Debug, PartialEq, Eq)]
++struct DamageRect {
++    x0: u32,
++    y0: u32,
++    x1: u32,
++    y1: u32,
++}
++
++impl DamageRect {
++    fn from_rect(rect: Rect) -> Self {
++        Self {
++            x0: rect.x,
++            y0: rect.y,
++            x1: rect.x.saturating_add(rect.width),
++            y1: rect.y.saturating_add(rect.height),
++        }
++    }
++
++    fn union(self, other: Self) -> Self {
++        Self {
++            x0: self.x0.min(other.x0),
++            y0: self.y0.min(other.y0),
++            x1: self.x1.max(other.x1),
++            y1: self.y1.max(other.y1),
++        }
++    }
++
++    /// The intersection with `[0, width) x [0, height)`, or None if empty.
++    fn clamped(self, width: u32, height: u32) -> Option<Self> {
++        let r = Self {
++            x0: self.x0.min(width),
++            y0: self.y0.min(height),
++            x1: self.x1.min(width),
++            y1: self.y1.min(height),
++        };
++        (r.x1 > r.x0 && r.y1 > r.y0).then_some(r)
++    }
++}
++
++/// Copies the rectangle `damage` of a scanout (its first row at `offset`, rows
++/// `stride` bytes apart) out of memory made of the host regions
++/// `(address, length)` laid end to end, to the same pixels of the frame buffer
++/// `dst` (`dst_stride` bytes per row). Pixels outside `damage` are left alone.
++/// Returns false if the rows run past the end of the regions unless the backing
++/// has a zero-filled tail.
+ fn copy_blob_rows(
+     regions: &[(usize, usize)],
+     offset: u64,
+     stride: u64,
+-    rows: usize,
++    damage: DamageRect,
++    dst_stride: usize,
+     dst: &mut [u8],
+     zero_tail: bool,
+ ) -> bool {
+-    if rows == 0 || dst.is_empty() {
+-        return true;
+-    }
+-    let row_len = dst.len() / rows;
++    let row_x = damage.x0 as usize * ResourceFormat::BYTES_PER_PIXEL;
++    let row_len = (damage.x1 - damage.x0) as usize * ResourceFormat::BYTES_PER_PIXEL;
+     // Rows only move forward, so the region search resumes where it stopped.
+     let mut idx = 0;
+     let mut region_start = 0u64;
+-    for (y, row) in dst.chunks_exact_mut(row_len).enumerate() {
+-        let mut src = offset + y as u64 * stride;
++    for y in damage.y0..damage.y1 {
++        let row = y as usize * dst_stride + row_x;
++        let Some(row) = dst.get_mut(row..row + row_len) else {
++            return false;
++        };
++        let mut src = offset + u64::from(y) * stride + row_x as u64;
+         let mut copied = 0;
+         while copied < row_len {
+             while idx < regions.len() && src >= region_start + regions[idx].1 as u64 {
+@@ -391,6 +436,66 @@ fn copy_blob_rows(
+     true
+ }
+ 
++/// Frame buffers whose damage is tracked per scanout. Backends rotate through a
++/// few; one that never reuses a buffer gets full copies.
++const MAX_TRACKED_FRAMES: usize = 8;
++
++/// The damage owed to the frame buffers of each scanout.
++///
++/// The backend rotates through its buffers, and a flush reaches only one of them,
++/// so every other buffer falls behind by the flushed rectangle. A buffer owes the
++/// union of the rectangles flushed since it was last written; copying that union
++/// makes it equal to the resource again. A buffer that was never written, or not
++/// since the scanout was reconfigured, owes the whole scanout.
++///
++/// Buffers are told apart by their address. A frame ID only has to differ from the
++/// other live ones, so a backend may use the same ID for all its buffers.
++#[derive(Default)]
++struct FrameDamage {
++    /// Per scanout, the buffers seen and what each owes (None: nothing).
++    scanouts: [Vec<(usize, Option<DamageRect>)>; VIRTIO_GPU_MAX_SCANOUTS as usize],
++}
++
++impl FrameDamage {
++    /// Forgets the buffers of a scanout, whose backend may have replaced them.
++    fn reset(&mut self, scanout_id: u32) {
++        self.scanouts[scanout_id as usize].clear();
++    }
++
++    /// Forgets one buffer whose content is unknown after a failed copy.
++    fn forget(&mut self, scanout_id: u32, buffer: usize) {
++        self.scanouts[scanout_id as usize].retain(|&(b, _)| b != buffer);
++    }
++
++    /// Adds `rect` to what every buffer of a scanout owes.
++    fn owe(&mut self, scanout_id: u32, rect: DamageRect) {
++        for (_, owed) in &mut self.scanouts[scanout_id as usize] {
++            *owed = Some(owed.map_or(rect, |owed| owed.union(rect)));
++        }
++    }
++
++    /// The rectangle to copy into `buffer` for a flush of `rect`; the buffer is
++    /// up to date afterwards. `whole` is the whole scanout.
++    fn for_flush(
++        &mut self,
++        scanout_id: u32,
++        buffer: usize,
++        rect: DamageRect,
++        whole: DamageRect,
++    ) -> DamageRect {
++        self.owe(scanout_id, rect);
++        let buffers = &mut self.scanouts[scanout_id as usize];
++        if let Some((_, owed)) = buffers.iter_mut().find(|(b, _)| *b == buffer) {
++            return owed.take().unwrap_or(rect);
++        }
++        if buffers.len() >= MAX_TRACKED_FRAMES {
++            buffers.clear();
++        }
++        buffers.push((buffer, None));
++        whole
++    }
++}
++
+ /// The GPU state on the worker thread, which creates the display backend `B`
+ /// and keeps it there.
+ pub struct VirtioGpu<B> {
+@@ -405,6 +510,8 @@ pub struct VirtioGpu<B> {
+     scanouts: [Option<VirtioGpuScanout>; VIRTIO_GPU_MAX_SCANOUTS as usize],
+     displays: Box<[DisplayInfo]>,
+     display_context: B,
++    /// What each frame buffer still owes, so that a flush copies only that.
++    frame_damage: FrameDamage,
+ }
+ 
+ impl<B: DisplayContext> VirtioGpu<B> {
+@@ -580,6 +687,7 @@ impl<B: DisplayContext> VirtioGpu<B> {
+             blob_frame_mappings: Default::default(),
+             displays,
+             display_context,
++            frame_damage: Default::default(),
+             #[cfg(target_os = "macos")]
+             map_sender,
+         }
+@@ -777,10 +885,12 @@ impl<B: DisplayContext> VirtioGpu<B> {
+             let unchanged = previous
+                 .is_some_and(|p| p.width == width && p.height == height && p.format == format);
+             if !unchanged {
++                self.frame_damage.reset(scanout_id);
+                 self.display_context
+                     .configure_scanout_frame(scanout_id, width, height, format)?;
+             }
+         } else {
++            self.frame_damage.reset(scanout_id);
+             self.display_context.disable_scanout(scanout_id)?;
+         }
+ 
+@@ -808,25 +918,36 @@ impl<B: DisplayContext> VirtioGpu<B> {
+         Ok(OkNoData)
+     }
+ 
+-    // The resource can be larger than the scanout, but the frame only holds
+-    // the scanout.
++    // Reads `damage` to the same pixels of the frame. The resource can be larger
++    // than the scanout, but the frame only holds the scanout.
+     fn read_2d_resource(
+         rutabaga: &mut Rutabaga,
+         resource: VirtioGpuResource,
+         scanout: &VirtioGpuScanout,
++        damage: DamageRect,
+         output: &mut [u8],
+     ) -> RutabagaResult<()> {
++        let Some(damage) = damage.clamped(
++            scanout.width.min(resource.width),
++            scanout.height.min(resource.height),
++        ) else {
++            return Ok(());
++        };
++        let stride = scanout.width * ResourceFormat::BYTES_PER_PIXEL as u32;
+         let transfer = Transfer3D {
+-            x: 0,
+-            y: 0,
++            x: damage.x0,
++            y: damage.y0,
+             z: 0,
+-            w: scanout.width.min(resource.width),
+-            h: scanout.height.min(resource.height),
++            w: damage.x1 - damage.x0,
++            h: damage.y1 - damage.y0,
+             d: 1,
+             level: 0,
+-            stride: scanout.width * ResourceFormat::BYTES_PER_PIXEL as u32,
++            stride,
+             layer_stride: 0,
+-            offset: 0,
++            // Where the rectangle starts in the frame. 2D resources derive it from
++            // x and y and ignore this, virglrenderer needs it.
++            offset: u64::from(damage.y0) * u64::from(stride)
++                + u64::from(damage.x0) * ResourceFormat::BYTES_PER_PIXEL as u64,
+         };
+ 
+         rutabaga.transfer_read(0, resource.id, transfer, Some(IoSliceMut::new(output)))
+@@ -892,9 +1013,37 @@ impl<B: DisplayContext> VirtioGpu<B> {
+                 }
+                 _ => None,
+             };
+-            let frame_id = self.display_context.alloc_frame(scanout_id)?;
++            let whole = DamageRect {
++                x0: 0,
++                y0: 0,
++                x1: scanout.width,
++                y1: scanout.height,
++            };
++            // A flush that names no pixels of the scanout refreshes all of it.
++            let flushed = DamageRect::from_rect(rect)
++                .clamped(scanout.width, scanout.height)
++                .unwrap_or(whole);
++            let frame_id = match self.display_context.alloc_frame(scanout_id) {
++                Ok(frame_id) => frame_id,
++                Err(e) => {
++                    // No buffer gets this flush, so the next ones have to.
++                    self.frame_damage.owe(scanout_id, flushed);
++                    return Err(e.into());
++                }
++            };
++            let buffer_id;
+             let read = {
+-                let buffer = self.display_context.frame_buffer(frame_id)?;
++                let buffer = match self.display_context.frame_buffer(frame_id) {
++                    Ok(buffer) => buffer,
++                    Err(e) => {
++                        self.frame_damage.owe(scanout_id, flushed);
++                        return Err(e.into());
++                    }
++                };
++                buffer_id = buffer.as_ptr() as usize;
++                let damage = self
++                    .frame_damage
++                    .for_flush(scanout_id, buffer_id, flushed, whole);
+                 match scanout.blob {
+                     Some(blob) => {
+                         let regions =
+@@ -906,16 +1055,18 @@ impl<B: DisplayContext> VirtioGpu<B> {
+                                         .get(&resource_id)
+                                         .map_or(&[], Vec::as_slice)
+                                 });
+-                        let rows = scanout.height as usize;
+-                        let frame_len = (scanout.width as usize)
+-                            .checked_mul(ResourceFormat::BYTES_PER_PIXEL)
+-                            .and_then(|bytes| bytes.checked_mul(rows));
+-                        match frame_len.and_then(|len| buffer.get_mut(..len)) {
+-                            Some(frame) => copy_blob_rows(
++                        let frame_stride =
++                            (scanout.width as usize).checked_mul(ResourceFormat::BYTES_PER_PIXEL);
++                        let frame = frame_stride
++                            .and_then(|bytes| bytes.checked_mul(scanout.height as usize))
++                            .and_then(|len| buffer.get_mut(..len));
++                        match (frame_stride, frame) {
++                            (Some(frame_stride), Some(frame)) => copy_blob_rows(
+                                 regions,
+                                 blob.offset,
+                                 u64::from(blob.stride),
+-                                rows,
++                                damage,
++                                frame_stride,
+                                 frame,
+                                 host_region.is_some(),
+                             )
+@@ -924,8 +1075,14 @@ impl<B: DisplayContext> VirtioGpu<B> {
+                             _ => Err("blob or frame is shorter than the scanout".to_string()),
+                         }
+                     }
+-                    None => Self::read_2d_resource(&mut self.rutabaga, resource, &scanout, buffer)
+-                        .map_err(|e| e.to_string()),
++                    None => Self::read_2d_resource(
++                        &mut self.rutabaga,
++                        resource,
++                        &scanout,
++                        damage,
++                        buffer,
++                    )
++                    .map_err(|e| e.to_string()),
+                 }
+             };
+             if read.is_err() {
+@@ -933,6 +1090,7 @@ impl<B: DisplayContext> VirtioGpu<B> {
+                 // buffer; the backend is free to ignore this and reclaim the
+                 // frame on the next allocation.
+                 self.display_context.release_frame(frame_id);
++                self.frame_damage.forget(scanout_id, buffer_id);
+             } else {
+                 self.display_context
+                     .present_frame(scanout_id, frame_id, Some(&rect))?;
+@@ -1481,6 +1639,7 @@ mod test {
+             blob_frame_mappings: Default::default(),
+             displays: Box::new([]),
+             display_context: NoopDisplay,
++            frame_damage: Default::default(),
+         };
+         gpu.rutabaga
+             .create_context(1, RUTABAGA_CAPSET_CROSS_DOMAIN, None)
+@@ -1776,6 +1935,12 @@ mod test {
+             &mut rutabaga,
+             resource,
+             &scanout,
++            super::DamageRect {
++                x0: 0,
++                y0: 0,
++                x1: 2,
++                y1: 2,
++            },
+             &mut frame,
+         )
+         .unwrap();
+@@ -1783,10 +1948,29 @@ mod test {
+         let row = |y: usize| &guest[y * 4 * 4..][..2 * 4];
+         assert_eq!(frame[..2 * 4], *row(0));
+         assert_eq!(frame[2 * 4..], *row(1));
++
++        // Only the damaged pixel is read, to its own place in the frame. The part
++        // of the damage outside the resource is skipped.
++        let mut frame = [0u8; 2 * 2 * 4];
++        VirtioGpu::<crate::display::NoopDisplay>::read_2d_resource(
++            &mut rutabaga,
++            resource,
++            &scanout,
++            super::DamageRect {
++                x0: 1,
++                y0: 1,
++                x1: 9,
++                y1: 9,
++            },
++            &mut frame,
++        )
++        .unwrap();
++        assert_eq!(frame[..3 * 4], [0; 3 * 4]);
++        assert_eq!(frame[3 * 4..], guest[5 * 4..6 * 4]);
+     }
+     #[test]
+     fn test_copy_blob_rows_across_regions() {
+-        use super::copy_blob_rows;
++        use super::{DamageRect, copy_blob_rows};
+ 
+         // A 3x3 image (4 bytes per pixel) with a 16-byte stride, split over
+         // three uneven regions, read from a 2x2 window at (1, 1).
+@@ -1796,16 +1980,215 @@ mod test {
+             (blob[7..].as_ptr() as usize, 20),
+             (blob[27..].as_ptr() as usize, 21),
+         ];
++        let rect = |x0, y0, x1, y1| DamageRect { x0, y0, x1, y1 };
++        let whole = rect(0, 0, 2, 2);
+         let mut frame = [0u8; 2 * 2 * 4];
+-        assert!(copy_blob_rows(&regions, 16 + 4, 16, 2, &mut frame, false));
++        assert!(copy_blob_rows(
++            &regions,
++            16 + 4,
++            16,
++            whole,
++            8,
++            &mut frame,
++            false
++        ));
+         assert_eq!(frame[..8], blob[20..28]);
+         assert_eq!(frame[8..], blob[36..44]);
+ 
+         // A row past the end of the regions is refused.
+-        assert!(!copy_blob_rows(&regions, 32 + 4, 16, 2, &mut frame, false));
++        assert!(!copy_blob_rows(
++            &regions,
++            32 + 4,
++            16,
++            whole,
++            8,
++            &mut frame,
++            false
++        ));
+ 
+-        assert!(copy_blob_rows(&regions, 44, 16, 2, &mut frame, true));
++        assert!(copy_blob_rows(&regions, 44, 16, whole, 8, &mut frame, true));
+         assert_eq!(frame[..4], blob[44..]);
+         assert_eq!(frame[4..], [0; 12]);
++
++        // Only the damaged pixels change, in the zero-filled tail as well.
++        let mut frame = [0xee; 2 * 2 * 4];
++        assert!(copy_blob_rows(
++            &regions,
++            16 + 4,
++            16,
++            rect(1, 1, 2, 2),
++            8,
++            &mut frame,
++            false
++        ));
++        assert_eq!(frame[..12], [0xee; 12]);
++        assert_eq!(frame[12..], blob[40..44]);
++        let mut frame = [0xee; 2 * 2 * 4];
++        assert!(copy_blob_rows(
++            &regions,
++            44,
++            16,
++            rect(1, 0, 2, 2),
++            8,
++            &mut frame,
++            true
++        ));
++        assert_eq!(frame, [[0xee; 4], [0; 4], [0xee; 4], [0; 4]].concat()[..]);
++
++        // A rectangle outside the frame is refused.
++        assert!(!copy_blob_rows(
++            &regions,
++            0,
++            16,
++            rect(0, 2, 2, 3),
++            8,
++            &mut frame,
++            false
++        ));
++    }
++
++    #[test]
++    fn test_damage_rect_clamps_to_the_scanout() {
++        use super::DamageRect;
++
++        let rect = |x, y, width, height| {
++            DamageRect::from_rect(krun_display::Rect {
++                x,
++                y,
++                width,
++                height,
++            })
++        };
++        let (x0, y0, x1, y1) = (6, 6, 8, 8);
++        assert_eq!(
++            rect(6, 6, 4, 4).clamped(8, 8),
++            Some(DamageRect { x0, y0, x1, y1 })
++        );
++        assert_eq!(rect(6, 6, 4, 4).clamped(4, 4), None);
++        assert_eq!(rect(0, 0, 0, 0).clamped(8, 8), None);
++        assert_eq!(
++            rect(6, 6, u32::MAX, u32::MAX).clamped(8, 8),
++            Some(DamageRect { x0, y0, x1, y1 })
++        );
++    }
++
++    #[test]
++    fn test_frame_damage_owes_every_buffer_the_flushed_rect() {
++        use super::{DamageRect, FrameDamage, MAX_TRACKED_FRAMES};
++
++        let rect = |x0, y0, x1, y1| DamageRect { x0, y0, x1, y1 };
++        let whole = rect(0, 0, 8, 8);
++        let (a, b) = (0x1000, 0x2000);
++        let mut damage = FrameDamage::default();
++
++        // New buffers are filled whole.
++        assert_eq!(damage.for_flush(0, a, rect(0, 0, 1, 1), whole), whole);
++        assert_eq!(damage.for_flush(0, b, rect(4, 4, 6, 8), whole), whole);
++        // a missed the flush into b; b then missed the one into a.
++        assert_eq!(
++            damage.for_flush(0, a, rect(1, 1, 2, 2), whole),
++            rect(1, 1, 6, 8)
++        );
++        assert_eq!(
++            damage.for_flush(0, b, rect(0, 0, 1, 1), whole),
++            rect(0, 0, 2, 2)
++        );
++        assert_eq!(
++            damage.for_flush(0, b, rect(3, 3, 4, 4), whole),
++            rect(3, 3, 4, 4)
++        );
++
++        // A flush that got no buffer is owed by all of them.
++        damage.owe(0, rect(7, 7, 8, 8));
++        assert_eq!(
++            damage.for_flush(0, b, rect(6, 6, 7, 7), whole),
++            rect(6, 6, 8, 8)
++        );
++
++        // Scanouts are independent.
++        assert_eq!(damage.for_flush(1, b, rect(0, 0, 1, 1), whole), whole);
++        assert_eq!(
++            damage.for_flush(0, b, rect(5, 5, 6, 6), whole),
++            rect(5, 5, 6, 6)
++        );
++
++        // After a failed copy or a reconfiguration the content is unknown.
++        damage.forget(0, b);
++        assert_eq!(damage.for_flush(0, b, rect(5, 5, 6, 6), whole), whole);
++        damage.reset(0);
++        assert_eq!(damage.for_flush(0, a, rect(5, 5, 6, 6), whole), whole);
++        assert_eq!(
++            damage.for_flush(1, b, rect(5, 5, 6, 6), whole),
++            rect(5, 5, 6, 6)
++        );
++
++        // A backend that never reuses a buffer does not grow the table.
++        for buffer in 0..100 {
++            assert_eq!(damage.for_flush(0, buffer, rect(0, 0, 1, 1), whole), whole);
++            assert!(damage.scanouts[0].len() <= MAX_TRACKED_FRAMES);
++        }
++    }
++
++    /// Every buffer written must equal the resource everywhere, whatever the order
++    /// in which the backend hands the buffers out.
++    #[test]
++    fn test_frame_damage_matches_a_full_copy_under_random_flushes() {
++        use super::{DamageRect, FrameDamage, copy_blob_rows};
++
++        const SIZE: u32 = 8;
++        const STRIDE: usize = SIZE as usize * 4;
++        let whole = DamageRect {
++            x0: 0,
++            y0: 0,
++            x1: SIZE,
++            y1: SIZE,
++        };
++        // Deterministic xorshift64, so a failure is reproducible.
++        let mut rng: u64 = 0x9e37_79b9_7f4a_7c15;
++        let mut rand = move |bound: u32| {
++            rng ^= rng << 13;
++            rng ^= rng >> 7;
++            rng ^= rng << 17;
++            (rng % u64::from(bound)) as u32
++        };
++
++        let mut resource = vec![0u8; SIZE as usize * STRIDE];
++        let mut buffers = vec![vec![0xffu8; resource.len()]; 4];
++        let mut damage = FrameDamage::default();
++        for i in 0..5000 {
++            let (x0, y0) = (rand(SIZE), rand(SIZE));
++            let rect = DamageRect {
++                x0,
++                y0,
++                x1: x0 + 1 + rand(SIZE - x0),
++                y1: y0 + 1 + rand(SIZE - y0),
++            };
++            for y in rect.y0..rect.y1 {
++                for x in rect.x0..rect.x1 {
++                    resource[y as usize * STRIDE + x as usize * 4] = rand(256) as u8;
++                }
++            }
++            if i % 11 == 10 {
++                damage.owe(0, rect);
++                continue;
++            }
++            let buffer = &mut buffers[rand(4) as usize];
++            let owed = damage.for_flush(0, buffer.as_ptr() as usize, rect, whole);
++            let regions = [(resource.as_ptr() as usize, resource.len())];
++            assert!(copy_blob_rows(
++                &regions,
++                0,
++                STRIDE as u64,
++                owed,
++                STRIDE,
++                buffer,
++                false
++            ));
++            assert_eq!(*buffer, resource, "flush {i} of {rect:?} left stale pixels");
++            if i % 200 == 199 {
++                damage.reset(0);
++                buffers.iter_mut().for_each(|b| b.fill(0xff));
++            }
++        }
+     }
+ }
