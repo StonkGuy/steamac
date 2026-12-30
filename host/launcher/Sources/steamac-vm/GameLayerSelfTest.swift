@@ -232,6 +232,8 @@ enum GameLayerSelfTest {
         progress.guestLine("future-cursor-command ignored")
         check(images == 2 && positions == 1 && visible == [true, false] && ready == 1,
               "cursor protocol validation / forward compatibility")
+        for f in GameFrameCap.selfTest() { check(false, f) }
+        check(steamacGamePresentInterval() == 0, "frame cap set without a GameFrameCap")
         log(failures == 0 ? "selftest-game-layers: PASS" : "selftest-game-layers: \(failures) FAILED")
         exit(failures == 0 ? 0 : 1)
     }
