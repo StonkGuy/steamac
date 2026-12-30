@@ -1744,6 +1744,11 @@ private struct SteamOSSettings: View {
                            detail: settings.steamClient.detail + " " + LauncherSettings.SteamClient.switchNote,
                            key: .steamClient, important: true)
                 }
+                Toggle(isOn: $settings.steamUIGPU) {
+                    Label2(title: "Steam interface on the GPU", systemImage: "menubar.rectangle",
+                           detail: String(localized: "Draws Steam's own menus on the GPU instead of the CPU. Smoother Gaming Mode at 4K and above, but takes about 0.6 GB more graphics memory, also while a game runs."),
+                           key: .steamUIGPU)
+                }
                 Toggle(isOn: $settings.experimentalGameSupport) {
                     Label2(title: "Experimental game support", systemImage: "flask",
                            detail: String(localized: "Downloads and builds a Linux game runtime on first use. Restart Steam when setup finishes. Game support varies."),

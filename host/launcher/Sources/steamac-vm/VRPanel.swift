@@ -558,6 +558,13 @@ struct VRTab: View {
                            detail: String(localized: "Renders and encodes at half the headset's refresh rate so the headset synthesizes intermediate frames (reduces GPU load in heavy worlds). Headset setting lets Virtual Desktop choose automatically; Off disables half-rate locking."),
                            key: .vrSpacewarp)
                 }
+                if settings.vrVirtualDesktop {
+                    Toggle(isOn: $settings.vrSideBySide) {
+                        Label2(title: "One side-by-side video stream", systemImage: "rectangle.split.2x1",
+                               detail: String(localized: "Virtual Desktop only: sends both eyes in one wide video stream instead of one stream per eye. Can encode faster; turn it off if the headset stays black."),
+                               key: .vrSideBySide)
+                    }
+                }
                 Toggle(isOn: $settings.vrTCPOnly) {
                     Label2(title: "TCP only", systemImage: "network",
                            detail: String(localized: "Sends the video over TCP instead of UDP, for networks that drop UDP. Adds latency when packets are lost."),

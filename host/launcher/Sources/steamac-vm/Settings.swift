@@ -36,14 +36,14 @@ final class LauncherSettings: ObservableObject {
         case streamingHost
         // Advanced
         case cpus, memMiB, sshEnabled, sshPort, network, lanRemotePlay, diskImage, sharedFolder, sharedMount, sharedLibrary,
-             steamosBranch, steamClient, frameLatency, experimentalGameSupport
+             steamosBranch, steamClient, steamUIGPU, frameLatency, experimentalGameSupport
         // 3D
         case gameEngine, vulkanDriver, graphicsPath, wmtr, wmtrLibrary, dxmtMsaaDiscard, gptk, gptkFramework
         // Shaders
         case shaderCacheGiB, asyncShaderCompile, shaderCompilesBackground
         // VR
         case vrEnabled, vrBitrateMbps, vrAdaptiveBitrate, vrEyeSize, vrCodec, vrPairOnRequest, vrHeadsetAudio, vrGameAppID, vrTrackerAppID
-        case vrRenderScale, vrUpscaler, vrSharpness, vrForceSRGB, vrKeyframeInterval, vrTCPOnly, vrVirtualDesktop, vrSpacewarp, vrHideDesktop, vrShowStats
+        case vrRenderScale, vrUpscaler, vrSharpness, vrForceSRGB, vrKeyframeInterval, vrTCPOnly, vrVirtualDesktop, vrSpacewarp, vrSideBySide, vrHideDesktop, vrShowStats
 
         var nextStart: Bool {
             switch self {
@@ -51,10 +51,10 @@ final class LauncherSettings: ObservableObject {
                  .windowWidth, .windowHeight, .windowSizePreset, .retinaResolution, .metalHUD, .renderScale, .soundEnabled, .cpus,
                  .memMiB, .sshEnabled, .sshPort, .network, .lanRemotePlay,
                  .diskImage, .sharedFolder, .sharedMount, .sharedLibrary, .steamClient, .followMacTime, .vulkanDriver, .graphicsPath,
-                 .wmtr, .wmtrLibrary, .dxmtMsaaDiscard, .frameLatency, .experimentalGameSupport, .gptk, .gptkFramework,
+                 .wmtr, .wmtrLibrary, .dxmtMsaaDiscard, .steamUIGPU, .frameLatency, .experimentalGameSupport, .gptk, .gptkFramework,
                  .asyncShaderCompile, .cursorSize, .vrEnabled,
                  .vrAdaptiveBitrate, .vrEyeSize, .vrCodec, .vrPairOnRequest, .vrHeadsetAudio, .vrRenderScale, .vrUpscaler, .vrSharpness,
-                 .vrForceSRGB, .vrKeyframeInterval, .vrTCPOnly, .vrVirtualDesktop, .vrSpacewarp, .vrTrackerAppID:
+                 .vrForceSRGB, .vrKeyframeInterval, .vrTCPOnly, .vrVirtualDesktop, .vrSpacewarp, .vrSideBySide, .vrTrackerAppID:
                 return true
             default:
                 return false
@@ -461,6 +461,8 @@ final class LauncherSettings: ObservableObject {
     @Published var wmtrLibrary = "" { didSet { save(.wmtrLibrary, wmtrLibrary) } }
     /// DXMT only: inject DXMT_MSAA_DISCARD_AFTER_RESOLVE=1 on the next start (steamac.dxmt_msaa_discard=1).
     @Published var dxmtMsaaDiscard = true { didSet { save(.dxmtMsaaDiscard, dxmtMsaaDiscard) } }
+    /// Steam's own interface (steamwebhelper) on the GPU on the next start (steamac.steam_ui_gpu=1); off is software.
+    @Published var steamUIGPU = false { didSet { save(.steamUIGPU, steamUIGPU) } }
     /// VR (experimental) of the next start: steamac-vrhost with the VM (VRHost; DXMT path only).
     @Published var vrEnabled = false { didSet { save(.vrEnabled, vrEnabled) } }
     /// Total stream bitrate, Mbit/s (steamac-vrhost --bitrate; both eyes). Settings > VR also applies it to a
@@ -498,6 +500,8 @@ final class LauncherSettings: ObservableObject {
     @Published var vrVirtualDesktop = false { didSet { save(.vrVirtualDesktop, vrVirtualDesktop) } }
     /// Settings > VR "SpaceWarp (half rate)": headset (VD automatic), on (half rate / SSW), or off.
     @Published var vrSpacewarp = VRSpacewarp.headset { didSet { save(.vrSpacewarp, vrSpacewarp.rawValue) } }
+    /// Virtual Desktop only: both eyes in one side-by-side stream instead of one stream per eye (--vd-sbs).
+    @Published var vrSideBySide = false { didSet { save(.vrSideBySide, vrSideBySide) } }
     /// Settings > VR "Pause desktop preview while in VR": applies live.
     @Published var vrHideDesktop = false { didSet { save(.vrHideDesktop, vrHideDesktop) } }
     /// Settings > VR live statistics section (panel only, read while Settings is open).
@@ -678,6 +682,7 @@ final class LauncherSettings: ObservableObject {
         bool(.wmtr, &wmtr)
         string(.wmtrLibrary, &wmtrLibrary)
         bool(.dxmtMsaaDiscard, &dxmtMsaaDiscard)
+        bool(.steamUIGPU, &steamUIGPU)
         // The earlier "Graphics path" setting: DXMT there is "Allow DXMT" with the bundled executor here.
         if d.object(forKey: Key.wmtr.rawValue) == nil,
            d.string(forKey: Key.graphicsPath.rawValue) == GuestGraphicsPath.dxmt.rawValue { wmtr = true }
@@ -686,6 +691,7 @@ final class LauncherSettings: ObservableObject {
         int(.vrBitrateMbps, &vrBitrateMbps)
         vrBitrateMbps = min(LauncherSettings.vrBitrateRange.upperBound, max(LauncherSettings.vrBitrateRange.lowerBound, vrBitrateMbps))
         bool(.vrAdaptiveBitrate, &vrAdaptiveBitrate)
+        bool(.vrSideBySide, &vrSideBySide)
         string(.vrEyeSize, &vrEyeSize)
         if !vrEyeSize.isEmpty && !LauncherSettings.vrEyeSizeValid(vrEyeSize) { vrEyeSize = "" }
         if let v = d.string(forKey: Key.vrCodec.rawValue).flatMap(VRCodec.init(rawValue:)) { vrCodec = v }
@@ -808,10 +814,12 @@ final class LauncherSettings: ObservableObject {
         case .wmtr: guard let b else { return false }; wmtr = b
         case .wmtrLibrary: wmtrLibrary = text == "default" ? "" : text
         case .dxmtMsaaDiscard: guard let b else { return false }; dxmtMsaaDiscard = b
+        case .steamUIGPU: guard let b else { return false }; steamUIGPU = b
         case .frameLatency: guard let b else { return false }; frameLatency = b
         case .vrEnabled: guard let b else { return false }; vrEnabled = b
         case .vrBitrateMbps: guard let i, LauncherSettings.vrBitrateRange.contains(i) else { return false }; vrBitrateMbps = i
         case .vrAdaptiveBitrate: guard let b else { return false }; vrAdaptiveBitrate = b
+        case .vrSideBySide: guard let b else { return false }; vrSideBySide = b
         case .vrEyeSize:
             guard text == "headset" || LauncherSettings.vrEyeSizeValid(text) else { return false }
             vrEyeSize = text == "headset" ? "" : text
@@ -877,6 +885,7 @@ final class LauncherSettings: ObservableObject {
         gameEngine = fresh.gameEngine
         vulkanDriver = fresh.vulkanDriver
         wmtr = fresh.wmtr; wmtrLibrary = fresh.wmtrLibrary; dxmtMsaaDiscard = fresh.dxmtMsaaDiscard
+        steamUIGPU = fresh.steamUIGPU
         frameLatency = fresh.frameLatency
         vrEnabled = fresh.vrEnabled; vrBitrateMbps = fresh.vrBitrateMbps; vrAdaptiveBitrate = fresh.vrAdaptiveBitrate; vrEyeSize = fresh.vrEyeSize
         vrCodec = fresh.vrCodec; vrPairOnRequest = fresh.vrPairOnRequest; vrHeadsetAudio = fresh.vrHeadsetAudio
@@ -884,6 +893,7 @@ final class LauncherSettings: ObservableObject {
         vrRenderScale = fresh.vrRenderScale; vrUpscaler = fresh.vrUpscaler; vrSharpness = fresh.vrSharpness
         vrForceSRGB = fresh.vrForceSRGB; vrKeyframeInterval = fresh.vrKeyframeInterval
         vrTCPOnly = fresh.vrTCPOnly; vrVirtualDesktop = fresh.vrVirtualDesktop; vrSpacewarp = fresh.vrSpacewarp
+        vrSideBySide = fresh.vrSideBySide
         vrHideDesktop = fresh.vrHideDesktop
         vrShowStats = fresh.vrShowStats
         experimentalGameSupport = fresh.experimentalGameSupport
@@ -923,14 +933,14 @@ final class LauncherSettings: ObservableObject {
             .network: network, .lanRemotePlay: lanRemotePlay,
             .diskImage: diskImage, .sharedFolder: sharedFolder, .sharedMount: sharedMount, .sharedLibrary: sharedLibrary,
             .steamClient: steamClient.rawValue, .followMacTime: followMacTime,
-            .vulkanDriver: vulkanDriver.rawValue, .wmtr: wmtr, .wmtrLibrary: wmtrLibrary, .dxmtMsaaDiscard: dxmtMsaaDiscard, .frameLatency: frameLatency,
+            .vulkanDriver: vulkanDriver.rawValue, .wmtr: wmtr, .wmtrLibrary: wmtrLibrary, .dxmtMsaaDiscard: dxmtMsaaDiscard, .steamUIGPU: steamUIGPU, .frameLatency: frameLatency,
             .experimentalGameSupport: experimentalGameSupport, .asyncShaderCompile: asyncShaderCompile,
             .gptk: gptk, .gptkFramework: gptk ? gptkFramework : "",
             .vrEnabled: vrEnabled, .vrAdaptiveBitrate: vrAdaptiveBitrate, .vrEyeSize: vrEyeSize, .vrCodec: vrCodec.rawValue,
             .vrPairOnRequest: vrPairOnRequest, .vrHeadsetAudio: vrHeadsetAudio, .vrRenderScale: vrRenderScale,
             .vrUpscaler: vrUpscaler.rawValue, .vrSharpness: vrSharpness, .vrForceSRGB: vrForceSRGB,
             .vrKeyframeInterval: vrKeyframeInterval, .vrTCPOnly: vrTCPOnly, .vrVirtualDesktop: vrVirtualDesktop,
-            .vrSpacewarp: vrSpacewarp.rawValue,
+            .vrSpacewarp: vrSpacewarp.rawValue, .vrSideBySide: vrSideBySide,
             .vrTrackerAppID: vrTrackerAppID,
         ]
         var s: [Key: String] = [:]

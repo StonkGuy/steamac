@@ -130,6 +130,8 @@ struct Options {
     var wmtrLibrary: String?
     /// Settings > Display and Graphics > 3D "Discard MSAA after resolve" (DXMT path only; kernel cmdline `steamac.dxmt_msaa_discard=1|0`).
     var dxmtMsaaDiscard = true
+    /// Settings > Advanced "Steam interface on the GPU" (kernel cmdline `steamac.steam_ui_gpu=1`, no key when off).
+    var steamUIGPU = false
     /// The graphics path of this start: DXMT when the wmtr context type is offered (wmtrLibrary), else Vulkan.
     var graphicsPath: GuestGraphicsPath { wmtrLibrary == nil ? .vulkan : .dxmt }
     var selftestGraphicsPath = false
@@ -143,6 +145,8 @@ struct Options {
     var vrBitrateMbps = LauncherSettings.vrDefaultBitrateMbps
     /// Settings > VR "Adaptive bitrate" / --vr-abr, --no-vr-abr.
     var vrAdaptiveBitrate = true
+    /// Settings > VR "One side-by-side video stream" / --vr-sbs, --no-vr-sbs (Virtual Desktop only).
+    var vrSideBySide = false
     /// Settings > VR "Resolution per eye" / --vr-size WxH: "" = the headset's own stream size.
     var vrEyeSize = ""
     /// Settings > VR "Codec" / --vr-codec auto|hevc|h264.
@@ -252,7 +256,7 @@ struct Options {
                       [--lan-remote-play | --no-lan-remote-play] [--no-free-page-replace]
                       [--no-memory-reclaim] [--launch-game APPID]
                       [--vr | --no-vr] [--vr-bitrate MBIT] [--vr-abr | --no-vr-abr] [--vr-size WxH]
-                      [--vr-codec auto|hevc|h264] [--vr-ssw headset|on|off]
+                      [--vr-codec auto|hevc|h264] [--vr-ssw headset|on|off] [--vr-sbs | --no-vr-sbs]
                       [--no-vr-pair-on-request] [--no-vr-audio]
                       [--experimental-game-support | --no-experimental-game-support]
            steamac-vm --selftest-display [--headless] [--selftest-out DIR] [--display WxH]
@@ -382,6 +386,10 @@ struct Options {
       --dxmt-msaa-discard  DXMT only: discard resolved MSAA surfaces after resolve (kernel cmdline
                            steamac.dxmt_msaa_discard=1|0; default: Settings > Display and Graphics > 3D "Discard MSAA
                            after resolve", on). --no-dxmt-msaa-discard turns it off for this run.
+      --steam-ui-gpu       draw the Steam interface on the GPU (kernel cmdline steamac.steam_ui_gpu=1;
+                           default: Settings > Advanced "Steam interface on the GPU", off): smoother
+                           Gaming Mode at 4K and above, for about 0.6 GB more graphics memory.
+                           --no-steam-ui-gpu turns it off for this run.
       --vr                 VR, experimental (default: Settings > VR "VR (experimental)", off):
                            starts steamac-vrhost (WiVRn-compatible headset server, bundled) with the
                            VM and links it to the DXMT path's Metal executor, so games' eye textures
@@ -395,6 +403,8 @@ struct Options {
       --vr-size WxH        encoded size per eye (default: Settings > VR; the headset's own size)
       --vr-codec C         auto (HEVC when the headset has it), hevc or h264 (default: Settings > VR)
       --vr-ssw M           SpaceWarp / half-rate mode: headset, on or off (default: Settings > VR)
+      --vr-sbs             Virtual Desktop only: both eyes in one side-by-side video stream (default:
+                           Settings > VR, off: one stream per eye). --no-vr-sbs turns it off for this run
       --no-vr-pair-on-request  an unpaired headset is refused instead of opening pairing with a new PIN
       --no-vr-audio        keep the guest's audio on the Mac while a headset is connected
       --selftest-vr        spawn/teardown self-test of steamac-vrhost (no VM, no headset)
@@ -587,6 +597,8 @@ struct Options {
             case "--no-frame-latency": o.frameLatency = false
             case "--dxmt-msaa-discard": o.dxmtMsaaDiscard = true
             case "--no-dxmt-msaa-discard": o.dxmtMsaaDiscard = false
+            case "--steam-ui-gpu": o.steamUIGPU = true
+            case "--no-steam-ui-gpu": o.steamUIGPU = false
             case "--vr": o.vr = true
             case "--no-vr": o.vr = false
             case "--vr-bitrate":
@@ -595,6 +607,8 @@ struct Options {
                 o.vrBitrateMbps = n
             case "--vr-abr": o.vrAdaptiveBitrate = true
             case "--no-vr-abr": o.vrAdaptiveBitrate = false
+            case "--vr-sbs": o.vrSideBySide = true
+            case "--no-vr-sbs": o.vrSideBySide = false
             case "--vr-size":
                 let s = try value(a)
                 guard LauncherSettings.vrEyeSizeValid(s) else { throw OptionError("--vr-size: WxH, even sides, 256-4096") }
@@ -732,6 +746,12 @@ struct Options {
         wmtr ? ("steamac.dxmt_msaa_discard", enabled ? "1" : "0") : nil
     }
 
+    /// Settings > Advanced "Steam interface on the GPU" -> kernel cmdline key: on writes `steamac.steam_ui_gpu=1`,
+    /// off writes nothing (absent is the guest's default: software).
+    static func steamUIGPUArg(_ on: Bool) -> (key: String, value: String)? {
+        on ? ("steamac.steam_ui_gpu", "1") : nil
+    }
+
     /// Settings > VR "VR (experimental)" -> kernel cmdline key: `steamac.vr=1` when this boot starts the
     /// VR host, nothing otherwise (absent is the default, so the guest side is unchanged).
     static func vrArg(_ on: Bool) -> (key: String, value: String)? {
@@ -806,6 +826,7 @@ struct Options {
             // only written when on; absent is the default (off), so an explicit =0 needs no key
             if let a = Options.frameLatencyArg(o.frameLatency) { add(a.key, a.value) }
             if let a = Options.dxmtMsaaDiscardArg(wmtr: o.graphicsPath == .dxmt, enabled: o.dxmtMsaaDiscard) { add(a.key, a.value) }
+            if let a = Options.steamUIGPUArg(o.steamUIGPU) { add(a.key, a.value) }
             if let a = Options.vrArg(o.vr && VRHost.unavailableReason(o) == nil) { add(a.key, a.value) }
             add("steamac.share", o.share == nil ? nil : o.shareMount)
             add("steamac.share_library", o.share != nil && o.shareLibrary ? "1" : nil)
@@ -885,11 +906,17 @@ struct Options {
         if given("--dxmt-msaa-discard") || given("--no-dxmt-msaa-discard") {
             ov[.dxmtMsaaDiscard] = dxmtMsaaDiscard ? "--dxmt-msaa-discard" : "--no-dxmt-msaa-discard"
         } else { dxmtMsaaDiscard = s.dxmtMsaaDiscard }
+        if given("--steam-ui-gpu") || given("--no-steam-ui-gpu") {
+            ov[.steamUIGPU] = steamUIGPU ? "--steam-ui-gpu" : "--no-steam-ui-gpu"
+        } else { steamUIGPU = s.steamUIGPU }
         if given("--vr") || given("--no-vr") { ov[.vrEnabled] = vr ? "--vr" : "--no-vr" } else { vr = s.vrEnabled }
         if given("--vr-bitrate") { ov[.vrBitrateMbps] = "--vr-bitrate \(vrBitrateMbps)" } else { vrBitrateMbps = s.vrBitrateMbps }
         if given("--vr-abr") || given("--no-vr-abr") {
             ov[.vrAdaptiveBitrate] = vrAdaptiveBitrate ? "--vr-abr" : "--no-vr-abr"
         } else { vrAdaptiveBitrate = s.vrAdaptiveBitrate }
+        if given("--vr-sbs") || given("--no-vr-sbs") {
+            ov[.vrSideBySide] = vrSideBySide ? "--vr-sbs" : "--no-vr-sbs"
+        } else { vrSideBySide = s.vrSideBySide }
         if given("--vr-size") { ov[.vrEyeSize] = "--vr-size \(vrEyeSize)" } else { vrEyeSize = s.vrEyeSize }
         if given("--vr-codec") { ov[.vrCodec] = "--vr-codec \(vrCodec.rawValue)" } else { vrCodec = s.vrCodec }
         if given("--vr-pair-on-request") || given("--no-vr-pair-on-request") {
