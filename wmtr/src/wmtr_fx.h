@@ -537,7 +537,8 @@ fx_encode_cursor_scissored_pass(id<MTLCommandBuffer> cb, id<MTLTexture> dst, int
 }
 
 static void
-fx_encode_quad_and_cursor(id<MTLCommandBuffer> cb, id<MTLTexture> src, id<MTLTexture> dst, int drawable_matches_view) {
+fx_encode_quad_and_cursor(id<MTLCommandBuffer> cb, id<MTLTexture> src, id<MTLTexture> dst, int drawable_matches_view,
+                          int with_cursor) {
   if (!cb || !src || !dst) return;
   os_unfair_lock_lock(&fx_lock);
   struct fx_dev_cache *dc = fx_dev_for_locked(dst.device);
@@ -578,8 +579,25 @@ fx_encode_quad_and_cursor(id<MTLCommandBuffer> cb, id<MTLTexture> src, id<MTLTex
   [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
   [quad_pso release];
 
-  fx_encode_cursor(enc, dst.device, dst.pixelFormat, dw, dh, drawable_matches_view, 0);
+  if (with_cursor) fx_encode_cursor(enc, dst.device, dst.pixelFormat, dw, dh, drawable_matches_view, 0);
   [enc endEncoding];
+}
+
+/* The frame generator's stand-in for a drawable: the cursor goes over each picture it shows, not into the frame. */
+static int
+fx_is_stand_in(id drawable) {
+  return [drawable respondsToSelector:@selector(setOverlay:)];
+}
+
+/* on the generator's queue: the cursor where it is now */
+static void
+fx_draw_cursor_over(id<MTLCommandBuffer> cb, id<MTLTexture> dst) {
+  if (!cursor_should_draw()) return;
+  os_unfair_lock_lock(&fx_lock);
+  int matches_view = fx_cfg.backing_w > 0 && fx_cfg.backing_h > 0 &&
+                     dst.width == fx_cfg.backing_w && dst.height == fx_cfg.backing_h;
+  os_unfair_lock_unlock(&fx_lock);
+  fx_encode_cursor_scissored_pass(cb, dst, matches_view);
 }
 
 /* ---------------- Drawable & Encoder Tracking (Path A + Path B) ---------------- */
@@ -590,6 +608,7 @@ struct active_drawable_ent {
   uint32_t w, h;
   MTLPixelFormat pf;
   uint8_t cursor_drawn;
+  uint8_t stand_in;
 };
 struct active_enc_ent {
   uint64_t enc;
@@ -660,6 +679,7 @@ patha_record_drawable(id drawable) {
     return;
   uint64_t key = (uint64_t)(uintptr_t)tex;
   id layer = [drawable respondsToSelector:@selector(layer)] ? (id)[(id<CAMetalDrawable>)drawable layer] : nil;
+  int stand_in = fx_is_stand_in(drawable);
   os_unfair_lock_lock(&cursor_lock);
   int empty = -1;
   for (int i = 0; i < 16; i++) {
@@ -669,7 +689,7 @@ patha_record_drawable(id drawable) {
   int slot = empty >= 0 ? empty : (int)((key >> 4) % 16);
   patha_drawables[slot] = (struct active_drawable_ent){
       key, (uint64_t)(uintptr_t)layer, drawable,
-      (uint32_t)tex.width, (uint32_t)tex.height, tex.pixelFormat, 0
+      (uint32_t)tex.width, (uint32_t)tex.height, tex.pixelFormat, 0, (uint8_t)stand_in
   };
   patha_sync_tex_meta_locked();
   os_unfair_lock_unlock(&cursor_lock);
@@ -712,6 +732,7 @@ patha_on_render_enc(id<MTLRenderCommandEncoder> enc, const struct WMTRenderPassI
   uint32_t w = 0, h = 0; MTLPixelFormat pf = 0;
   for (int i = 0; i < 16; i++) {
     if (patha_drawables[i].tex == tkey) {
+      if (patha_drawables[i].stand_in) break; /* gets its cursor after generation */
       is_drv = 1; w = patha_drawables[i].w; h = patha_drawables[i].h; pf = patha_drawables[i].pf;
       break;
     }

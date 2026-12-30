@@ -53,6 +53,7 @@ API_AVAILABLE(macos(26.0))
     FXFrameGenerator *generator;
     id<MTLTexture> texture;
     CAMetalLayer *layer;
+    void (^overlay)(id<MTLCommandBuffer>, id<MTLTexture>);
 }
 @end
 
@@ -85,6 +86,7 @@ API_AVAILABLE(macos(26.0))
     unsigned snapshotIndex;
     id<MTLTexture> previous;
     FXFrame *previousFrame; // if the game drew it into one
+    void (^overlay)(id<MTLCommandBuffer>, id<MTLTexture>); // of the frame the worker is on
     NSMutableArray<id<MTLTexture>> *spare; // of released frames, guarded by slots
     atomic_bool taking;     // the last frame was taken: give the game frames, not drawables
     double previousTime, lastShown;
@@ -105,6 +107,7 @@ API_AVAILABLE(macos(26.0))
 - (id<MTLTexture>)texture { return texture; }
 - (CAMetalLayer *)layer { return layer; }
 - (id<FXFramePresenting>)frameGenerator { return generator; }
+- (void)setOverlay:(void (^)(id<MTLCommandBuffer>, id<MTLTexture>))draw { overlay = [draw copy]; }
 - (NSUInteger)drawableID { return 0; }
 - (CFTimeInterval)presentedTime { return 0; }
 // Only the generator shows it.
@@ -314,6 +317,7 @@ API_AVAILABLE(macos(26.0))
                 FXFrame *read = self->previousFrame; // by the interpolation below
                 if (finished.status == MTLCommandBufferStatusCompleted && atomic_load(&self->revision) == ticket) {
                     self->previousFrame = frame;
+                    self->overlay = frame ? frame->overlay : nil;
                     [self showFrame:snapshot layer:layer time:now period:period duration:duration revision:ticket presented:presented];
                 }
                 // The game captures on a different Metal queue and can re-use a snapshot: not before the GPU has
@@ -422,6 +426,7 @@ API_AVAILABLE(macos(26.0))
     if (!drawable || atomic_load(&revision) != ticket) return;
     id<MTLCommandBuffer> buffer = [queue commandBuffer];
     if (!copyTexture(buffer, image, drawable.texture)) return;
+    if (overlay) overlay(buffer, drawable.texture);
     // One real CAMetalDrawable per output. The Metal HUD and presented handlers observe
     // these as display presents. Guest frame accounting stays tied to the game's command buffer.
     fx_framegen_trace(drawable, 0, generated);
@@ -486,8 +491,10 @@ API_AVAILABLE(macos(26.0))
     }
     if (!taken && frame) { // generation has just ended: show this one as the game would have
         id<CAMetalDrawable> native = [layer nextDrawable];
-        if (native && !native.texture.framebufferOnly && copyTexture(buffer, frame->texture, native.texture))
+        if (native && !native.texture.framebufferOnly && copyTexture(buffer, frame->texture, native.texture)) {
+            if (frame->overlay) frame->overlay(buffer, native.texture);
             [buffer presentDrawable:native];
+        }
         return YES;
     }
     return taken;
