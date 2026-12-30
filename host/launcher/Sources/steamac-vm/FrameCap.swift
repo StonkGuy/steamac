@@ -11,7 +11,8 @@ nonisolated(unsafe) private var gamePresentInterval: Double = 0
 public func steamacGamePresentInterval() -> Double { gamePresentInterval }
 
 /// Frame caps for DXMT games, applied on the host by pacing the game layer's presents
-/// (Metal's presentDrawable:afterMinimumDuration:): the game waits for its next drawable instead of
+/// (Metal's presentDrawable:afterMinimumDuration:, and a wait in libwmtr_host for a window that is not
+/// on screen, where Metal does not pace): the game waits for its next drawable instead of
 /// rendering frames that are never shown. Nothing in the guest, Proton or the game changes, so EAC,
 /// network and audio keep running; a change applies at the next present.
 ///

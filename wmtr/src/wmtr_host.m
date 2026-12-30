@@ -680,9 +680,8 @@ layer_policy_due(CALayer *layer) {
 
 /* Minimum seconds between a game layer's presents that the embedding launcher asks for (0 = none), read on
  * each present from its exported `steamac_game_present_interval` (a plain atomic load there). A launcher
- * without that symbol (wmtr-server, tests, older launchers) gets no cap. The pacing is Metal's own
- * presentDrawable:afterMinimumDuration:, as DXMT uses for SyncInterval; with at most 2 drawables in flight
- * the game then waits in nextDrawable instead of rendering frames that are never shown. */
+ * without that symbol (wmtr-server, tests, older launchers) gets no cap. On screen the pacing is Metal's own
+ * presentDrawable:afterMinimumDuration:, as DXMT uses for SyncInterval; off screen it is frame_cap_wait. */
 static double
 present_floor(void) {
   static double (*_Atomic fn)(void);
@@ -705,6 +704,45 @@ present_paced(id<MTLCommandBuffer> cb, id drawable, double duration, int vr) {
   [cb presentDrawable:(id<MTLDrawable>)drawable afterMinimumDuration:floor];
   return floor;
 }
+
+/* Metal enforces the minimum duration only for drawables it shows: with the window minimized, covered or hidden,
+ * nextDrawable returns at once and the game runs uncapped. So a capped layer's nextDrawable also waits here.
+ * Nanoseconds to wait before the next frame may start; `next` is the earliest start of that frame. A frame that
+ * is less than one interval late keeps the schedule (the average stays at the cap); a longer pause, or a cap
+ * that became shorter, restarts it. */
+static uint64_t
+frame_wait_ns(uint64_t *next, uint64_t now, uint64_t interval) {
+  if (*next + interval < now || *next > now + interval) *next = now;
+  uint64_t wait = *next > now ? *next - now : 0;
+  *next += interval;
+  return wait;
+}
+
+/* Before nextDrawable of `layer` (call 67, on a worker where that call may block anyway). */
+static void
+frame_cap_wait(uint64_t layer, int vr) {
+  static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
+  static struct { uint64_t layer, next; } slots[8]; /* game layers seen last; one or two in practice */
+  double floor = vr || !layer ? 0 : present_floor();
+  if (floor <= 0) return;
+  uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+  os_unfair_lock_lock(&lock);
+  unsigned s = 0;
+  for (unsigned i = 0; i < 8; i++) {
+    if (slots[i].layer == layer) { s = i; break; }
+    if (slots[i].next < slots[s].next) s = i;
+  }
+  if (slots[s].layer != layer) { slots[s].layer = layer; slots[s].next = now; }
+  uint64_t wait = frame_wait_ns(&slots[s].next, now, (uint64_t)(floor * 1e9));
+  os_unfair_lock_unlock(&lock);
+  if (wait) nanosleep(&(struct timespec){.tv_sec = (time_t)(wait / 1000000000), .tv_nsec = (long)(wait % 1000000000)}, NULL);
+}
+
+/* test hooks */
+__attribute__((visibility("default"))) uint64_t
+wmtr_debug_frame_wait_ns(uint64_t *next, uint64_t now, uint64_t interval) { return frame_wait_ns(next, now, interval); }
+__attribute__((visibility("default"))) void
+wmtr_debug_frame_cap_wait(uint64_t layer, int vr) { frame_cap_wait(layer, vr); }
 
 /* test hook: present_paced on `cb` (a real command buffer) and `drawable` */
 __attribute__((visibility("default"))) double
@@ -2661,6 +2699,8 @@ host_call(struct wmtr_host *h, uint16_t call, uint8_t *params, const struct wmtr
     keep_autoreleased(h, r->h.slot, call, params);
     return STATUS_SUCCESS;
   }
+
+  if (call == 67) frame_cap_wait(((struct unixcall_generic_obj_obj_ret *)params)->handle, atomic_load(&h->vr) != NULL);
 
   if (call == 12 && fx_cfg_fi_enabled()) {
     id<MTLCommandBuffer> timing_cb =
