@@ -1572,6 +1572,11 @@ private struct AdvancedTab: View {
                            now: false, key: .dxmtMsaaDiscard)
                 }
                 .disabled(!settings.wmtr)
+                Toggle(isOn: $settings.steamUIGPU) {
+                    Label2(title: "Steam interface on the GPU",
+                           detail: String(localized: "Draws Steam's own menus on the GPU instead of the CPU. Smoother Gaming Mode at 4K and above, but takes about 0.6 GB more graphics memory, also while a game runs."),
+                           now: false, key: .steamUIGPU)
+                }
             }
             Section {
                 HStack {

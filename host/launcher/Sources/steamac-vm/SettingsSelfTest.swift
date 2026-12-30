@@ -177,7 +177,7 @@ enum SettingsSelfTest {
             SteamControllerRouting.selfCheck(), GenericHIDRouting.selfCheck(), PadPort.coalesceSelfCheck(),
             Ext4Probe.selfCheck(), DiskShrinker.selfCheck(), CreateDiskWindowController.firstRunSelfCheck(),
             CreateDiskModel.phaseSelfCheck(), sharedLibrarySelfCheck(), profileDXMTSelfCheck(),
-            dxmtMsaaDiscardSelfCheck(), experimentalGameSupportCheck(), vrSpacewarpSelfCheck(),
+            dxmtMsaaDiscardSelfCheck(), optInTogglesSelfCheck(), experimentalGameSupportCheck(), vrSpacewarpSelfCheck(),
             GameSessionTracker.selfCheck(), MemoryReclaim.selfCheck(),
         ].flatMap { $0 }
         var lowDPI = Options()
@@ -864,6 +864,50 @@ enum SettingsSelfTest {
         s.resetAll()
         check(s.vrSpacewarp == .headset && LauncherSettings().vrSpacewarp == .headset, "reset did not restore headset")
         log("selftest-settings: vrSpacewarp: \(failures.isEmpty ? "ok" : failures.joined(separator: ", "))")
+        return failures
+    }
+
+    /// The opt-in switches "Steam interface on the GPU" and "One side-by-side video stream": off by default,
+    /// saved, applied at the next start, and overridden by their flags for one run.
+    private static func optInTogglesSelfCheck() -> [String] {
+        var failures: [String] = []
+        func check(_ ok: Bool, _ what: String) { if !ok { failures.append("optInToggles: \(what)") } }
+        let domain = "\(LauncherSettings.defaultDomain).selftest-optin-\(getpid())"
+        let previous = ProcessInfo.processInfo.environment["STEAMAC_DEFAULTS_DOMAIN"]
+        setenv("STEAMAC_DEFAULTS_DOMAIN", domain, 1)
+        defer {
+            if let previous { setenv("STEAMAC_DEFAULTS_DOMAIN", previous, 1) } else { unsetenv("STEAMAC_DEFAULTS_DOMAIN") }
+            UserDefaults.standard.removePersistentDomain(forName: domain)
+        }
+        let s = LauncherSettings()
+        let toggles: [(LauncherSettings.Key, ReferenceWritableKeyPath<LauncherSettings, Bool>, KeyPath<Options, Bool>, String)] = [
+            (.steamUIGPU, \.steamUIGPU, \.steamUIGPU, "steam-ui-gpu"),
+            (.vrSideBySide, \.vrSideBySide, \.vrSideBySide, "vr-sbs"),
+        ]
+        for (key, setting, option, flag) in toggles {
+            let name = key.rawValue
+            check(!s[keyPath: setting] && !Options()[keyPath: option], "\(name): default is not off")
+            check(key.nextStart, "\(name): not a next-start key")
+            check(s.set(name, "on") && s[keyPath: setting] && LauncherSettings()[keyPath: setting], "\(name): on not persisted")
+            check(!s.set(name, "maybe"), "\(name): accepted non-boolean value")
+            do {
+                var saved = try Options.parse(["steamac-vm"])
+                check(saved.applySettings(s)[key] == nil && saved[keyPath: option], "\(name): saved setting not applied")
+                var off = try Options.parse(["steamac-vm", "--no-\(flag)"])
+                check(off.applySettings(s)[key] == "--no-\(flag)" && !off[keyPath: option], "\(name): --no-\(flag) did not override")
+                s[keyPath: setting] = false
+                var on = try Options.parse(["steamac-vm", "--\(flag)"])
+                check(on.applySettings(s)[key] == "--\(flag)" && on[keyPath: option], "\(name): --\(flag) did not override")
+            } catch {
+                check(false, "\(name): \(error)")
+            }
+            s[keyPath: setting] = true
+        }
+        check(Options.steamUIGPUArg(true)?.key == "steamac.steam_ui_gpu" && Options.steamUIGPUArg(true)?.value == "1"
+              && Options.steamUIGPUArg(false) == nil, "steamUIGPU kernel key")
+        s.resetAll()
+        check(!s.steamUIGPU && !s.vrSideBySide, "reset did not restore off")
+        log("selftest-settings: optInToggles: \(failures.isEmpty ? "ok" : failures.joined(separator: ", "))")
         return failures
     }
 

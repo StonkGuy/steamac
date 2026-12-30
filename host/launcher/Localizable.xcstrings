@@ -3248,6 +3248,22 @@
         }
       }
     },
+    "Draws Steam's own menus on the GPU instead of the CPU. Smoother Gaming Mode at 4K and above, but takes about 0.6 GB more graphics memory, also while a game runs.": {
+      "localizations": {
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Рисует меню Steam на GPU, а не на процессоре. Игровой режим плавнее при 4K и выше, но нужно примерно на 0,6 ГБ больше видеопамяти, в том числе во время игры."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "用 GPU 而不是 CPU 绘制 Steam 自身的菜单。在 4K 及更高分辨率下游戏模式更流畅，但会多占用约 0.6 GB 显存，运行游戏时也是如此。"
+          }
+        }
+      }
+    },
     "DualSense": {
       "localizations": {
         "ru": {
@@ -6633,6 +6649,22 @@
         }
       }
     },
+    "One side-by-side video stream": {
+      "localizations": {
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Один видеопоток для обоих глаз"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "双眼并排单一视频流"
+          }
+        }
+      }
+    },
     "Open Moonlight on your device and select this Mac. Enter the four-digit PIN Moonlight shows in the pairing window on this Mac, then choose SteamOS.": {
       "localizations": {
         "ru": {
@@ -9597,6 +9629,22 @@
         }
       }
     },
+    "Steam interface on the GPU": {
+      "localizations": {
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Интерфейс Steam на GPU"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "使用 GPU 绘制 Steam 界面"
+          }
+        }
+      }
+    },
     "Steam is ready": {
       "localizations": {
         "ru": {
@@ -12113,6 +12161,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "Virtual Desktop Streamer 正在运行并占用了相同的网络端口（38810–38850）。"
+          }
+        }
+      }
+    },
+    "Virtual Desktop only: sends both eyes in one wide video stream instead of one stream per eye. Can encode faster; turn it off if the headset stays black.": {
+      "localizations": {
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Только Virtual Desktop: оба глаза передаются одним широким видеопотоком, а не отдельным потоком на каждый глаз. Кодирование может быть быстрее; выключите, если в шлеме остаётся чёрный экран."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仅限 Virtual Desktop：将双眼画面合并为一个宽视频流发送，而不是每只眼睛一个视频流。编码可能更快；如果头显一直黑屏，请关闭。"
           }
         }
       }

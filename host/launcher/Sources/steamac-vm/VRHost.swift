@@ -123,9 +123,10 @@ enum VRHost {
         if o.vrForceSRGB { a.append("--force-srgb") }
         if o.vrKeyframeInterval > 0 { a += ["--keyframe-interval", String(format: "%g", o.vrKeyframeInterval)] }
         if o.vrTCPOnly { a.append("--tcp-only") }
-        // Virtual Desktop: its own pairing (no PIN), SSW mode and SBS encoding
+        // Virtual Desktop: its own pairing (no PIN), SSW mode; one stream per eye unless side-by-side is asked for
         if o.vrVirtualDesktop {
-            a += ["--adapter", "vd", "--vd-ssw", o.vrSpacewarp.rawValue, "--vd-sbs"]
+            a += ["--adapter", "vd", "--vd-ssw", o.vrSpacewarp.rawValue]
+            if o.vrSideBySide { a.append("--vd-sbs") }
         } else if o.vrSpacewarp == .on {
             a.append("--half-rate")
         }
@@ -325,12 +326,16 @@ enum VRSelfTest {
               "quality/codec/stream arguments: \(q)")
         enc.vrVirtualDesktop = true
         let vdArgs = Array(VRHost.hostArgs(enc, controlSocket: "/s").drop { $0 != "--tcp-only" })
-        check(vdArgs == ["--tcp-only", "--adapter", "vd", "--vd-ssw", "headset", "--vd-sbs", "--app", "620=Portal 2"],
+        check(vdArgs == ["--tcp-only", "--adapter", "vd", "--vd-ssw", "headset", "--app", "620=Portal 2"],
               "Virtual Desktop arguments: \(vdArgs)")
         enc.vrSpacewarp = .on
         let vdSswOn = Array(VRHost.hostArgs(enc, controlSocket: "/s").drop { $0 != "--adapter" })
-        check(vdSswOn == ["--adapter", "vd", "--vd-ssw", "on", "--vd-sbs", "--app", "620=Portal 2"],
+        check(vdSswOn == ["--adapter", "vd", "--vd-ssw", "on", "--app", "620=Portal 2"],
               "Virtual Desktop SSW on arguments: \(vdSswOn)")
+        enc.vrSideBySide = true
+        let vdSbs = Array(VRHost.hostArgs(enc, controlSocket: "/s").drop { $0 != "--adapter" })
+        check(vdSbs == ["--adapter", "vd", "--vd-ssw", "on", "--vd-sbs", "--app", "620=Portal 2"],
+              "Virtual Desktop side-by-side arguments: \(vdSbs)")
         enc.vrVirtualDesktop = false
         let wivrnHalf = Array(VRHost.hostArgs(enc, controlSocket: "/s").drop { $0 != "--half-rate" })
         check(wivrnHalf == ["--half-rate", "--app", "620=Portal 2"], "WiVRn half-rate arguments: \(wivrnHalf)")
