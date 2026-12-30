@@ -7,11 +7,16 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 
-use crate::{codec, port::Port};
+use crate::{appname, codec, game_icon, port::Port};
+
+enum Reply {
+    Profiles(String),
+    GameIcon(String),
+}
 
 pub struct Requests {
     tx: mpsc::Sender<(String, String)>,
-    replies: mpsc::Receiver<String>,
+    replies: mpsc::Receiver<Reply>,
     wake_r: RawFd,
 }
 
@@ -27,14 +32,15 @@ impl Requests {
         std::thread::spawn(move || {
             for (verb, arg) in requests {
                 let result = match verb.as_str() {
-                    "profiles" => apply(&arg).map(Some),
+                    "profiles" => apply(&arg).map(|line| Some(Reply::Profiles(line))),
+                    "game-icon" => Ok(game_icon::reply(&appname::steam_root(), &arg).map(Reply::GameIcon)),
                     "launch" if valid_appid(&arg) => detached("steam", &[&format!("steam://rungameid/{arg}")]).map(|_| None),
                     "restart-steam" if arg.is_empty() => detached("systemctl", &["--user", "restart", "steam.service"]).map(|_| None),
                     _ => Err(io::Error::new(io::ErrorKind::InvalidInput, "bad request")),
                 };
                 match result {
-                    Ok(Some(line)) => {
-                        let _ = reply.send(line);
+                    Ok(Some(response)) => {
+                        let _ = reply.send(response);
                         unsafe { libc::write(wake, b"x".as_ptr().cast(), 1) };
                     }
                     Ok(None) => {}
@@ -55,7 +61,12 @@ impl Requests {
     pub fn pump(&self, port: &mut Port) {
         let mut bytes = [0u8; 64];
         while unsafe { libc::read(self.wake_r, bytes.as_mut_ptr().cast(), bytes.len()) } > 0 {}
-        for reply in self.replies.try_iter() { port.send(&reply); }
+        for reply in self.replies.try_iter() {
+            match reply {
+                Reply::Profiles(line) => port.send(&line),
+                Reply::GameIcon(line) => port.send_quiet(&line),
+            }
+        }
     }
 }
 
@@ -109,7 +120,7 @@ fn valid_profile_entry(appid: &str, profile: &serde_json::Value) -> bool {
     let Some(profile) = profile.as_object() else { return false };
     for (key, value) in profile {
         match key.as_str() {
-            "gfx" if matches!(value.as_str(), Some("dxmt" | "vulkan")) => {}
+            "gfx" if matches!(value.as_str(), Some("dxmt" | "gptk" | "vulkan")) => {}
             "env" if value.as_str().is_some_and(valid_env) => {}
             "dxmt_upscale" if value.as_f64().is_some_and(|v| v.is_finite() && v > 1.0 && v <= 2.0) => {}
             "dxmt_fps" if value.as_u64().is_some_and(|v| (1..=240).contains(&v)) => {}
@@ -119,13 +130,23 @@ fn valid_profile_entry(appid: &str, profile: &serde_json::Value) -> bool {
     true
 }
 
+/// The games of a profile file whose own fields ("gfx": the default engine) are valid.
+fn profile_games(root: &serde_json::Value) -> Option<&serde_json::Map<String, serde_json::Value>> {
+    let root = root.as_object()?;
+    if root.keys().any(|key| !matches!(key.as_str(), "v" | "gfx" | "games"))
+        || root.get("v").and_then(|v| v.as_u64()) != Some(1)
+        || root.get("gfx").is_some_and(|v| !matches!(v.as_str(), Some("dxmt" | "gptk")))
+    {
+        return None;
+    }
+    root.get("games")?.as_object()
+}
+
 #[cfg(test)]
 fn validate(bytes: &[u8]) -> io::Result<()> {
     let bad = || io::Error::new(io::ErrorKind::InvalidInput, "invalid profile JSON");
     let root: serde_json::Value = serde_json::from_slice(bytes).map_err(|_| bad())?;
-    let root = root.as_object().ok_or_else(bad)?;
-    if root.len() != 2 || root.get("v").and_then(|v| v.as_u64()) != Some(1) { return Err(bad()); }
-    let games = root.get("games").and_then(|v| v.as_object()).ok_or_else(bad)?;
+    let games = profile_games(&root).ok_or_else(bad)?;
     for (appid, profile) in games {
         if !valid_profile_entry(appid, profile) { return Err(bad()); }
     }
@@ -135,9 +156,7 @@ fn validate(bytes: &[u8]) -> io::Result<()> {
 fn sanitize(bytes: &[u8]) -> io::Result<Vec<u8>> {
     let bad = || io::Error::new(io::ErrorKind::InvalidInput, "invalid profile JSON");
     let root: serde_json::Value = serde_json::from_slice(bytes).map_err(|_| bad())?;
-    let root = root.as_object().ok_or_else(bad)?;
-    if root.len() != 2 || root.get("v").and_then(|v| v.as_u64()) != Some(1) { return Err(bad()); }
-    let games = root.get("games").and_then(|v| v.as_object()).ok_or_else(bad)?;
+    let games = profile_games(&root).ok_or_else(bad)?;
     let mut kept = serde_json::Map::new();
     let mut skipped = false;
     for (appid, profile) in games {
@@ -151,7 +170,9 @@ fn sanitize(bytes: &[u8]) -> io::Result<Vec<u8>> {
     if !skipped {
         return Ok(bytes.to_vec());
     }
-    serde_json::to_vec(&serde_json::json!({ "v": 1, "games": kept })).map_err(|_| bad())
+    let mut clean = root.clone();
+    clean["games"] = kept.into();
+    serde_json::to_vec(&clean).map_err(|_| bad())
 }
 
 fn runtime() -> PathBuf {
@@ -196,6 +217,7 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
+/// What a Steam start reads: each game's engine and environment, and the default engine under "".
 fn steam_projection(bytes: &[u8]) -> Option<BTreeMap<String, (Option<String>, Option<String>)>> {
     if bytes.is_empty() {
         return Some(BTreeMap::new());
@@ -203,6 +225,9 @@ fn steam_projection(bytes: &[u8]) -> Option<BTreeMap<String, (Option<String>, Op
     let root: serde_json::Value = serde_json::from_slice(bytes).ok()?;
     let games = root.get("games")?.as_object()?;
     let mut projection = BTreeMap::new();
+    if let Some(gfx) = root.get("gfx").and_then(|v| v.as_str()) {
+        projection.insert(String::new(), (Some(gfx.to_owned()), None));
+    }
     for (appid, profile) in games {
         let profile = profile.as_object()?;
         let gfx = profile.get("gfx").and_then(|v| v.as_str()).map(str::to_owned);
@@ -294,6 +319,8 @@ mod tests {
             r#"{"v":1,"games":{"894020":{"gfx":"dxmt","dxmt_upscale":2,"dxmt_fps":1}}}"#,
             r#"{"v":1,"games":{"894020":{"gfx":"dxmt","dxmt_upscale":1.25,"dxmt_fps":240}}}"#,
             r#"{"v":1,"games":{"438100":{"env":"FEX_TSO=0 WMTR_PRESENT=overlay MANGOHUD=1 WINEDLLOVERRIDES=d3d11=n"}}}"#,
+            r#"{"v":1,"gfx":"dxmt","games":{"570":{"gfx":"gptk"},"12":{"gfx":"vulkan"}}}"#,
+            r#"{"v":1,"gfx":"gptk","games":{}}"#,
         ] {
             validate(valid.as_bytes()).unwrap();
         }
@@ -321,6 +348,10 @@ mod tests {
             r#"{"v":1,"games":{"1":{"gfx":"dxmt","dxmt_fps":-1}}}"#,
             r#"{"v":1,"games":{"1":{"gfx":"dxmt","dxmt_fps":false}}}"#,
             r#"{"v":1,"games":{"1":{"gfx":"dxmt","dxmt_fps":"60"}}}"#,
+            r#"{"v":1,"gfx":"gptk"}"#,
+            r#"{"v":1,"gfx":"vulkan","games":{}}"#,
+            r#"{"v":1,"gfx":null,"games":{}}"#,
+            r#"{"v":1,"extra":"gptk","games":{}}"#,
         ] {
             assert!(validate(bad.as_bytes()).is_err(), "{bad}");
         }
@@ -355,6 +386,14 @@ mod tests {
     }
 
     #[test]
+    fn sanitize_keeps_the_default_engine() {
+        let out = sanitize(br#"{"v":1,"gfx":"gptk","games":{"570":{"gfx":"gptk"},"999":{"gfx":"bad"}}}"#).unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(parsed, serde_json::json!({"v": 1, "gfx": "gptk", "games": {"570": {"gfx": "gptk"}}}));
+        assert!(sanitize(br#"{"v":1,"gfx":"vulkan","games":{}}"#).is_err());
+    }
+
+    #[test]
     fn pending_only_for_active_different_set() {
         assert_eq!(status("abc", "abc\n", true), "applied");
         assert_eq!(status("abc", "", true), "pending");
@@ -379,6 +418,9 @@ mod tests {
 
         let changed_gfx = br#"{"v":1,"games":{"894020":{"gfx":"vulkan"}}}"#;
         assert_eq!(sync_status(changed_gfx, &codec::sha256_hex(changed_gfx), &dir, true), "pending");
+
+        let changed_default = br#"{"v":1,"gfx":"gptk","games":{"894020":{"gfx":"dxmt","dxmt_upscale":1.5}}}"#;
+        assert_eq!(sync_status(changed_default, &codec::sha256_hex(changed_default), &dir, true), "pending");
 
         let changed_env = br#"{"v":1,"games":{"894020":{"gfx":"dxmt","env":"PROTON_LOG=1"}}}"#;
         assert_eq!(sync_status(changed_env, &codec::sha256_hex(changed_env), &dir, true), "pending");

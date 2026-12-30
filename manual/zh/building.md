@@ -1,18 +1,18 @@
 # 从源码构建
 
-[English](../building.md) · [Русский](../ru/building.md) · **简体中文**
+[English](../building.md) · [Русский](../ru/building.md) · **简体中文** · [日本語](../ja/building.md)
 
 ← [手册](README.md)
 
 ## 要求
 
 - Apple Silicon Mac，macOS 15+，约 150 GB 可用空间（磁盘映像为稀疏文件）。
-  启动器需要 Mac 本机的 Hypervisor.framework：在 macOS 虚拟机内（Paravirtual GPU、`kern.hv_vmm_present`）或没有 `kern.hv_support` 时，它会说明原因并在启动虚拟机前退出，而不是上报 libkrun 的 `krun_start_enter failed: -22`（STEAMAC-15）。
+  启动器需要 Mac 本机的 Hypervisor.framework：在 macOS 虚拟机内（Paravirtual GPU、`kern.hv_vmm_present`）或没有 `kern.hv_support` 时，它会说明原因并在启动虚拟机前退出（STEAMAC-15）。
 - Xcode 26+（完整安装：其 `actool` 从 Icon Composer 文档构建应用图标）、Homebrew、rustup。
 - KosmicKrisp（可选，替代 Vulkan 驱动）：仅在 macOS 26+ 上构建；`host/kosmickrisp/build.sh`
   会安装其 Homebrew 依赖（`llvm spirv-llvm-translator spirv-tools vulkan-loader glslang`）。
 - OrbStack（或 arm64 且带 `--privileged` 的 Docker）：内核、Mesa 和磁盘映像在 Linux 容器中构建。
-- Homebrew 包：`meson ninja pkg-config dtc xz lld sshpass go`（`go`：用于捆绑的 gvproxy/desync 的许可证清单）。
+- Homebrew 包：`meson ninja pkg-config xz sshpass go`（`go`：用于捆绑的 gvproxy/desync 的许可证清单）。
 - libepoxy 1.5.10 由 `host/libepoxy/build.sh` 从锁定源码构建，先于 virglrenderer 和
   libkrun；三者均使用 `MACOSX_DEPLOYMENT_TARGET=15.0`，包括在 macOS 26/27 构建机上。
   打包会拒绝 Mach-O 部署目标高于 macOS 15.0 的文件（仅 KosmicKrisp 可要求 26.0）。
@@ -29,23 +29,31 @@
 SteamOS 映像从 Valve 服务器下载（签名 RAUC 包）；校验其签名与
 sha256。
 
-发布版客户机产物附带 `.inputs.json` 构建收据，将选定的 Git
-工作区输入与其输出字节绑定。相关脏修改使其失效；无关提交则不影响。
-`host/launcher/bundle.sh` 在修改应用前拒绝缺失/过期收据；
+放入应用的每个预构建部件（客户机侧和 Mac 侧）在 `work/out` 中都有 `.inputs.json` 构建收据
+（`scripts/guest-artifacts.py`），将选定的 Git 工作区输入（源码、固定版本、补丁）与其输出字节绑定。相关脏修改使其失效；无关提交则不影响。
+客户机层会拒绝收据缺失/过期的 Mesa、Neptune、DXMT 和 Fossilize 部件，
+`host/launcher/bundle.sh` 在修改应用前对所有部件做同样的检查；
 `dist.sh` 在打包已有应用前也会校验其中的收据与资源。
-报错会指明重跑哪一步。不碰现有 SteamOS
-磁盘即可刷新客户机产物：`guest/kernel/build.sh`（其输入变化或收据缺失时才需要）、
-`scripts/build-image.sh builder rootfs`、`guest/mesa/build.sh`、`guest/fossilize/build.sh`（着色器预编译回放器），然后
-`scripts/build-image.sh initramfs layer`；最后 `host/launcher/build.sh`。无戳记产物
-正常构建一次即可；内核构建复用构建卷，无需 `clean`。
+报错会指明重跑哪一步。要刷新打包所需的客户机产物，请先运行
+`./build.sh guest-artifacts`，再运行 `host/launcher/build.sh`。
+请将 `initramfs.cpio.gz.busybox-version`、`initramfs.cpio.gz.busybox-copyright` 和 `steamac-layer.img.rustc-version`
+与镜像一起保存。构建收据也会验证这些许可证信息。
+第一个命令会构建内核、initramfs 和客户机层，在有经过验证的 Mesa 库时复用它们，
+并跳过 SteamOS 磁盘组装。内核构建复用构建卷，无需 `clean`。
+如需预编译着色器，请在构建客户机产物前运行 `guest/fossilize/build.sh` 来构建回放器。
 `ALLOW_NO_VENUS=1` 层仅用于测试，不可发布。
+
+在安装了镜像构建依赖的 ARM64 Debian Linux 上，可设置 `STEAMAC_GUEST_MODE=native`
+来运行 `scripts/build-image.sh`。构建层还需要支持 `aarch64-unknown-linux-musl` 目标的
+Rust 工具链和经过验证的客户机 Mesa 和 Neptune 产物。构建 initramfs 和磁盘需要设备或挂载权限。
+原生构建的镜像仅供测试。请使用 Docker 重新构建以生成发布凭据。
 
 虚拟机选项：`./run.sh --display 1920x1080 --cpus 10 --mem 24576`（完整列表：
 `work/out/steamac-vm --help`）。
 
 帧节奏：`./run.sh --perf-stats`（或 `STEAMAC_PERF_STATS=1`）每 5 秒向终端打印客户机帧与上屏帧
 间隔（p50/p95/p99/max，大于 25 与 50 ms 的区间数）。
-客户机的虚拟刷新率（设置 → 显示 → 刷新率）与 Mac 显示器不同相，因此在刷新边界附近刷出的客户机帧
+客户机的虚拟刷新率（设置 → 显示与图形 → 显示 → 刷新率）与 Mac 显示器不同相，因此在刷新边界附近刷出的客户机帧
 过去会早一次或晚一次刷新上屏：120 Hz 显示器上的 60 Hz 客户机让帧停留一、二或三次刷新
 （`vsyncs(120 Hz) 1:16 2:275 3:10`）。现在每帧带最短上屏时间呈现：一个客户机帧内容得下的整数次显示器
 刷新，减 0.5 ms（`present(_:afterMinimumDuration:)`，窗口换屏时重算）：60 Hz 在 120 Hz 上每帧停留
@@ -73,6 +81,9 @@ MoltenVK `pipelineCacheUUID` 的哈希）。
 后台处理在 Steam 空闲时完成大部；剩余部分在游戏启动时显示为“Processing Vulkan shaders”，可用
 **Skip** 跳过。关闭：Steam → 设置 → 下载 → Enable Shader Pre-caching（和/或 Allow
 background processing of Vulkan shaders）。
+
+在游戏模式下，SteamOS 为 Steam 和启动器的 Vulkan 着色器回放进程分别设置 1 GiB 的内存软阈值。
+超过阈值后系统开始回收内存，不限制 Steam 界面和游戏。处理大型存档可能需要更长时间。
 
 原生 Steam 保持后台处理关闭（`~/.local/share/Steam/config/config.vdf` 中没有
 `EnableShaderBackgroundProcessing` 即视为 0）。Steam 启动前，
@@ -134,7 +145,7 @@ API；ROV 需要把 Metal 的 raster order groups 映射为 `VK_EXT_fragment_sha
 中的修改优先（标记 `~/.config/steamac/title-defaults.json`，其中也保存原值）。
 配置中的 `env` 会覆盖内置条目；没有此覆盖时，DD2 仍保留受 Venus 功能检查约束的默认值。
 
-SteamOS 采用 Mac 的时区和 12/24 小时制（设置 > 通用中
+SteamOS 采用 Mac 的时区和 12/24 小时制（设置 → 启动器中
 **使用 Mac 的时区和时钟格式**，默认开启，下次启动生效）。
 每次启动时启动器追加 `steamac.tz=<IANA zone of the Mac>`（`TimeZone.current`）和
 `steamac.clock24=0|1`（本地化的 `j` 小时模板，遵循 macOS 的**24 小时制**开关）。
@@ -155,7 +166,7 @@ Steam 启动前，`/usr/lib/steamac/mac-clock-format` 更新该账号
 
 `ready` 之前启动与关机进度不会消失：窗口中的第一次点按或按键把全屏覆盖层收成底部中央的进度小条（阶段、
 百分比、进度条、明细行如 `378 / 564 MB · 1.9 MB/s`；输入仍到达客户机）。点按小条或 显示 → 显示启动进度
-可再展开；关闭覆盖层后（设置 > 通用），直接显示小条。新磁盘准备中或 Steam 客户端
+可再展开；关闭覆盖层后（设置 → 启动器），直接显示小条。新磁盘准备中或 Steam 客户端
 下载 / 安装期间，点按与按键不收起覆盖层，之前被点按收起的覆盖层会自动展开（`overlay: expanded for
 steam-download`）；经 显示 → 显示启动进度收起的则保持小条直到 `ready`。`ready` 之前窗口标题复述阶段：“FX Steam Launcher — 正在下载 Steam 更新 70%”、
 “— 正在启动 Steam…”、“— 正在关机…”。日志记录 `overlay: collapsed to pill (click)` /
@@ -170,7 +181,7 @@ steam-download`）；经 显示 → 显示启动进度收起的则保持小条�
 控制队列与 Venus 环——`krun_gpu_get_activity` 计数器），在最后一帧上浮现“仍在工作
  — 正在加载或编译着色器…”卡片并附虚拟机 CPU 占用；若客户机代理心跳也停止（> 5 秒），则显示“SteamOS 无响应…”
 （此时与焦点无关）。空闲 Steam 界面几分钟无 GPU 命令属正常，不触发。首个 GPU 命令到达或焦点离开游戏即消失；每次出现都记日志（`stall: gpu idle 3.1 s (guest alive, …)`）。
-`--perf-stats` 下每 5 秒加一行 `perf: gpu ctrl/s=… ring/s=… longest-idle=…`。在 设置 > 通用中关闭。代理跑在每个
+`--perf-stats` 下每 5 秒加一行 `perf: gpu ctrl/s=… ring/s=… longest-idle=…`。帧节奏日志可在**设置 → 帮助与诊断**中开关。代理跑在每个
 gamescope 会话中（游戏模式与桌面模式）：会话结束时（切换到桌面、返回游戏模式），在新会话代理发来心跳前不期待心跳；虚拟机挂起或睡眠期间指示器关闭，恢复、客户机唤醒与 Mac 睡眠后，空闲与心跳计时重来。
 每次检查在同一时刻取 GPU 空闲时间与心跳时长，因此被 Mac 自身延迟（换页、主线程繁忙）的检查不会只让心跳“变老”而报告无响应（STEAMAC-8）。
 “回收磁盘空间”的确认、错误与结果对话框改为表单或独立窗口，不再以模态循环阻塞（接收心跳的）主队列（STEAMAC-8）。
@@ -179,9 +190,11 @@ gamescope 会话中（游戏模式与桌面模式）：会话结束时（切换�
 |---|---|
 | Ctrl+Cmd+F | 全屏（macOS 开启游戏模式：Info.plist 声明为游戏——`LSApplicationCategoryType` `public.app-category.games`、`GCSupportsGameMode`、`LSSupportsGameMode`；`gamepolicyd` 记录 “Game mode status is now on”） |
 | Ctrl+Cmd+G | 手动捕获 / 释放鼠标 |
-| Ctrl+Cmd+P | Apple Metal 性能 HUD 开关（FPS、帧间隔、GPU 时间、内存）；另见 显示 → 显示 Metal 性能 HUD（Ctrl+Cmd+P） 与 设置 > 显示。只有虚拟机启动时 HUD 已开启才会加载其库：开启需重启后生效，关闭会立即隐藏，并在下次重启时卸载。Apple 的 HUD 曾在 macOS 26 上使用 KosmicKrisp（Metal 4）时导致虚拟机崩溃，即使覆盖层已隐藏（STEAMAC-59/7K/7Q/9X/9Y），因此在使用 KosmicKrisp 时开启 HUD 会要求确认；不使用 Apple HUD 的替代方式是 设置 > 通用 > 记录帧节奏统计，记录客户机显示时序（不是游戏 FPS）。崩溃报告包含请求与实际生效的 HUD 状态、是否注入了 HUD 库以及驱动信息 |
+| Ctrl+Cmd+P | 开关 Apple Metal 性能 HUD（重启要求及风险见[帮助与诊断](settings.md#帮助与诊断)） |
 | Ctrl+Option | 释放已捕获的鼠标 |
-| 关闭窗口 | 关闭客户机（电源键） |
+| 关闭窗口 | 按**设置 → 启动器**中的选项关闭或挂起 SteamOS |
+
+如果 Metal 编译器无权访问模块缓存，请重启虚拟机；在下次 macOS 更新前，虚拟机将使用单独的缓存。
 
 鼠标（`--mouse auto`，默认）：SteamOS 光标精确跟随 Mac 光标，画面上方的 Mac 光标被隐藏，只显示 gamescope 的光标（在黑边、可点按的进度条和 "Report…" 链接、菜单和其他窗口上方，启动、暂停或睡眠期间，以及窗口之外，Mac 光标会重新出现）。gamescope
 （游戏模式）不接受绝对坐标，启动器用无加速相对位移驱动它，单位是 gamescope 所显示表面的像素：代理在每条焦点消息中附带其尺寸（Steam 设置 > 显示 > 分辨率不是原生分辨率时为 `focus steam 1920x1200`，界面小于显示器并被放大），启动器按 gamescope 将其缩放进显示器的方式把窗口映射到该表面（`--selftest-pointer`）。当客户机中游戏获得焦点（代理发送 `focus game <appid> <w>x<h>`），
@@ -201,7 +214,7 @@ gamescope 会话中（游戏模式与桌面模式）：会话结束时（切换�
 `STEAMOS_PASSWORD=... scripts/build-image.sh disk` 修改）。hvc0 控制台在运行
 `run.sh` 的终端中。
 
-SSH 一键开关：**设置 → 高级 → 启用 SSH**（或 `--ssh-port N` /
+SSH 一键开关：**设置 → 网络与串流 → SSH → 启用 SSH**（或 `--ssh-port N` /
 `--no-ssh`）。每次启动时启动器传递 `steamac.ssh=0|1`：为 0 时 Mac 上根本不开端口
 （无转发的 gvproxy），initramfs 在 SteamOS 中屏蔽 sshd。开发版启动器（`work/out/steamac-vm`、`./run.sh`，端口 2222）默认开启，
 `FX Steam Launcher.app` 默认关闭（Info.plist 中 `SteamacReleaseDefaults` 键，由 `bundle.sh` 设置）。开启后，
@@ -212,9 +225,96 @@ SSH 一键开关：**设置 → 高级 → 启用 SSH**（或 `--ssh-port N` /
 开发版启动器仅经按钮生成密码（Docker 构建的磁盘保留 `steamos`）。应用内创建的磁盘只经此途径获得密码——没有默认密码。终端中：
 `steamac-vm --ssh-password <disk>` 打印用户、密码与状态。
 
+## Proton FX（实验性功能）
+
+[`proton-fx`](../../guest/proton-fx/proton-fx) 会单独复制一份 **Proton Experimental (ARM64)**，
+不会修改 Steam 的原版工具。它用 x64 代码替换 Wine 中 `GetCurrentThreadId` 和 `TlsGetValue` 的
+x64 入口桩，让这些调用不必离开经转译的代码。`TlsGetValue` 在索引大于或等于 64 时仍会调用
+ARM64EC 实现。只有两个入口的特征都匹配时才会构建。
+
+1. 在 Steam 中安装 Proton Experimental (ARM64)。通过 SSH（见上文）或共享文件夹将
+   `guest/proton-fx/proton-fx` 复制到客户机，然后以 Steam 用户身份运行 `python3 proton-fx build`。
+   副本约占 2 GB，更新时需暂时多留约 2 GB。
+2. 重启 Steam，在游戏的 **属性 → 兼容性** 中选择 **Proton Experimental ARM64 + FX patches**。
+   如需切回原版，请在同一菜单中选择原版工具。
+3. 运行 `python3 proton-fx status` 查看副本是否仍与当前原版对应。Steam 更新原版 Proton 后，
+   退出使用 FX 工具的游戏，再次运行 `build`。若要卸载副本，请先将游戏切回原版并退出，
+   再运行 `python3 proton-fx remove` 并重启 Steam。脚本不会替换或删除不归它管理的目录。
+
+若要对比行为，使用 `x86_64-w64-mingw32-gcc -O2 -o fxtest.exe guest/proton-fx/test/fxtest.c`
+构建 [`fxtest.c`](../../guest/proton-fx/test/fxtest.c)，然后分别用原版和 FX 版运行。
+除以 `TIMING` 开头的行外，程序输出应相同。
+
+## D3DMetal (GPTK)
+
+普通构建会将 Neptune 客户端放入客户机层，将 Intel 工作进程和适配器打包进应用。
+构建时不需要 Apple 的框架，也不会分发该框架。[在设置中启用 GPTK](settings.md#gptk)。
+如不创建 SteamOS 磁盘，请依次运行 `./build.sh guest-artifacts` 和 `./build.sh host`。
+`./build.sh d3dmetal` 只重新构建组件，打包前还需重建客户机层和应用。
+
+若要使用 [Windows Vulkan 和 D3D9/10](../../guest/neptune/dozen/README.md)，请先设置 `DXIL_DLL` 和
+`DXIL_X86`，再运行 `./build.sh d3dmetal`。诊断脚本会优先使用 `work/out/gptk`，该目录不存在时则使用
+默认的 D3D11/12 组件。请先关闭虚拟机。
+```sh
+D3DMETAL_FRAMEWORK_PATH="/path/to/D3DMetal.framework" \
+  sh scripts/test/run-d3dmetal-vm.sh "/path/to/steamos.img" work/out
+```
+
+## 单线程受限游戏的 CPU 调优
+
+Proton 下经 FEX 转译的游戏，常受限于一个每秒向其他线程派发数千次任务的线程。以下都是实验性选项；
+请在自己的 Mac 和游戏上逐项对比。
+
+**空闲轮询（客户机内核补丁 0009）。** 在 libkrun 中，vCPU 休眠时，其宿主机线程也进入等待；唤醒
+需要一次处理器间中断（IPI）以及一次宿主机线程唤醒。若空闲 vCPU 正在轮询，另一 CPU 无需付出这两项
+开销即可唤醒它。`idle_poll_us=N` 设置最长轮询时间，单位为微秒。只有最近八次空闲中超过半数比此
+窗口短的 vCPU 才会轮询；若没有工作到来，仍会休眠。`idle_poll_cpus=N` 限制同时轮询的 vCPU 数。
+两项默认均为 `0`，分别表示关闭轮询和不设上限。可在内核命令行设置，或在运行时以 root 身份修改
+`/sys/module/kernel/parameters/` 下的对应文件。
+
+一次适应性原型测试（Noita，M5 Max，8 个 vCPU，KosmicKrisp）中，关闭轮询时约为 56–58 FPS，
+占用宿主机 3.1–3.3 个核心；设为 200 µs 时为 60 FPS，占 4.6–4.7 个核心；再限制为 4 个 vCPU
+则仍为 60 FPS，占 4.1–4.2 个核心。每种设置仅测了两次，每次八秒，不同场景未作匹配；没有测试
+电池续航或长时间运行。`guest/kernel/smoke-test.sh` 在 QEMU TCG 下使用较宽的 1 ms 窗口验证功能，
+不能测出 libkrun 下的唤醒延迟或 CPU 开销。
+
+早期数据来自**每次**休眠前都轮询的原型，不是上述适应性策略。运行 Schedule I（Unity、x86-64、
+Proton Experimental ARM64、M5 Ultra、8 个 vCPU、KosmicKrisp）时，重新调度 IPI 从每秒约
+44,000 次降至 4,700 次，跨 CPU 的 `perf bench sched pipe` 往返从 16.0 µs 缩短到 6.7 µs，
+代价是更高的宿主机 CPU 占用：
+
+| 原型 `idle_poll_us` | 虚拟机在宿主机的 CPU 占用 | 主线程在内核中花费的时间比例 |
+|---|---|---|
+| 200 | 731–757 % | 5–6 % |
+| 100 | 649–672 % | 6 % |
+| 50 | 542–615 % | 7–8 % |
+| 0（关闭） | 458 % | 14 % |
+
+各行中，客户机始终占用 8 个 CPU 中的 2.9–3.5 个。数据来自同一次会话中分别 7、2、5 和 1 个
+12–20 秒的测量窗口；25 µs 时的一次测量为 527 % 和 9 %。设为 200 µs 时，客户机统计为空闲的
+各 vCPU 仍占宿主机约 40% 的一个核心，性能核心簇约以 4.24 GHz 运行，而不是最高的 4.61 GHz。
+未测量 100 µs 时是否改变。
+
+**使用内核自带调度器，而不是 `scx_lavd`。** SteamOS 启动 sched_ext 调度器（`scx.service`）。
+在内核命令行加入 `systemd.mask=scx.service` 后，内核自带的 EEVDF 继续负责调度。在同一次会话中
+使用早期 200 µs 轮询原型、交替使用两种调度器时，EEVDF 将游戏主线程在内核内的时间从
+17.7–19.7 % 降至 9.7–10.7 %，管道往返时间从 7.15 µs 降至 3.43 µs，重新调度 IPI 从每秒
+4,200–4,500 次降至 520–750 次。
+
+**透明大页。** 客户机内核默认使用 `madvise`。Schedule I 的 3.2 GB 匿名内存中，只有 174 MB
+使用了大页。`transparent_hugepage=always` 可改变该策略。玩家感觉有少许差异，但未测量它对
+归还空闲内存给 macOS 的影响。
+
+启动器不会自动添加这些调优参数。`--cmdline` 会替换默认的 `console=hvc0 loglevel=4 rootwait`；
+若所给字符串没有设置 `fsck.repair=yes` 或 `steamac.*` 等启动器参数，启动器仍会补上。例如：
+
+```sh
+./run.sh --cmdline "console=hvc0 loglevel=4 rootwait systemd.mask=scx.service transparent_hugepage=always idle_poll_us=100 idle_poll_cpus=4"
+```
+
 ## 无需 Docker 创建 SteamOS 磁盘
 
-应用用户不需要 Docker：启动器自己创建磁盘——经设置助理（首次启动时的**安装 SteamOS**）或**设置 → 高级 → 新建磁盘…**（配置：位置及所需空间、
+应用用户不需要 Docker：启动器自己创建磁盘——经设置助理（首次启动时的**安装 SteamOS**）或**设置 → SteamOS → 新建磁盘…**（配置：位置及所需空间、
 Steam 客户端与崩溃报告，stable/rc 分支、home 大小与 `steamos` 用户密码在“高级”中；然后是 Valve 的许可；
 最后是安装，显示阶段、进度、剩余时间、停止与恢复）。只提供 stable 与
 rc：beta/preview/main 可能用 Valve 开发签名密钥，启动器不信任。已保存的不支持分支回落 stable 并记日志。不带窗口亦可：
@@ -295,7 +395,7 @@ host/launcher/dist.sh       # 签名、公证、DMG
 `--no-notarize` ——只签名，用于本地检查（下载副本会被 Gatekeeper 拒绝）。
 
 许可证：`bundle.sh` 把捆绑组件第三方许可文本与
-`THIRD-PARTY-NOTICES.txt` 索引（组件、版本、SPDX、包内位置、源码；由 `host/launcher/licenses.sh` 在 `work/out/licenses` 生成，含 libkrun crates 与 gvproxy/desync 的 Go 模块）放入 `Contents/Resources/licenses`，项目 `LICENSE` 与 `NOTICE` 在
+`THIRD-PARTY-NOTICES.txt` 索引（组件、版本、SPDX、包内位置、源码；由 `host/launcher/licenses.sh` 根据已复制到应用的资源生成，含 libkrun crates 与 gvproxy/desync 的 Go 模块）放入 `Contents/Resources/licenses`，项目 `LICENSE` 与 `NOTICE` 在
 `licenses/steamac/`。`dist.sh` 调用 `scripts/gpl-sources.sh` 并把
 `work/out/dist/FX-Steam-Launcher-<version>-gpl-sources.tar` 放在 DMG 旁——GPL 组件完整源码
 （带补丁与配置的内核、Debian 快照 busybox、

@@ -6,13 +6,16 @@
 #   Contents/Frameworks/*.dylib         libkrun, libvirglrenderer, libMoltenVK, libvulkan_kosmickrisp
 #                                       (when built: host/kosmickrisp, macOS 26+), libwmtr_host
 #                                       (when built: host/dxmt), libsteamac_shader_store (the
-#                                       shader store, host/shader-store; dlopened by the launcher)
+#                                       shader store, host/shader-store; dlopened by the launcher),
+#                                       the Intel libd3dmetal-native adapter for Neptune,
 #                                       + their non-system dependencies (libepoxy), install names
-#                                       @rpath/<name>
+#                                       @rpath/<name>; libsteamac_voucher_guard (build.sh)
 #   Contents/Frameworks/Sparkle.framework  in-app updates (SparkleUpdates), build.sh's copy of
 #                                       SwiftPM's; without the XPC services (sandboxed apps only)
 #                                       and headers
 #   Contents/Resources/                 gvproxy, Image, initramfs.cpio.gz, steamac-layer.img,
+#                                       Intel virgl_render_server (Neptune; loads a user-supplied
+#                                       Apple D3DMetal framework at runtime),
 #                                       desync + steamdeck-images.pem (Valve RAUC CA) for
 #                                       "Create New Disk…", generated licenses/ notices,
 #                                       Assets.car + AppIcon.icns (app icon, see below),
@@ -31,14 +34,19 @@ NAME="FX Steam Launcher"
 APP="$OUT/$NAME.app"
 STAGE="$OUT/.bundle.$$"
 TMP="$STAGE/$NAME.app"
+WORKER="$KRUN_PREFIX/libexec/virgl_render_server"
+ADAPTER="$KRUN_PREFIX/lib/libd3dmetal-native.dylib"
+
+die() { echo "bundle.sh: $*" >&2; exit 1; }
 
 # Fail before notices/staging (and before touching an existing app).
 python3 "$ROOT/scripts/guest-artifacts.py" check-release
-for f in Image initramfs.cpio.gz steamac-layer.img host/bin/gvproxy host/bin/desync Frameworks/Sparkle.framework/Sparkle; do
-    [[ -f "$OUT/$f" ]] || { echo "bundle.sh: missing $OUT/$f" >&2; exit 1; }
+for f in Image initramfs.cpio.gz steamac-layer.img host/bin/gvproxy host/bin/desync Frameworks/Sparkle.framework/Sparkle \
+         Frameworks/libsteamac_voucher_guard.dylib; do
+    [[ -f "$OUT/$f" ]] || die "missing $OUT/$f"
 done
-"$HERE/licenses.sh"  # fail before modifying the existing app if a notice is unavailable
-[[ -f "$OUT/licenses/THIRD-PARTY-NOTICES.txt" ]] || { echo 'bundle.sh: missing notices index' >&2; exit 1; }
+[[ -f "$WORKER" && -x "$WORKER" ]] || die "missing render worker: $WORKER (run host/virglrenderer/build.sh --neptune)"
+[[ -f "$ADAPTER" ]] || die "missing D3DMetal adapter: $ADAPTER (run host/virglrenderer/build-neptune-d3dmetal.sh)"
 
 rm -rf "$STAGE"
 trap 'rm -rf "$STAGE"' EXIT
@@ -103,7 +111,7 @@ copy_lib() {
 
 # virglrenderer opens the Vulkan driver at runtime (@rpath, Settings > Advanced "Vulkan driver"):
 # MoltenVK always, KosmicKrisp when it was built (macOS 26+ build hosts).
-libs=(libkrun.1.dylib libvirglrenderer.1.dylib libMoltenVK.dylib)
+libs=(libkrun.2.dylib libvirglrenderer.1.dylib libMoltenVK.dylib)
 [[ -f "$KRUN_PREFIX/lib/libvulkan_kosmickrisp.dylib" ]] && libs+=(libvulkan_kosmickrisp.dylib)
 # libkrun dlopens the wmtr host (Settings > Advanced "Allow DXMT", STEAMAC_WMTR_LIB) when built.
 [[ -f "$KRUN_PREFIX/lib/libwmtr_host.dylib" ]] && libs+=(libwmtr_host.dylib)
@@ -111,7 +119,32 @@ libs=(libkrun.1.dylib libvirglrenderer.1.dylib libMoltenVK.dylib)
 for lib in "${libs[@]}"; do
     copy_lib "$KRUN_PREFIX/lib/$lib"
 done
+
+# These Intel binaries do not link each other, our ARM64 libraries, or the user's
+# GPTK. Keep their load commands as built; don't follow dependencies into the app.
+worker="$TMP/Contents/Resources/virgl_render_server"
+adapter="$FW/libd3dmetal-native.dylib"
+install -m 755 "$WORKER" "$worker"
+install -m 755 "$ADAPTER" "$adapter"
+[[ $(otool -D "$adapter" | sed -n '2p') == @rpath/libd3dmetal-native.dylib ]] \
+    || die "unexpected install name for $ADAPTER"
+for f in "$worker" "$adapter"; do
+    [[ $(lipo -archs "$f") == x86_64 ]] || die "$(basename "$f"): expected an x86_64 Mach-O"
+    kind=$(otool -hv "$f" | awk 'NR == 4 {print $5}')
+    if [[ "$f" == "$worker" ]]; then
+        [[ "$kind" == EXECUTE ]] || die "virgl_render_server is not a Mach-O executable"
+        first_dep=2
+    else
+        [[ "$kind" == DYLIB ]] || die "libd3dmetal-native is not a Mach-O dylib"
+        first_dep=3 # LC_ID_DYLIB is reported before its dependencies.
+    fi
+    linked=$(otool -L "$f")
+    while read -r dep; do
+        is_system "$dep" || die "$(basename "$f"): unexpected dependency $dep"
+    done < <(awk -v first="$first_dep" 'NR >= first {print $1}' <<<"$linked")
+done
 ditto "$OUT/Frameworks/Sparkle.framework" "$FW/Sparkle.framework"
+install -m 755 "$OUT/Frameworks/libsteamac_voucher_guard.dylib" "$FW/"
 rm -rf "$FW/Sparkle.framework/Versions/B/"{XPCServices,Headers,PrivateHeaders,Modules} \
        "$FW/Sparkle.framework/"{XPCServices,Headers,PrivateHeaders,Modules}
 
@@ -129,14 +162,15 @@ done < <(otool -L "$exe" | awk 'NR > 1 {print $1}')
 # Resources (APFS clones where possible; the layer and kernel are rebuilt by the guest scripts).
 for f in Image initramfs.cpio.gz steamac-layer.img; do
     cp -c "$OUT/$f" "$TMP/Contents/Resources/$f" 2>/dev/null || cp "$OUT/$f" "$TMP/Contents/Resources/$f"
-    cp "$OUT/$f.inputs.json" "$TMP/Contents/Resources/$f.inputs.json"
+done
+for f in initramfs.cpio.gz.busybox-version initramfs.cpio.gz.busybox-copyright steamac-layer.img.rustc-version; do
+    cp "$OUT/$f" "$TMP/Contents/Resources/$f"
 done
 cp "$OUT/host/bin/gvproxy" "$TMP/Contents/Resources/gvproxy"
 cp "$OUT/host/bin/desync" "$TMP/Contents/Resources/desync"
 chmod 755 "$TMP/Contents/Resources/gvproxy" "$TMP/Contents/Resources/desync"
 cp "$ROOT/scripts/keys/steamdeck-images.pem" "$TMP/Contents/Resources/steamdeck-images.pem"
-mkdir -p "$TMP/Contents/Resources/licenses"
-cp -R "$OUT/licenses/." "$TMP/Contents/Resources/licenses/"
+cp "$HERE/ShortcutBadge.png" "$TMP/Contents/Resources/"
 for lproj in "$HERE/.build/l10n"/*.lproj; do
     [[ -d $lproj ]] || { echo "bundle.sh: warning: no compiled localizations in $HERE/.build/l10n (built without Xcode); English only" >&2; break; }
     cp -R "$lproj" "$TMP/Contents/Resources/"
@@ -196,13 +230,18 @@ if failures:
 print(f'bundle.sh: Mach-O deployment targets <= macOS {minimum} (KosmicKrisp <= 26.0)')
 PY
 
-# Recheck the copied receipts and bytes before sealing the app. A concurrent
-# guest rebuild during assembly must not publish mismatched resources.
+# Recheck the originals, the copied receipts and the copied bytes before sealing the app. A concurrent
+# rebuild during assembly must not publish mismatched parts.
+python3 "$ROOT/scripts/guest-artifacts.py" check-release
+python3 "$ROOT/scripts/guest-artifacts.py" copy-receipts "$TMP/Contents/Resources"
 python3 "$ROOT/scripts/guest-artifacts.py" check-bundle "$TMP/Contents/Resources"
+# Read the verified copy, not a possibly newer guest build in work/out.
+"$HERE/licenses.sh" "$TMP/Contents/Resources"
+[[ -s "$TMP/Contents/Resources/licenses/THIRD-PARTY-NOTICES.txt" ]] || { echo 'bundle.sh: missing notices index' >&2; exit 1; }
 
 # Sign inside-out: libraries, helper executables, Sparkle's helpers and framework, then the bundle
-# (executable + sealed resources).
-for f in "$FW"/*.dylib "$TMP/Contents/Resources/gvproxy" "$TMP/Contents/Resources/desync" \
+# (executable + sealed resources). The worker has no extra entitlements.
+for f in "$FW"/*.dylib "$worker" "$TMP/Contents/Resources/gvproxy" "$TMP/Contents/Resources/desync" \
          "$FW/Sparkle.framework/Versions/B/Autoupdate" "$FW/Sparkle.framework/Versions/B/Updater.app" "$FW/Sparkle.framework"; do
     codesign --force --sign - --timestamp=none "$f"
 done

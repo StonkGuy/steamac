@@ -69,7 +69,7 @@ env FEX_NEEDSSECCOMP=1 %command%
 
 ### 2. Build and install the patched FEX
 
-Enable SSH in the guest (Settings > Advanced > Enable SSH), copy `fex-eac/` over, then:
+Enable SSH in the guest (Settings > Network and Streaming > Enable SSH), copy `fex-eac/` over, then:
 
 ```sh
 sh build-fex.sh            # clones StonkGuy/FEX at eac-2611.9, builds, stages into ~/fex-eac-work/stage

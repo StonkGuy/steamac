@@ -13,6 +13,15 @@
 #                                                       LINEAR remains a sharing control.
 #   REPRO_CASE=sentry-94-uploads ...                    compressed mip upload + sync stress only
 #   REPRO_CASE=sentry-g-brackets ...                    deep KK control flow + ALU control only
+#   REPRO_CASE=fp16-denorm ...                          KK FP16 denormal properties + arithmetic only
+#   REPRO_CASE=nan-const ...                            KK float NaN constant bit patterns only
+#   REPRO_CASE=tess-components ...                      direct + KK indirect tessellation invocation counts
+#   REPRO_CASE=indirect-count ...                       GPU-culled indexed indirect count draws, CS2 frame shape
+#   REPRO_CASE=sparse-streaming ...                     KK sparse BC contents + mixed sparse bind order only
+#   REPRO_CASE=pipeline-memory ...                      KK heap of 64 pipelines sharing a fragment shader only
+#   REPRO_CASE=cmd-buffer-memory ...                    KK heap of 4096 command buffers + replay of a long one only
+#   REPRO_CASE=pipeline-translate ...                   KK creation time of pipelines with large shaders only
+#   REPRO_CASE=pipeline-async ...                       KK pipelines created in the background only
 # 1. gamescope_cs.c: fetches gamescope 3.16.28 (pinned), compiles src/shaders/cs_*.comp with
 #    glslang like gamescope's meson build (glslangValidator -V) and creates every pipeline
 #    variant; cs_composite_blit must write the expected pixels from s_samplers[0] and from
@@ -44,6 +53,8 @@
 #    specialization-constant workgroup sizes), read back after a dispatch dirtied the memory.
 # 7. free_after_signal.c: memory freed after a timeline semaphore signalled while the command buffer
 #    that signalled it still runs (DXVK; Heroes Olden Era device loss).
+#    dedicated_alias.c (MoltenVK only; STEAMAC-10Y/AZ): images and buffers destroyed after the dedicated
+#    memory they shared with another image, or that refused them.
 # 8. robust_access.c: robustBufferAccess2 MSL (texel buffer atomic store, struct/packed matrix/array
 #    loads, read-modify-write, runtime array after a header) with limited buffer ranges: in-bounds data,
 #    out-of-bounds zeros, out-of-bounds stores discarded; a store through an OpCopyObject of an access chain
@@ -86,8 +97,9 @@
 #    have no uniform texel buffer feature, MoltenVK) and on KosmicKrisp a view of a format without texel buffer features
 #    reading as a null descriptor.
 #    texel_limits.c (MoltenVK, STEAMAC-9E/79): the captured 536346624-wide view and
-#    explicit/WHOLE_SIZE advertised-limit+1 views fail creation before Metal; legal
-#    maximum-width and partial-final-texel views still update descriptors.
+#    explicit/WHOLE_SIZE views one texel past Metal's limit, also through an alignment
+#    prefix, fail creation before Metal; advertised-maximum, partial-final-texel and (0070,
+#    STEAMAC-G) 209715200-texel views, above the advertised limit, still update descriptors.
 # 14. multi_entry.c: modules with vertex, fragment and compute entry points (shaders/multi_entry/ linked with
 #    spirv-link, SPIR-V 1.0 and 1.6) whose compute entry point has workgroup variables (one zero-initialized):
 #    the vertex/fragment pipeline draws, the compute pipeline counts in workgroup memory.
@@ -168,7 +180,9 @@
 #    render passes: the GS's compute pass ends the first, the unrolls' heap allocations must survive it). The records'
 #    Metal command buffers: one for direct draws, 2 for the indexed ones (the render pass in one of its own after the
 #    update and unrolls), and one for a clear, 8 blits and 8 render passes without unrolls in one command buffer (a Metal
-#    command buffer per render pass doubled the GPU time of Steam's web helper's blits).
+#    command buffer per render pass doubled the GPU time of Steam's web helper's blits). 600 render passes of one indexed
+#    draw each (KK 0140, STEAMAC-P4/CX: OpenGL games' recordings of 77 GB) must stay within 40 Metal command buffers and
+#    600 MB of command storage, with every color right.
 # 24. compilers.c (KosmicKrisp only; STEAMAC-31/39): 8 threads create an instance and a device each at the same moment
 #    (virglrenderer: one per Venus context, a ring thread each, all created as a guest session starts) and then compile
 #    16 compute pipelines each at the same time: the devices must share one MTL4Compiler (KK_WORKAROUND_11; concurrent
@@ -205,6 +219,19 @@
 #    sentry-87-components.sh (MoltenVK, STEAMAC-87/BB): split location components
 #    retain distinct vertex/fragment user names beside a width-linked varying,
 #    including interface blocks, float3+float, and serialized-cache reversal.
+# indirect_count.c (STEAMAC-G, Counter-Strike 2 PageFaults): frames of five render passes (four MSAA 2x) with six
+# vkCmdDrawIndexedIndirectCount batches each (maxDrawCount 21, stride 20) whose counts and commands a compute
+# pass writes between render passes, also in the previous command buffer of the submit; three frames in flight.
+# Every draw below the count must run its own frame's command with the right gl_DrawID, none past it. Also with
+# command buffers recorded once and submitted every third frame, and with the draws in secondary command buffers.
+# On KosmicKrisp also the line command queue errors print of these commands (MESA_KK_DEBUG=cbs prints it too).
+# sparse_streaming.c (KosmicKrisp only, #224/#225): BC sparse images with TRANSFER_DST usage keep what is copied into
+# every level, down to images of one block, and read zero where unbound; bursts of sparse binds that mix read-only,
+# storage and BC images and residency buffers complete.
+# pipeline_memory.c (KosmicKrisp only, #226): 64 pipelines with one large fragment shader hold its MSL about once,
+# draw with their own vertex shaders and give the heap back when destroyed.
+# cmd_buffer_memory.c (KosmicKrisp only): 4096 reset command buffers hold little heap (Counter-Strike 2 keeps as many),
+# and a recording of 6000 updates submitted twice, the second time replayed from its command list, writes them all.
 # 25-27 print the capability they need and skip when the driver does not advertise it, so an honest
 # driver stays green; when it is advertised, the values must be right. REPRO_FORCE=1 skips the
 # capability check and makes the pipeline fail to compile, reproducing the game's failure on the host.
@@ -231,9 +258,13 @@
 # render pass from one-time-submit frames (async on: left out while compiling, all must land within 30 s);
 # a device destroyed with 300 destroyed programs queued; the pool restarting for a new device; two devices on
 # two threads, one destroyed while the other compiles. Default thread count and MESA_KK_COMPILE_THREADS=1.
+# Then (KK 0130, STEAMAC-P4/MQ) a device that never submits creates and destroys 2000 programs with a 1 MiB
+# budget: creation waits for the pool and all compile. KK 0135 checks the cap across two simultaneous devices,
+# including running jobs, and exercises pressure limits, recovery and queued-job cancellation.
 # sentry-bj-destroyed-view.c (KosmicKrisp only, REPRO_CASE=sentry-bj; STEAMAC-BJ/BK): a render pass with a live
 # view clears to green without a log line; one whose framebuffer view was destroyed must be named ("not alive")
-# before Mesa's common vkCmdBeginRenderPass dereferences it (the fault itself remains: invalid application use).
+# and the render pass, its clears and draws left out (KK 0141, STEAMAC-ZF/ZG): it faulted Mesa's common
+# vkCmdBeginRenderPass. Commands after it in the command buffer still run.
 # sentry-bn-entrypoint.m (KosmicKrisp only, REPRO_CASE=sentry-bn; STEAMAC-BN/BP): the driver's
 # mtl_new_render_pipeline with a missing, fragment-stage or absent vertex function must return NULL instead of
 # Metal's `vertexFunction must not be nil` abort; a valid pair draws 16 green pixels.
@@ -259,6 +290,13 @@
 # pipeline cache whose cached MSL has zeroed bytes (a damaged cache file) must drop that entry ("[mvk-cache] dropped")
 # instead of compiling the source cut off at the zero byte ("Shader library compile failed"); a pipeline created with
 # the cache still writes its value. The unmodified cache is the control.
+# fp16_denorm.c (KosmicKrisp only, #174): check advertised FP16 denorm preservation and 32-bit-only
+# independence, and dispatch an explicit DenormPreserve 16 compute shader. Subnormal inputs must
+# produce exact normal results, and normal inputs must produce exact subnormal results.
+# nan_const.c (KosmicKrisp only, 0155): float NaN constants keep raw bits: payloads,
+# signaling NaNs, -0, runtime bitmask, and f16 (when shaderFloat16 is supported).
+# doom_eternal.c (KosmicKrisp only, #172): only the game's Vulkan application name gets both
+# depthBounds and wideLines. Check the reported range and create the device with both enabled.
 # All run with Metal API validation in assert mode (MTL_DEBUG_LAYER), so a Metal validation error
 # fails the run instead of aborting a VM later.
 # All applicable tests must pass on MoltenVK. On KosmicKrisp all but 5 and 10 must pass (1 sizes the descriptor pool with
@@ -374,9 +412,289 @@ if [ "${REPRO_CASE:-}" = sentry-g-brackets ]; then
 	[ "$driver" = kosmickrisp ] || { echo "sentry-g-brackets requires KosmicKrisp" >&2; exit 2; }
 	exec "$here/sentry-g-brackets.sh" "$kk"
 fi
+# #107: keep keys beyond a small inline budget. Test warm and evicted disk
+# data in separate processes so a live pipeline cannot hide a missing write.
+run_pipeline_cache() (
+	set -eu
+	tmp=$(mktemp -d "$work/pipeline-cache.XXXXXXXX")
+	trap 'rm -rf "$tmp"' EXIT
+	export MESA_KK_PIPELINE_CACHE_KB=16 MESA_SHADER_CACHE_DIR="$tmp/warm"
+	export MESA_SHADER_CACHE_DISABLE=false
+	mkdir "$tmp/warm" "$tmp/cold"
+	"$work/compile_pool" "$work/compile_pool.spv" "$tmp/cache" save
+	"$work/compile_pool" "$work/compile_pool.spv" "$tmp/cache" warm
+	MESA_SHADER_CACHE_DIR="$tmp/cold" "$work/compile_pool" "$work/compile_pool.spv" "$tmp/cache" cold
+	export MESA_SHADER_CACHE_DISABLE=true
+	"$work/compile_pool" "$work/compile_pool.spv" "$tmp/full" standalone
+	"$work/compile_pool" "$work/compile_pool.spv" "$tmp/full" warm
+	"$work/compile_pool" "$work/compile_pool.spv" "$tmp/cache" cold
+)
+
+build_compile_pool() {
+	glslangValidator -V --quiet "$here/shaders/compile_pool.comp" -o "$work/compile_pool.spv"
+	glslangValidator -V --quiet -x "$here/shaders/sentry_ah.vert" -o "$work/sentry_ah.vert.inc"
+	glslangValidator -V --quiet -x "$here/shaders/compile_pool.frag" -o "$work/compile_pool.frag.inc"
+	glslangValidator -V --quiet -x -DWRITE_ARGS "$here/shaders/compile_pool.frag" -o "$work/compile_pool.writer.inc"
+	glslangValidator -V --quiet -x "$here/shaders/compile_pool_giant.comp" -o "$work/compile_pool_giant.comp.inc"
+	build compile_pool -lpthread -I"$work"
+}
+
+run_compile_pool() {
+	MESA_SHADER_CACHE_DISABLE=1 MESA_KK_ASYNC_DRAWS= "$work/compile_pool" "$work/compile_pool.spv"
+	MESA_SHADER_CACHE_DISABLE=1 MESA_KK_ASYNC_DRAWS= MESA_KK_COMPILE_THREADS=1 "$work/compile_pool" "$work/compile_pool.spv"
+	MESA_SHADER_CACHE_DISABLE=1 MESA_KK_ASYNC_DRAWS=1 MESA_KK_COMPILE_WAIT_MS=2 MESA_KK_COMPILE_THREADS=1 \
+		"$work/compile_pool" "$work/compile_pool.spv" draws
+	MESA_SHADER_CACHE_DISABLE=1 MESA_KK_COMPILE_QUEUE_MIB=1 "$work/compile_pool" "$work/compile_pool.spv" flood
+	run_compile_memory
+}
+
+run_compile_memory() (
+	export MESA_SHADER_CACHE_DISABLE=1
+	MESA_KK_COMPILE_QUEUE_MIB=1 "$work/compile_pool" "$work/compile_pool.spv" memory
+	MESA_KK_COMPILE_QUEUE_MIB=1 MESA_KK_COMPILE_THREADS=1 "$work/compile_pool" "$work/compile_pool.spv" giant
+	for threads in 1 3; do
+		MESA_KK_COMPILE_QUEUE_MIB=0 MESA_KK_COMPILE_THREADS=$threads \
+			"$work/compile_pool" "$work/compile_pool.spv" pressure
+	done
+)
+
+case ${REPRO_CASE:-} in
+compile-pool|compile-memory)
+	[ "$driver" = kosmickrisp ] || { echo "$REPRO_CASE requires KosmicKrisp" >&2; exit 2; }
+	build_compile_pool
+	if [ "$REPRO_CASE" = compile-memory ]; then
+		run_compile_memory
+	else
+		run_compile_pool
+	fi
+	exit 0
+	;;
+esac
+
+if [ "${REPRO_CASE:-}" = pipeline-cache ]; then
+	build_compile_pool
+	run_pipeline_cache
+	exit 0
+fi
+
+run_tess_components() {
+	tspv=$work/tess-spv
+	mkdir -p "$tspv"
+	for s in "$here"/shaders/tess_components/*; do
+		glslangValidator -V --quiet "$s" -o "$tspv/$(basename "$s").spv"
+	done
+	build tess_components
+	"$work/tess_components" "$tspv"
+	if [ "$driver" = kosmickrisp ]; then
+		for s in tc.vert tc.tesc; do
+			glslangValidator -V --quiet -DCOUNT_INVOCATIONS "$here/shaders/tess_components/$s" -o "$tspv/count_$s.spv"
+		done
+		"$work/tess_components" "$tspv" indirect
+	fi
+}
+
+run_indirect_count() {
+	icspv=$work/indirect-count-spv
+	mkdir -p "$icspv"
+	for s in "$here"/shaders/indirect_count/*; do
+		glslangValidator -V --quiet --target-env vulkan1.2 "$s" -o "$icspv/$(basename "$s").spv"
+	done
+	build indirect_count
+	"$work/indirect_count" "$icspv" "${REPRO_FRAMES:-3000}"
+	"$work/indirect_count" "$icspv" "${REPRO_FRAMES:-3000}" reuse
+	"$work/indirect_count" "$icspv" "${REPRO_FRAMES:-3000}" secondary
+	[ "$driver" = kosmickrisp ] || return 0
+	# What command queue errors report of the GPU's commands (patch 0134)
+	MESA_KK_DEBUG=cbs "$work/indirect_count" "$icspv" 6 > "$work/counted.log" 2>&1 || { cat "$work/counted.log"; exit 1; }
+	MESA_KK_DEBUG=cbs "$work/indirect_count" "$icspv" 6 past-indices > "$work/past-indices.log" 2>&1 || { cat "$work/past-indices.log"; exit 1; }
+	python3 - "$work/counted.log" "$work/past-indices.log" <<'PY'
+import pathlib, re, sys
+for path, past in zip(sys.argv[1:], (False, True)):
+    text = pathlib.Path(path).read_text()
+    lines = re.findall(r'kk: indirect count draws: (\d+) ran, max count=(\d+) vertices=(\d+) instances=(\d+) first=(\d+) '
+                       r'vertex-offset=(\d+) first-instance=(\d+), (\d+) past the index buffer; completed command buffers: (\d+) ran', text)
+    assert lines, f'FAIL: no indirect count draw diagnostics in {path}'
+    rows = [tuple(map(int, line)) for line in lines]
+    for ran, count, vertices, instances, first, offset, instance, beyond, _ in rows:
+        assert ran and 0 < count <= 21 and (vertices, instances, first, offset) == (3, 1, 0, 0), rows
+        assert 32 <= instance < 7 * 32, rows
+        assert beyond == (ran if past else 0), rows
+    # The test checks a frame when its ring slot comes up again: frames 1 to 4 of 6
+    drawn = int(re.search(r'(\d+) counted draws', text).group(1))
+    assert sum(row[0] for row in rows if row[6] >> 5 <= 4) == drawn, (rows, drawn)
+print('OK   indirect count draw diagnostics: ran, maxima and draws past the index buffer')
+PY
+}
+
+if [ "${REPRO_CASE:-}" = indirect-count ]; then
+	run_indirect_count
+	exit 0
+fi
+
+run_sparse_streaming() {
+	build sparse_streaming
+	"$work/sparse_streaming" contents
+	"$work/sparse_streaming" order
+}
+
+if [ "${REPRO_CASE:-}" = sparse-streaming ]; then
+	[ "$driver" = kosmickrisp ] || { echo "$REPRO_CASE requires KosmicKrisp" >&2; exit 2; }
+	run_sparse_streaming
+	exit 0
+fi
+
+run_pipeline_memory() {
+	pmspv=$work/pipeline-memory-spv
+	mkdir -p "$pmspv"
+	glslangValidator -V --quiet "$here/shaders/pipeline_memory/pipeline_memory.vert" -o "$pmspv/pipeline_memory.vert.spv"
+	python3 - > "$pmspv/pipeline_memory.frag" <<'PY'
+print('#version 450\nlayout(location = 0) in vec4 v;\nlayout(location = 0) out vec4 color;\nvoid main()\n{\n\tvec4 c = v;')
+for i in range(300):
+    print(f'\tc = c.yzxw * {1 + i / 4096:.6f} + '
+          f'vec4(c.x * {i % 7 + 1}.0, {i}.0 - c.y, c.z / (abs(c.x) + {i + 1}.0), 0.0) * 0.001;')
+print('\tcolor = vec4(c.xyz, v.w);\n}')
+PY
+	glslangValidator -V --quiet "$pmspv/pipeline_memory.frag" -o "$pmspv/pipeline_memory.frag.spv"
+	build pipeline_memory
+	# Without Metal's validation layer, whose own allocations would count
+	MESA_SHADER_CACHE_DISABLE=1 MTL_DEBUG_LAYER=0 "$work/pipeline_memory" "$pmspv"
+}
+
+if [ "${REPRO_CASE:-}" = pipeline-memory ]; then
+	[ "$driver" = kosmickrisp ] || { echo "$REPRO_CASE requires KosmicKrisp" >&2; exit 2; }
+	run_pipeline_memory
+	exit 0
+fi
+
+build_large_shaders() {
+	ptspv=$work/pipeline-translate-spv
+	mkdir -p "$ptspv"
+	for s in vert frag comp write; do
+		python3 "$here/shaders/pipeline_translate/generate.py" "$s" > "$ptspv/large.$s"
+		stage=$s
+		[ "$s" != write ] || stage=frag
+		glslangValidator -V --quiet -S "$stage" "$ptspv/large.$s" -o "$ptspv/$s.spv"
+	done
+}
+
+run_pipeline_async() {
+	build_large_shaders
+	build pipeline_async
+	MESA_SHADER_CACHE_DISABLE=1 MESA_KK_ASYNC_DRAWS= "$work/pipeline_async" "$ptspv" async
+	MESA_SHADER_CACHE_DISABLE=1 MESA_KK_ASYNC_DRAWS=0 "$work/pipeline_async" "$ptspv" sync
+}
+
+if [ "${REPRO_CASE:-}" = pipeline-async ]; then
+	[ "$driver" = kosmickrisp ] || { echo "$REPRO_CASE requires KosmicKrisp" >&2; exit 2; }
+	run_pipeline_async
+	exit 0
+fi
+
+run_pipeline_translate() {
+	build_large_shaders
+	build pipeline_translate
+	MESA_SHADER_CACHE_DISABLE=1 "$work/pipeline_translate" "$ptspv"
+}
+
+if [ "${REPRO_CASE:-}" = pipeline-translate ]; then
+	[ "$driver" = kosmickrisp ] || { echo "$REPRO_CASE requires KosmicKrisp" >&2; exit 2; }
+	run_pipeline_translate
+	exit 0
+fi
+
+run_cmd_buffer_memory() {
+	build cmd_buffer_memory
+	MTL_DEBUG_LAYER=0 "$work/cmd_buffer_memory"
+}
+
+if [ "${REPRO_CASE:-}" = cmd-buffer-memory ]; then
+	[ "$driver" = kosmickrisp ] || { echo "$REPRO_CASE requires KosmicKrisp" >&2; exit 2; }
+	run_cmd_buffer_memory
+	exit 0
+fi
+
+if [ "${REPRO_CASE:-}" = tess-components ]; then
+	run_tess_components
+	exit 0
+fi
+
+run_split_queries() {
+	"$work/queries" "$1" 2x
+	"$work/queries" "$1" 4x
+}
+
+if [ "${REPRO_CASE:-}" = queries ] || [ "${REPRO_CASE:-}" = split-queries ]; then
+	for s in v.vert f.frag; do
+		glslangValidator -V --quiet "$here/shaders/$s" -o "$work/$s.spv"
+	done
+	build queries
+	if [ "$REPRO_CASE" = split-queries ]; then
+		[ "$driver" = kosmickrisp ] || { echo "split-queries requires KosmicKrisp" >&2; exit 2; }
+		run_split_queries "$work"
+		exit 0
+	fi
+	exec "$work/queries" "$work"
+fi
 if [ "${REPRO_CASE:-}" = command-allocator ]; then
 	[ "$driver" = kosmickrisp ] || { echo "command-allocator requires KosmicKrisp" >&2; exit 2; }
 	exec "$here/command-allocator.sh" "$kk"
+fi
+
+if [ "${REPRO_CASE:-}" = attachmentless ]; then
+	[ "$driver" = kosmickrisp ] || { echo "attachmentless requires KosmicKrisp" >&2; exit 2; }
+	dir=$work/attachmentless-spv
+	mkdir -p "$dir"
+	for s in msaa.vert msaa.frag; do
+		glslangValidator -V --quiet "$here/shaders/$s" -o "$dir/$s.spv"
+	done
+	build invalid_usage
+	exec "$work/invalid_usage" "$dir" attachmentless
+fi
+
+run_meta_push() {
+	glslangValidator -V --quiet -DMULTISAMPLE "$here/shaders/meta_push.frag" -o "$1/meta_push_ms.frag.spv"
+	"$work/geometry" "$1" meta-push
+}
+
+if [ "${REPRO_CASE:-}" = meta-push ]; then
+	[ "$driver" = kosmickrisp ] || { echo "meta-push requires KosmicKrisp" >&2; exit 2; }
+	dir=$work/meta-push-spv
+	mkdir -p "$dir"
+	for s in v.vert meta_push.frag; do
+		glslangValidator -V --quiet "$here/shaders/$s" -o "$dir/$s.spv"
+	done
+	build geometry
+	run_meta_push "$dir"
+	exit 0
+fi
+
+if [ "${REPRO_CASE:-}" = provoking-last ]; then
+	[ "$driver" = kosmickrisp ] || { echo "provoking-last requires KosmicKrisp" >&2; exit 2; }
+	dir=$work/provoking-last-spv
+	mkdir -p "$dir"
+	for s in flat_last.vert flat_last.frag flat_last.geom; do
+		glslangValidator -V --quiet "$here/shaders/$s" -o "$dir/$s.spv"
+	done
+	build provoking_last
+	"$work/provoking_last" "$dir"
+	exit 0
+fi
+
+if [ "${REPRO_CASE:-}" = msaa-resolve ]; then
+	[ "$driver" = kosmickrisp ] || { echo "msaa-resolve requires KosmicKrisp" >&2; exit 2; }
+	build residency
+	residency_log=$work/msaa-resolve.log
+	MESA_KK_DEBUG=cbs MTL_DEBUG_LAYER_WARNING_MODE=nslog "$work/residency" > "$residency_log" 2>&1 ||
+		{ cat "$residency_log"; exit 1; }
+	# A bound resolve texture requires a resolve on every actual Metal pass.
+	# Barriers alone don't restart one; a clear does. Suspension stores samples only.
+	for shape in '1 2 1' '2 4 2' '2 4 1'; do
+		set -- $shape
+		grep -Fq ": $1 render passes ($1 MSAA, max ${2}x, color-resolves=$3)" "$residency_log" ||
+			{ grep 'MSAA' "$residency_log"; echo "FAIL ${2}x MSAA: expected $1 passes, $3 resolves"; exit 1; }
+	done
+	grep '^OK.*MSAA' "$residency_log"
+	exit 0
 fi
 if [ "${REPRO_CASE:-}" = sentry-g-views ]; then
 	[ "$driver" = kosmickrisp ] || { echo "sentry-g-views requires KosmicKrisp" >&2; exit 2; }
@@ -399,14 +717,13 @@ if [ "${REPRO_CASE:-}" = sentry-bj ]; then
 		echo "sentry-bj: a live view was reported" >&2
 		exit 1
 	fi
-	# Faults after the log line, like the report: the case checks the line, not the exit status.
-	"$work/sentry-bj-destroyed-view" destroyed > "$work/sentry-bj.log" 2>&1 || true
+	"$work/sentry-bj-destroyed-view" destroyed > "$work/sentry-bj.log" 2>&1 || { cat "$work/sentry-bj.log"; exit 1; }
 	cat "$work/sentry-bj.log"
 	grep -q 'attachment 0/1 (framebuffer, format 37, samples 1) image view 0x[0-9a-f]* is not alive' "$work/sentry-bj.log" || {
 		echo "sentry-bj: the destroyed attachment view was not named" >&2
 		exit 1
 	}
-	echo "OK destroyed: the attachment's destroyed view is named before the render pass begins"
+	echo "OK destroyed: the attachment's destroyed view is named and its render pass left out"
 	exit
 fi
 if [ "${REPRO_CASE:-}" = sentry-bn ]; then
@@ -442,6 +759,46 @@ if [ "${REPRO_CASE:-}" = sentry-ct-encoders ]; then
 	"$work/sentry-ct-encoders"
 	exit
 fi
+if [ "${REPRO_CASE:-}" = device-lost ]; then
+	[ "$driver" = kosmickrisp ] || { echo "device-lost requires KosmicKrisp" >&2; exit 2; }
+	build device_lost
+	"$work/device_lost"
+	exit
+fi
+if [ "${REPRO_CASE:-}" = doom-eternal ]; then
+	[ "$driver" = kosmickrisp ] || { echo "doom-eternal requires KosmicKrisp" >&2; exit 2; }
+	build doom_eternal
+	"$work/doom_eternal"
+	exit
+fi
+run_fp16_denorm() {
+	spv_path=$work/fp16_denorm.comp.spv
+	spirv-as --target-env vulkan1.3 "$here/shaders/fp16_denorm/preserve.comp.spvasm" -o "$spv_path"
+	spirv-val --target-env vulkan1.3 "$spv_path"
+	build fp16_denorm
+	"$work/fp16_denorm" "$spv_path"
+}
+
+if [ "${REPRO_CASE:-}" = fp16-denorm ]; then
+	[ "$driver" = kosmickrisp ] || { echo "fp16-denorm requires KosmicKrisp" >&2; exit 2; }
+	run_fp16_denorm
+	exit
+fi
+
+run_nan_const() {
+	spv_path=$work/nan_const.comp.spv
+	f16_spv_path=$work/nan_const_f16.comp.spv
+	glslangValidator -V --quiet --target-env vulkan1.3 "$here/shaders/nan_const.comp" -o "$spv_path"
+	glslangValidator -V --quiet --target-env vulkan1.3 "$here/shaders/nan_const_f16.comp" -o "$f16_spv_path"
+	build nan_const
+	"$work/nan_const" "$spv_path" "$f16_spv_path"
+}
+
+if [ "${REPRO_CASE:-}" = nan-const ]; then
+	[ "$driver" = kosmickrisp ] || { echo "nan-const requires KosmicKrisp" >&2; exit 2; }
+	run_nan_const
+	exit
+fi
 if [ "${REPRO_CASE:-}" = sentry-dn-statistics ]; then
 	[ "$driver" = kosmickrisp ] || { echo "sentry-dn-statistics requires KosmicKrisp" >&2; exit 2; }
 	build sentry_ag
@@ -458,6 +815,21 @@ if [ "${REPRO_CASE:-}" = sentry-5-copy-range ]; then
 		{ echo "FAIL sentry-5-copy-range: no shape line for the valid copy" >&2; exit 1; }
 	grep -q '^\[mvk-copy\] buffer span past the Metal buffer vkCmdCopyImageToBuffer' "$log" ||
 		{ echo "FAIL sentry-5-copy-range: the out-of-range copy was not reported" >&2; exit 1; }
+	for operand in source destination; do
+		grep -q "skipping vkCmdCopyBuffer: missing $operand buffer" "$log" ||
+			{ echo "FAIL sentry-5-copy-range: missing $operand not reported" >&2; exit 1; }
+	done
+	exit
+fi
+if [ "${REPRO_CASE:-}" = sentry-g-draw-index ]; then
+	[ "$driver" = moltenvk ] || { echo "sentry-g-draw-index requires MoltenVK" >&2; exit 2; }
+	dir=$work/draw-index-spv
+	mkdir -p "$dir"
+	for s in sentry-g-draw-index.vert glin.geom f.frag; do
+		glslangValidator -V --quiet "$here/shaders/$s" -o "$dir/$s.spv"
+	done
+	build geometry
+	"$work/geometry" "$dir" draw-index
 	exit
 fi
 if [ "${REPRO_CASE:-}" = sentry-e9-cache-msl ]; then
@@ -517,6 +889,9 @@ for s in "$here"/shaders/*.spvasm; do
 done
 build geometry
 "$work/geometry" "$gspv"
+if [ "$driver" = kosmickrisp ]; then
+	run_meta_push "$gspv"
+fi
 
 build depth_stencil
 "$work/depth_stencil"
@@ -542,11 +917,19 @@ glslangValidator -V --quiet -x "$here/shaders/busy.comp" -o "$work/busy.comp.inc
 build free_after_signal -I"$work"
 "$work/free_after_signal"
 
+if [ "$driver" = moltenvk ]; then
+	build dedicated_alias
+	MallocScribble=1 "$work/dedicated_alias"
+fi
+
 build robust_access
 "$work/robust_access" "$gspv"
 
 build invalid_usage
 "$work/invalid_usage" "$gspv"
+if [ "$driver" = kosmickrisp ]; then
+	"$work/invalid_usage" "$gspv" attachmentless
+fi
 if [ "$driver" = moltenvk ]; then
 	# Library errors happen before the failed-pipeline logger can run (STEAMAC-6V/87).
 	# Keep the complete small source, including helper templates, with unique line numbers.
@@ -611,14 +994,8 @@ fi
 build device_address
 "$work/device_address" "$gspv"
 
-tspv=$work/tess-spv
-rm -rf "$tspv"
-mkdir -p "$tspv"
-for s in "$here"/shaders/tess_components/*; do
-	glslangValidator -V --quiet "$s" -o "$tspv/$(basename "$s").spv"
-done
-build tess_components
-"$work/tess_components" "$tspv"
+run_tess_components
+run_indirect_count
 
 # 25./26./27.: Dragon's Dogma 2's shader gaps and 64-bit image atomics. shaders/dd2_wave/ is
 # compiled here because subgroup ops need SPIR-V 1.3 (the generic .vert/.frag loop above targets
@@ -638,12 +1015,15 @@ build image_atomic64
 
 build queries
 "$work/queries" "$gspv"
+if [ "$driver" = kosmickrisp ]; then
+	run_split_queries "$gspv"
+fi
 
 build texel_buffer
 "$work/texel_buffer" "$gspv"
 if [ "$driver" = moltenvk ]; then
 	build texel_limits
-	for case_id in captured explicit whole boundary partial; do
+	for case_id in captured explicit whole prefix boundary partial game; do
 		"$work/texel_limits" "$case_id"
 	done
 fi
@@ -716,6 +1096,10 @@ fi
 if [ "$driver" = kosmickrisp ]; then
 	build device_lost
 	"$work/device_lost"
+	build doom_eternal
+	"$work/doom_eternal"
+	run_fp16_denorm
+	run_nan_const
 fi
 
 build host_memory
@@ -787,11 +1171,10 @@ if [ "$driver" = kosmickrisp ]; then
 	build sentry-ah-no-vertex -I"$work"
 	"$work/sentry-ah-no-vertex"
 
-	# KK 0109: the process-wide compile pool (the order alone: host/kosmickrisp/test/compile_queue.c)
-	glslangValidator -V --quiet "$here/shaders/compile_pool.comp" -o "$work/compile_pool.spv"
-	build compile_pool -lpthread
-	MESA_SHADER_CACHE_DISABLE=1 MESA_KK_ASYNC_DRAWS= "$work/compile_pool" "$work/compile_pool.spv"
-	MESA_SHADER_CACHE_DISABLE=1 MESA_KK_ASYNC_DRAWS= MESA_KK_COMPILE_THREADS=1 "$work/compile_pool" "$work/compile_pool.spv"
+	# KK 0109/0120: the process-wide compile pool and internal commands under compile pressure
+	build_compile_pool
+	run_pipeline_cache
+	run_compile_pool
 
 	# STEAMAC-6H/6G: unused NULL sets and missing descriptor declarations.
 	build sentry_descriptors
@@ -806,6 +1189,11 @@ if [ "$driver" = kosmickrisp ]; then
 	build sparse
 	"$work/sparse" "$gspv"
 	"$work/sparse" "$gspv" minmax-log
+	run_sparse_streaming
+	run_pipeline_memory
+	run_cmd_buffer_memory
+	run_pipeline_translate
+	run_pipeline_async
 
 	# Metal reports a non-resident attachment as a validation warning (not printed by default): log warnings,
 	# so the error assert mode fails on it, and fail on any such line it only logged.

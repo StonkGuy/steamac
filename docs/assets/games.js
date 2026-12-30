@@ -16,11 +16,12 @@
     ratings: ["Player ratings", "Valoraciones", "Оценки игроков", "玩家评分"], well: ["Runs well", "Funciona bien", "Работает хорошо", "运行良好"],
     issues: ["Playable with issues", "Jugable con problemas", "Есть проблемы", "可玩但有问题"], unplayable: ["Unplayable", "Injugable", "Неиграбельно", "无法游玩"], no_start: ["Does not start", "No arranca", "Не запускается", "无法启动"],
     all: ["All", "Todos", "Все", "全部"], unrated: ["Not rated yet", "Sin valorar", "Нет оценок", "暂无评分"],
-    chip: ["Chip", "Chip", "Чип", "芯片"], ram: ["RAM", "RAM", "ОЗУ", "内存"], driver: ["Driver", "Driver", "Драйвер", "驱动"],
+    chip: ["Chip", "Chip", "Чип", "芯片"], ram: ["RAM", "RAM", "ОЗУ", "内存"], driver: ["VM Vulkan driver", "Driver Vulkan de la VM", "Драйвер Vulkan в ВМ", "虚拟机 Vulkan 驱动"],
     gfx: ["Graphics path", "Camino gráfico", "Графический путь", "图形路径"], env: ["Launch words", "Opciones de lanzamiento", "Параметры запуска", "启动参数"],
-    no_recommendation: ["No profile has enough reports yet.", "Aún ningún perfil tiene informes suficientes.", "Пока недостаточно отчётов для рекомендации.", "暂无报告充足的推荐配置。"],
+    no_recommendation: ["No eligible profile yet.", "Aún no hay un perfil apto.", "Пока нет подходящего профиля.", "暂无符合条件的配置。"],
     players: ["Players", "Jugadores", "Игроки", "玩家"], unknown: ["Unknown", "Desconocido", "Неизвестно", "未知"],
     no_env: ["None", "Ninguna", "Нет", "无"], vulkan: ["Vulkan", "Vulkan", "Vulkan", "Vulkan"], dxmt: ["DXMT", "DXMT", "DXMT", "DXMT"],
+    gptk: ["GPTK (D3DMetal)", "GPTK (D3DMetal)", "GPTK (D3DMetal)", "GPTK (D3DMetal)"],
     early: ["Early exit", "Salida temprana", "Ранний выход", "提前退出"], low1: ["1% low FPS", "1% low FPS", "1% low FPS", "1% 低帧率"],
     game_mem: ["Game MiB", "Juego MiB", "Игра МиБ", "游戏 MiB"], host_mem: ["VM process MiB", "Proceso VM MiB", "Процесс ВМ МиБ", "虚拟机进程 MiB"],
     loading: ["Loading statistics…", "Cargando estadísticas…", "Загрузка статистики…", "正在加载统计…"],
@@ -300,6 +301,7 @@
     const ratings = $("detail-ratings"); ratings.replaceChildren();
     const rh = el("span", "detail-label"); rh.append(translated("ratings"));
     ratings.append(rh, ratingBar(game.ratings));
+    window.steamacEngineComparison.render($("detail-engines"), game.configs);
     const recommendation = $("recommended-profile"); recommendation.replaceChildren();
     const profile = game.recommended;
     if (!profile) { recommendation.classList.add("empty"); recommendation.append(translated("no_recommendation")); }
@@ -339,6 +341,7 @@
       $("detail-close").focus({ preventScroll: true });
     }
     $("detail-content").hidden = true;
+    $("detail-engines").replaceChildren();
     $("detail-art").replaceChildren();
     $("detail-title").textContent = /^\d+$/.test(hash) ? `Steam · ${hash}` : "Steam";
     if (!/^[1-9]\d*$/.test(hash) || Number(hash) > 4294967295) {
@@ -391,7 +394,7 @@
   });
   drawer.addEventListener("keydown", (e) => {
     if (e.key !== "Tab") return;
-    const stops = [...drawer.querySelectorAll("a[href], button:not(:disabled), [tabindex='0']")]
+    const stops = [...drawer.querySelectorAll("a[href], button:not(:disabled), input:checked, [tabindex='0']")]
       .filter((el) => el.getClientRects().length);
     const [first] = stops, last = stops.at(-1);
     if (e.shiftKey ? document.activeElement === first : document.activeElement === last) {

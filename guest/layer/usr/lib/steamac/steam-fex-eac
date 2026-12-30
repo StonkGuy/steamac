@@ -158,9 +158,9 @@ def reclaim_vrchat():
             vdf = runpy.run_path(str(Path(__file__).with_name("steam_vdf.py")))
             compat = runpy.run_path(str(Path(__file__).with_name("steam-compat-default")))
             config_text = config.read_text(encoding="utf-8")
-            current = compat["mappings"](config_text).get("438100", {}).get("name", "")
+            current = (compat["mappings"](vdf["vdf_entries"](config_text)).get("438100") or {}).get("name", "")
             if current == "proton_experimental":
-                vdf["atomic_write"](config, compat["set_mapping"](config_text, "438100", None))
+                vdf["atomic_write"](config, compat["set_tool"](config_text, "438100", None))
         except (OSError, ValueError, KeyError) as error:
             print(f"steam-fex-eac: leaving VRChat compatibility tool: {error}", file=sys.stderr)
     ours.unlink(missing_ok=True)
@@ -240,15 +240,15 @@ def configure_vrchat():
     written = ours.exists() or (not handed_off.exists() and Path(str(config) + ".steamac-fex-backup").exists())
     compat = runpy.run_path(str(Path(__file__).with_name("steam-compat-default")))
     dxmt_ready = compat["dxmt_tool"](STEAM, ("x86_64",)) is not None
-    if cmdline_value("steamac.gfx", "vulkan") == "dxmt" and "438100" in compat["profile_dxmt"]() and dxmt_ready:
+    if cmdline_value("steamac.gfx", "vulkan") == "dxmt" and compat["selects_dxmt"]("438100") and dxmt_ready:
         if current == "proton_experimental" and written:
-            vdf["atomic_write"](config, compat["set_mapping"](config_text, "438100", None))
+            vdf["atomic_write"](config, compat["set_tool"](config_text, "438100", None))
             atomic_write_text(handed_off, "dxmt\n")
             print("steam-fex-eac: VRChat's profile selects DXMT; its compatibility tool is left to the DXMT setup.")
         ours.unlink(missing_ok=True)
     elif current and current != "proton_experimental" and compat["owned_mapping"](config_text, "438100"):
         ensure_backup(config)
-        reclaimed = compat["set_mapping"](config_text, "438100", {"name": "proton_experimental", "config": "", "priority": "250"})
+        reclaimed = compat["set_tool"](config_text, "438100", "proton_experimental")
         vdf["atomic_write"](config, reclaimed)
         compat["release_owned"]("438100")
         mark_ours()

@@ -70,7 +70,9 @@ export function validate(value, rating = false) {
     vm_driver: choice(vm.driver, "vm.driver", ["moltenvk", "kosmickrisp"]),
     vm_wmtr: boolean(vm.wmtr, "vm.wmtr"),
   };
-  row.gfx = row.v === 2 && "gfx" in b ? choice(b.gfx, "gfx", ["vulkan", "dxmt"]) : null;
+  // Older launchers attach optional session metadata even to a deletion. None of it is stored.
+  if (rating && b.rating === "none") return { ...row, rating: "none" };
+  row.gfx = row.v === 2 && "gfx" in b ? choice(b.gfx, "gfx", ["vulkan", "dxmt", "gptk"]) : null;
   row.env = row.v === 2 && "env" in b ? profileEnv(b.env) : null;
   if ("game" in b) row.game = string(b.game, "game", 128, /^[^\p{Cc}\p{Cs}\p{Cf}]+$/u);
   if ("pcores" in mac) {
@@ -88,7 +90,7 @@ export function validate(value, rating = false) {
   }
   if ("steamos" in vm) row.vm_steamos = string(vm.steamos, "vm.steamos", 64, VERSION);
   if (rating) {
-    row.rating = choice(b.rating, "rating", [...RATING_KEYS, "none"]);
+    row.rating = choice(b.rating, "rating", RATING_KEYS);
     return row;
   }
   Object.assign(row, {
@@ -190,8 +192,8 @@ function reportScope(appid, filters) {
   }
   return { where: `WHERE ${clauses.join(" AND ")}`, bindings };
 }
-// Legacy wmtr advertised a context, not a game's graphics path: only wmtr=0 proves Vulkan.
-const EFFECTIVE_GFX = "coalesce(gfx, CASE WHEN vm_wmtr = 0 THEN 'vulkan' END)";
+// Infer Vulkan only for v1. A v2 game can use GPTK with wmtr off.
+const EFFECTIVE_GFX = "coalesce(gfx, CASE WHEN v = 1 AND vm_wmtr = 0 THEN 'vulkan' END)";
 const CONFIG_GROUP = "appid, mac_chip, mac_ram_gb, vm_driver, effective_gfx, env";
 function normalizedReports(table, scope) {
   return `SELECT *, ${EFFECTIVE_GFX} AS effective_gfx FROM ${table} ${scope.where}`;
@@ -257,6 +259,7 @@ async function configSummaries(db, scope) {
   ) SELECT appid, (SELECT game FROM game_names WHERE game_names.appid = ranked.appid) AS game,
     count(*) AS sessions, count(DISTINCT install) AS installs, avg(launched) AS launch_rate,
     sum(play_s) / 3600.0 AS play_hours, max(received) AS last_seen, ${medians},
+    count(fps_avg) AS fps_samples, avg(fps_avg) AS fps_avg_mean, avg(fps_low1) AS fps_low1_mean,
     mac_chip AS chip, mac_ram_gb AS ram_gb, vm_driver AS driver, max(vm_wmtr) AS wmtr, effective_gfx AS gfx, env,
     1.0 * sum(CASE WHEN launched = 1 AND end = 'exit' AND run_s < 60 THEN 1 ELSE 0 END) / nullif(sum(launched), 0) AS early_exit_rate
     FROM ranked GROUP BY ${CONFIG_GROUP} ORDER BY sessions DESC, appid`).bind(...scope.bindings).all();
@@ -279,6 +282,7 @@ function mergeConfigs(sessions, ratings) {
     let row = rows.get(configKey(r));
     if (!row) {
       row = { appid: r.appid, game: r.game, sessions: 0, installs: 0, launch_rate: null, play_hours: 0, fps_avg_median: null, last_seen: r.last_seen, ratings: emptyRatings(),
+        fps_samples: 0, fps_avg_mean: null, fps_low1_mean: null,
         chip: r.chip, ram_gb: r.ram_gb, driver: r.driver, wmtr: r.wmtr, gfx: r.gfx, env: r.env, early_exit_rate: null, fps_low1_median: null, game_mib_median: null, host_mib_median: null };
       rows.set(configKey(r), row);
     }
@@ -291,20 +295,21 @@ function mergeConfigs(sessions, ratings) {
  *  Require two distinct installs across either source and at least one "well" or "issues" rating:
  *  a window appearing is not evidence that the game plays (an error dialog opens one, STEAMAC-C5).
  *  Ties prefer launch success, then fewer early exits (missing rates last), then stable profile-key order.
- *  Unknown legacy graphics paths cannot be applied safely, so they never qualify. */
+ *  Only recommend Vulkan and DXMT. GPTK needs a user-supplied Apple framework. */
 async function recommended(db, scope) {
   const group = "vm_driver, effective_gfx, env";
+  const applicable = { ...scope, where: `${scope.where} AND ${EFFECTIVE_GFX} IN ('vulkan', 'dxmt')` };
   const row = await db.prepare(`WITH session_reports AS (
-    ${normalizedReports("sessions", scope)}
+    ${normalizedReports("sessions", applicable)}
   ), rating_reports AS (
-    ${normalizedReports("ratings", scope)}
+    ${normalizedReports("ratings", applicable)}
   ), installs AS (
     SELECT vm_driver, effective_gfx, env, install FROM session_reports
     UNION
     SELECT vm_driver, effective_gfx, env, install FROM rating_reports
   ), profiles AS (
     SELECT ${group}, count(*) AS installs FROM installs
-    WHERE effective_gfx IS NOT NULL GROUP BY ${group} HAVING count(*) >= 2
+    GROUP BY ${group} HAVING count(*) >= 2
   ), ranked AS (
     SELECT *, row_number() OVER (PARTITION BY ${group} ORDER BY fps_avg IS NULL, fps_avg) AS fps_rank,
       count(fps_avg) OVER (PARTITION BY ${group}) AS fps_count FROM session_reports
@@ -353,9 +358,9 @@ export default {
       if (request.method === "OPTIONS") return json({ status: "ok" });
       if (isPost && request.method === "POST") return await post(request, env, path === "/v1/ratings");
       if (!isGet || request.method !== "GET") return json({ error: "Method not allowed" }, 405, { Allow: isGet ? "GET, OPTIONS" : "POST, OPTIONS" });
-      // Version every public aggregate shape so a deploy never serves a cached answer of the previous shape.
+      // Version aggregate answers so a deploy never serves a cached answer from the previous rules.
       const filters = hardwareFilters(url.searchParams);
-      const key = `${url.origin}${path}?${new URLSearchParams({ aggregates: "4", ...filters })}`;
+      const key = `${url.origin}${path}?${new URLSearchParams({ aggregates: "7", ...filters })}`;
       const now = Date.now(), expired = now - CACHE_TTL_S * 1000;
       const hit = await env.DB.prepare("SELECT body FROM responses WHERE key = ? AND created > ?").bind(key, expired).first("body");
       if (hit !== null) return cachedJSON(hit);

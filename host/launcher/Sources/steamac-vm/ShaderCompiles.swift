@@ -63,44 +63,60 @@ final class ShaderCompileMonitor {
         stop()
     }
 
-    /// The loaded driver's counters, nil without one that counts. virglrenderer opens the driver
-    /// named by VKR_VULKAN_DRIVER (VM.start) RTLD_LOCAL with the first Venus context, after this
-    /// starts, so RTLD_DEFAULT does not see it: take its handle (RTLD_NOLOAD) on every call. A
-    /// driver without the on-screen counter counts everything.
     private static let driverLock = NSLock()
     private static var driverHandle: UnsafeMutableRawPointer?
-    private static var resolvedDriver = false
+    private static var driverSymbols: [String: UnsafeMutableRawPointer?] = [:]
     private static var lastProbeAt: CFTimeInterval = -.infinity
-    private static var compileActivityFn: (@convention(c) (UnsafeMutablePointer<UInt32>, UnsafeMutablePointer<UInt64>) -> Void)?
-    private static var compileActivityOnScreenFn: (@convention(c) (UnsafeMutablePointer<UInt32>, UnsafeMutablePointer<UInt64>) -> Void)?
 
-    /// The loaded driver's counters, nil without one that counts. Cache both symbols once
-    /// `VKR_VULKAN_DRIVER` is loaded into the process instead of calling `dlopen`/`dlsym`/`dlclose`
-    /// at 4 Hz on the main thread.
-    static func driverActivity(includeBackground: Bool) -> Activity? {
-        typealias Counts = @convention(c) (UnsafeMutablePointer<UInt32>, UnsafeMutablePointer<UInt64>) -> Void
-        let fn: Counts? = driverLock.withLock {
-            if !resolvedDriver {
+    /// An optional export of the loaded driver. virglrenderer opens the driver named by
+    /// VKR_VULKAN_DRIVER (VM.start) RTLD_LOCAL with the first Venus context, after this starts, so
+    /// RTLD_DEFAULT does not see it. The handle and every lookup are cached once the driver is in the
+    /// process: the monitor asks at 4 Hz on the main thread.
+    private static func driverSymbol<T>(_ name: String, _: T.Type) -> T? {
+        driverLock.withLock {
+            if driverHandle == nil {
                 let now = CACurrentMediaTime()
                 guard now - lastProbeAt >= 2.0 else { return nil }
                 lastProbeAt = now
-                guard let path = getenv("VKR_VULKAN_DRIVER"),
-                      let handle = dlopen(path, RTLD_NOLOAD | RTLD_LAZY | RTLD_LOCAL) else { return nil }
-                driverHandle = handle
-                if let sym = dlsym(handle, "steamac_kk_compile_activity") {
-                    compileActivityFn = unsafeBitCast(sym, to: Counts.self)
-                }
-                if let symOnScreen = dlsym(handle, "steamac_kk_compile_activity_on_screen") {
-                    compileActivityOnScreenFn = unsafeBitCast(symOnScreen, to: Counts.self)
-                }
-                resolvedDriver = true
+                guard let path = getenv("VKR_VULKAN_DRIVER") else { return nil }
+                driverHandle = dlopen(path, RTLD_NOLOAD | RTLD_LAZY | RTLD_LOCAL)
             }
-            return (includeBackground ? nil : compileActivityOnScreenFn) ?? compileActivityFn
+            guard let driverHandle else { return nil }
+            if driverSymbols[name] == nil { driverSymbols[name] = .some(dlsym(driverHandle, name)) }
+            return (driverSymbols[name] ?? nil).map { unsafeBitCast($0, to: T.self) }
         }
-        guard let fn else { return nil }
+    }
+
+    /// The loaded driver's counters, nil without one that counts. A driver without the on-screen
+    /// counter counts everything.
+    static func driverActivity(includeBackground: Bool) -> Activity? {
+        typealias Counts = @convention(c) (UnsafeMutablePointer<UInt32>, UnsafeMutablePointer<UInt64>) -> Void
+        guard let read = (includeBackground ? nil : driverSymbol("steamac_kk_compile_activity_on_screen", Counts.self))
+                ?? driverSymbol("steamac_kk_compile_activity", Counts.self) else { return nil }
         var pending: UInt32 = 0, done: UInt64 = 0
-        fn(&pending, &done)
+        read(&pending, &done)
         return (pending, done)
+    }
+
+    static func setPressure(_ level: String) {
+        driverSymbol("steamac_kk_compile_pressure", (@convention(c) (UInt32) -> Void).self)?(
+            level == "critical" ? 2 : level == "warning" ? 1 : 0)
+    }
+
+    /// The pool charges retained program inputs, not Metal's private working memory.
+    static func compileMemory() -> String? {
+        guard let read = driverSymbol("steamac_kk_compile_memory",
+                                      (@convention(c) (UnsafeMutablePointer<UInt64>) -> Void).self) else { return nil }
+        var stats: (UInt64, UInt64, UInt64, UInt64, UInt64, UInt64) = (0, 0, 0, 0, 0, 0)
+        withUnsafeMutableBytes(of: &stats) { read($0.bindMemory(to: UInt64.self).baseAddress!) }
+        return "kk-queued-kib=\(stats.0 >> 10) kk-running-kib=\(stats.1 >> 10)"
+            + " kk-running=\(stats.2) kk-worker-limit=\(stats.3)"
+            + " kk-budget-kib=\(stats.4 >> 10) kk-peak-kib=\(stats.5 >> 10)"
+    }
+
+    /// Largest sampled command allocator pair, not current device memory.
+    static func commandStoragePeak() -> UInt64? {
+        driverSymbol("steamac_kk_command_storage_peak", (@convention(c) () -> UInt64).self)?()
     }
 
     func start() {

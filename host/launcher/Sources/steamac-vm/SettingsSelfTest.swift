@@ -14,6 +14,61 @@ import SwiftUI
 /// the Mac time zone and clock format kernel parameters (MacTime), and the clipboard port's frame codec and
 /// concealed-item filter (ClipboardSync), plus shared-library preferences and boot arguments.
 enum SettingsSelfTest {
+    private static func frameGenerationSelfCheck() -> [String] {
+        let domain = "es.fxgam.steamac.selftest-frame-generation-\(UUID().uuidString)"
+        let previousDomain = getenv("STEAMAC_DEFAULTS_DOMAIN").map { String(cString: $0) }
+        setenv("STEAMAC_DEFAULTS_DOMAIN", domain, 1)
+        let settings = LauncherSettings()
+        defer {
+            settings.defaults.removePersistentDomain(forName: domain)
+            if let previousDomain { setenv("STEAMAC_DEFAULTS_DOMAIN", previousDomain, 1) }
+            else { unsetenv("STEAMAC_DEFAULTS_DOMAIN") }
+        }
+        var failures: [String] = []
+        if settings.frameGeneration { failures.append("frame generation: default must be off") }
+        settings.noteBoot(overrides: [:], autoCapture: nil)
+        settings.frameGeneration = true
+        if !LauncherSettings().frameGeneration { failures.append("frame generation: not persisted") }
+        if settings.restartPending { failures.append("frame generation: restart offered for a live change") }
+        let payload = settings.profilePayload()
+        var profile = GameProfile()
+        profile.frameGeneration = false
+        settings.setProfile(profile, for: 42)
+        profile.frameGeneration = true
+        settings.setProfile(profile, for: 43)
+        let saved = LauncherSettings()
+        if saved.frameGenerationEnabled(for: 42) || !saved.frameGenerationEnabled(for: 44) {
+            failures.append("frame generation: failed to override On or inherit the default")
+        }
+        saved.frameGeneration = false
+        if !saved.frameGenerationEnabled(for: 43) || saved.frameGenerationEnabled(for: 44)
+            || saved.profilePayload() != payload || saved.wmtr || saved.gptk {
+            failures.append("frame generation: failed to override Off independently of guest graphics")
+        }
+        saved.selectEngine(.moltenvk, for: 43)
+        if saved.profile(for: 43).frameGeneration != true { failures.append("frame generation: engine change lost override") }
+        saved.removeGame(43)
+        if LauncherSettings().frameGenerationEnabled(for: 43) { failures.append("frame generation: reset lost inheritance") }
+        let legacy = try? JSONDecoder().decode(GameProfile.self, from: Data(#"{"env":"DXVK_HUD=1"}"#.utf8))
+        if legacy?.env != "DXVK_HUD=1" || legacy?.frameGeneration != nil { failures.append("frame generation: legacy profile") }
+        return failures
+    }
+    /// dyld applied libsteamac_voucher_guard to this process (issue #212): without it nothing
+    /// fails until macOS returns a boost twice and the VM dies.
+    private static func voucherGuardSelfCheck() -> [String] {
+        typealias Calls = @convention(c) () -> UInt32
+        guard let symbol = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "steamac_voucher_guard_calls") else {
+            return ["voucher guard: library not loaded"]
+        }
+        let calls = unsafeBitCast(symbol, to: Calls.self), before = calls()
+        var drop: UInt32 = 1, size: mach_msg_type_number_t = 0
+        _ = withUnsafeMutableBytes(of: &drop) { bytes in
+            mach_voucher_attr_command(mach_port_t(MACH_PORT_NULL), 2, 2,
+                                      bytes.baseAddress!.assumingMemoryBound(to: UInt8.self), 4, nil, &size)
+        }
+        return calls() > before ? [] : ["voucher guard: dyld did not apply it"]
+    }
+
     /// Use a private preferences domain, like ProvisionSelfTest's disk-selection checks.
     private static func sharedLibrarySelfCheck() -> [String] {
         let domain = "es.fxgam.steamac.selftest-share-library-\(UUID().uuidString)"
@@ -28,6 +83,18 @@ enum SettingsSelfTest {
         var failures: [String] = []
         func check(_ ok: Bool, _ name: String) {
             if !ok { failures.append("shared library: \(name)") }
+        }
+        settings.metalHUD = true
+        if MetalHUD.disableAfterCrash(frames: ["Metal MTLDispatchListApply + 52"], settings: settings)
+            || !LauncherSettings().metalHUD {
+            failures.append("HUD: unrelated Metal crash changed the next boot")
+        }
+        for frame in ["libMTLHud.dylib + 0x134", "libMTLHud.dylib __HUDUIDrawFrames_block_invoke_2 + 92"] {
+            settings.metalHUD = true
+            if !MetalHUD.disableAfterCrash(frames: ["libsystem_c.dylib abort + 148", frame], settings: settings)
+                || LauncherSettings().metalHUD {
+                failures.append("HUD: crashing completion handler would be reinstalled")
+            }
         }
         check(settings.sharedLibrary && Options().shareLibrary, "default is on")
         check(LauncherSettings.Key.sharedLibrary.nextStart, "key applies on next start")
@@ -115,26 +182,40 @@ enum SettingsSelfTest {
         func check(_ ok: Bool, _ name: String) {
             if !ok { failures.append("dxmt profile: \(name)") }
         }
-        let wanted = GameProfile(gfx: "dxmt", driver: LauncherSettings.VulkanDriver.preferred.rawValue,
+        let wanted = GameProfile(gfx: .dxmt, driver: LauncherSettings.VulkanDriver.preferred.rawValue,
                                  env: "PROTON_LOG=1", dxmtUpscale: 1.5, dxmtMaxFps: 60)
         settings.setProfile(wanted, for: 894020)
         check(settings.profile(for: 894020) == wanted, "setProfile did not keep dxmtUpscale/dxmtMaxFps")
         check(LauncherSettings().profile(for: 894020) == wanted, "dxmtUpscale/dxmtMaxFps did not reload from defaults")
 
         // Out-of-range values are sanitized on setProfile
-        var bad = GameProfile(gfx: "dxmt")
+        var bad = GameProfile(gfx: .dxmt)
         bad.dxmtUpscale = 1.0
         bad.dxmtMaxFps = 241
         settings.setProfile(bad, for: 894020)
-        check(settings.profile(for: 894020) == GameProfile(gfx: "dxmt"), "out-of-range values were not sanitized")
+        check(settings.profile(for: 894020) == GameProfile(gfx: .dxmt), "out-of-range values were not sanitized")
 
-        // Clearing gfx to nil with only dxmt options drops the profile entry
+        // The options stay with the Auto engine, which can choose DXMT for the game
         var onlyDxmt = GameProfile(gfx: nil)
         onlyDxmt.dxmtUpscale = 1.5
         onlyDxmt.dxmtMaxFps = 60
         settings.setProfile(onlyDxmt, for: 894020)
-        check(settings.profile(for: 894020) == GameProfile() && settings.defaults.object(forKey: "profile.894020") == nil,
-              "default gfx with dxmt options was not removed")
+        check(LauncherSettings().profile(for: 894020) == onlyDxmt, "DXMT options lost with the Auto engine")
+
+        // The guest gets them only for a game that DXMT runs, in an entry that names the engine
+        func payload() -> String { settings.profilePayload().map { String(decoding: $0, as: UTF8.self) } ?? "" }
+        settings.bootedDXMT = true
+        settings.gameEngine = .dxmt
+        check(payload() == #"{"games":{"894020":{"dxmt_fps":60,"dxmt_upscale":1.5,"gfx":"dxmt"}},"gfx":"dxmt","v":1}"#,
+              "payload lacks the DXMT options: \(payload())")
+        settings.gameEngine = .vulkan
+        check(payload() == #"{"games":{},"v":1}"#, "payload has DXMT options for a Vulkan game: \(payload())")
+
+        // The fork's earlier frame generation key moves to frameGeneration once
+        settings.defaults.removeObject(forKey: "frameGeneration")
+        settings.defaults.set(true, forKey: "frameInterpolation")
+        check(LauncherSettings().frameGeneration && settings.defaults.object(forKey: "frameInterpolation") == nil,
+              "frameInterpolation was not migrated to frameGeneration")
 
         // resetAll removes profiles
         settings.setProfile(wanted, for: 894020)
@@ -143,6 +224,335 @@ enum SettingsSelfTest {
               "resetAll did not clear profile")
         log("selftest-settings: dxmt profile: \(failures.isEmpty ? "ok" : "FAIL: \(failures.joined(separator: "; "))")")
         return failures
+    }
+
+    /// Full screen behind the camera housing: the frame rule (VMWindow) and the preference.
+    private static func notchSelfCheck() -> [String] {
+        let domain = "es.fxgam.steamac.selftest-notch-\(UUID().uuidString)"
+        let previous = getenv("STEAMAC_DEFAULTS_DOMAIN").map { String(cString: $0) }
+        setenv("STEAMAC_DEFAULTS_DOMAIN", domain, 1)
+        let settings = LauncherSettings()
+        defer {
+            settings.defaults.removePersistentDomain(forName: domain)
+            if let previous { setenv("STEAMAC_DEFAULTS_DOMAIN", previous, 1) }
+            else { unsetenv("STEAMAC_DEFAULTS_DOMAIN") }
+        }
+        var failures: [String] = []
+        func check(_ ok: Bool, _ name: String) { if !ok { failures.append("notch: \(name)") } }
+        let builtin = NSRect(x: -1736, y: -200, width: 1736, height: 1133)
+        func frame(_ x: CGFloat, _ y: CGFloat, _ w: CGFloat, _ h: CGFloat, inset: CGFloat = 40) -> NSRect? {
+            let proposed = NSRect(x: builtin.minX + x, y: builtin.minY + y, width: w, height: h)
+            return VMWindow.frameCoveringNotch(proposed, on: builtin, topInset: inset)
+        }
+        check(frame(0, 0, 1736, 1133) == builtin, "an already expanded frame is recognized")
+        check(frame(0, 0, 1736, 1093) == builtin, "full screen excluding only the safe area expands")
+        check(frame(0, 0, 1736, 1088) == builtin, "AppKit can exclude more than the safe area")
+        check(frame(0, 0, 1736, 1084) == nil, "extra allowance is bounded")
+        check(frame(0, 0, 1736, 950) == nil, "full-width partial-height windows do not expand")
+        check(frame(0, 0, 868, 1088) == nil && frame(868, 0, 868, 1088) == nil, "neither Split View tile expands")
+        check(frame(0, 1, 1736, 1088) == nil, "a frame shifted off the bottom edge does not expand")
+        check(frame(0, 0, 1736, 1134) == nil, "a frame extending past the display does not expand")
+        check(frame(0, 0, 1736, 1128, inset: 0) == nil, "even a nearly full frame on a display without a notch is untouched")
+        let rect = NSRect(x: 0, y: 0, width: 100, height: 100)
+        let vm = VMWindow(contentRect: rect, styleMask: [.titled], backing: .buffered, defer: false)
+        let update = VMCompanionPanel(contentRect: rect, styleMask: [.titled], backing: .buffered, defer: false)
+        let stats = VMCompanionPanel(contentRect: rect, styleMask: [.titled], backing: .buffered, defer: false)
+        let unrelated = NSPanel(contentRect: rect, styleMask: [.titled], backing: .buffered, defer: false)
+        vm.level = .floating
+        unrelated.level = .floating
+        unrelated.becomesKeyOnlyIfNeeded = true
+        update.followNotchLevel(of: vm)
+        vm.setNotchLevel(raised: false)
+        check(vm.level == .floating && update.level == .normal, "the native VM and panel keep their own levels")
+        vm.setNotchLevel(raised: true)
+        stats.followNotchLevel(of: vm)
+        check(vm.level == VMWindow.aboveMenuBar && update.level == vm.level && stats.level == vm.level,
+              "only the VM and its attached panels rise, including panels opened while raised")
+        check(unrelated.level == .floating, "an unrelated non-key panel is not raised")
+        stats.followNotchLevel(of: nil)
+        check(stats.level == .normal, "a panel shown without the VM returns to its own level")
+        vm.setNotchLevel(raised: false)
+        check(vm.level == .floating && update.level == .normal && unrelated.level == .floating,
+              "lowering restores the native levels rather than assuming normal")
+        check(!settings.fullscreenBehindNotch, "default is off")
+        check(settings.set("fullscreenBehindNotch", "on") && LauncherSettings().fullscreenBehindNotch, "on is saved and loaded")
+        settings.resetAll()
+        check(!settings.fullscreenBehindNotch, "reset restores default")
+        log("selftest-settings: notch: \(failures.isEmpty ? "ok" : "FAIL: \(failures.joined(separator: "; "))")")
+        return failures
+    }
+
+    private static func comparisonSelfCheck() -> [String] {
+        var game = GameStatsStore.Game(appid: 42, sharing: false)
+        func record(_ gfx: String?, _ driver: String, _ avg: Double?, launched: Bool = true) {
+            let report = GameSessionReport(sid: UUID().uuidString, install: "test", launcher: "1", appid: game.appid,
+                                           mac: .current, vm: GameStatsVM(driver: driver, wmtr: true), gfx: gfx,
+                                           launched: launched, end: .exit, runS: 60, playS: 60,
+                                           fps: avg.map { .init(avg: $0, p50: $0, low1: 0, hitchesPerMin: 0) })
+            game.sessions.append(.init(report: report, ended: Date(), state: .pending))
+        }
+        record("vulkan", "moltenvk", 0)
+        record("vulkan", "kosmickrisp", 55)
+        record("dxmt", "moltenvk", 60)
+        record("dxmt", "kosmickrisp", 31)
+        record("dxmt", "moltenvk", nil)
+        record("gptk", "moltenvk", nil)
+        record("gptk", "moltenvk", 95, launched: false)
+        record(nil, "moltenvk", 90)
+        record("vulkan", "unknown", 80)
+        let local = game.fpsByEngine
+        guard local[.moltenvk]?.average == 0, local[.kosmickrisp]?.average == 55,
+              local[.dxmt]?.average == 45.5, local[.dxmt]?.samples == 2, local[.gptk] == nil else {
+            return ["local FPS: engine attribution, failed launches or missing samples"]
+        }
+        record("gptk", "moltenvk", 72)
+        guard game.fpsByEngine[.gptk]?.average == 72 else { return ["local FPS: missing GPTK session"] }
+        let data = Data(#"""
+        {"configs":[
+          {"gfx":"dxmt","driver":"moltenvk","chip":"Apple M1","sessions":4,"launch_rate":0.75,"fps_samples":3,"fps_avg_mean":60,"fps_low1_mean":40,"ratings":{"well":2,"issues":0,"unplayable":0,"no_start":0}},
+          {"gfx":"dxmt","driver":"moltenvk","chip":"Apple M1","sessions":1,"launch_rate":1,"fps_samples":1,"fps_avg_mean":20,"fps_low1_mean":12,"ratings":{"well":0,"issues":0,"unplayable":1,"no_start":0}},
+          {"gfx":"dxmt","driver":"moltenvk","chip":"Apple M1 Max","sessions":3,"launch_rate":0,"fps_samples":0,"fps_avg_median":90,"ratings":{"well":0,"issues":1,"unplayable":0,"no_start":0}},
+          {"gfx":"dxmt","driver":"moltenvk","chip":"Apple M2","sessions":0,"launch_rate":null,"ratings":{"well":0,"issues":0,"unplayable":0,"no_start":1}}
+        ]}
+        """#.utf8)
+        do {
+            let comparison = try PlayerComparison(data: data, chip: "Apple M1")
+            guard let stats = comparison.byEngine[.dxmt] else { return ["player stats: missing DXMT"] }
+            let chip = stats.sameChip, all = stats.all
+            guard chip.sessions == 5, chip.fps == 50, chip.low == 33, chip.launchRate == 0.8,
+                  chip.rating == 10.0 / 3, all.launchRate == 0.5, all.fps == 50, all.rating == 2.8 else {
+                return ["player stats: chip matching, session weights or player ratings"]
+            }
+            let missing = try PlayerComparison(data: data, chip: "Apple M3").byEngine[.dxmt]
+            let ratings = try PlayerComparison(data: data, chip: "Apple M2").byEngine[.dxmt]?.sameChip
+            let noFPS = try PlayerComparison(data: data, chip: "Apple M1 Max").byEngine[.dxmt]?.sameChip
+            guard let missing, let ratings, let noFPS, !missing.sameChip.hasData, missing.all.hasData, ratings.rating == 1, ratings.launchRate == nil,
+                  ratings.fps == nil, noFPS.fps == nil, noFPS.launchRate == 0 else {
+                return ["player stats: missing measurements must not be reported as zero or replaced by medians"]
+            }
+            let byEngine = try PlayerComparison(data: Data(#"""
+            {"configs":[
+              {"gfx":"vulkan","driver":"moltenvk","chip":"A","sessions":2,"fps_samples":1,"fps_avg_mean":0,"fps_low1_mean":0,"ratings":{"well":0,"issues":0,"unplayable":0,"no_start":0}},
+              {"gfx":"vulkan","driver":"kosmickrisp","chip":"B","sessions":3,"fps_avg_median":90,"ratings":{"well":0,"issues":1,"unplayable":0,"no_start":0}},
+              {"gfx":"dxmt","driver":"moltenvk","chip":"A","sessions":4,"launch_rate":0.75,"fps_samples":3,"fps_avg_mean":60,"fps_low1_mean":40,"ratings":{"well":2,"issues":0,"unplayable":0,"no_start":0}},
+              {"gfx":"dxmt","driver":"kosmickrisp","chip":"B","sessions":1,"launch_rate":1,"fps_samples":1,"fps_avg_mean":20,"fps_low1_mean":12,"ratings":{"well":0,"issues":0,"unplayable":1,"no_start":0}},
+              {"gfx":"gptk","driver":"moltenvk","chip":"A","sessions":0,"ratings":{"well":0,"issues":0,"unplayable":0,"no_start":1}},
+              {"gfx":null,"driver":"moltenvk","chip":"A","sessions":7,"ratings":{"well":0,"issues":0,"unplayable":0,"no_start":0}}
+            ]}
+            """#.utf8), chip: "A")
+            let engines = byEngine.byEngine
+            guard engines[.moltenvk]?.all.sessions == 2,
+                  engines[.moltenvk]?.sameChip.fps == 0, engines[.kosmickrisp]?.all.fps == nil,
+                  engines[.kosmickrisp]?.all.sessions == 3, engines[.kosmickrisp]?.sameChip.hasData == false,
+                  let dxmt = engines[.dxmt], dxmt.sameChip.fps == 60, dxmt.all.fps == 50,
+                  dxmt.all.low == 33, dxmt.all.launchRate == 0.8, dxmt.all.rating == 10.0 / 3,
+                  engines[.gptk]?.all.rating == 1, engines[.gptk]?.all.launchRate == nil else {
+                return ["player stats: engine split, missing samples, votes or driver weighting"]
+            }
+            return []
+        } catch { return ["player stats: \(error)"] }
+    }
+
+    private static func gptkSelfCheck() -> [String] {
+        let domain = "es.fxgam.steamac.selftest-gptk-\(UUID().uuidString)"
+        let previous = getenv("STEAMAC_DEFAULTS_DOMAIN").map { String(cString: $0) }
+        setenv("STEAMAC_DEFAULTS_DOMAIN", domain, 1)
+        let settings = LauncherSettings()
+        defer {
+            settings.defaults.removePersistentDomain(forName: domain)
+            if let previous { setenv("STEAMAC_DEFAULTS_DOMAIN", previous, 1) }
+            else { unsetenv("STEAMAC_DEFAULTS_DOMAIN") }
+        }
+        let missing = NSTemporaryDirectory() + "Missing GPTK \(UUID().uuidString)/D3DMetal.framework"
+        let base = ["steamac-vm", "--kernel", "/dev/null", "--disk", "/dev/null", "--no-ssh",
+                    "--headless", "--frame-dump", "/dev/null", "--vulkan-driver", "moltenvk"]
+        var failures: [String] = []
+        func check(_ ok: Bool, _ name: String) {
+            if !ok { failures.append("GPTK: \(name)") }
+        }
+        do {
+            settings.noteBoot(overrides: [:], autoCapture: nil)
+            settings.bootedGPTK = false
+            settings.selectEngine(.gptk, for: nil)
+            settings.selectEngine(.gptk, for: 42)
+            check(settings.gptkSelectionIssue != nil && settings.gameEngine == nil && settings.profile(for: 42).isDefault,
+                  "disabled GPTK was selectable")
+            check(GPTK.restartReason(booted: false) != nil && GPTK.restartReason(booted: true) == nil,
+                  "configured GPTK must wait for VM restart")
+            settings.gptkFramework = missing
+            check(!settings.restartPending, "choosing a path while disabled should not require a reboot")
+            settings.gptk = true
+            let saved = LauncherSettings()
+            check(settings.restartPending && saved.gptk && saved.gptkFramework == missing, "opt-in survives restart")
+            check(settings.gptkSelectionIssue == GPTK(framework: missing).unavailableReason, "missing framework reason")
+            saved.noteBoot(overrides: [.gptk: "--no-gptk"], autoCapture: nil)
+            check(saved.gptkSelectionIssue?.contains("--no-gptk") == true, "temporary opt-out reason")
+            let (fallback, _) = try Options.resolve(base, settings: saved)
+            check(fallback.gptk == nil && !fallback.cmdline.contains("steamac.gptk="), "missing framework activated guest")
+            let (off, overrides) = try Options.resolve(base + ["--no-gptk"], settings: saved)
+            check(off.gptk == nil && overrides[.gptk] == "--no-gptk" && saved.gptk, "temporary opt-out")
+            do {
+                _ = try Options.resolve(base + ["--gptk", missing], settings: saved)
+                failures.append("GPTK: accepted an invalid explicit framework")
+            } catch let error as OptionError {
+                check(error.localizedDescription.contains("--gptk"), "wrong framework error")
+            }
+            settings.resetAll()
+            let reset = LauncherSettings()
+            check(!reset.gptk && reset.gptkFramework.isEmpty, "reset retained GPTK")
+            check(reset.gameEngine == nil && reset.graphics(for: GameProfile()) == GameGraphics(engine: .vulkan, driver: .preferred),
+                  "automatic fallback must use the preferred Vulkan driver")
+            let recommendation = GameRecommendation(driver: "moltenvk", gfx: "dxmt", env: "PROTON_LOG=1")
+            var automatic = GameProfile(env: "DXVK_HUD=1")
+            automatic.recommended = recommendation.graphics
+            reset.setProfile(automatic, for: 42)
+            let reloaded = LauncherSettings()
+            check(reloaded.graphics(for: reloaded.profile(for: 42)).engine == .dxmt, "lost saved recommendation")
+            func payload() -> String {
+                reloaded.profilePayload().map { String(decoding: $0, as: UTF8.self) } ?? ""
+            }
+            check(payload() == #"{"games":{"42":{"env":"DXVK_HUD=1"}},"v":1}"#, "automatic DXMT bypassed permission or changed launch options")
+            reloaded.bootedDriver = .moltenvk
+            let autoSelection = GameEngineSelection(settings: reloaded, appid: 42)
+            check(autoSelection.manual == nil && autoSelection.marked == .moltenvk, "Auto must mark the available fallback")
+            reloaded.bootedDXMT = true
+            check(GameEngineSelection(settings: reloaded, appid: 42).marked == .dxmt, "Auto did not follow the recommendation")
+            check(payload() == #"{"games":{"42":{"env":"DXVK_HUD=1","gfx":"dxmt"}},"v":1}"#, "automatic DXMT not selected")
+            reloaded.gameEngine = .vulkan
+            check(LauncherSettings().gameEngine == .vulkan && reloaded.graphics(for: automatic).engine == .vulkan, "manual default ignored")
+            reloaded.bootedGPTK = true
+            reloaded.gameEngine = .gptk
+            reloaded.setProfile(GameProfile(gfx: .vulkan), for: 42)
+            reloaded.setProfile(GameProfile(gfx: .dxmt), for: 43)
+            check(payload() == #"{"games":{"42":{"gfx":"vulkan"},"43":{"gfx":"dxmt"}},"gfx":"gptk","v":1}"#, "per-game overrides lost under GPTK")
+            for choice in [EngineChoice.moltenvk, .kosmickrisp] {
+                reloaded.selectEngine(choice, for: nil)
+                reloaded.selectEngine(choice, for: 42)
+                let stored = LauncherSettings()
+                check(stored.engineChoice(for: nil) == choice && stored.engineChoice(for: 42) == choice,
+                      "driver selection lost after reopening: \(choice)")
+                check(stored.gameEngine == .vulkan && stored.vulkanDriver.rawValue == choice.rawValue &&
+                      stored.profile(for: 42).gfx == .vulkan && stored.profile(for: 42).driver == choice.rawValue,
+                      "driver did not select Vulkan: \(choice)")
+                check(!payload().contains(choice.rawValue), "host driver sent to SteamOS")
+            }
+            reloaded.selectEngine(nil, for: nil)
+            reloaded.selectEngine(nil, for: 42)
+            check(reloaded.profile(for: 42).isDefault && LauncherSettings().vulkanDriver == .preferred,
+                  "returning to Automatic retained the previous driver")
+            reloaded.setProfile(automatic, for: 44)
+            for choice in EngineChoice.allCases {
+                reloaded.selectEngine(choice, for: 44)
+                check(reloaded.engineChoice(for: 44) == choice, "did not select \(choice.name)")
+                reloaded.selectEngine(nil, for: 44)
+                let stored = LauncherSettings()
+                check(stored.engineChoice(for: 44) == nil && stored.profile(for: 44) == automatic &&
+                      stored.graphics(for: stored.profile(for: 44)).engine == .dxmt,
+                      "Auto after \(choice.name) lost the recommendation or launch options")
+            }
+            reloaded.resetAll()
+            check(LauncherSettings().gameEngine == nil && reloaded.profiles.isEmpty, "reset retained engine selections")
+            failures += GamepadBridge.assignmentSelfCheck(settings: reloaded)
+        } catch { failures.append("GPTK: \(error)") }
+        return failures
+    }
+
+    private static func ratingSelfCheck() -> [String] {
+        let install = UUID().uuidString
+        var game = GameStatsStore.Game(appid: 42, name: String(repeating: "x", count: 129), sharing: false,
+                                       rating: .well, sentRating: .well)
+        let session = GameSessionReport(sid: UUID().uuidString, install: install, launcher: "1", appid: 42, mac: .current,
+                                        vm: GameStatsVM(driver: "moltenvk", wmtr: false), gfx: "vulkan", env: "DXVK_HUD=1",
+                                        launched: true, end: .exit, runS: 60, playS: 60)
+        game.sessions = [.init(report: session, ended: Date(), state: .sent)]
+        guard let removal = game.ratingReport(install: install), removal.rating == "none", removal.game == nil,
+              removal.gfx == nil, removal.env == nil else { return ["rating: withdrawal includes game metadata"] }
+        game.finishRating(nil, accepted: false)
+        guard game.sentRating == .well, game.ratingRejected == true, game.ratingReport(install: install) == nil
+        else { return ["rating: refused withdrawal forgotten or retried immediately"] }
+        game.ratingRejected = nil
+        guard game.ratingReport(install: install)?.rating == "none" else { return ["rating: cannot retry withdrawal"] }
+        game.finishRating(nil, accepted: true)
+        guard game.sentRating == nil, game.ratingReport(install: install) == nil else { return ["rating: withdrawal pending"] }
+        game.sharing = true
+        game.finishRating(.issues, accepted: false)
+        guard let next = game.ratingReport(install: install), next.rating == "well", next.gfx == session.gfx,
+              next.env == session.env else { return ["rating: stale refusal blocked or changed a new rating"] }
+        return []
+    }
+
+    @MainActor private static func gameShortcutSelfCheck() -> [String] {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        do {
+            try fm.createDirectory(at: dir, withIntermediateDirectories: false)
+            defer { try? fm.removeItem(at: dir) }
+            let title = "../A:B's \"Game\" " + String(repeating: "界", count: 100)
+            let shortcut = GameShortcut(appid: 570, title: title, data: nil)
+            let url = try shortcut.application(in: dir)
+            let name = url.lastPathComponent
+            guard !name.hasPrefix("."), !name.contains("/"), !name.contains(":"), name.utf8.count <= 255 else {
+                return ["shortcut: unsafe Finder name"]
+            }
+            let board = NSPasteboard.withUniqueName()
+            defer { board.releaseGlobally() }
+            guard board.writeObjects([url as NSURL]), let value = board.string(forType: .fileURL),
+                  let target = URL(string: value), target.path == url.path,
+                  try target.resourceValues(forKeys: [.isApplicationKey]).isApplication == true else {
+                return ["shortcut: Dock needs an existing application URL"]
+            }
+            guard let bundle = Bundle(url: url), let exe = bundle.executablePath, fm.isExecutableFile(atPath: exe),
+                  bundle.object(forInfoDictionaryKey: "LSUIElement") as? Bool == true,
+                  let icon = bundle.url(forResource: "Game", withExtension: "icns"), NSImage(contentsOf: icon) != nil else {
+                return ["shortcut: not a launchable background helper with a readable icon"]
+            }
+            let copy = dir.appendingPathComponent(name)
+            try fm.copyItem(at: url, to: copy)
+            try fm.removeItem(at: copy)
+            let repeated = try GameShortcut(appid: 570, title: title, data: nil).application(in: dir)
+            let other = try GameShortcut(appid: 730, title: title, data: nil).application(in: dir)
+            guard repeated == url, other != url, fm.isExecutableFile(atPath: exe) else {
+                return ["shortcut: lost Dock target after copying or dragging a same-name game"]
+            }
+
+            // Use the real profiles port: no launch before Steam is ready, no replay on a
+            // duplicate ready message, and the next shortcut launches immediately.
+            let port = try ProgressPort()
+            let progress = BootProgress()
+            let controller = GameProfileController(settings: LauncherSettings.shared, progress: progress,
+                port: port, options: Options(), window: { nil }, restart: {})
+            let sessions = GameSessionTracker(options: Options(), progress: progress) { nil }
+            controller.sessions = sessions
+            var launchNotices: [Int] = []
+            var alreadyRunning: Int?
+            controller.onLaunch = { id, running in
+                if running { alreadyRunning = id } else { launchNotices.append(id) }
+            }
+            controller.launch(42)
+            controller.launch(570)
+            guard launchNotices.isEmpty else { return ["shortcut: announced a launch before Steam was ready"] }
+            progress.guestLine("ready")
+            progress.guestLine("ready")
+            progress.guestLine("game-start 570")
+            progress.guestLine("focus steam")
+            withExtendedLifetime(sessions) { controller.launch(570) }
+            controller.launch(730)
+            guard launchNotices == [570, 730], alreadyRunning == 570 else {
+                return ["shortcut: wrong launch notice after boot or while running"]
+            }
+            var output = ""
+            var fd = pollfd(fd: port.guestInputFd, events: Int16(POLLIN), revents: 0)
+            while !output.hasSuffix("launch 730\n"), poll(&fd, 1, 1000) > 0 {
+                var bytes = [UInt8](repeating: 0, count: 4096)
+                let n = Darwin.read(fd.fd, &bytes, bytes.count)
+                guard n > 0 else { break }
+                output += String(decoding: bytes[..<n], as: UTF8.self)
+            }
+            let lines = output.split(separator: "\n")
+            guard lines.first?.hasPrefix("profiles ") == true, lines.dropFirst().elementsEqual(["launch 570", "launch 730"])
+            else { return ["shortcut: wrong launch order or game"] }
+            return []
+        } catch { return ["shortcut: \(error)"] }
     }
 
     static func run(_ o: Options, overrides: [LauncherSettings.Key: String]) -> Never {
@@ -155,13 +565,13 @@ enum SettingsSelfTest {
         let savedProfile = settings.profile(for: profileID)
         let savedName = settings.gameName(profileID)
         settings.setGameName("A Profile self-test", for: profileID)
-        settings.setProfile(GameProfile(gfx: "dxmt", driver: LauncherSettings.VulkanDriver.preferred.rawValue,
+        settings.setProfile(GameProfile(gfx: .dxmt, driver: LauncherSettings.VulkanDriver.preferred.rawValue,
                                         env: profileTestEnv), for: profileID)
         settings.noteBoot(overrides: overrides, autoCapture: o.autoCapture)
         let app = NSApplication.shared
         app.setActivationPolicy(.regular)
         let context = SettingsContext(settings: settings, sound: nil, restart: { log("selftest: Restart VM pressed") },
-                                      vmHasPad: o.gamepad, vmHasSound: o.sound)
+                                      gamepad: nil, vmHasSound: o.sound)
         let sw = SettingsWindowController(context: context)
         final class Target: NSObject { var sw: SettingsWindowController?; @objc func open() { sw?.show() } }
         let target = Target()
@@ -170,16 +580,17 @@ enum SettingsSelfTest {
         let dir = o.selftestOut ?? "."
         try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
         // Crash-report scrubbing: the user, host, computer and Bonjour names never leave the Mac.
-        var failures: [String] = [
-            CrashReporting.scrubSelfCheck(), CrashReporting.scannerSelfCheck(), CrashReporting.exitSelfCheck(),
-            VMSizing.selfCheck(), UpdateChecker.selfCheck(), MacTime.selfCheck(), Options.shareMountSelfCheck(),
-            KeyboardLayoutSync.selfCheck(), ClipboardSync.selfCheck(), GameProfile.selfCheck(),
-            SteamControllerRouting.selfCheck(), GenericHIDRouting.selfCheck(), PadPort.coalesceSelfCheck(),
-            Ext4Probe.selfCheck(), DiskShrinker.selfCheck(), CreateDiskWindowController.firstRunSelfCheck(),
-            CreateDiskModel.phaseSelfCheck(), sharedLibrarySelfCheck(), profileDXMTSelfCheck(),
-            dxmtMsaaDiscardSelfCheck(), experimentalGameSupportCheck(), vrSpacewarpSelfCheck(),
-            GameSessionTracker.selfCheck(), MemoryReclaim.selfCheck(),
-        ].flatMap { $0 }
+        var failures = CrashReporting.scrubSelfCheck() + CrashReporting.scannerSelfCheck() + CrashReporting.exitSelfCheck()
+            + VMSizing.selfCheck() + comparisonSelfCheck() + frameGenerationSelfCheck()
+            + UpdateChecker.selfCheck() + MacTime.selfCheck() + Options.shareMountSelfCheck() + KeyboardLayoutSync.selfCheck() + ClipboardSync.selfCheck() + GameProfile.selfCheck()
+            + SteamControllerRouting.selfCheck() + GenericHIDRouting.selfCheck() + PadPort.coalesceSelfCheck() + HIDPlugIn.selfCheck()
+            + Ext4Probe.selfCheck() + DiskShrinker.selfCheck() + CreateDiskWindowController.firstRunSelfCheck() + CreateDiskModel.phaseSelfCheck()
+            + sharedLibrarySelfCheck() + profileDXMTSelfCheck() + dxmtMsaaDiscardSelfCheck() + experimentalGameSupportCheck()
+            + vrSpacewarpSelfCheck() + notchSelfCheck() + gptkSelfCheck()
+            + GameSessionTracker.selfCheck() + ratingSelfCheck() + MacCompatibility.selfCheck()
+            + MemoryReclaim.selfCheck() + HostDiskSpace.selfCheck() + voucherGuardSelfCheck()
+        failures += CrashReporting.graphicsSelfCheck()
+        failures += MainActor.assumeIsolated { gameShortcutSelfCheck() }
         var lowDPI = Options()
         lowDPI.dpi = 50
         lowDPI.displayWidth = 8192
@@ -208,6 +619,29 @@ enum SettingsSelfTest {
         if context.showsInputMonitoringWarning { failures.append("Input Monitoring warning: permission not needed") }
         settings.virtualPad = savedVirtualPad
         settings.padType = savedPadType
+        // Search should target the matching section, not just its parent page.
+        for (query, tab, group) in [("FPS", SettingsWindowController.Tab.help, SettingsGroup.diagnostics),
+                                    ("SSH", .streaming, .ssh), ("RAM", .advanced, .resources),
+                                    ("DPI", .display, .screen)] {
+            let result = SettingsSearchResult.matches(query).first
+            result?.open(in: context)
+            if context.tab != tab || context.searchTarget != group {
+                failures.append("search: \(query) did not open the matching controls")
+            }
+        }
+        let permissions = (settings.wmtr, settings.gptk)
+        for query in ["Frame generation", "MetalFX 2x"] {
+            SettingsSearchResult.matches(query).first?.open(in: context)
+            if context.tab != .display || context.enginePage != nil { failures.append("search: \(query) did not open Display") }
+        }
+        for (query, engine) in [("dxmt", EngineChoice.dxmt), ("gptk", .gptk)] {
+            SettingsSearchResult.matches(query).first?.open(in: context)
+            if context.tab != .graphics || context.enginePage != engine || permissions != (settings.wmtr, settings.gptk) {
+                failures.append("search: \(query) did not open its page without changing access")
+            }
+        }
+        context.enginePage = nil
+        context.searchTarget = nil
         var tabs = SettingsWindowController.Tab.allCases[...]
 
         func capture(_ name: String, _ rep: NSBitmapImageRep?) {
@@ -349,14 +783,14 @@ enum SettingsSelfTest {
             return rep
         }
 
-        /// Background mute: a SoundControl with a recording krun_snd_set_volume shim, driven by
+        /// Background mute: a SoundControl with a recording krun_snd_control_set_volume shim, driven by
         /// simulated NSApplication resign/become-active notifications and user mute changes.
         func backgroundMute(then done: @escaping () -> Void) {
             var calls: [(Float, Bool)] = []
             let sound = SoundControl(volumeShim: { _, g, m in calls.append((g, m)); return 0 })
             let nc = NotificationCenter.default
             var steps: [(String, () -> Void, ([(Float, Bool)]) -> Bool)] = [
-                ("attach", { sound.attach(ctx: 7, volume: 0.8, mute: false, muteInBackground: true) },
+                ("attach", { sound.attach(control: UnsafeMutableRawPointer(bitPattern: 7)!, volume: 0.8, mute: false, muteInBackground: true) },
                  { $0.count == 1 && $0[0] == (0.8, false) }),
                 ("resign active: fade out + mute", { nc.post(name: NSApplication.didResignActiveNotification, object: nil) },
                  { c in c.last! == (0.8, true) && c.count >= 3 && c.dropLast().allSatisfy { !$0.1 }
@@ -556,6 +990,7 @@ enum SettingsSelfTest {
             let host = VMSizing.Host.current
             log("selftest-settings: advanced custom: \(settings.cpus) vCPUs (warning: \(VMSizing.cpuWarning(cpus: settings.cpus, host: host) != nil)), "
                 + "\(settings.memMiB) MiB (warning: \(VMSizing.memWarning(memMiB: settings.memMiB, host: host) != nil))")
+            SettingsSearchResult.matches("RAM").first?.open(in: context)
             sw.show(tab: .advanced)
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
                 capture("advanced-custom", sw.snapshot())
@@ -640,15 +1075,20 @@ enum SettingsSelfTest {
         /// Exercise the real SwiftUI field, including clearing and reopening it: an example
         /// assignment in the empty-field prompt looked like a forced title default (STEAMAC-8X).
         func profileLaunchOptions(then done: @escaping () -> Void) {
-            // Find the fixture by its unique initial value, not by the user's game-name order.
-            let initialFields = fields(in: sw.window.contentView).filter(\.isEditable)
-            guard let fieldIndex = initialFields.firstIndex(where: { $0.stringValue == profileTestEnv }) else {
+            // Exclude the persistent sidebar search. The form may scroll the launch field out of view.
+            func launchField() -> NSTextField? {
+                guard let root = sw.window.contentView else { return nil }
+                root.layoutSubtreeIfNeeded()
+                let inputs = fields(in: root).filter {
+                    $0.isEditable && !$0.isHiddenOrHasHiddenAncestor && $0.placeholderString != String(localized: "Search settings")
+                }
+                guard let field = inputs.first, inputs.count == 1 else { return nil }
+                field.scrollToVisible(field.bounds)
+                return field
+            }
+            guard launchField()?.stringValue == profileTestEnv else {
                 failures.append("profiles: launch options fixture field missing")
                 return done()
-            }
-            func launchField() -> NSTextField? {
-                let current = fields(in: sw.window.contentView).filter(\.isEditable)
-                return current.indices.contains(fieldIndex) ? current[fieldIndex] : nil
             }
             var values = ["", "VKD3D_CONFIG=dxr", "", "PROTON_LOG=1", ""]
             func step() {
@@ -661,12 +1101,15 @@ enum SettingsSelfTest {
                 }
                 guard !values.isEmpty else {
                     sw.show(tab: .general)
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
                         sw.show(tab: .games)
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
-                            let reopened = launchField()
-                            if reopened?.stringValue != "" || settings.profile(for: profileID).env != "" {
-                                failures.append("profiles: cleared launch options changed after reopening Games")
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
+                            if let reopened = launchField() {
+                                if !reopened.stringValue.isEmpty || !settings.profile(for: profileID).env.isEmpty {
+                                    failures.append("profiles: cleared launch options changed after reopening Games")
+                                }
+                            } else {
+                                failures.append("profiles: launch options field missing after reopening Games")
                             }
                             done()
                         }
@@ -757,39 +1200,41 @@ enum SettingsSelfTest {
             // Let the tab switch animation and SwiftUI layout settle.
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
                 capture(tab.name, sw.snapshot())
-                if tab == .games {
-                    func cocoaPopups(in window: NSWindow) -> Int {
-                        var count = 0
-                        var seen = Set<ObjectIdentifier>()
-                        var visited = 0
-                        func walk(_ node: AnyObject, depth: Int = 0) {
-                            guard depth < 32, visited < 4096, seen.insert(ObjectIdentifier(node)).inserted else { return }
-                            visited += 1
-                            if node is NSPopUpButton || ((node as? NSButton).map { "\($0)".contains("Popup") || "\(type(of: $0))".contains("Popup") } ?? false)
-                                || (node as? NSAccessibilityProtocol)?.accessibilityRole() == .popUpButton {
-                                count += 1
-                            }
-                            walkAccessibilityChildren(node) { walk($0, depth: depth + 1) }
-                            if let view = node as? NSView {
-                                for sub in view.subviews { walk(sub, depth: depth + 1) }
-                            }
+                if tab == .graphics {
+                    var pages = EngineChoice.allCases[...]
+                    func showPage() {
+                        context.enginePage = pages.popFirst()
+                        guard let engine = context.enginePage else { return next() }
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                            capture("graphics-" + engine.rawValue, sw.snapshot())
+                            showPage()
                         }
-                        if let root = window.contentView { walk(root) }
-                        return count
                     }
-                    var axPopups = 0
-                    walkAX(in: sw.window) { el in
-                        if axString(el, kAXRoleAttribute) == kAXPopUpButtonRole { axPopups += 1 }
+                    showPage()
+                } else if tab == .controller, settings.virtualPad {
+                    do {
+                        let preview = try GamepadBridge.previewPlayers(settings: settings)
+                        context.gamepad = preview
+                        NotificationCenter.default.post(name: .gamepadPlayersChanged, object: preview)
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                            withExtendedLifetime(preview) { capture("controller-players", sw.snapshot()) }
+                            context.gamepad = nil
+                            next()
+                        }
+                    } catch {
+                        failures.append("controller capture: \(error)")
+                        next()
                     }
-                    if max(max(popups(in: sw.window.contentView).count, cocoaPopups(in: sw.window)), axPopups) < 5 {
-                        failures.append("profiles: graphics/driver/dxmt/rating pickers not rendered")
+                } else if tab == .games {
+                    context.expandedGame = profileID
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                        capture("games-expanded", sw.snapshot())
+                        context.showGameAdvanced = true
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                            profileDXMTWarningCheck { profileLaunchOptions(then: next) }
+                        }
                     }
-                }
-                if tab == .games {
-                    profileDXMTWarningCheck { profileLaunchOptions(then: next) }
-                } else {
-                    next()
-                }
+                } else { next() }
             }
         }
         DispatchQueue.main.async { app.activate(); next() }

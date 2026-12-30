@@ -1,28 +1,49 @@
 # Settings
 
-**English** · [Русский](ru/settings.md) · [简体中文](zh/settings.md)
+**English** · [Русский](ru/settings.md) · [简体中文](zh/settings.md) · [日本語](ja/settings.md)
 
 ← [Manual](README.md)
 
 ## Settings window
 
-**FX Steam Launcher → Settings…** (Cmd+, — also works when the guest has the keyboard). Each field
-is labeled “applies now” (takes effect immediately) or “applies on next start” (on the next VM
-start). If anything in the second group changes, **Restart VM to apply** appears at the bottom:
-the guest shuts down normally via the power button, and the supervisor starts the VM again with the
-new values (also available through the **Restart VM** menu item). Command-line flags take precedence
-over saved values, but only for that launch: the field displays “overridden by command line
-(--cpus 6)”.
+**FX Steam Launcher → Settings…** (Cmd+, also works when SteamOS has the keyboard). Choose a
+section in the sidebar, or use the settings search and select a result to open the matching section.
+Search by game title or Steam App ID separately in **My Games**.
 
-| Tab | Applies now | On next start |
-|---|---|---|
-| General | boot/shutdown overlay; “Still working…” indicator on GPU idle; “Compiling shaders…” card (upper left) with its progress (compiled/total, %) while KosmicKrisp compiles new shaders; “When FX Steam Launcher is in the background”: **Mute sound** (on by default: `krun_snd_set_volume(…, mute)` with a gradual ~150 ms fade-out; volume is restored when returning to the window) and **Pause the game** (off by default: the guest agent freezes only the game in focus — `systemctl --user freeze app-steam-app<appid>-*.scope`, cgroup v2; Steam, downloads, and updates continue running; online games may disconnect). While the agent confirms the freeze (`game-frozen`/`game-thawed`), the window is dimmed, with a “Game paused · Click to resume” card and “— paused” in the title; clicking the window resumes the game and is not passed to the guest; crash reports (`--no-crash-reports`, see [Crash reports](privacy-and-updates.md#crash-reports-sentry)); **Check for updates at startup** (on by default, see [Update check](privacy-and-updates.md#update-check)); frame statistics logging (`--perf-stats`); **Use the Mac's keyboard layouts in Desktop Mode** (on by default, see [Desktop Mode](desktop-mode.md#desktop-mode)) | full screen at startup; **Use the Mac's time zone and clock format** (on by default; see [Building and running](building.md#building-and-running)) |
-| Display | guest follows window size; Apple's Metal Performance HUD in the upper-right corner of the window (Ctrl+Cmd+P, View → Show Metal Performance HUD); **MetalFX super resolution** (off by default): Apple's MetalFX spatial upscaler scales the guest picture to the window's pixel size whenever the window has more pixels than the guest (2× on Retina screens, scaled or fullscreen windows) instead of linear / nearest scaling; it runs on the guest frame in the launcher, so it works for every game and the Steam UI | physical size source (auto from display / DPI / mm — `--dpi`, `--display-mm`), refresh rate (`--refresh`), window size (`--display`): standard 16:10, 16:9, 21:9 and 3:2 resolutions from 1280 × 800 (Steam Deck) to 3840 × 2560 (those that do not fit on the display are marked “larger than this screen”; the window is shrunk as before), “Fit to screen” (largest size for the display, recalculated on every launch), or “Custom…” (W × H fields); **Retina resolution** (optional, off by default): the guest display gets the screen's pixel density (window points × the screen's backing scale, taken at boot; the scale is lowered so no side exceeds 8192 px) at the same EDID physical size, so SteamOS scales its UI up to the same size with sharp text — but games draw 4× the pixels and each frame copy is 4× larger; recommended instead: Retina resolution off + MetalFX super resolution (a 2× upscale on Retina screens) |
-| Mouse | auto-capture in games; game list (name from `appmanifest_<appid>.acf`, Default/Auto/Off, remove) | — |
-| Controller | which physical controller (GameController) drives the virtual pad (first connected or selected), whether SteamOS gets a pad and what it appears as (`--no-gamepad`, `--pad`, see [Controllers](controllers.md#controllers)), whether a DualSense is passed through as itself, whether further controllers are players 2–4, swap A/B and X/Y, stick dead zone, live input test | — |
-| Sound | output device (System default follows macOS, or a specific CoreAudio device), volume/mute, Low/Normal/Safe buffer — via `krun_snd_set_*` (looked up with `dlsym`; with an older libkrun the fields are disabled with an explanation) | sound (`--no-sound`) |
-| Games | **Share game statistics** (off until you agree, see [Game statistics](privacy-and-updates.md#game-statistics)); known games and games with recorded sessions: per-game profiles (graphics, Vulkan driver, launch options; see below), sessions, play time, last session's FPS / 1% low / game memory / Vulkan driver, your optional rating (Runs well / Playable with issues / Starts, but unplayable / Does not start) and a per-game **Share** switch | profiles may require restarting Steam or the VM (see below) |
-| Advanced | — | vCPU (`--cpus`), RAM (`--mem`), SSH enable/disable + port (`--ssh-port`, `--no-ssh`) and generated password, network (`--no-net`), disk image (`--disk`), Create New Disk…, Steam client (`--steam-client`, see [Steam client](using.md#steam-client)), Vulkan driver (`--vulkan-driver`, see [Vulkan drivers](vulkan-drivers.md#vulkan-drivers)), Allow DXMT (D3D11 on the Mac's Metal), experimental (`--wmtr-lib`, `--no-wmtr`, see [Vulkan drivers](vulkan-drivers.md#vulkan-drivers)), shared folder + mount point in SteamOS + use as a Steam library (`--share`, `--share-mount`, `--no-share`, `--share-library`, `--no-share-library`, see [Shared folder](clipboard-and-shared-folder.md#shared-folder)) |
+Most changes take effect immediately. If a change needs the next VM start, the shared bar at the
+bottom offers **Restart VM to apply**: SteamOS shuts down cleanly and boots again with the new
+settings. Settings with special timing or risks still show their warnings. Command-line flags take
+precedence for that launch only; the affected control shows, for example, “overridden by command
+line (--cpus 6)”.
+
+| Sidebar | Settings |
+|---|---|
+| **My Games** | Recent games, ratings, engines, game statistics sharing, and [per-game profiles](#per-game-profiles). |
+| **For All Games → Display and Graphics** | **Display**, **3D**, and **Shaders**. |
+| **For All Games → Controls** | **Mouse** and **Controller**. |
+| **For All Games → Sound** | Output device, volume, mute, audio buffer, and whether SteamOS has sound. |
+| **System → SteamOS** | Disk image, shared folder, CPU and memory, Steam client, and reset. |
+| **System → Network and Streaming** | Network, LAN Remote Play, Moonlight, and SSH. |
+| **System → Launcher** | What closing the window does, background behavior, updates, Mac integration, clipboard, and indicators. |
+| **Help and Diagnostics** (bottom) | Problem reports, crash reports, the log, and Metal Performance HUD. |
+
+Use the arrows in the sidebar to show or hide the graphics and control pages. A grey GPTK option opens its settings and explains what is missing without changing the engine.
+
+## Display and Graphics
+
+### Display
+
+**Open in full screen** takes effect at the next VM start.
+
+Applies immediately: guest follows window size; **MetalFX super resolution** (off by default): Apple's MetalFX spatial upscaler scales the guest picture to the window's pixel size whenever the window has more pixels than the guest (2× on Retina screens, scaled or fullscreen windows) instead of linear / nearest scaling; it runs on the guest frame in the launcher, so it works for every game and the Steam UI.
+
+At the next VM start: physical size source (auto from display / DPI / mm — `--dpi`, `--display-mm`), refresh rate (`--refresh`), window size (`--display`): standard 16:10, 16:9, 21:9 and 3:2 resolutions from 1280 × 800 (Steam Deck) to 3840 × 2560 (those that do not fit on the display are marked “larger than this screen”; the window is scaled down), “Fit to screen” (largest size for the display, recalculated on every launch), or “Custom…” (W × H fields); **Retina resolution** (optional, off by default): the guest display gets the screen's pixel density (window points × the screen's backing scale, taken at boot; the scale is lowered so no side exceeds 8192 px) at the same EDID physical size, so SteamOS scales its UI up to the same size with sharp text — but games draw 4× the pixels and each frame copy is 4× larger; recommended instead: Retina resolution off + MetalFX super resolution (a 2× upscale on Retina screens).
+
+** Use the area behind the notch in full screen** (off by default) takes effect the next
+time you enter full screen. On a MacBook's built-in notched display, the window fills the whole
+screen: the notch hides part of the picture, and the picture covers the menu bar while the VM
+window has focus. Press Ctrl+Cmd+F to leave full screen. Split View and external displays are
+unchanged.
 
 With **Retina resolution** on, a fullscreen guest can use the full native resolution of 5K and
 6K displays (for example, 5120 × 2880 on Studio Display or 6016 × 3384 on Pro Display XDR at
@@ -41,22 +62,98 @@ timing, with no per-game setting. A 60 FPS game on a 120 Hz virtual display with
 fullscreen on an Adaptive-Sync display macOS also shows each frame when it arrives; a window is
 shown at the display's fixed refresh.
 
+#### MetalFX
+
+**Display → Frame generation** is off by default. Change it live for all engines, or choose **Default**, **On** or **Off** in a game’s settings. The choice does not grant DXMT or GPTK access or change Steam compatibility settings.
+
+MetalFX can insert a frame between consecutive frames of the focused game, HDR included (DXMT), on supported GPUs with macOS 26 or later. MoltenVK, KosmicKrisp and GPTK use the SteamOS picture; DXMT uses its own game layer. Generation pauses in Steam, on the desktop, in VR and during Moonlight capture. On a screen of 100 Hz or more the game is held to half the refresh rate (60 fps on 120 Hz), so that every generated frame has a refresh. A slower screen has no such limit: there generation works only while the game itself stays at half the rate or below (30 fps on 60 Hz). It also needs at least 8 fps.
+
+While a game runs, the line under the setting says whether generation works, and why not.
+
+Expect about half a frame of extra input lag and additional GPU load. Without game depth or motion vectors, fast motion and UI may show artifacts. The Metal HUD includes generated frames; game statistics do not.
+
+### 3D
+
+Choose the default 3D engine here. Changes to the default engine take effect at Steam start. 
+
+The [Vulkan driver](vulkan-drivers.md) (`--vulkan-driver`) and permissions for DXMT (`--wmtr-lib`, `--no-wmtr`) and GPTK (`--gptk`, `--no-gptk`) take effect at VM start.
+
+#### GPTK
+
+**Settings → Display and Graphics → 3D → GPTK → Allow GPTK** is experimental and off by default. Enable it only for a trusted VM:
+SteamOS can send graphics commands to a process running as your Mac user.
+
+1. Install Rosetta on the Mac and **Proton 11.0 (ARM64)** in SteamOS. Keep a local copy of
+   `D3DMetal.framework` from [Apple’s Game Porting Toolkit](https://developer.apple.com/games/game-porting-toolkit/).
+   The app includes the adapter, not Apple’s framework.
+2. Turn on **Allow GPTK**, select the framework and restart the VM. Use **Choose Framework…** if you move it.
+3. Back up local saves: GPTK uses a separate Proton prefix. For D3D11/12, choose **GPTK** in **Settings → My Games**. Use stock Proton for D3D10.
+
+To switch back, choose Vulkan and clear any forced tool in Steam. Turning GPTK off and restarting the VM also makes a saved
+selection use stock Proton and its original prefix. The same applies if the framework is missing or
+the tool could not be prepared at startup. `--gptk /path/to/D3DMetal.framework` and `--no-gptk`
+override the setting for one run.
+
+### Shaders
+
+KosmicKrisp compilation indicator and progress, cache size and usage. **Clear** removes shaders last used by one game. **Clear Shader Cache…** removes all entries. If the launcher reports a failure, retry after other launchers finish writing.
+
+**Compile shaders without stopping the game** takes effect at the next VM start.
+
+## Controls
+
+### Mouse
+
+Default mouse capture; per-game overrides in **My Games**.
+
+At the next VM start: **SteamOS cursor size**: Small (24 × 24 px), Medium (48 × 48 px), Default, Large, Extra large. The last three scale with the guest resolution. If Small or Medium is unavailable, SteamOS uses Default.
+
+### Controller
+
+Select a Mac controller under a player in **Mac → SteamOS**. Moving it to an occupied player swaps the two controllers. This lasts until disconnection or VM restart. **Restore automatic assignment** returns to the primary controller and connection order. Moonlight and direct HID slots are reserved. The SteamOS menu in each player card changes how that controller appears until it disconnects. Only a physical DualSense shows the passthrough checkbox. Use player 1 for direct passthrough.
+
+Applies immediately: which physical controller (GameController) drives the virtual pad (first connected or selected), whether SteamOS gets a pad and what it appears as (`--no-gamepad`, `--pad`, see [Controllers](controllers.md#controllers)), whether a DualSense is passed through as itself, whether further controllers are players 2–4, swap A/B and X/Y, stick dead zone, live input test.
+
+## Sound
+
+Applies immediately: output device (System default follows macOS, or a specific CoreAudio device), volume/mute, Low/Normal/Safe buffer — via `krun_snd_control_set_*` (looked up with `dlsym`; builds without these controls disable the fields and explain why).
+
+**SteamOS audio device** (`--no-sound` to disable) takes effect at the next VM start.
+
+## SteamOS
+
+Choose the disk image (`--disk`), create a disk or change the [Steam client](using.md#steam-client)
+(`--steam-client`) for the next VM start. Set up a [shared folder](clipboard-and-shared-folder.md#shared-folder)
+and optionally use it as a Steam library. Use **CPU and memory** to change the CPU count
+(`--cpus`) and VM memory (`--mem`) or see the graphics and macOS memory budgets. **Reset All
+Settings…** returns launcher settings to defaults without deleting the disk image.
+
 **VM RAM and graphics share the Mac's memory.** Automatic VM RAM is half of physical RAM
 (4–16 GiB). On every boot the launcher also reserves at least 3 GiB, or a quarter of host RAM,
 for macOS, other apps and driver overhead; the remainder is the GPU budget (256 MiB–16 GiB,
 rounded down to 256 MiB). For a 16 GiB Mac this is 8 GiB VM + 4 GiB GPU + 4 GiB reserve;
-a custom 9 GiB VM leaves 3 GiB for graphics. Settings → Advanced shows both allowances
+a custom 9 GiB VM leaves 3 GiB for graphics. Settings → SteamOS shows both allowances
 and warns when custom VM memory leaves less than 2 GiB for graphics or exceeds the total.
 Both KosmicKrisp and MoltenVK advertise this budget through Venus's device-local heap and,
 when enabled, `VK_EXT_memory_budget`; zink's GL memory queries and DXVK/vkd3d therefore see
 the same smaller heap instead of the entire Mac's unified RAM (STEAMAC-S).
-`steamac.gpu_mib=` also updates Steam's VRAM-report layer. This guides games' texture budgets;
-it is not a hard allocation cap and cannot prevent every OOM if a game ignores it or other
-Mac apps consume the reserve. Lower VM RAM or texture settings in that case.
+`steamac.gpu_mib=` also updates Steam's VRAM-report layer. This guides games' texture budgets,
+and a game may go past it. When all programs in SteamOS together hold three quarters of the memory
+macOS recommends for graphics (or the budget, if that is larger), further allocations fail with
+`VK_ERROR_OUT_OF_DEVICE_MEMORY`: the game that asks gets the error, instead of macOS dropping the
+graphics of every program, Steam included. `launcher.log` names the program and its total from
+4 GiB on. Lower the texture settings or VM RAM in that case.
 For a throwaway-VM check, `--cmdline '… steamac.gpu_mib=3072'` overrides both host and guest
 reporting; `host/virglrenderer/test/memory_budget.c` queries heaps/budgets and fills real GPU
 buffers up to the advertised heap (run with `VN_DEBUG=mem_budget` to expose the budget extension;
 Venus leaves it disabled by default). Never run the allocation test on the developer's disk.
+
+**When SteamOS itself runs out of memory, it closes the game.** If Steam and the screen keep
+waiting for memory for about 10 seconds and the compressed swap is at least 90% full, SteamOS ends
+the largest game instead of standing still for minutes; Steam keeps running. A game that is short of
+memory while SteamOS still responds is left alone. In Desktop Mode without a game it ends the
+largest program, but not Steam or Plasma. `launcher.log` then has a line starting with `steamac:
+SteamOS stands still for lack of memory`. Give the VM more RAM if a game closes this way.
 
 **RAM that SteamOS frees goes back to macOS.** SteamOS reports the memory it frees (after a game
 closes, for example) through free page reporting, and the launcher swaps those 2 MiB blocks for
@@ -72,9 +169,22 @@ every 2 minutes; it also asks 15 s after the last game quits if the Mac is still
 SteamOS checks again that no game is running before it drops anything. `--no-memory-reclaim` turns
 this off.
 
+While the Mac is short of memory, the launcher pauses background shader pre-compilation for
+installed games and limits how many shaders KosmicKrisp compiles at once. Both return to normal
+automatically. This also applies with `--no-memory-reclaim`.
+
+After an update of the launcher, shaders of installed games are compiled again in the background,
+those of the games played last first. A game started before that is finished has its own compiled
+while it loads.
+
+**When the Mac's own disk runs full, SteamOS gets write errors**, and saves or downloads can be lost.
+The launcher shows a card when less than 5 GB are left on the disk that holds SteamOS, and again when
+less than 1 GB is left, also while SteamOS starts. It counts space macOS can free by itself as free.
+
 **More room for games:** free space on the Mac is not automatically free space inside SteamOS.
-The home capacity is fixed when a disk is created. **Settings → Advanced → Grow Disk…** increases
-it without recreating the disk or deleting games (grow only, up to 4096 GiB). For the running disk,
+The home capacity is fixed when a disk is created. **Settings → SteamOS → Grow Disk…** increases
+it without recreating the disk or deleting games (grow only, up to 4096 GiB). If Steam cannot start
+because that space has run out, the launcher says so and offers the same dialog. For the running disk,
 **Grow and Restart** shuts SteamOS down normally, takes the disk's exclusive lock while the VM is
 stopped, enlarges the image, then boots again. SteamOS grows the last home partition with
 `systemd-repart`, then its ext4 filesystem with `x-systemd.growfs`, before using it. Other launchers
@@ -83,7 +193,7 @@ only as SteamOS writes; exFAT allocates the full added capacity immediately, so 
 free space first. Terminal, with SteamOS stopped:
 `work/out/steamac-vm --grow-disk /path/to/steamos.img --home-gib 128`.
 
-**Less capacity (Shrink Disk):** **Settings → Advanced → Shrink Disk…** lowers home capacity when
+**Less capacity (Shrink Disk):** **Settings → SteamOS → Shrink Disk…** lowers home capacity when
 used data still fits (the 1 GiB margin is only a pre-check; `resize2fs` has the last word). With
 SteamOS stopped, or after it has shut down for **Shrink and Restart**, a one-shot boot with
 `steamac.shrink-home=N` + `steamac.slot=stop` runs `e2fsck` and `resize2fs` from the rootfs on
@@ -99,7 +209,7 @@ does not start SteamOS. Terminal (clean filesystem already fits, VM stopped):
 
 **Reclaim space on the Mac:** after uninstalling games (or after a large Grow), the sparse
 `steamos.img` can stay large on disk even though SteamOS no longer needs those blocks.
-**Settings → Advanced → Reclaim Disk Space…** (SteamOS running) asks the guest to `fstrim`
+**Settings → SteamOS → Reclaim Disk Space…** (SteamOS running) asks the guest to `fstrim`
 `/home` (and `/var` when mounted); virtio-blk DISCARD punches holes in the Mac image. Capacity
 is unchanged — allocated size can drop **only when the image is on APFS**. HFS+ and exFAT cannot
 reclaim space this way; the launcher checks the volume before starting. APFS clones and snapshots
@@ -107,34 +217,89 @@ may retain the freed blocks, so the Mac's free space need not increase by the sa
 Shrink Disk changes capacity; Reclaim only punches holes.
 
 For tests: `STEAMAC_DEFAULTS_DOMAIN=<domain>` substitutes the settings domain; `--selftest-settings
---selftest-out DIR` opens the window without a VM and writes a PNG of each tab; `--control-fifo` has
+--selftest-out DIR` opens the window without a VM and writes a PNG of each settings page; `--control-fifo` has
 `settings TAB`, `settings-dump PNG`, `set KEY VALUE` (as from the window), `restart`.
 
-### Per-game profiles
+## Network and Streaming
 
-**Settings → Games** stores a profile per Steam app id, separately from mouse auto-capture:
-**Graphics** — Default (= Vulkan) / Vulkan / DXMT; **Vulkan driver** — Default (the global driver) /
-KosmicKrisp / MoltenVK (only available drivers are offered); **Launch options** — space-separated
+**Network** (`--no-net` to disable) controls SteamOS networking, including SSH, and takes effect at
+VM start. **LAN Remote Play** takes effect at VM start; **Enable Moonlight streaming** takes effect
+immediately in a running windowed VM. See [Streaming](streaming.md) for pairing, LAN access, ports
+and security precautions.
+
+Switch on **Enable SSH** to show the port and login details. The switch and port apply at the next VM start (`--ssh-port`, `--no-ssh`). The
+section shows the login, generated password and connection command for the next-start disk when
+available. The password can be revealed, copied or regenerated; a new password applies at the
+next VM start. With SSH off, the Mac port is closed and the SSH server in SteamOS is disabled.
+
+## Launcher
+
+**When closing the window** chooses between shutting down SteamOS and [suspending it](suspend-and-sleep.md).
+In the background, **Mute sound** (on by default) fades audio out briefly and restores it when you
+return. **Pause the game** (off by default) freezes only the focused game; Steam, downloads and
+updates continue. Online games may disconnect. Click the paused window to resume the game;
+the click is not passed to SteamOS.
+
+This section also contains the boot and shutdown overlay, the GPU-idle indicator, the
+[startup update check](privacy-and-updates.md#update-check), [clipboard sharing](clipboard-and-shared-folder.md#clipboard),
+and Mac integration. Keyboard layouts in [Desktop Mode](desktop-mode.md#desktop-mode) sync immediately;
+the Mac's time zone and clock format are picked up at the next VM start.
+
+## Help and Diagnostics
+
+Use **Report a Problem…** to [send a problem report](report-a-problem.md), even with
+[crash reports](privacy-and-updates.md#crash-reports-sentry) off. This section also shows the log
+path. **Log frame-pacing statistics** (`--perf-stats`) records guest display timing, not game FPS,
+without the HUD.
+
+**Metal Performance HUD** (also Ctrl+Cmd+P or **View → Show Metal Performance HUD**) shows FPS,
+frame intervals, GPU time and memory at the top right of the VM window. It shows the Mac's drawable
+size, which can differ from the game's rendering resolution. Enabling it requires confirmation and
+starts at the next VM boot. Turning it off hides it immediately; restart to unload the library.
+Apple's HUD has crashed the VM with MoltenVK and KosmicKrisp, even when hidden. If a macOS crash
+report shows the HUD on the crashing thread, the launcher disables it for subsequent boots. Crash
+reports record the requested and effective HUD state, library injection and driver.
+
+## Per-game profiles
+
+In **Settings → My Games**, search the recent-games table by title or Steam App ID. The most recently played games appear first. Click a game title to open its card. The table also lets you choose the engine and rate the game. The card brings together the
+latest session's FPS and 1% low when recorded, other session details, the engine and recommendation,
+ratings and sharing, mouse capture (Default/Auto/Off), and shader cache usage. Under **Advanced**,
+find **Launch options**. Resetting the profile forgets the saved name and options,
+not sessions, rating, sharing or shaders. Clear the game's shaders separately.
+
+Drag the icon beside the game title between apps in the Dock, or to the desktop or a Finder folder.
+Click the shortcut in the Dock or double-click it in Finder. FX Steam Launcher starts or resumes SteamOS if needed and asks Steam
+to launch the game with its current settings. If Steam has no cached artwork, the icon shows initials.
+
+**Launch options** are space-separated
 `NAME=value` words placed before `%command%`, not arbitrary shell commands. The whole string is
 limited to 256 characters. Names use the prefixes `VKD3D_`, `DXVK_`, `PROTON_`, `WINE_`, `MESA_`,
 `RADV_`, `VK_`, `DXMT_`, `MTL_`, `STEAMAC_`, followed by zero or more `[A-Z0-9_]` characters;
 values match `[A-Za-z0-9_.,:;+-]*` (empty is allowed). Assignments are sorted by name; the last
 duplicate name wins. Invalid input stays visible with an error and is not saved or sent. An empty field
-means the profile adds no overrides (the field no longer shows a `VKD3D_CONFIG=dxr` example that looked
-like a forced value, STEAMAC-8X). The Metal Performance HUD shows the Mac's drawable size, which can
-differ from the game's rendering resolution.
+means the profile adds no overrides.
 
-Opening **Settings → Games** does not fetch recommendations. Clicking **Get Recommendation** or
+Expand **Statistics sharing** under **My Games** to find **Share game statistics**. It is off until you agree; see [Game statistics](privacy-and-updates.md#game-statistics). At launch the launcher requests a recommendation only if **Share game statistics** and the game’s **Share** switch are both on. It sends the Steam App ID and the same Mac hardware limits as a manual lookup.
+With **Auto**, the table shows the selected engine. Hover over the stars to read the ratings; click the selected star again to clear your rating. Automatic graphics changes are saved after the game exits, not applied to the running game.
+
+**My FPS** shows the game’s average FPS per engine across saved sessions with measurements, excluding generated frames. It works with sharing off. A dash means no measurements.
+
+Player statistics in a game’s details compare Macs with your exact chip to all Macs, including yours if reported. FPS and 1% low are means across sessions with measurements, not averages of configuration medians. Launch success is the share of sessions that opened a game window. Ratings use a four-star scale; the count in parentheses is the number of votes.
+
+Choose a metric to compare engines for your chip and all Macs. A dash means no data. With **Auto** checked, the radio button marks the engine available on this boot. Select a row to choose an engine manually.
+
+Opening **Settings → My Games** does not fetch recommendations. Clicking **Get Recommendation** or
 **Retry** sends the game's Steam App ID and this Mac's RAM, GPU core count and performance core
-count to the statistics service, regardless of the **Share game statistics** setting. The service
+count to the statistics service. If sharing is off for this game or all games, the launcher asks for confirmation first. The service
 uses those **My Mac** limits to find profiles from Macs no more powerful than this one and ranks
 them by `(runs well + 0.5 × playable with issues) / all ratings`, then higher launch success and fewer
 early exits; at least two distinct installs are required (details in [Game statistics](privacy-and-updates.md#game-statistics)).
-A matching profile is shown as **Recommended: … — Apply**. Only **Apply** changes the profile.
+When a recommendation includes launch options, **Review launch options** opens **Advanced** to show them without applying them. You can refresh an existing recommendation.
 
-DXMT requires **Settings → Advanced → Allow DXMT (D3D11 on the Mac's Metal)** and a VM boot with
-that permission. While it is off, a DXMT profile is shown as not in effect and offers **Allow DXMT…**
-with the existing security warning; it cannot select a DXMT compatibility tool on a Vulkan-only boot.
+**Auto** uses the saved recommended engine and Vulkan driver unless overridden, falling back to Vulkan without a recommendation. **Apply** next to the engine only changes graphics. To replace launch options, click **Apply** next to the options under **Advanced**.
+
+Use the gear beside the engine in the game card or open **Settings → Display and Graphics → 3D** to configure it. DXMT and GPTK require explicit VM-wide permission and a VM restart. Steam compatibility overrides win. At launch a card shows the engine reported by the running tool, including the driver for Vulkan.
 The Vulkan driver is selected **per VM boot**, not per process. When a game starts or gains focus
 with another profile driver, the launcher offers to restart the VM with that driver and relaunch
 the game once Steam is ready. This one-shot override does not change the global driver setting.
@@ -149,11 +314,39 @@ and `driver` stays host-side. The guest atomically persists it in
 ExecStartPre waits up to 5 s for this boot's synchronization, then snapshots the latest available
 set (using the persisted file on timeout). Guest → host: `profiles-ok <sha256 of JSON> applied|pending`;
 `pending` means Steam is running with a different applied set and the launcher offers **Restart Steam**
-or **Later**. `game-gfx <appid> dxmt|vulkan` follows `game-proton` and describes the actual Proton
-graphics path, detected from its `.steamac-dxmt` marker rather than the boot permission.
+or **Later**. `game-gfx <appid> dxmt|vulkan|gptk` follows `game-proton`. The agent identifies
+GPTK by the running game's D3DMetal prefix and DXMT by Proton's `.steamac-dxmt` marker.
+Enabling a backend in Settings alone does not count as using it.
 Unknown verbs remain ignored so old/new host/guest combinations work.
 
 On Steam start, profile launch words override `steam-title-defaults`' built-in entry; with no
 profile `env`, Dragon's Dogma 2 retains its Venus-feature-gated default. Ownership is unchanged:
 a later user edit in Steam wins; replacing or removing steamac-owned words does not accumulate
 old assignments, and removal restores the previous launch options.
+
+### Mac compatibility badge
+
+A game's page in **Settings → My Games** shows a badge next to its name: **Runs well** (green),
+**Known issues** (yellow), **Unplayable / won't start** (red) or **Not rated yet** (outlined).
+Hovering it says which ratings it comes from. It uses only ratings, from two sources:
+
+- **Your rating on this Mac**, stored in `game-stats.json`: the badge works offline and with
+  **Share game statistics** off.
+- **Ratings from Macs like yours or smaller**, which come with the game's recommendation (see above):
+  the same answer has its rating counts within the **My Mac** limits. Nothing is fetched for the badge
+  on its own, and the counts are forgotten when the launcher quits.
+
+The rule (`MacCompatibility.swift`, checked by `--selftest-settings`):
+
+1. Your own rating decides, whatever others report.
+2. Without one, any community rating (the service keeps one per installation and game): the verdict
+   the [statistics page](https://fxgl.github.io/steamac/games.html) shows with the same **My Mac**
+   limits. That is the rating most players gave; a tie goes to the earlier of *runs well*, *playable
+   with issues*, *unplayable*, *does not start*.
+3. Otherwise: **Not rated yet**. Sessions alone never colour the badge: a window appearing does not
+   show that a game plays, and a run without one can be a quit before it appeared.
+
+*Unplayable* and *does not start* are both red.
+
+The badge never changes a profile or any setting and appears only in the launcher; SteamOS and
+Steam's own interface are unchanged.

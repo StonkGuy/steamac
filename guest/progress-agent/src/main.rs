@@ -9,6 +9,8 @@
 //!   stage <id> <percent> <text>   ids: session steam-check steam-download
 //!                                 steam-install steam-start; percent -1 = indeterminate
 //!   log <text>                    detail line ("583 / 662 MB · 12.4 MB/s")
+//!   home-full <free_mib> <total_mib>   before `ready`, once: steam.service failed for good and
+//!                                 /home has no room for Steam (steamfail.rs)
 //!   ready                         Steam UI (Desktop Mode: the desktop) is on screen
 //!   shutdown <poweroff|reboot>    session torn down by a system shutdown
 //!   game-size <w>x<h>             size of the focused game's window (after `focus game`, and
@@ -16,6 +18,8 @@
 //!                                 when "Upscale lower game resolutions" is on (focus.rs)
 //!   game <appid> <name>           display name from the appmanifest, once per app id and
 //!                                 boot, after its first `game-start` or `focus game`
+//!   game-icon <appid> <base64>    local Steam cache art (JPEG or PNG, up to 256 KiB raw);
+//!                                 only sent if found
 //!   focus steam [<w>x<h>] | focus game <appid> [<w>x<h>] | focus desktop [<w>x<h>]
 //!                                 gamescope's focused app (GAMESCOPE_FOCUSED_APP; 0 and
 //!                                 769 = Steam UI) and the size of the surface the cursor
@@ -24,6 +28,10 @@
 //!                                 window of that size, bare `focus desktop` = the session
 //!                                 ended without a system shutdown
 //!   alive <uptime_ms> <loadavg1>  heartbeat, once a second from agent start
+//!   memory-stats free=N available=N cached=N anon=N swap=N swap-total=N stall=N
+//!                                 first heartbeat and every 10 s thereafter: MiB from
+//!                                 /proc/meminfo; stall = percent of the last 10 s Steam and
+//!                                 gamescope waited for memory (session.slice PSI, full)
 //!   logs-begin / logs / logs-end / logs-failed   log bundle answering the
 //!                                 host's `collect-logs <id>` (collect.rs; the
 //!                                 launcher's Report a Problem)
@@ -34,11 +42,11 @@
 //!                                 memory and MemTotal - MemAvailable, both in KiB
 //!   game-proton <appid> <version>  once per run when compatdata version is readable:
 //!                                 first token of the first line, printable ASCII, <= 64 chars
-//!   game-gfx <appid> dxmt|vulkan  immediately after game-proton, from that Proton's DXMT marker
+//!   game-gfx <appid> dxmt|vulkan|gptk  immediately after game-proton, from the running tool
 //!   profiles-ok <sha256> applied|pending  exact received JSON digest; pending needs a Steam restart
 //!   game-exit <appid>             last Steam scope disappeared (games.rs);
 //!                                 app ids 0 and 769 are excluded from per-game statistics
-//!   cursor-ready                  port opened; host resends its cursor-track policy
+//!   cursor-ready                  port opened; host resends cursor and memory pressure policies
 //!   cursor 0|1                    the focused game's cursor visible (cursor.rs; DXMT path overlay)
 //!   cursor-image <w> <h> <xhot> <yhot> <base64>   the X cursor bitmap (BGRA), on change
 //!   cursor-pos <x> <y> <win_w> <win_h>           its position in the focused game's X window
@@ -49,11 +57,14 @@
 //! `compact-disk <id>` (compact.rs: root fstrim via fx-compact-disk.service so
 //! the Mac's sparse steamos.img reclaims SSD space); `reclaim-memory <id>`
 //! (compact.rs: root drop_caches + compact_memory via fx-reclaim-memory.service so
-//! free page reporting gives the freed RAM back to the Mac); `freeze-game <appid>` /
+//! free page reporting gives the freed RAM back to the Mac); `memory-pressure
+//! warning|critical|normal` (memory.rs: pause shader replay on a renewable 35 s lease,
+//! independent of reclaim); `freeze-game <appid>` /
 //! `thaw-game` / `still-background` (freeze.rs: pause the focused game while the
 //! launcher is in the background); `profiles <base64-json>`, `launch <appid>`,
-//! `restart-steam` (profiles.rs: serialized background worker);
+//! `restart-steam`, `game-icon <appid>` (profiles.rs: serialized background worker);
 //! `launch-vr <appid>` (launchvr.rs: start a game in its Steam VR launch mode);
+//! `fps-limit <n>` (focus.rs: gamescope's limiter while the launcher generates frames, 0 = off);
 //! `keyboard-layout <index> <layout[(variant)]>...` (keyboard.rs: latest-only worker);
 //! `cursor-track 1|0` enables/disables cursor X work (default off); enable also
 //! resynchronizes the full snapshot after the host/agent connection restarts.
@@ -83,7 +94,7 @@
 //!                             (a regular file, FIFO or another char device)
 //!   FX_PROGRESS_STEAM_LOG=<path>  bootstrapper log to follow
 //!   FX_PROGRESS_FORCE=1       ignore the once-per-boot `ready` marker
-//!   FX_PROGRESS_STEAM_ROOT=<dir>  Steam root for appmanifest / compatdata lookup and
+//!   FX_PROGRESS_STEAM_ROOT=<dir>  Steam root for appmanifest, compatdata, artwork and
 //!                             bootstrapper language files (default ~/.local/share/Steam)
 //!   FX_PROGRESS_CGROUP_ROOT=<dir>  override the user manager cgroup for game tracking
 //!                             and freezing (default discovered from /proc/self/cgroup)
@@ -119,16 +130,21 @@ mod pad;
 mod port;
 mod shutdown;
 mod sleep;
+mod steamfail;
 mod steamlog;
 mod steamstrings;
 mod ui;
 mod uhid;
 mod freeze;
+mod game_icon;
 mod games;
 mod launchvr;
+mod guard;
 mod profiles;
 mod keyboard;
 mod throttle;
+mod memory;
+mod replay;
 
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, Instant};
@@ -340,7 +356,7 @@ fn ready_marker() -> String {
 
 /// Host -> guest requests on the port: `<command> [args]`, one per line,
 /// never blocking (each handler only starts work or answers right away).
-fn serve_host(port: &mut Port, collector: &mut collect::Collector, freezer: &mut freeze::Freezer, focus: &focus::Focus,
+fn serve_host(port: &mut Port, collector: &mut collect::Collector, freezer: &mut freeze::Freezer, focus: &mut focus::Focus,
               profiles: &profiles::Requests, compact: &compact::Compact, cursor: &mut cursor::Cursor, games: &games::Games) {
     for line in port.read_lines() {
         let line = line.trim();
@@ -354,7 +370,8 @@ fn serve_host(port: &mut Port, collector: &mut collect::Collector, freezer: &mut
         match cmd {
             "collect-logs" => collector.request(arg, port, games.diagnostic_appid()),
             "compact-disk" | "reclaim-memory" => compact.request(cmd, arg),
-            "profiles" | "launch" | "restart-steam" => profiles.request(cmd, arg),
+            "memory-pressure" => memory::pressure(arg),
+            "profiles" | "launch" | "restart-steam" | "game-icon" => profiles.request(cmd, arg),
             "freeze-game" => match arg.parse::<u32>() {
                 // Only the game that has the focus (the host may be a step behind).
                 Ok(id) if focus.game() == Some(id) => freezer.freeze(id),
@@ -368,6 +385,10 @@ fn serve_host(port: &mut Port, collector: &mut collect::Collector, freezer: &mut
             },
             "list-vr-apps" => port.send(&appname::vr_apps_line()),
             "still-background" => freezer.keepalive(),
+            "fps-limit" => match arg.parse::<u32>() {
+                Ok(fps) if fps <= 1000 => focus.set_limit(fps),
+                _ => eprintln!("fx-progress: fps-limit: bad value {arg:?}"),
+            },
             "keyboard-layout" => keyboard::request(arg),
             "" => {}
             _ => eprintln!("fx-progress: ignoring unknown host request {cmd:?}"),
@@ -384,7 +405,7 @@ fn serve_host(port: &mut Port, collector: &mut collect::Collector, freezer: &mut
 fn report_boot(
     rep: &mut Reporter,
     focus: &mut focus::Focus,
-    heartbeat: Option<&alive::Heartbeat>,
+    mut heartbeat: Option<&mut alive::Heartbeat>,
     collector: &mut collect::Collector,
     freezer: &mut freeze::Freezer,
     games: &mut games::Games,
@@ -399,6 +420,7 @@ fn report_boot(
         .unwrap_or_else(|_| format!("{home}/.local/share/Steam/logs/bootstrap_log.txt"));
     // 5 s margin: the guest clock is set from the RTC before Steam writes.
     let mut tail = steamlog::Tailer::new(log_path, boot_time() - 5);
+    let mut steam_failure = steamfail::SteamFailure::new(&home);
 
     rep.stage(Stage::Session, 100, "Session started");
     rep.stage(Stage::Check, -1, "Starting Steam client");
@@ -447,12 +469,13 @@ fn report_boot(
                 UiState::NoWindow | UiState::NoDisplay => on_screen_since = None,
             }
         }
+        steam_failure.pump(now, &mut rep.port);
         rep.port.flush();
         serve_host(&mut rep.port, collector, freezer, focus, profiles, compact, cursor, games);
         collector.pump(&mut rep.port);
         focus.pump(&mut rep.port, false, names);
         cursor.pump(&mut rep.port);
-        if let Some(hb) = heartbeat {
+        if let Some(hb) = heartbeat.as_deref_mut() {
             if hb.pump(&mut rep.port) {
                 games.pump(Instant::now(), &mut rep.port, names);
             }
@@ -464,7 +487,7 @@ fn report_boot(
         let mut pfds = Vec::with_capacity(8);
         pfds.extend_from_slice(&[
             libc::pollfd { fd: focus.fd().unwrap_or(-1), events: libc::POLLIN, revents: 0 },
-            libc::pollfd { fd: heartbeat.map_or(-1, |h| h.fd()), events: libc::POLLIN, revents: 0 },
+            libc::pollfd { fd: heartbeat.as_ref().map_or(-1, |h| h.fd()), events: libc::POLLIN, revents: 0 },
             libc::pollfd { fd: rep.port.read_fd().unwrap_or(-1), events: libc::POLLIN, revents: 0 },
             libc::pollfd { fd: collector.wake_fd(), events: libc::POLLIN, revents: 0 },
             libc::pollfd { fd: profiles.wake_fd(), events: libc::POLLIN, revents: 0 },
@@ -502,6 +525,20 @@ fn main() {
         Some("pad") => std::process::exit(pad::run()),
         Some("clipboard") => std::process::exit(clipboard::run()),
         Some("collect") => std::process::exit(collect::run_cli()),
+        Some("memory-guard") => {
+            if let Err(e) = guard::run() {
+                eprintln!("fx-progress: memory guard: {e}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        Some("replay-memory") => {
+            if let Err(e) = replay::run() {
+                eprintln!("fx-progress: cannot isolate Steam shader replay: {e}");
+                std::process::exit(1);
+            }
+            return;
+        }
         _ => {}
     }
     let port_path = std::env::var("FX_PROGRESS_PORT").unwrap_or_else(|_| DEFAULT_PORT.into());
@@ -513,7 +550,7 @@ fn main() {
             return;
         }
     };
-    // Old hosts ignore this; new hosts resend their current cursor-track policy.
+    // Old hosts ignore this; new hosts resend their cursor and memory pressure policies.
     port.send_quiet("cursor-ready");
     alive::beat(&mut port);
     install_signals();
@@ -533,7 +570,7 @@ fn main() {
     // Desktop Mode: Plasma instead of Steam in this gamescope session (focus.rs).
     let desktop = std::env::var("GAMESCOPE_SESSION_TARGET").is_ok_and(|t| t == "plasma-session.target");
     let mut focus = focus::Focus::new(desktop);
-    let heartbeat = alive::Heartbeat::new();
+    let mut heartbeat = alive::Heartbeat::new();
     let mut collector = collect::Collector::new();
     let mut freezer = freeze::Freezer::new();
     let mut games = games::Games::new();
@@ -558,7 +595,7 @@ fn main() {
         rep.stage(Stage::Session, 100, "Session started");
         desktop_ready_pending = true;
     } else {
-        report_boot(&mut rep, &mut focus, heartbeat.as_ref(), &mut collector, &mut freezer, &mut games, &mut names, &profiles, &compact, &mut cursor_state, &mut ui);
+        report_boot(&mut rep, &mut focus, heartbeat.as_mut(), &mut collector, &mut freezer, &mut games, &mut names, &profiles, &compact, &mut cursor_state, &mut ui);
     }
     // Once after `ready` (or at agent start on a later session): current focus.
     focus.pump(&mut rep.port, true, &mut names);
@@ -585,7 +622,7 @@ fn main() {
         let mut pfds = Vec::with_capacity(8);
         while !terminated() {
             rep.port.flush();
-            serve_host(&mut rep.port, &mut collector, &mut freezer, &focus, &profiles, &compact, &mut cursor_state, &games);
+            serve_host(&mut rep.port, &mut collector, &mut freezer, &mut focus, &profiles, &compact, &mut cursor_state, &games);
             collector.pump(&mut rep.port);
             focus.pump(&mut rep.port, false, &mut names);
             let cur_game = focus.game();
@@ -606,7 +643,7 @@ fn main() {
                 eprintln!("fx-progress: ready: desktop on screen");
                 let _ = std::fs::write(ready_marker(), boot_id());
             }
-            if let Some(hb) = heartbeat.as_ref() {
+            if let Some(hb) = heartbeat.as_mut() {
                 if hb.pump(&mut rep.port) {
                     games.pump(Instant::now(), &mut rep.port, &mut names);
                     if cur_game.is_some() && last_throttle_rescan.elapsed() >= THROTTLE_RESCAN {

@@ -188,20 +188,12 @@ enum ShaderStore {
         currentSymbols()?.setBudget?(UInt64(max(1, gib)) << 30)
     }
 
-    @discardableResult
-    static func clear() -> Bool {
-        guard let fn = currentSymbols()?.clear else { return false }
-        let ok = fn() == 0
-        log(ok ? "shader store: cleared" : "shader store: clear failed")
-        return ok
-    }
-
-    /// Removes the entries a game used last (0: those used outside a game)
-    @discardableResult
-    static func clear(app: Int) -> Bool {
-        guard let fn = currentSymbols()?.clearApp else { return false }
-        let ok = fn(UInt32(clamping: app)) == 0
-        log(ok ? "shader store: cleared the shaders of app \(app)" : "shader store: failed to clear app \(app)")
+    /// nil clears everything. App 0 owns shaders last used outside a game.
+    static func clear(app: Int?) -> Bool {
+        guard let symbols = currentSymbols() else { return false }
+        let ok = app.map { symbols.clearApp?(UInt32(clamping: $0)) == 0 } ?? (symbols.clear?() == 0)
+        let scope = app.map { "shaders for app \($0)" } ?? "all shaders"
+        log("shader store: \(ok ? "cleared" : "failed to clear") \(scope)")
         return ok
     }
 
@@ -288,16 +280,12 @@ enum ShaderStore {
             var stats: @Sendable () -> Stats
             var usageByApp: @Sendable () -> [(app: Int, usage: Usage)]
             var usageByNamespace: @Sendable () -> [(namespace: String, usage: Usage)]
-            var clear: @Sendable () -> Bool
-            var clearApp: @Sendable (Int) -> Bool
             var setBudget: @Sendable (Int) -> Void
 
             static let live = Backend(
                 stats: { ShaderStore.stats() },
                 usageByApp: { ShaderStore.usageByApp() },
                 usageByNamespace: { ShaderStore.usageByNamespace() },
-                clear: { ShaderStore.clear() },
-                clearApp: { ShaderStore.clear(app: $0) },
                 setBudget: { ShaderStore.setBudget(gib: $0); ShaderStore.flushQuiet() }
             )
         }
@@ -305,7 +293,6 @@ enum ShaderStore {
         @Published private(set) var stats = Stats()
         @Published private(set) var apps: [(app: Int, usage: Usage)] = []
         @Published private(set) var paths: [(namespace: String, usage: Usage)] = []
-        @Published private(set) var isMutating = false
 
         private let backend: Backend
         private let queue = DispatchQueue(label: "steamac.shader-store.ui", qos: .utility)
@@ -351,14 +338,6 @@ enum ShaderStore {
             refreshPending = false
         }
 
-        func clear() {
-            mutate { _ = $0.clear() }
-        }
-
-        func clear(app: Int) {
-            mutate { _ = $0.clearApp(app) }
-        }
-
         func setBudget(gib: Int) {
             mutate { $0.setBudget(gib) }
         }
@@ -367,7 +346,6 @@ enum ShaderStore {
             generation &+= 1
             let gen = generation
             refreshPending = false
-            isMutating = true
             let backend = self.backend
             queue.async { [weak self] in
                 work(backend)
@@ -375,7 +353,6 @@ enum ShaderStore {
                 Task { @MainActor [weak self] in
                     guard let self else { return }
                     if gen == self.generation {
-                        self.isMutating = false
                         self.stats = snapshot.0
                         self.apps = snapshot.1
                         self.paths = snapshot.2

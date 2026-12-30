@@ -74,6 +74,9 @@ enum OverlaySelfTest {
                     + "stage steam-download 37 Downloading Steam update\nlog 245 / 662 MB · 12.4 MB/s\n", wait: 0.8) { p, _ in
                 p.state.stageId == "steam-download" && near(p.state.fraction, 0.40 + 0.45 * 0.37)
                     && p.state.detail == "245 / 662 MB · 12.4 MB/s" ? nil : "expected download 56.65%, got \(p.state)" },
+            Step(name: "04b-home-full", console: "", guest: "home-full 0 64000\n", wait: 0.6) { p, ov in
+                p.state.stageId == "home-full" && !p.state.indeterminate && ov.shown
+                    && ov.currentTitle == String(localized: "The SteamOS disk is full") ? nil : "expected the full disk, got \(p.state)" },
             Step(name: "05-starting", console: "", guest: "stage steam-install 100 Installing\nstage steam-start -1 Starting Steam\n",
                  wait: 0.9) { p, _ in
                 p.state.stageId == "steam-start" && p.state.indeterminate && near(p.state.fraction, 0.95)
@@ -100,17 +103,16 @@ enum OverlaySelfTest {
 
         let driver = Thread {
             // Guest picture behind the overlay (quadrants), through the real display vtable.
-            let cb = display.makeCBackend()
-            var inst: UnsafeMutableRawPointer?
-            _ = cb.create!(&inst, cb.create_userdata, nil)
-            let fb = cb.vtable.basic_framebuffer
-            let fmt = UInt32(KRUN_DISPLAY_FORMAT_B8G8R8X8_UNORM)
-            _ = fb.configure_scanout!(inst, 0, UInt32(W), UInt32(H), UInt32(W), UInt32(H), fmt)
-            var ptr: UnsafeMutablePointer<UInt8>?
-            var size = 0
-            let id = fb.alloc_frame!(inst, 0, &ptr, &size)
-            SelfTest.fill(ptr!, width: W, height: H, format: fmt, square: true)
-            _ = fb.present_frame!(inst, 0, UInt32(id), nil)
+            let ctx = display.makeKrunContext()!
+            defer { krun_display_context_destroy(ctx) }
+            let fmt = UInt32(KRUN_RESOURCE_FORMAT_B_G_R_X)
+            _ = krun_display_context_configure_scanout_frame(ctx, 0, UInt32(W), UInt32(H), fmt, nil)
+            var id: UInt32 = 0
+            _ = krun_display_context_alloc_frame(ctx, 0, &id, nil)
+            var frame = KrunBytesMut()
+            _ = krun_display_context_frame_buffer(ctx, id, &frame, nil)
+            SelfTest.fill(frame.data!, width: W, height: H, format: fmt, square: true)
+            _ = krun_display_context_present_frame(ctx, 0, id, nil, nil)
 
             var failures = DispatchQueue.main.sync { captureIntro(wc.overlay, in: outDir) }
             for step in steps {

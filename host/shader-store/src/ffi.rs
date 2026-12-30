@@ -162,7 +162,8 @@ pub unsafe extern "C" fn steamac_store_free(value: *mut u8, len: usize) {
     })
 }
 
-/// Stores a copy of the value (written in the background). 0: queued or no store; -1: invalid.
+/// Queues a copy without waiting for the writer. 0: queued or no store; -1: invalid;
+/// -2: not queued because the write backlog is full or the writer has closed.
 ///
 /// # Safety
 /// `ns` is NUL-terminated; `key`/`value` point to `key_len`/`value_len` bytes.
@@ -184,12 +185,12 @@ pub unsafe extern "C" fn steamac_store_put(
         match store.put(ns, key, value) {
             Ok(()) => 0,
             Err(crate::store::Error::Invalid(_)) => -1,
-            Err(_) => 0,
+            Err(_) => -2,
         }
     })
 }
 
-/// Waits until everything queued is committed. 0 on success, -1 on failure or without a store.
+/// Waits for queued writes and eviction. 0 on success, -1 on failure or without a store.
 #[no_mangle]
 pub extern "C" fn steamac_store_flush() -> i32 {
     guard(-1, || match current() {
@@ -198,7 +199,7 @@ pub extern "C" fn steamac_store_flush() -> i32 {
     })
 }
 
-/// Removes every entry. 0 on success, -1 on failure or without a store.
+/// Removes every entry. 0 on commit, -1 on failure or without a store.
 #[no_mangle]
 pub extern "C" fn steamac_store_clear() -> i32 {
     guard(-1, || match current() {
@@ -316,7 +317,7 @@ pub unsafe extern "C" fn steamac_store_usage_by_namespace_cached(out: *mut Names
     })
 }
 
-/// Removes the entries a game used last (0: those used outside a game). 0 on success, -1 on failure or without a store.
+/// Removes the entries a game used last (0: those used outside a game). Returns the same as steamac_store_clear.
 #[no_mangle]
 pub extern "C" fn steamac_store_clear_app(app: u32) -> i32 {
     guard(-1, || match current() {
