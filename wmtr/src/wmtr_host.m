@@ -2441,6 +2441,7 @@ host_call(struct wmtr_host *h, uint16_t call, uint8_t *params, const struct wmtr
     id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)(uintptr_t)((struct unixcall_generic_obj_obj_noret *)params)->handle;
     id drawable = (id)(uintptr_t)((struct unixcall_generic_obj_obj_noret *)params)->arg;
     double duration = call == 48 ? ((struct unixcall_generic_obj_obj_double_noret *)params)->arg1 : 0.0;
+    int stand_in = fx_is_stand_in(drawable);
 
     struct cb_fx_ent fx_ent;
     int has_fx = 0;
@@ -2468,7 +2469,7 @@ host_call(struct wmtr_host *h, uint16_t call, uint8_t *params, const struct wmtr
         MTLPixelFormat guest_pf = fl->guest_pf;
         wmtr_u_unlock(&fx_lock);
 
-        int direct_sp = (scaler && src_tex && matches_view && !cursor_should_draw() &&
+        int direct_sp = (scaler && src_tex && matches_view && (stand_in || !cursor_should_draw()) &&
                          out_w == (uint32_t)dst.width && out_h == (uint32_t)dst.height &&
                          guest_pf == dst.pixelFormat &&
                          ((dst.usage & [scaler outputTextureUsage]) == [scaler outputTextureUsage]));
@@ -2485,7 +2486,7 @@ host_call(struct wmtr_host *h, uint16_t call, uint8_t *params, const struct wmtr
           active_tex = [sp_out retain];
         }
         if (!direct_sp)
-          fx_encode_quad_and_cursor(cb, active_tex, dst, matches_view);
+          fx_encode_quad_and_cursor(cb, active_tex, dst, matches_view, !stand_in);
         if (!present_frame(h, cb, drawable, duration)) {
           if (call == 48) [cb presentDrawable:d afterMinimumDuration:duration];
           else [cb presentDrawable:d];
@@ -2506,7 +2507,7 @@ host_call(struct wmtr_host *h, uint16_t call, uint8_t *params, const struct wmtr
     }
 
     int cursor_drawn = patha_consume_present(drawable);
-    if (!cursor_drawn && cursor_should_draw() && [drawable respondsToSelector:@selector(texture)]) {
+    if (!cursor_drawn && !stand_in && cursor_should_draw() && [drawable respondsToSelector:@selector(texture)]) {
       id<MTLTexture> dtex = [(id<CAMetalDrawable>)drawable texture];
       if (dtex) {
         int matches_view = 0;
@@ -2543,6 +2544,7 @@ host_call(struct wmtr_host *h, uint16_t call, uint8_t *params, const struct wmtr
     [generator waitForSlot];
     id<CAMetalDrawable> frame = [generator nextFrame:layer];
     if (frame) { /* the game draws into the generator's texture; the layer keeps its drawables */
+      [(id<FXFrameStandIn>)frame setOverlay:^(id<MTLCommandBuffer> cb, id<MTLTexture> dst) { fx_draw_cursor_over(cb, dst); }];
       dp->ret = (obj_handle_t)frame;
       framegen_frame = 1;
     }

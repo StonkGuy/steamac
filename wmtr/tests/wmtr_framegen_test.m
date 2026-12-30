@@ -253,6 +253,77 @@ static void testStandIn(void) {
     [window orderOut:nil];
 }
 
+// A pointer that crosses a still picture in big steps. In the frames it came out twice in each generated picture, half
+// transparent; as the overlay it is there once and nothing is left of it anywhere else.
+static void testPointer(void) {
+    enum { W = 640, H = 360, SIDE = 16, STEP = 48 };
+    NSWindow *window;
+    CAMetalLayer *layer = testLayer(&window, MTLPixelFormatBGRA8Unorm);
+    id<MTLDevice> device = layer.device;
+    id<MTLCommandQueue> queue = [device newCommandQueue];
+    observePresents();
+    static atomic_uint made;
+    atomic_store(&made, 0);
+    onPresent = ^(id<MTLTexture> image, BOOL generated, id<MTLCommandQueue> its) { atomic_fetch_add(&made, generated); };
+    id<MTLBuffer> white = [device newBufferWithLength:SIDE * SIDE * 4 options:MTLResourceStorageModeShared];
+    memset(white.contents, 0xff, white.length);
+    id<MTLBuffer> (^readback)(id<MTLBlitCommandEncoder>, id<MTLTexture>) = ^(id<MTLBlitCommandEncoder> blit, id<MTLTexture> from) {
+        id<MTLBuffer> pixels = [device newBufferWithLength:W * H * 4 options:MTLResourceStorageModeShared];
+        [blit copyFromTexture:from sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                   sourceSize:MTLSizeMake(W, H, 1) toBuffer:pixels destinationOffset:0
+            destinationBytesPerRow:W * 4 destinationBytesPerImage:W * H * 4];
+        return pixels;
+    };
+    __block id<MTLBuffer> still;
+    static atomic_uint shown, wrong;
+    atomic_store(&shown, 0);
+    atomic_store(&wrong, 0);
+    for (unsigned i = 0; i < 40; ++i) @autoreleasepool {
+        id<FXFramePresenting> generator = fx_framegen_for_layer(layer);
+        [generator waitForSlot];
+        id<CAMetalDrawable> drawable = [generator nextFrame:layer];
+        BOOL standIn = drawable != nil;
+        if (!standIn) drawable = [layer nextDrawable];
+        assert(drawable);
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        [Scene.shared draw:sceneFrame(0, 12) into:drawable.texture buffer:cb];
+        if (!still) {
+            id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+            still = readback(blit, drawable.texture);
+            [blit endEncoding];
+        }
+        unsigned x = 20 + i * STEP % (W - 40 - SIDE);
+        if (standIn) [(id<FXFrameStandIn>)drawable setOverlay:^(id<MTLCommandBuffer> buffer, id<MTLTexture> target) {
+            id<MTLBlitCommandEncoder> blit = [buffer blitCommandEncoder];
+            [blit copyFromBuffer:white sourceOffset:0 sourceBytesPerRow:SIDE * 4 sourceBytesPerImage:SIDE * SIDE * 4
+                      sourceSize:MTLSizeMake(SIDE, SIDE, 1) toTexture:target destinationSlice:0 destinationLevel:0
+               destinationOrigin:MTLOriginMake(x, H / 2, 0)];
+            id<MTLBuffer> pixels = readback(blit, target);
+            [blit endEncoding];
+            [buffer addCompletedHandler:^(id<MTLCommandBuffer> done) {
+                const uint8_t *got = pixels.contents, *want = still.contents;
+                unsigned off = 0;
+                for (unsigned p = 0; p < W * H; ++p) {
+                    BOOL pointer = p % W - x < SIDE && p / W - H / 2 < SIDE;
+                    for (int c = 0; c < 3; ++c)
+                        if (abs(got[p * 4 + c] - (pointer ? 255 : want[p * 4 + c])) > 24) { ++off; break; }
+                }
+                atomic_fetch_add(&shown, 1);
+                if (off > 20) atomic_fetch_add(&wrong, 1);
+            }];
+        }];
+        if (![generator submitDrawable:drawable buffer:cb duration:0 bypass:NO]) [cb presentDrawable:drawable];
+        [cb commit];
+        [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:2.4 / window.screen.maximumFramesPerSecond]];
+    }
+    [NSThread sleepForTimeInterval:0.2];
+    onPresent = nil;
+    fprintf(stderr, "pointer: %u pictures (%u generated), %u with traces of it elsewhere\n", atomic_load(&shown),
+        atomic_load(&made), atomic_load(&wrong));
+    assert(atomic_load(&made) > 10 && atomic_load(&shown) > 40 && atomic_load(&wrong) == 0);
+    [window orderOut:nil];
+}
+
 static void testBusyGame(void) {
     double alone = busyRate(NO), generating = busyRate(YES);
     fprintf(stderr, "busy game: %.1f fps alone, %.1f generating\n", alone, generating);
@@ -695,11 +766,12 @@ int main(int argc, const char *argv[]) {
         testCadence();
         if (argc < 2) return 0;
         NSString *mode = @(argv[1]);
-        if (![@[@"window", @"scanout", @"loaded", @"artifacts", @"watch"] containsObject:mode]) return 0;
+        if (![@[@"window", @"scanout", @"loaded", @"pointer", @"artifacts", @"watch"] containsObject:mode]) return 0;
         if (@available(macOS 26, *)) {
             id<MTLDevice> device = MTLCreateSystemDefaultDevice();
             if (![MTLFXFrameInterpolatorDescriptor supportsDevice:device]) return 77;
             if ([mode isEqual:@"loaded"]) { testLoadedGame(1 / 59.94); return 0; }
+            if ([mode isEqual:@"pointer"]) { testPointer(); return 0; }
             if ([mode isEqual:@"watch"]) { watch(); return 0; }
             if ([mode isEqual:@"artifacts"]) {
                 if (argc < 3) { fprintf(stderr, "usage: artifacts DIR [bgra8|rgb10|pq|float]\n"); return 2; }
@@ -723,6 +795,7 @@ int main(int argc, const char *argv[]) {
             testLoadedGame(0);
             testLoadedGame(1 / 59.94);
             testStandIn();
+            testPointer();
             testRefusedFormat();
             return 0;
         }

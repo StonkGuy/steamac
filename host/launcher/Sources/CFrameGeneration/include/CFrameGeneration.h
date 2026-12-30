@@ -27,6 +27,9 @@ static inline id<FXFramePresenting> _Nullable fx_framegen_for_layer(CAMetalLayer
 // The stand-in's generator, which must also present it if the layer has lost it since.
 @protocol FXFrameStandIn <CAMetalDrawable>
 - (id<FXFramePresenting>)frameGenerator;
+// Drawn over every picture shown for this frame, the generated one too: the frame itself must not have the pointer in
+// it. MetalFX shows a small thing that moves fast twice, each half transparent.
+- (void)setOverlay:(void (^ _Nullable)(id<MTLCommandBuffer> buffer, id<MTLTexture> target))overlay;
 @end
 static inline id<FXFramePresenting> _Nullable fx_framegen_for_drawable(id<CAMetalDrawable> drawable) {
     if ([drawable respondsToSelector:@selector(frameGenerator)]) return [(id<FXFrameStandIn>)drawable frameGenerator];

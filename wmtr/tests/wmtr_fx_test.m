@@ -315,6 +315,7 @@ __attribute__((visibility("default"), used)) double steamac_game_present_interva
   int waits, submits, standIns, bypassed;
   double lastDuration;
   BOOL taking;
+  id<CAMetalDrawable> lastStandIn;
 }
 @end
 @interface MockFrame : NSObject <FXFrameStandIn> {
@@ -322,6 +323,7 @@ __attribute__((visibility("default"), used)) double steamac_game_present_interva
   MockGenerator *generator;
   id<MTLTexture> texture;
   CAMetalLayer *layer;
+  void (^overlay)(id<MTLCommandBuffer>, id<MTLTexture>);
 }
 @end
 @implementation MockFrame
@@ -334,7 +336,8 @@ __attribute__((visibility("default"), used)) double steamac_game_present_interva
 - (void)presentAtTime:(CFTimeInterval)time {}
 - (void)presentAfterMinimumDuration:(CFTimeInterval)duration {}
 - (void)addPresentedHandler:(MTLDrawablePresentedHandler)handler {}
-- (void)dealloc { [generator release]; [texture release]; [layer release]; [super dealloc]; }
+- (void)setOverlay:(void (^)(id<MTLCommandBuffer>, id<MTLTexture>))draw { [overlay release]; overlay = [draw copy]; }
+- (void)dealloc { [overlay release]; [generator release]; [texture release]; [layer release]; [super dealloc]; }
 @end
 @implementation MockGenerator
 - (void)waitForSlot { waits++; }
@@ -356,11 +359,51 @@ __attribute__((visibility("default"), used)) double steamac_game_present_interva
   lastDuration = duration;
   BOOL standIn = [drawable isKindOfClass:[MockFrame class]];
   standIns += standIn;
+  [lastStandIn release];
+  lastStandIn = standIn ? [drawable retain] : nil;
   bypassed += bypass;
   taking = !bypass;
   return taking || standIn;
 }
 @end
+static void
+rgb_of(const void *p, MTLPixelFormat pf, float c[3]) {
+  if (pf == MTLPixelFormatRGBA16Float) {
+    for (int i = 0; i < 3; i++) c[i] = ((const __fp16 *)p)[i];
+  } else if (pf == MTLPixelFormatRGB10A2Unorm) {
+    for (int i = 0; i < 3; i++) c[i] = (*(const uint32_t *)p >> (10 * i) & 1023) / 1023.0f;
+  } else {
+    for (int i = 0; i < 3; i++) c[i] = ((const uint8_t *)p)[i] / 255.0f;
+  }
+}
+/* pixels that are neither the game's one colour, in the centre, nor a black bar; the scaler rounds a little */
+static unsigned
+cursor_pixels(id<MTLCommandQueue> q, id<MTLTexture> t, void (^over)(id<MTLCommandBuffer>, id<MTLTexture>)) {
+  size_t w = t.width, h = t.height, bpp = t.pixelFormat == MTLPixelFormatRGBA16Float ? 8 : 4;
+  id<MTLBuffer> out = [t.device newBufferWithLength:w * h * bpp options:MTLResourceStorageModeShared];
+  id<MTLCommandBuffer> cb = [q commandBuffer];
+  if (over) over(cb, t);
+  id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+  [blit copyFromTexture:t sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, h, 1)
+               toBuffer:out destinationOffset:0 destinationBytesPerRow:w * bpp destinationBytesPerImage:w * h * bpp];
+  [blit endEncoding];
+  [cb commit];
+  [cb waitUntilCompleted];
+  float game[3], px[3];
+  rgb_of((const uint8_t *)out.contents + (h / 2 * w + w / 2) * bpp, t.pixelFormat, game);
+  unsigned n = 0;
+  for (size_t i = 0; i < w * h; i++) {
+    rgb_of((const uint8_t *)out.contents + i * bpp, t.pixelFormat, px);
+    float off = 0, light = 0;
+    for (int c = 0; c < 3; c++) {
+      off = fmaxf(off, fabsf(px[c] - game[c]));
+      light = fmaxf(light, px[c]);
+    }
+    n += light > 0.05f && off > 0.05f;
+  }
+  [out release];
+  return n;
+}
 static void capture_nothing(void *user, void *cb, void *drawable) { (void)user; (void)cb; (void)drawable; }
 
 static void
@@ -449,6 +492,14 @@ exercise_fx_format(id<MTLDevice> dev, obj_handle_t q_h, id<MTLCommandQueue> q_ob
             "generator frame %d: %d waits, %d submits, %d stand-ins, %d bypassed", f, gen->waits, gen->submits,
             gen->standIns, gen->bypassed);
       CHECK(gen->lastDuration == (f < 2 ? 1.0 / 120 : 1.0 / 30), "frame %d: duration %f", f, gen->lastDuration);
+      if (f > 0) { /* the cursor goes over the generator's pictures, not into the frame it interpolates */
+        MockFrame *frame = (MockFrame *)gen->lastStandIn;
+        CHECK(frame && frame->overlay, "frame %d fmt=%lu: no overlay", f, (unsigned long)pf);
+        unsigned without = cursor_pixels(q_obj, frame->texture, nil);
+        unsigned with = cursor_pixels(q_obj, frame->texture, frame->overlay);
+        CHECK(without == 0 && with > 0, "frame %d fmt=%lu sp=%d: %u cursor pixels in the frame, %u with the overlay",
+              f, (unsigned long)pf, use_spatial, without, with);
+      }
     }
     if (use_spatial) {
       CHECK(last_render_color0 != nil &&
@@ -484,6 +535,8 @@ exercise_fx_format(id<MTLDevice> dev, obj_handle_t q_h, id<MTLCommandQueue> q_ob
                  "step %d: %d submits, %d native presents", f, gen->submits, atomic_load(&impl_present_count) - before_p);
       struct unixcall_generic_obj_noret rel_pool = {.handle = pool.ret}; remote(1, &rel_pool);
     }
+    [gen->lastStandIn release];
+    gen->lastStandIn = nil;
     [gen release];
   }
   id<MTLCommandBuffer> drain = [q_obj commandBuffer];
