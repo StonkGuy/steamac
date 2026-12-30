@@ -132,3 +132,6 @@ fork are listed in docs/fork.md. New files added by this fork:
 Downstream patches follow the license of the project they patch, matching the rule above:
 libkrun patches — Apache-2.0; KosmicKrisp and Mesa patches — MIT; virglrenderer patches —
 MIT.
+
+MIT (LICENSES/MIT.txt) - KosmicKrisp patch adaptations in host/kosmickrisp/patches/:
+  0167 and 0171: The Playport authors, https://github.com/playportdev/playport (db3d0a6ac, patches/mesa)
