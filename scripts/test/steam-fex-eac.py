@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -133,6 +134,56 @@ class GameSetupTests(unittest.TestCase):
         output = self.hook("status")
         self.assertIn("changed", output)
         self.assertNotIn("Runtime installed", output)
+
+    def watch(self, *steps):
+        """Runs the watcher for one look per step; each step runs before the next look."""
+        steps = list(steps)
+        with unittest.mock.patch.dict(os.environ, self.env, clear=True):
+            hook = runpy.run_path(str(HOOK))
+            hook["watch"](rounds=len(steps) + 1, sleep=lambda _: steps.pop(0)() if steps else None)
+
+    def steam_update(self, version="FEX-valve-update"):
+        for name in BINS:
+            (self.tool / "usr/bin" / name).write_text(version + " " + name)
+        (self.tool / "VERSIONS.txt").write_text("FEX describe\t" + version + "\n")
+
+    def test_watch_reinstalls_after_an_update_while_steam_runs(self):
+        self.hook()
+        nothing = lambda: None
+        fex = self.tool / "usr/bin/FEX"
+        looks = []
+        self.watch(nothing, self.steam_update, lambda: looks.append(fex.read_text()), nothing, nothing)
+        self.assertEqual(looks, ["FEX-valve-update FEX"])  # one look alone does not act: Steam may still be copying
+        self.assertEqual(fex.read_text(), "FEX-patched FEX")
+        self.assertIn("Runtime installed again", self.hook("status"))
+        # Off restores the build Steam updated to, not the one before it.
+        self.cmdline.write_text("steamac.fex_eac=0")
+        self.hook()
+        self.assertEqual(fex.read_text(), "FEX-valve-update FEX")
+
+    def test_watch_waits_for_the_game_to_end(self):
+        self.hook()
+        self.steam_update()
+        pgrep = self.bin / "pgrep"
+        pgrep.write_text('#!/bin/sh\n[ "$2" = FEXServer ]\n')
+        nothing = lambda: None
+        fex = self.tool / "usr/bin/FEX"
+        looks = []
+        def game_ends():
+            looks.append(fex.read_text())
+            pgrep.write_text("#!/bin/sh\nexit 1\n")
+        self.watch(nothing, nothing, nothing, game_ends, nothing)
+        self.assertEqual(looks, ["FEX-valve-update FEX"])
+        self.assertEqual(fex.read_text(), "FEX-patched FEX")
+
+    def test_watch_leaves_a_runtime_we_did_not_install(self):
+        self.watch(*[lambda: None] * 4)
+        self.assertEqual((self.tool / "usr/bin/FEX").read_text(), "FEX-valve FEX")
+        self.hook()
+        self.steam_update()
+        (self.stage / ".steamac-fex-source").write_text("older\n")
+        self.watch(*[lambda: None] * 4)
+        self.assertEqual((self.tool / "usr/bin/FEX").read_text(), "FEX-valve-update FEX")
 
     def test_running_steam_prevents_runtime_and_config_changes(self):
         (self.bin / "pgrep").write_text('#!/bin/sh\n[ "$2" = steam ]\n')
