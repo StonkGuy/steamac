@@ -111,6 +111,7 @@ jobs:
           bash scripts/test/steam-vr-path.sh
           python3 scripts/test/mac-clock-format.py
           python3 scripts/test/steam-shader-precache.py
+          python3 scripts/test/launcher-package-resolved.py
           sh scripts/test/install-fex-tool.sh
           ONLINE=1 sh scripts/test/build-fex-pin.sh
           sh scripts/test/launch-options.sh
