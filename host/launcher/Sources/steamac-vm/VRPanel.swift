@@ -363,10 +363,10 @@ struct VRTab: View {
         Form {
             Section {
                 Toggle(isOn: $settings.vrEnabled) {
-                    Label2(title: "VR (experimental)",
+                    Label2(title: "VR (experimental)", systemImage: "visionpro",
                            detail: String(localized: "DXMT path only: starts the bundled steamac-vrhost with the VM, which streams games' VR eye images to a standalone headset running WiVRn v26.9 or Virtual Desktop (1.34.25+) on the same network. Games run with the guest's OpenVR runtime; start them in VR mode (below, or from the headset's app list). steamac-vrhost is GPL-3.0 software; see the licences in the app.")
                                + (VRHost.path == nil ? " " + String(localized: "Not included in this build.") : ""),
-                           now: false, key: .vrEnabled)
+                           key: .vrEnabled)
                 }
                 .disabled(!settings.wmtr || (VRHost.path == nil && !settings.vrEnabled))
             }
@@ -415,9 +415,9 @@ struct VRTab: View {
                     }
                 }
                 Toggle(isOn: $settings.vrPairOnRequest) {
-                    Label2(title: "Let new headsets ask to pair",
+                    Label2(title: "Let new headsets ask to pair", systemImage: "person.badge.plus",
                            detail: String(localized: "A headset that is not paired yet opens pairing when it connects: its PIN appears here and in the VM window's title. Off: new headsets are refused until you pair them here."),
-                           now: false, key: .vrPairOnRequest)
+                           key: .vrPairOnRequest)
                 }
                 if model.headsets.isEmpty {
                     Text("No headset paired yet.").foregroundStyle(.secondary)
@@ -452,15 +452,14 @@ struct VRTab: View {
                     Text("Ultra").tag(LauncherSettings.VRPreset?.some(.ultra))
                     Text("Custom").tag(LauncherSettings.VRPreset?.none)
                 } label: {
-                    Label2(title: "Preset",
-                           detail: String(localized: "Sets bitrate and sharpening together: Low for a weak Wi-Fi link, Ultra for a strong one. Refresh rate and stream size stay with the headset."),
-                           now: false)
+                    Label2(title: "Preset", systemImage: "slider.horizontal.3",
+                           detail: String(localized: "Sets bitrate and sharpening together: Low for a weak Wi-Fi link, Ultra for a strong one. Refresh rate and stream size stay with the headset."))
                 }
                 VStack(alignment: .leading) {
                     HStack(alignment: .firstTextBaseline) {
-                        Label2(title: "Render resolution",
+                        Label2(title: "Render resolution", systemImage: "arrow.down.right.and.arrow.up.left",
                                detail: String(localized: "Size the game renders each eye at, relative to what the headset asks for. Below 100 percent the Mac upscales the image before encoding (the game draws fewer pixels); above 100 percent is supersampling."),
-                               now: false, key: .vrRenderScale)
+                               key: .vrRenderScale)
                         Spacer()
                         Text(verbatim: "\(Int((settings.vrRenderScale * 100).rounded())) %").foregroundStyle(.secondary).monospacedDigit()
                     }
@@ -470,25 +469,25 @@ struct VRTab: View {
                     Text(verbatim: "MetalFX").tag(LauncherSettings.VRUpscaler.metalfx)
                     Text("Bilinear").tag(LauncherSettings.VRUpscaler.bilinear)
                 } label: {
-                    Label2(title: "Upscaler",
+                    Label2(title: "Upscaler", systemImage: "sparkles",
                            detail: String(localized: "Used when the render resolution is below 100 percent. MetalFX (spatial) keeps edges sharper but competes with the game for the Mac's GPU (12-15 ms per frame while VRChat ran, against 4-5 ms for bilinear). Only for games limited by GPU pixels; VRChat was not faster at a lower render resolution. Temporal MetalFX needs motion vectors and depth, which OpenVR games do not hand over."),
-                           now: false, key: .vrUpscaler)
+                           key: .vrUpscaler)
                 }
                 .disabled(settings.vrRenderScale >= 1)
                 VStack(alignment: .leading) {
                     HStack(alignment: .firstTextBaseline) {
-                        Label2(title: "Sharpening",
+                        Label2(title: "Sharpening", systemImage: "triangle",
                                detail: String(localized: "Sharpens the image while it is prepared for encoding; helps an upscaled or softly encoded picture. No measurable cost."),
-                               now: false, key: .vrSharpness)
+                               key: .vrSharpness)
                         Spacer()
                         Text(verbatim: "\(Int((settings.vrSharpness * 100).rounded())) %").foregroundStyle(.secondary).monospacedDigit()
                     }
                     Slider(value: $settings.vrSharpness, in: 0...1, step: 0.05)
                 }
                 Toggle(isOn: $settings.vrForceSRGB) {
-                    Label2(title: "Treat game images as sRGB",
+                    Label2(title: "Treat game images as sRGB", systemImage: "paintpalette",
                            detail: String(localized: "For a game that looks washed out or too bright in the headset: its images hold sRGB colours without saying so. Leave off otherwise."),
-                           now: false, key: .vrForceSRGB)
+                           key: .vrForceSRGB)
                 }
             } header: { Text("Quality") }
 
@@ -498,24 +497,24 @@ struct VRTab: View {
                     Text(verbatim: "HEVC").tag(LauncherSettings.VRCodec.hevc)
                     Text(verbatim: "H.264").tag(LauncherSettings.VRCodec.h264)
                 } label: {
-                    Label2(title: "Codec",
+                    Label2(title: "Codec", systemImage: "film",
                            detail: String(localized: "Automatic uses HEVC when the headset supports it (sharper at the same bitrate). H.264 can help a headset whose HEVC decoder struggles."),
-                           now: false, key: .vrCodec)
+                           key: .vrCodec)
                 }
                 Stepper(value: $settings.vrBitrateMbps, in: LauncherSettings.vrBitrateRange, step: 5) {
                     HStack(alignment: .firstTextBaseline) {
-                        Label2(title: "Bitrate",
+                        Label2(title: "Bitrate", systemImage: "speedometer",
                                detail: String(localized: "Total for both eyes. Higher is sharper and needs a faster Wi-Fi link; the headset can lower it while streaming. Applies at once to a running VR host."),
-                               now: true, key: .vrBitrateMbps)
+                               key: .vrBitrateMbps)
                         Spacer()
                         Text("\(settings.vrBitrateMbps) Mbit/s").foregroundStyle(.secondary).monospacedDigit()
                     }
                 }
                 .onChange(of: settings.vrBitrateMbps) { _, mbps in model.setBitrate(mbps) }
                 Toggle(isOn: $settings.vrAdaptiveBitrate) {
-                    Label2(title: "Adaptive bitrate",
+                    Label2(title: "Adaptive bitrate", systemImage: "chart.line.uptrend.xyaxis",
                            detail: String(localized: "Lowers stream bitrate temporarily when frames drop or GPU encoding approaches the refresh budget, then ramps back up automatically."),
-                           now: false, key: .vrAdaptiveBitrate)
+                           key: .vrAdaptiveBitrate)
                 }
                 Picker(selection: $settings.vrKeyframeInterval) {
                     Text("When needed").tag(0.0)
@@ -523,9 +522,9 @@ struct VRTab: View {
                         Text("Every \(Int(s)) s").tag(s)
                     }
                 } label: {
-                    Label2(title: "Keyframe interval",
+                    Label2(title: "Keyframe interval", systemImage: "key.horizontal",
                            detail: String(localized: "When needed: a full frame only when the headset reports a lost one (lowest bitrate). A fixed interval recovers from damage the headset did not report, at the cost of a bitrate spike each time."),
-                           now: false, key: .vrKeyframeInterval)
+                           key: .vrKeyframeInterval)
                 }
             } header: { Text("Video codec") }
 
@@ -536,16 +535,16 @@ struct VRTab: View {
                         Text(verbatim: s.replacingOccurrences(of: "x", with: " × ")).tag(s)
                     }
                 } label: {
-                    Label2(title: "Resolution per eye",
+                    Label2(title: "Resolution per eye", systemImage: "eye",
                            detail: String(localized: "Size of the encoded image for each eye. Headset default uses what the headset asks for; a smaller size encodes faster, which high refresh rates need."),
-                           now: false, key: .vrEyeSize)
+                           key: .vrEyeSize)
                 }
                 row("Refresh rate", l.refresh ?? String(localized: "Chosen by the headset"),
                     detail: String(localized: "Set in WiVRn or Virtual Desktop on the headset (as are its resolution scale and microphone); the host encodes at that rate."))
                 Toggle(isOn: $settings.vrVirtualDesktop) {
-                    Label2(title: "Use Virtual Desktop",
+                    Label2(title: "Use Virtual Desktop", systemImage: "display",
                            detail: String(localized: "Stream to the Virtual Desktop app (1.34.25+) on the headset instead of WiVRn. Install and sign in to Virtual Desktop Streamer for macOS once, then quit it so ports 38810–38850 are free."),
-                           now: false, key: .vrVirtualDesktop)
+                           key: .vrVirtualDesktop)
                 }
                 if settings.vrVirtualDesktop && model.officialVDStreamerRunning {
                     vdStreamerConflictRow
@@ -555,42 +554,42 @@ struct VRTab: View {
                     Text("On (half rate)").tag(LauncherSettings.VRSpacewarp.on)
                     Text("Off").tag(LauncherSettings.VRSpacewarp.off)
                 } label: {
-                    Label2(title: "SpaceWarp (half rate)",
+                    Label2(title: "SpaceWarp (half rate)", systemImage: "forward.frame",
                            detail: String(localized: "Renders and encodes at half the headset's refresh rate so the headset synthesizes intermediate frames (reduces GPU load in heavy worlds). Headset setting lets Virtual Desktop choose automatically; Off disables half-rate locking."),
-                           now: false, key: .vrSpacewarp)
+                           key: .vrSpacewarp)
                 }
                 if settings.vrVirtualDesktop {
                     Toggle(isOn: $settings.vrSideBySide) {
-                        Label2(title: "One side-by-side video stream",
+                        Label2(title: "One side-by-side video stream", systemImage: "rectangle.split.2x1",
                                detail: String(localized: "Virtual Desktop only: sends both eyes in one wide video stream instead of one stream per eye. Can encode faster; turn it off if the headset stays black."),
-                               now: false, key: .vrSideBySide)
+                               key: .vrSideBySide)
                     }
                 }
                 Toggle(isOn: $settings.vrTCPOnly) {
-                    Label2(title: "TCP only",
+                    Label2(title: "TCP only", systemImage: "network",
                            detail: String(localized: "Sends the video over TCP instead of UDP, for networks that drop UDP. Adds latency when packets are lost."),
-                           now: false, key: .vrTCPOnly)
+                           key: .vrTCPOnly)
                 }
                 Toggle(isOn: $settings.vrHideDesktop) {
-                    Label2(title: "Pause desktop preview while in VR",
+                    Label2(title: "Pause desktop preview while in VR", systemImage: "pause.rectangle",
                            detail: String(localized: "Stops drawing the desktop VM window while a VR headset is connected to save GPU and display overhead. A Show Preview button remains available in the window."),
-                           now: true, key: .vrHideDesktop)
+                           key: .vrHideDesktop)
                 }
             } header: { Text("Stream") }
 
             Section {
                 HStack(alignment: .firstTextBaseline) {
-                    Label2(title: "Steam app ID",
+                    Label2(title: "Steam app ID", systemImage: "number",
                            detail: String(localized: "The game “Start in VR” starts in its VR mode (steam://launch/ID/vr; a normal start may pick desktop mode). The headset's WiVRn app also lists it under its apps, from the next start. VRChat is 438100."),
-                           now: true, key: .vrGameAppID)
+                           key: .vrGameAppID)
                     Spacer()
                     TextField("ID", value: $settings.vrGameAppID, format: .number.grouping(.never))
                         .frame(width: 90).multilineTextAlignment(.trailing)
                 }
                 HStack(alignment: .firstTextBaseline) {
-                    Label2(title: "Tracker app",
+                    Label2(title: "Tracker app", systemImage: "location",
                            detail: String(localized: "Steam app ID of a full-body tracker app that brings its own SteamVR driver, for example Standable: Full Body Estimation (2370570). The VM starts it with each VR game and runs its driver, so its trackers reach the game. Drivers that need steam_api64.dll from the Steamworks SDK load only when that file is in ~/.local/share/steamac/vr in the VM. 0 = none."),
-                           now: false, key: .vrTrackerAppID)
+                           key: .vrTrackerAppID)
                     Spacer()
                     TextField("ID", value: $settings.vrTrackerAppID, format: .number.grouping(.never))
                         .frame(width: 90).multilineTextAlignment(.trailing)
@@ -605,9 +604,9 @@ struct VRTab: View {
                     }
                 }
                 Toggle(isOn: $settings.vrHeadsetAudio) {
-                    Label2(title: "Game audio in the headset",
+                    Label2(title: "Game audio in the headset", systemImage: "headphones",
                            detail: String(localized: "While a headset is connected, the guest's sound plays in the headset and its microphone is the guest's input (the microphone opens only while a game records). Off: sound stays on the Mac."),
-                           now: false, key: .vrHeadsetAudio)
+                           key: .vrHeadsetAudio)
                 }
             } header: { Text("Game") }
 

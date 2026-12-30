@@ -8,7 +8,7 @@
 
 ランチャーは、クラッシュレポートといくつかのエラーを開発者自身の Sentry サーバー
 (`sentry.fxgam.es`、SwiftPM 経由の sentry-cocoa 9.30.0 SDK) に送信します。デフォルトで有効です。無効にするには、
-Settings → General、または SteamOS のインストール時にセットアップアシスタントに表示される **Send crash reports and diagnostics** チェックボックスを
+Settings → Help and Diagnostics、または SteamOS のインストール時にセットアップアシスタントに表示される **Send crash reports and diagnostics** チェックボックスを
 使います (“What is sent” リンクで下の一覧が表示されます)。無効にすると、
 SDK はまったく起動せず、ネットワーク接続も一切行いません (すでにディスクに保存されたレポートは
 そのまま残り、送信されません)。1 回の起動だけ無効にする場合: `--no-crash-reports` または `STEAMAC_SENTRY=0`。
@@ -63,13 +63,16 @@ SDK はまったく起動せず、ネットワーク接続も一切行いませ�
   2 回目のシャットダウン要求) は要求された終了であり、レポートにはなりません: VM プロセスはステータス 3 で終了し、
   スーパーバイザーは `user-exit` マーカーファイルなしでそれを認識します (Mac のディスクがいっぱいだとマーカーを
   書き込めなかったため、STEAMAC-15)。
-  カーネルのメモリによる kill のフラグは、SIGKILL の不明な発生元とは別に報告されます (フラグがないことは
-  Force Quit を意味しません)。VM と Mac のメモリに対するピーク時のフットプリントと、サンプリングされた最も高い
+  メモリ不足による終了フラグとは別に、取得できる場合はカーネルの終了理由 (数値の分類とコード) も報告されます。
+  macOS が SIGKILL の送信元を記録した場合、PID やプロセス名ではなく、VM 自身、システム UI、その他などの分類だけを送信します。
+  送信の意図は分かりません。GPU の致命的エラーと SIGKILL のレポートには、GPU 履歴の基準となる最終ポーリングから報告までの秒数も含まれます。
+  VM と Mac のメモリに対するピーク時のフットプリントと、サンプリングされた最も高い
   メモリプレッシャーも、macOS が通知したレベルだけでなく報告されます (STEAMAC-S)。
   `memory_history` は、終了前の最大 2 分間の VM フットプリントとホストのメモリのサンプル (10 秒ごと) を
   追加します。レポート時の別のスナップショットは、VM メモリがすでに解放されているため終了後のものとしてラベル付けされます。
   GPU の致命的エラーと SIGKILL のレポートには、VM プロセスの最近の GPU/ハートビートの履歴と、プロセス、Metal、
-  Vulkan の割り当て、共有メモリのスナップショットが加わります。これらのカウンターは重複しており、合計ではありません。ディスクが使用中のため
+  Vulkan の割り当て、共有メモリのスナップショットが加わります。KosmicKrisp ではシェーダーのコンパイル数と
+  Metal コマンドアロケーターのペアの最大計測サイズも含みます。各数値には重複があり、合算できません。ディスクが使用中のため
   拒否された 2 つ目の VM はステータス 4 で終了します: 説明が表示されるだけで、レポートはありません。
 - すべてのイベントには、ランチャーの stderr の最後の ~200 行がブレッドクラムとして (`[steamac-vm]`、
   `[mvk-*]`、libkrun/virglrenderer の警告、起動の各段階)、そしてタグが含まれます: バージョン
@@ -80,7 +83,9 @@ SDK はまったく起動せず、ネットワーク接続も一切行いませ�
   `development` はバンドル外の `work/out/steamac-vm` です。さらに macOS、Mac のモデル、GPU、vCPU/RAM、ディスプレイ
   モード、libkrun / virglrenderer / MoltenVK のビルド UUID、`MVK_PATCH_REVISION`、カーネルのバージョン、
   SteamOS の BUILD_ID とレイヤーのリリース (initramfs の行から)、ゲストでフォーカスされているゲームの `appid`
-  (フォーカスされている間)、ランダムなインストール ID。
+  (フォーカスされている間) と判明している場合の実際の描画経路 (`game_gfx`: `vulkan`、`dxmt`、`gptk`)、
+  今回の起動で GPTK を許可しているか (`gptk`: `allowed` または `off`)、ランダムなインストール ID。
+  GPTK の許可はゲームでの使用を意味しません。フレームワークのパスはタグに含まれません。
 
 送信されないもの: ゲストのコンソール (hvc0)、ユーザー名とコンピューター名 (`/Users/<name>` → `~`、名前とホスト名は
 伏せられます)、IP アドレス (`sendDefaultPii=false`、サーバーは IP アドレスを公開しません)、ロケール/タイム
@@ -91,7 +96,7 @@ VM プロセスの最後の行も把握できます。
 テスト: `--sentry-test-event` (スーパーバイザーと VM プロセスからのテストイベント。VM プロセスは
 保留中のクラッシュレポートも送信して終了します)、`--sentry-test-crash abort|segv|metal|panic|kill|term|shader`
 (VM プロセスがクラッシュします: `abort()` は C の呼び出し内、`EXC_BAD_ACCESS` は `memset` 内、Metal のアサート、長すぎる
-カーネルコマンドラインによる `krun_start_enter` での Rust パニック。`panic` には `--kernel` と、
+カーネルコマンドラインによる `krun_vmm_builder_build` での Rust パニック。`panic` には `--kernel` と、
 必要に応じて `--initrd` が必要です。`kill`/`term` は VM プロセスが SIGKILL (`vm-killed`
 レポート) または SIGTERM (レポートもウィンドウもなし) で自身を kill します。`shader` は MoltenVK のコンパイルエラーの例を
 `[mvk-msl]` と vkr の行付きで出力して終了します)。これらのイベントには `environment=development` と
@@ -110,7 +115,7 @@ dSYM を `work/out/dist/FX-Steam-Launcher-<version>-dSYMs` として保存しま
 リリース版はアプリ内で自身をアップデートします (Sparkle)。それ以外のビルドは GitHub の最新リリースを確認し、
 DMG を提示します。どちらも VM ウィンドウの隣にある同じウィンドウを使い (画面に余裕があれば VM ウィンドウの上には重ならず、
 フォーカスも奪いません。キーボードとキャプチャされたマウスは VM のままです)、アプリメニューの **Check for
-Updates…** 項目 (バージョンが見つかると New バッジ付きの “Update Available: X.Y…”)、そして Settings → General の **Check for
+Updates…** 項目 (バージョンが見つかると New バッジ付きの “Update Available: X.Y…”)、そして Settings → Launcher の **Check for
 updates at startup** チェックボックス (すぐに反映されます) も共通です。
 
 **アプリ内アップデート (リリース版)。** リリース版 (`dist.sh` がフィードとその EdDSA 公開鍵を
@@ -180,8 +185,8 @@ FXSteamLauncher/<version>` だけです (加えて標準の HTTP ヘッダーと
 ゲストエージェントは 1 秒ごとのハートビートで Steam のゲームスコープ (`app-steam-app<appid>-*.scope`、
 **Pause the game** が凍結するのと同じ cgroup) を監視し、`game-start <appid>`、5 秒ごとの `game-mem <appid>
 <anon_kib> <guest_used_kib>` (ゲームの匿名メモリとゲストの使用メモリ)、
-`game-proton <appid> <version>` (プレフィックスの `compatdata/<appid>/version`)、その直後に
-`game-gfx <appid> dxmt|vulkan` (実際のグラフィックス経路)、そして `game-exit <appid>` を報告します。
+`game-proton <appid> <version>` (使用中の Proton プレフィックスの `version`)、その直後に
+`game-gfx <appid> dxmt|vulkan|gptk` (実際のグラフィックス経路)、そして `game-exit <appid>` を報告します。
 `game <appid> <name>` は、起動ごとに各 app id の最初の `game-start` またはフォーカスの後に続きます。ランチャー
 (`GameStats.swift`) はゲームの実行 1 回につき 1 つのレポートを作成します: 実行時間とフォーカスしていた時間 (一時停止しておらず、VM が
 サスペンドされていない時間)、ウィンドウが一度でも表示されたか、表示までにかかった時間 (ウィンドウのない実行は起動失敗です)、
@@ -196,23 +201,31 @@ RAM、macOS)、VM (vCPU、RAM、Vulkan ドライバー、wmtr、リフレッシ�
 その間隔だけからフレームレートを求めます。それ未満の場合は、ゲストの scanout-0 のフラッシュ間隔 (libkrun の
 `present_frame`、`--perf-stats` が報告するのと同じフラッシュ) を使います。
 
-新しいセッションと評価のレポートはスキーマ `v:2` を使い、任意で `gfx` (`vulkan` または `dxmt`) と `env`
+新しいセッションと評価のレポートはスキーマ `v:2` を使い、任意で `gfx` (`vulkan`、`dxmt` または `gptk`) と `env`
 (「ゲームごとのプロファイル」で説明している許可リスト内の起動ワード、最大 256 文字) を含みます。実際の
 グラフィックス経路は `game-gfx` から取得します。評価には最後のセッションのグラフィックス経路と起動ワードを使います。
 サービスは v1 (以前に保存されたセッションを含む) も引き続き受け付け、その `gfx`/`env` は NULL として保存します。
 不正な v2 の割り当ては HTTP 400 で拒否されます。有効なものは名前順に並べられ、重複した場合は最後のものが優先されます。
 
 すべてのレポートはこの Mac に保存され (`~/Library/Application Support/es.fxgam.steamac/game-stats.json`、
-ゲームごとに 20 セッション)、**Settings → Games** に一覧表示されます。セッションのレポートと評価が
+ゲームごとに 20 セッション)、**Settings → My Games** に一覧表示されます。セッションのレポートと評価が
 アップロードされるのは **Share game statistics** がオンのときだけです。ウィンドウが表示された最初のゲームの終了後、
 ランチャーは VM ウィンドウの横に確認画面 (**Share** / **Don't Share**) を一度だけ表示します。
-キーボードやキャプチャされたマウスは奪いません。Settings → Games のスイッチでいつでも変更できます。オンの間は、終了したセッション
+キーボードやキャプチャされたマウスは奪いません。**Settings → My Games** の **Statistics sharing** を展開するといつでも変更できます。オンの間は、終了したセッション
 と評価が統計サービスに送られます (`POST /v1/sessions`、`POST /v1/ratings`)。以前に記録された
 セッションも含まれます。**Share** のチェックがオフのゲームではセッションは送信されず、共有済みの評価は
-取り下げられます (`"rating": "none"`)。アップロードは 1 件ずつ行われます。HTTP 400/413 の場合はレポートを破棄し、それ
-以外の場合は 10 分後、次のセッション終了時、または次回の起動時に再試行します。
+取り下げをリクエストします (`"rating": "none"`)。このリクエストにはゲーム名、グラフィックス経路、
+起動オプションは含まれません。旧版のランチャーからの取り下げでも、サービスは任意の項目を無視します。
 
-推奨プロファイルの取得はアップロードとは別で、**Settings → Games** を開くだけではリクエストを送信しません。
+アップロードは 1 件ずつ行われます。HTTP 400 または 413 の場合、そのレポートの自動再試行は停止します。
+評価の変更や取り下げが拒否されると、以前の評価が公開されたままになることがあります。
+全体の共有設定をオンにして、**Settings → My Games** でゲームのカードを開き、**Retry Rating Change** を押してください。
+取り下げの再試行ではゲームの **Share** はオフのままで構いません。その他のエラーは 10 分後、
+次のセッション終了時、または次回の起動時に再試行します。
+
+ゲーム詳細を開いたときにプレイヤー統計を取得するのは、共有が全体とゲームの両方でオンの場合のみです。それ以外は **Compare with players** で共有をオンにせずに 1 回だけ取得できます。比較用に送信するのは Steam App ID のみで、チップの照合は Mac 上で行います。
+
+統計共有が全体とゲームの両方でオンの場合、起動時に手動取得と同じ Steam App ID と Mac の情報で推奨設定を取得します。**Settings → My Games** を開くだけではリクエストを送信しません。
 共有がオフでも、**Get Recommendation** または **Retry** を押すと、ゲームの Steam App ID とこの Mac の
 RAM 容量、GPU コア数、パフォーマンスコア数が統計サービスに送信されます。
 
@@ -223,22 +236,22 @@ RAM 容量、GPU コア数、パフォーマンスコア数が統計サービス
 
 このページは集計値のみを公開し、個々のセッションは公開しません。また、各ゲームがテストされたチップを一覧表示します。
 構成は、チップ、RAM、Vulkan ドライバー、グラフィックス経路、起動ワードでグループ化されます (`gfx`/`env`。
-`wmtr` は互換性のために保持されています)。古い行では、NULL の `gfx` は `wmtr=0` のときは `vulkan` を意味しますが、
-`wmtr=1` のときは不明です: DXMT の使用が許可されていても、ゲームが実際にそれを使ったことの証明にはなりません。
+`wmtr` は互換性のために保持されています)。`gfx` がない場合、`wmtr=0` の v1 レポートだけを Vulkan として集計します。
+v2 では、DXMT が無効でもゲームが GPTK を使用した可能性があるため、経路は不明のままです。
 **My Mac** フィルターは、訪問者の Mac より性能が高くない Mac からのレポートだけを残します (GPU コア数、
 RAM、パフォーマンスコア数がそれぞれ指定値以下。API の `max_gpu_cores`、`max_ram_gb`、
 `max_pcores`): そこで動くものはここでも動くはずです。ランチャーの **Open Statistics Page** はこの
 Mac の値 (`?chip=…&gpu=…&ram=…&pcores=…`) を渡してフィルターをオンにし、ページはその値を記憶します。
 
 `GET /v1/games/<appid>` は `recommended` も返します (条件を満たすプロファイルがなければ `null`)。
+GPTK は統計に含まれますが、Apple のフレームワークが必要なため自動推奨の対象外です。
 これは同じ My Mac フィルターの範囲内ですべてのチップにわたって `(driver, gfx, env)` をグループ化し、セッションまたは評価全体で
 少なくとも 2 つの異なるインストールと、少なくとも 1 件の「well」または「issues」評価を必要とします。ウィンドウが
 開いたことはゲームが遊べる証拠になりません (エラーダイアログでもウィンドウは開きます、STEAMAC-C5)。不明なグラフィックス経路が選ばれることはありません。
 スコア = `(well + 0.5 × issues) / total ratings`。同点の場合は
 `launch_rate` が高いもの、次に `early_exit_rate` が低いものを優先し、率が欠けているものは最後になり、その後は
 ドライバー/グラフィックス/env の決定的な順序で並べます。結果には、ドライバー、グラフィックス経路、起動ワード、
-インストール数/セッション数、評価、平均 FPS の中央値、起動率が含まれます。サイトとランチャーは
-推奨を表示しますが、自動的に適用されることはありません。
+インストール数/セッション数、評価、平均 FPS の中央値、起動率が含まれます。Automatic ではゲーム終了後に推奨グラフィックスを使えます。起動オプションには **Apply** が必要です。
 
 サービス: `services/game-stats` — D1 データベースを備えた Cloudflare Worker (厳密な検証、
 冪等なセッション ID、アドレスごとに 1 分あたり 30 件の POST、インストールごとの 1 日の上限、集計値の
@@ -254,7 +267,9 @@ npx wrangler deploy                            # prints https://steamac-game-sta
 ```
 既存のデプロイでは、マイグレーション `0002_profiles.sql` がセッションと評価に `gfx`/`env` を追加し、
 v1 のデータを保持したままグループ化のインデックスを更新します。`0003_responses.sql` はレスポンス
-キャッシュのテーブルを追加します。`npx wrangler d1 migrations apply steamac-game-stats --remote` は
+キャッシュのテーブルを追加します。`0004_gptk.sql` は過去のレポートを変更せず、セッションと評価で `gptk` を許可します。
+`0005_unknown_gfx.sql` はグラフィックス経路が記録されていないレポートに対応するため、グループ化用のインデックスを更新します。
+`npx wrangler d1 migrations apply steamac-game-stats --remote` は
 `npx wrangler deploy` の**前に**実行してください。
 
 Worker の URL は `host/launcher/Info.plist` (`SteamacGameStatsURL`) と `docs/assets/games.js`

@@ -26,6 +26,7 @@ struct Options {
     /// the guest then abandons PCM_START, PipeWire is killed by systemd and games freeze (VRChat).
     var cmdline = "console=hvc0 loglevel=4 rootwait virtio_snd.msg_timeout_ms=10000 idle_poll_us=200 audit=0 zswap.enabled=0"
     var disks: [DiskSpec] = []
+    var launchGame: Int?
     /// --share DIR / Settings > Advanced "Shared folder": a Mac folder exposed to the guest as the
     /// virtio-fs device tagged `Options.shareTag` (VM.init). nil = no share.
     var share: String?
@@ -127,14 +128,14 @@ struct Options {
     /// Experimental wmtr context type: its executor library (STEAMAC_WMTR_LIB, set by VM.start
     /// with STEAMAC_WMTR=1); nil = off.
     var wmtrLibrary: String?
-    /// Settings > Advanced "Discard MSAA after resolve" (DXMT path only; kernel cmdline `steamac.dxmt_msaa_discard=1|0`).
+    /// Settings > Display and Graphics > 3D "Discard MSAA after resolve" (DXMT path only; kernel cmdline `steamac.dxmt_msaa_discard=1|0`).
     var dxmtMsaaDiscard = true
     /// Settings > Advanced "Steam interface on the GPU" (kernel cmdline `steamac.steam_ui_gpu=1`, no key when off).
     var steamUIGPU = false
     /// The graphics path of this start: DXMT when the wmtr context type is offered (wmtrLibrary), else Vulkan.
-    var graphicsPath: LauncherSettings.GraphicsPath { wmtrLibrary == nil ? .vulkan : .dxmt }
+    var graphicsPath: GuestGraphicsPath { wmtrLibrary == nil ? .vulkan : .dxmt }
     var selftestGraphicsPath = false
-    /// Settings > Advanced "Frame latency" (kernel cmdline `steamac.frame_latency=1`): the guest's
+    /// Settings > Display and Graphics > 3D "Frame latency" (kernel cmdline `steamac.frame_latency=1`): the guest's
     /// DXVK config gets dxgi.maxFrameLatency = 1 for the Vulkan path. Default false: unset.
     var frameLatency = false
     /// Settings > VR "VR (experimental)" / --vr: start steamac-vrhost with the VM (VRHost) and tell the
@@ -171,11 +172,24 @@ struct Options {
     var vrGameName: String?
     var selftestVR = false
     var experimentalGameSupport = false
+    var gptk: GPTK?
     var shmMiB = 8192
     var gpuFlags: UInt32? = nil
     var gvproxyPath: String?
     var frameDumpPath = "steamac-frame.png"
     var mouseMode: MouseMode = .auto
+    private static let cursorScalePrefix = "steamac.cursor_scale_height="
+    private var cursorScaleOverride: String? {
+        // Match gamescope-session: ASCII space, tab and newline, with the last assignment winning.
+        cmdline.unicodeScalars.split { $0 == " " || $0 == "\t" || $0 == "\n" }
+            .last { $0.starts(with: Self.cursorScalePrefix.unicodeScalars) }
+            .map { String($0) }
+    }
+    var cursorSize: LauncherSettings.CursorSize {
+        guard let value = cursorScaleOverride?.dropFirst(Self.cursorScalePrefix.count),
+              let height = Int(value), value == String(height) else { return .standard }
+        return LauncherSettings.CursorSize(rawValue: height) ?? .standard
+    }
     var controlFifo: String?
     var autoCapture: Bool?
     /// The guest gets gamepads over fx.pad, fx.pad2, … (`--no-gamepad`: no ports, no pads this run).
@@ -236,11 +250,11 @@ struct Options {
                       [--mouse auto|tablet|capture] [--no-gamepad] [--pad auto|xbox360|dualsense|dualshock4|steamcontroller]
                       [--krun-log-level 0-5] [--perf-stats]
                       [--no-crash-reports] [--steam-client frame|deck|deckbeta]
-                      [--vulkan-driver moltenvk|kosmickrisp] [--wmtr-lib PATH | --no-wmtr]
+                      [--vulkan-driver moltenvk|kosmickrisp] [--wmtr-lib PATH | --no-wmtr] [--gptk PATH | --no-gptk]
                       [--graphics-path dxmt|vulkan] [--frame-latency | --no-frame-latency]
                       [--dxmt-msaa-discard | --no-dxmt-msaa-discard]
                       [--lan-remote-play | --no-lan-remote-play] [--no-free-page-replace]
-                      [--no-memory-reclaim]
+                      [--no-memory-reclaim] [--launch-game APPID]
                       [--vr | --no-vr] [--vr-bitrate MBIT] [--vr-abr | --no-vr-abr] [--vr-size WxH]
                       [--vr-codec auto|hevc|h264] [--vr-ssw headset|on|off] [--vr-sbs | --no-vr-sbs]
                       [--no-vr-pair-on-request] [--no-vr-audio]
@@ -265,10 +279,10 @@ struct Options {
 
     Without a flag, next-start values come from the Settings window (defaults domain es.fxgam.steamac):
     vCPUs, RAM, SSH port, network, sound, virtual pad, refresh, window size, physical size (DPI),
-    fullscreen, perf stats, Steam client, Vulkan driver, Mac time zone and 12/24-hour format
-    (Settings > General: adds steamac.tz= and steamac.clock24= unless --cmdline sets them).
+    fullscreen, perf stats, SteamOS cursor size, Steam client, Vulkan driver, Mac time zone and 12/24-hour format
+    (Settings > Launcher: adds steamac.tz= and steamac.clock24= unless --cmdline sets them).
     Inside FX Steam Launcher.app, --kernel/--initrd/--disk default to the bundled Image, initramfs and
-    layer plus the disk image chosen in Settings > Advanced.
+    layer plus the disk image chosen in Settings > SteamOS.
 
       --kernel PATH        raw arm64 Image (KRUN_KERNEL_FORMAT_RAW)
       --initrd PATH        initramfs
@@ -276,25 +290,26 @@ struct Options {
                            virtio_snd.msg_timeout_ms=10000"; fsck.repair=yes, steamac.ssh/steam_client/tz
                            are added unless STR sets them)
       --disk PATH[:ro]     raw virtio-blk disk; repeatable, order = vda, vdb, ...
+      --launch-game APPID  start this game when Steam is ready, reusing a running windowed VM
       --share DIR          expose the Mac folder DIR to SteamOS as the virtio-fs device tagged "macshare"
-                           (default: Settings > Advanced "Shared folder", none unless chosen). virtio-fs does
+                           (default: Settings > SteamOS "Shared folder", none unless chosen). virtio-fs does
                            not confine the guest to DIR: root in SteamOS may reach what this Mac user can read
-      --share-mount PATH   where SteamOS mounts the shared folder (default: Settings > Advanced "Mount point in
+      --share-mount PATH   where SteamOS mounts the shared folder (default: Settings > SteamOS "Mount point in
                            SteamOS", /home/steamos/MacShare): a subdirectory of /home/steamos/;
                            kernel cmdline steamac.share=PATH, the initramfs creates a mount unit for it on every boot
       --no-share           no shared folder this run
       --share-library      create SteamLibrary in the shared folder on next start and register it in Steam
-                           once per path (default: Settings > Advanced "Use as a Steam library", on).
+                           once per path (default: Settings > SteamOS "Use as a Steam library", on).
                            Proton requires symbolic links: APFS recommended, exFAT unsupported;
                            automatic registration skips shares without symbolic link support
       --no-share-library   do not create or register a shared Steam library this run
-      --cpus N             vCPUs (default: Settings > Advanced, automatic = this Mac's performance
+      --cpus N             vCPUs (default: Settings > SteamOS, automatic = this Mac's performance
                            cores, 2..8)
-      --mem MiB            guest RAM (default: Settings > Advanced, automatic = half this Mac's RAM,
+      --mem MiB            guest RAM (default: Settings > SteamOS, automatic = half this Mac's RAM,
                            4096..16384; the GPU's memory comes from the same RAM)
       --display WxH        initial window size in points (default 1280x800); the guest display follows
                            the window: content size in points = guest pixels, x the screen's backing
-                           scale with Settings > Display > Retina resolution (even, min 800x500, max
+                           scale with Settings > Display and Graphics > Display > Retina resolution (even, min 800x500, max
                            8192), applied when a resize / fullscreen switch ends
       --render-scale S     guest render scale 0.25..1.0 of the window's pixel size (default 1 = off,
                            Settings > Display "Render scale"): the guest renders fewer pixels and
@@ -310,14 +325,14 @@ struct Options {
       --log FILE           also append the hvc0 console to FILE
       -AppleLanguages '(L)' UI language for this run: en, ru or zh-Hans (default: the macOS language)
       --no-net             no virtio-net / gvproxy
-      --lan-remote-play    expose Steam Remote Play on the LAN (Settings > Advanced; off by default)
+      --lan-remote-play    expose Steam Remote Play on the LAN (Settings > Network and Streaming; off by default)
       --no-lan-remote-play disable the LAN discovery relay and Remote Play forwards for this boot
       --no-sound           no virtio-snd (default: guest audio plays on the Mac's default output
                            device and follows it when it changes; guest recording uses the default
                            input device, asking for microphone permission the first time)
       --ssh-port PORT      SSH on: host 127.0.0.1:PORT -> guest 192.168.127.2:22 (default 2222)
       --no-ssh             SSH off: no port forward, guest sshd masked (kernel cmdline steamac.ssh=0/1
-                           is added on every boot; the default comes from Settings > Advanced "Enable
+                           is added on every boot; the default comes from Settings > Network and Streaming "Enable
                            SSH": on for this dev launcher, off in the release .app)
       --shm-mib MiB        virtio-gpu host-visible shared memory window (default 8192)
       --gpu-flags HEX      virglrenderer flags (default VENUS|NO_VIRGL = 0xc0)
@@ -329,7 +344,7 @@ struct Options {
                            only for other guest compositors). capture: always click-to-capture.
       --auto-capture on|off  auto mode: capture on click in games, for this run (default: the saved
                            setting, menu Mouse > Auto-Capture Mouse in Games; per-game overrides apply)
-      --no-gamepad         no virtual gamepad this run (default: Settings > Controller "Virtual
+      --no-gamepad         no virtual gamepad this run (default: Settings > Controls > Controller "Virtual
                            controller", which applies while the VM runs)
       --pad TYPE           what the virtual gamepad is in SteamOS this run (default: Settings >
                            Controller): auto: the same kind as the controller that drives it
@@ -341,17 +356,17 @@ struct Options {
                            expose it (PlayStation button glyphs in Steam). Any connected
                            controller drives it; its rumble plays on that controller.
                            Further controllers are players 2-4 with a pad each (auto: of
-                           its own controller's kind; Settings > Controller "Additional
+                           its own controller's kind; Settings > Controls > Controller "Additional
                            controllers").
       --krun-log-level N   libkrun log level 0=off .. 5=trace (default 1=error)
       --steam-client C     Steam client SteamOS starts (kernel cmdline steamac.steam_client=C, added on
-                           every boot; default: Settings > Advanced "Steam client", deck unless changed):
+                           every boot; default: Settings > SteamOS "Steam client", deck unless changed):
                            deck: public ARM64 Steam Deck client (steamdeck_stable);
                            deckbeta: Steam Deck client beta (steamdeck_publicbeta);
                            frame: Valve's Steam Frame client beta (stock; until an account is remembered
                            the Steam Deck client is used for its on-screen sign-in QR code).
                            Switching downloads the other client (~1 GB) when Steam starts.
-      --vulkan-driver D    host Vulkan driver behind Venus (default: Settings > Advanced "Vulkan driver",
+      --vulkan-driver D    host Vulkan driver behind Venus (default: Settings > Display and Graphics > 3D "Vulkan driver",
                            KosmicKrisp where available, else MoltenVK):
                            kosmickrisp: Mesa's KosmicKrisp on Metal 4 (macOS 26 or newer, builds that
                            include it: host/kosmickrisp);
@@ -359,17 +374,17 @@ struct Options {
                            Switching makes Steam and games rebuild their shader caches.
       --wmtr-lib PATH      experimental: offer the guest the wmtr virtio-gpu context type (capset 30), DXMT's
                            winemetal calls run on this Mac's Metal by the executor library PATH
-                           (default: Settings > Advanced "Allow DXMT", off unless changed)
+                           (default: Settings > Display and Graphics > 3D "Allow DXMT", off unless changed)
       --no-wmtr            the guest gets no wmtr context type for this run
       --graphics-path P    dxmt: --wmtr-lib with the bundled executor; vulkan: --no-wmtr (scripts of
                            the earlier "Graphics path" setting)
       --frame-latency      frame latency mode on (kernel cmdline steamac.frame_latency=1; default:
-                           Settings > Advanced "Frame latency", off): the guest's DXVK config gets
+                           Settings > Display and Graphics > 3D "Frame latency", off): the guest's DXVK config gets
                            dxgi.maxFrameLatency = 1 (Vulkan path only), trading some throughput for
                            lower input latency. Off means no key is added, so the guest side is
                            unchanged. --no-frame-latency turns it off for this run.
       --dxmt-msaa-discard  DXMT only: discard resolved MSAA surfaces after resolve (kernel cmdline
-                           steamac.dxmt_msaa_discard=1|0; default: Settings > Advanced "Discard MSAA
+                           steamac.dxmt_msaa_discard=1|0; default: Settings > Display and Graphics > 3D "Discard MSAA
                            after resolve", on). --no-dxmt-msaa-discard turns it off for this run.
       --steam-ui-gpu       draw the Steam interface on the GPU (kernel cmdline steamac.steam_ui_gpu=1;
                            default: Settings > Advanced "Steam interface on the GPU", off): smoother
@@ -394,17 +409,20 @@ struct Options {
       --no-vr-audio        keep the guest's audio on the Mac while a headset is connected
       --selftest-vr        spawn/teardown self-test of steamac-vrhost (no VM, no headset)
       --experimental-game-support  experimental game support on (kernel cmdline steamac.fex_eac=1|0,
-                           added on every boot; default: Settings > Advanced "Experimental game
+                           added on every boot; default: Settings > SteamOS "Experimental game
                            support", off): downloads and builds a Linux game runtime on first use;
                            restart Steam when setup finishes. Game support varies.
                            --no-experimental-game-support turns it off for this run.
+      --gptk PATH          enable SteamMac D3DMetal for this boot using Apple's D3DMetal.framework at PATH
+                           (experimental, needs Rosetta and Proton 11 ARM64; default: Settings > Display and Graphics > 3D, off)
+      --no-gptk            disable GPTK for this boot even if enabled in Settings
       --no-free-page-replace  keep the RAM that SteamOS frees charged to this Mac (libkrun's default
                            madvise()); by default it is replaced with fresh memory and given back
       --no-memory-reclaim  SteamOS keeps its page cache; by default, while macOS is under memory pressure
                            and no game runs (also 15 s after the last game quits), it drops it and
                            compacts memory, so free page reporting gives that RAM back to the Mac
 
-    Creating a SteamOS disk (no Docker; the same code as Settings > Advanced "Create New Disk…"):
+    Creating a SteamOS disk (no Docker; the same code as Settings > SteamOS "Create New Disk…"):
       --create-disk PATH   download the signed SteamOS bundle of the branch (default: the saved setting,
                            else stable), verify it against Valve's CA, rebuild the rootfs with desync
                            (resumable; cache in ~/Library/Caches/es.fxgam.steamac when PATH is on the home
@@ -426,13 +444,13 @@ struct Options {
                            fits; use Shrink Disk… in Settings for the one-shot e2fsck/resize boot.
 
     SSH: --ssh-password DISK prints user, generated password and state (pending / applied) of DISK
-    (the password Settings > Advanced shows; it exists once SSH was enabled for that disk).
+    (the password Settings > Network and Streaming shows; it exists once SSH was enabled for that disk).
 
-    Crash reports (Settings > General "Send crash reports and diagnostics", on by default):
+    Crash reports (Settings > Help and Diagnostics "Send crash reports and diagnostics", on by default):
       --no-crash-reports   no crash reports or diagnostics for this run (also STEAMAC_SENTRY=0);
                            STEAMAC_SENTRY_DEBUG=1 prints the Sentry SDK's debug log
 
-    Updates (Settings > General "Check for updates at startup", on; never in the dev launcher
+    Updates (Settings > Launcher "Check for updates at startup", on; never in the dev launcher
     work/out/steamac-vm): the first boot asks api.github.com for the latest StonkGuy/steamac release, at
     most every 6 h; menu FX Steam Launcher > Check for Updates… checks at any time. Builds made with
     this fork's update key (dist.sh SPARKLE_PUBLIC_KEY) download and install the update in the app
@@ -486,7 +504,7 @@ struct Options {
                            stats dump PNG (game statistics question window)
 
     Window keys: Ctrl+Cmd+F fullscreen, Ctrl+Cmd+G capture/release the mouse, Ctrl+Option release,
-    Ctrl+Cmd+P Metal Performance HUD on/off (Settings > Display; enabling requires a VM restart).
+    Ctrl+Cmd+P Metal Performance HUD on/off (Settings > Help and Diagnostics; enabling requires a VM restart).
     Closing the window (or SIGINT/SIGTERM) presses the guest power key; a second request force-quits.
     Console: hvc0 <-> this terminal (raw mode when stdin is a TTY; Ctrl+] twice force-quits).
     """
@@ -514,6 +532,10 @@ struct Options {
             case "--kernel": o.kernel = try value(a)
             case "--initrd": o.initrd = try value(a)
             case "--cmdline": o.cmdline = try value(a)
+            case "--launch-game":
+                let id = try int(a)
+                guard GameSessionTracker.isSteamApp(id) else { throw OptionError("--launch-game requires a positive Steam App ID") }
+                o.launchGame = id
             case "--disk":
                 var p = try value(a)
                 var ro = false
@@ -566,7 +588,7 @@ struct Options {
                 o.steamClient = c
             case "--graphics-path":
                 let v = try value(a)
-                guard let g = LauncherSettings.GraphicsPath(rawValue: v) else {
+                guard let g = GuestGraphicsPath(rawValue: v), g != .gptk else {
                     throw OptionError("--graphics-path: dxmt or vulkan")
                 }
                 o.wmtrLibrary = g == .dxmt ? LauncherSettings.Wmtr.path(for: "") : nil
@@ -613,6 +635,11 @@ struct Options {
                 o.vulkanDriver = d
             case "--wmtr-lib": o.wmtrLibrary = try value(a)
             case "--no-wmtr": o.wmtrLibrary = nil
+            case "--gptk":
+                let path = try value(a)
+                guard !path.isEmpty else { throw OptionError("--gptk needs a D3DMetal.framework path") }
+                o.gptk = GPTK(framework: URL(fileURLWithPath: path).path, overrides: ProcessInfo.processInfo.environment)
+            case "--no-gptk": o.gptk = nil
             case "--no-free-page-replace": o.freePageReplace = false
             case "--no-memory-reclaim": o.memoryReclaim = false
             case "--shm-mib": o.shmMiB = try int(a)
@@ -707,13 +734,13 @@ struct Options {
         return o
     }
 
-    /// Settings > Advanced "Frame latency" -> kernel cmdline key: on writes `steamac.frame_latency=1`,
+    /// Settings > Display and Graphics > 3D "Frame latency" -> kernel cmdline key: on writes `steamac.frame_latency=1`,
     /// off writes nothing (absent is the default). The key is `steamac.frame_latency`.
     static func frameLatencyArg(_ on: Bool) -> (key: String, value: String)? {
         on ? ("steamac.frame_latency", "1") : nil
     }
 
-    /// Settings > Advanced "Discard MSAA after resolve" -> kernel cmdline key `steamac.dxmt_msaa_discard=1|0`
+    /// Settings > Display and Graphics > 3D "Discard MSAA after resolve" -> kernel cmdline key `steamac.dxmt_msaa_discard=1|0`
     /// when DXMT is active (`wmtr`), nil otherwise.
     static func dxmtMsaaDiscardArg(wmtr: Bool, enabled: Bool) -> (key: String, value: String)? {
         wmtr ? ("steamac.dxmt_msaa_discard", enabled ? "1" : "0") : nil
@@ -772,6 +799,11 @@ struct Options {
             log("gpu: wmtr: \(reason); the guest gets no wmtr context type")
             o.wmtrLibrary = nil
         }
+        if !o.isSelftest, let reason = o.gptk?.unavailableReason {
+            guard !o.explicit.contains("--gptk") else { throw OptionError("--gptk: \(reason)") }
+            log("gpu: GPTK off: \(reason)")
+            o.gptk = nil
+        }
         if !o.isSelftest {
             AppBundle.fill(&o, settings: settings, overrides: &overrides)
             if Supervisor.isShrinkBoot {
@@ -785,6 +817,11 @@ struct Options {
             add("steamac.ssh", o.sshPort == 0 ? "0" : "1")
             add("steamac.steam_client", o.steamClient.rawValue)
             add("steamac.gfx", o.wmtrLibrary == nil ? "vulkan" : "dxmt")
+            // The diagnostic runner stages its own tools with steamac.gptk=0.
+            if given.split(separator: " ").contains("steamac.gptk=1"), o.gptk == nil {
+                throw OptionError("steamac.gptk=1 requires an available GPTK runtime; use --gptk PATH")
+            }
+            if o.gptk != nil { add("steamac.gptk", "1") }
             add("steamac.gpu_mib", String(VMSizing.gpuBudgetMiB(memMiB: o.memMiB)))
             // only written when on; absent is the default (off), so an explicit =0 needs no key
             if let a = Options.frameLatencyArg(o.frameLatency) { add(a.key, a.value) }
@@ -849,6 +886,11 @@ struct Options {
             ov[.lanRemotePlay] = lanRemotePlay ? "--lan-remote-play" : "--no-lan-remote-play"
         } else { lanRemotePlay = s.lanRemotePlay }
         macTime = s.followMacTime
+        if let override = cursorScaleOverride {
+            ov[.cursorSize] = "--cmdline " + override
+        } else {
+            cmdline += " \(Self.cursorScalePrefix)\(s.cursorSize.rawValue)"
+        }
         if given("--steam-client") { ov[.steamClient] = "--steam-client \(steamClient.rawValue)" } else { steamClient = s.steamClient }
         if given("--vulkan-driver") { ov[.vulkanDriver] = "--vulkan-driver \(vulkanDriver.rawValue)" } else { vulkanDriver = s.vulkanDriver }
         if given("--wmtr-lib") || given("--no-wmtr") || given("--graphics-path") {
@@ -890,6 +932,13 @@ struct Options {
         if given("--experimental-game-support") || given("--no-experimental-game-support") {
             ov[.experimentalGameSupport] = experimentalGameSupport ? "--experimental-game-support" : "--no-experimental-game-support"
         } else { experimentalGameSupport = s.experimentalGameSupport }
+        if given("--gptk") || given("--no-gptk") {
+            let flag = gptk == nil ? "--no-gptk" : "--gptk"
+            ov[.gptk] = flag
+            ov[.gptkFramework] = flag
+        } else if s.gptk {
+            gptk = GPTK(framework: s.gptkFramework)
+        }
         if given("--no-sound") { ov[.soundEnabled] = "--no-sound" } else { sound = s.soundEnabled }
         if given("--share") || given("--no-share") {
             ov[.sharedFolder] = share.map { "--share \($0)" } ?? "--no-share"

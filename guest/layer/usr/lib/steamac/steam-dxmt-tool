@@ -255,28 +255,31 @@ def vr_payload(variant, winemetal_so, source=None):
     return {rel: digest(vr / rel) for rel in VR_FILES}
 
 
-def available(variant, source, destination, payload=None):
+def payload_receipt(variant, payload):
+    return {str(f.relative_to(payload)): digest(f) for f in payload_files(variant, payload)}
+
+
+def tool_files_present(variant, destination, vr=None):
+    tool = destination / "tool"
+    paths = variant.required + ("run", ENV_HELPER, MARK) + variant.winemetal_files()
+    paths += tuple("files/lib/wine/dxvk/" + variant.arch + "-windows/" + dll + ".dll" for dll in DXVK)
+    # the stock vrclient is linked at the same place: only a real file is ours
+    vr_files = [tool / "files/lib/wine" / rel for rel in vr or ()]
+    return (destination / "compatibilitytool.vdf").is_file() and all((tool / p).is_file() for p in paths) \
+        and all(f.is_file() and not f.is_symlink() for f in vr_files)
+
+
+def available(variant, source, payload, destination):
     try:
-        helper = env_helper()
+        if not managed(destination):
+            return False
         receipt = json.loads((destination / RECEIPT).read_text())
-        if receipt.get("v") != RECEIPT_VERSION or receipt.get("variant") != variant.name \
-                or not helper.is_file() or receipt.get("env") != digest(helper) \
-                or any(receipt.get(k) != v for k, v in source_receipt(variant, source.resolve()).items()):
-            return False
-        tool = destination / "tool"
-        winemetal_so = (payload / (variant.arch + "-unix/winemetal.so")) if payload is not None \
-            else (tool / variant.winemetal / (variant.arch + "-unix/winemetal.so"))
-        want_vr = vr_payload(variant, winemetal_so, source.resolve())
-        if receipt.get("vr") != want_vr:
-            return False
-        paths = variant.required + ("run", ENV_HELPER, MARK) + variant.winemetal_files()
-        paths += tuple("files/lib/wine/dxvk/" + variant.arch + "-windows/" + dll + ".dll" for dll in DXVK)
-        if want_vr is not None:
-            for rel in VR_FILES:
-                target = tool / "files/lib/wine" / rel
-                if target.is_symlink() or not target.is_file():
-                    return False
-        return (destination / "compatibilitytool.vdf").is_file() and all((tool / p).is_file() for p in paths)
+        vr = vr_payload(variant, payload / (variant.arch + "-unix/winemetal.so"), source.resolve())
+        return (receipt.get("v") == RECEIPT_VERSION and receipt.get("variant") == variant.name
+                and receipt.get("env") == digest(env_helper()) and receipt.get("vr") == vr
+                and tool_files_present(variant, destination, vr)
+                and all(receipt.get(k) == v for k, v in source_receipt(variant, source.resolve()).items())
+                and receipt.get("payload") == payload_receipt(variant, payload))
     except (OSError, ValueError, AttributeError):
         return False
 
@@ -351,11 +354,9 @@ def install(variant, source, payload, destination):
     helper = env_helper()
     if not helper.is_file():
         raise ValueError("missing DXMT env helper: " + str(helper))
-    files = payload_files(variant, payload)
-    winemetal_so = payload / (variant.arch + "-unix/winemetal.so")
-    vr_digests = vr_payload(variant, winemetal_so, source)
+    vr_digests = vr_payload(variant, payload / (variant.arch + "-unix/winemetal.so"), source)
     receipt = {"v": RECEIPT_VERSION, "variant": variant.name, **stock,
-               "payload": {str(f.relative_to(payload)): digest(f) for f in files},
+               "payload": payload_receipt(variant, payload),
                "env": digest(helper),
                "vr": vr_digests}
     existing = destination / RECEIPT
@@ -366,7 +367,7 @@ def install(variant, source, payload, destination):
             existing_json = json.loads(existing.read_text(encoding="utf-8")) if existing.is_file() else None
         except (OSError, ValueError):
             existing_json = None
-        if existing_json == receipt and available(variant, source, destination, payload):
+        if existing_json == receipt and tool_files_present(variant, destination, vr_digests):
             return False
         if in_use(destination):
             raise ValueError("close games using " + variant.display + " before updating it")
@@ -452,7 +453,8 @@ def main():
         if len(sys.argv) != 3 or sys.argv[2] not in VARIANTS:
             raise ValueError("usage: steam-dxmt-tool [--check " + "|".join(VARIANTS) + "]")
         variant = VARIANTS[sys.argv[2]]
-        sys.exit(0 if available(variant, *paths(variant), payload=payload) else 1)
+        source, destination = paths(variant)
+        sys.exit(0 if available(variant, source, payload, destination) else 1)
     if len(sys.argv) != 1:
         raise ValueError("usage: steam-dxmt-tool [--check " + "|".join(VARIANTS) + "]")
     failed = False

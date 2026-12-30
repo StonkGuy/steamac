@@ -1,4 +1,4 @@
-// Concurrency / ASan regression test for vkr_resource refcounting (patch 0025).
+// Concurrency / ASan regression test for vkr_resource refcounting (patch 0901).
 //
 // Drives the public virglrenderer API with an active Venus ring thread so
 // vkr_dispatch_vkGetMemoryResourcePropertiesMESA, vkr_device_memory_allocate,

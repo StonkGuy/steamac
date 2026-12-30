@@ -1,0 +1,82 @@
+From: steamac <steamac@local>
+Date: Tue, 13 Oct 2026 19:19:23 +0300
+Subject: [PATCH] block: test that a raw image keeps its size after a tail discard
+
+imago before 0.2.5 served a discard or write-zeroes that reaches the end
+of a raw image by truncating the file. The file length is the disk size,
+so the disk shrank: a whole-disk ext4 made in the guest lost 64 KiB of
+image and failed to mount on the next boot.
+
+Upstream state: fixed in imago 0.2.5 and later, which libkrun 2.0.0 uses.
+This patch adds only the regression test; no libkrun code changes.
+
+Test: virtio::block, raw_image_keeps_size_after_tail_discard_and_write_zeroes.
+---
+ src/devices/src/virtio/block/device.rs | 54 ++++++++++++++++++++++++++++++++++
+ 1 file changed, 54 insertions(+)
+
+diff --git a/src/devices/src/virtio/block/device.rs b/src/devices/src/virtio/block/device.rs
+index cd4f4b278bd55ad6cbf429feed63fb93660672e3..9c3c5d468abc53be33cc00331cf571347607ae1b 100644
+--- a/src/devices/src/virtio/block/device.rs
++++ b/src/devices/src/virtio/block/device.rs
+@@ -532,6 +532,60 @@ mod tests {
+         );
+     }
+ 
++    /// A raw image is the disk: a discard or write-zeroes request that reaches the end of the
++    /// device must not shorten the file, or the next boot sees a smaller disk than the
++    /// filesystem on it (mke2fs zeroes the last 64 KiB of the device; fstrim and blkdiscard
++    /// on a whole-disk filesystem end there too).
++    #[test]
++    fn raw_image_keeps_size_after_tail_discard_and_write_zeroes() {
++        const SIZE: u64 = 4 << 20;
++        const TAIL: u64 = 64 << 10;
++        let backing = tempfile::NamedTempFile::new().expect("create backing file");
++        let path = backing.path().to_path_buf();
++        let open = || {
++            Block::new(
++                "tail".to_string(),
++                None,
++                CacheType::Unsafe,
++                path.clone(),
++                DiskFormat::Raw,
++                false,
++                false,
++                SyncMode::Full,
++                false,
++                None,
++            )
++            .expect("open raw image")
++        };
++
++        for request in ["write-zeroes", "write-zeroes+unmap", "discard"] {
++            backing.as_file().set_len(SIZE).expect("size backing file");
++            let block = open();
++            assert_eq!({ block.config.capacity }, SIZE / SECTOR_SIZE);
++            {
++                let mut disk = block.disk_image.write().unwrap();
++                match request {
++                    "write-zeroes" => disk.write_zeroes(SIZE - TAIL, TAIL),
++                    "write-zeroes+unmap" => disk.discard_to_zero(SIZE - TAIL, TAIL),
++                    _ => disk.discard_to_any(SIZE - TAIL, TAIL),
++                }
++                .expect(request);
++            }
++            drop(block);
++
++            assert_eq!(
++                backing.as_file().metadata().unwrap().len(),
++                SIZE,
++                "{request} at the end of the disk changed the image file size"
++            );
++            assert_eq!(
++                { open().config.capacity },
++                SIZE / SECTOR_SIZE,
++                "{request} at the end of the disk shrank the disk seen on the next open"
++            );
++        }
++    }
++
+     #[test]
+     fn disk_image_id_accepts_empty_block_id() {
+         let image_id = DiskProperties::build_disk_image_id(&backing_file(), "");

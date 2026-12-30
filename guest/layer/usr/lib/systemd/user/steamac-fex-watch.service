@@ -1,0 +1,12 @@
+[Unit]
+Description=Keep the experimental Linux game runtime after Steam updates its FEX tool
+ConditionKernelCommandLine=steamac.fex_eac=1
+After=steam.service
+PartOf=steam.service
+
+[Service]
+ExecStart=/usr/lib/steamac/steam-fex-eac watch
+Restart=on-failure
+RestartSec=30
+Nice=10
+IOSchedulingClass=idle

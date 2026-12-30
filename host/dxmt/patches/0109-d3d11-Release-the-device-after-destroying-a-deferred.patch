@@ -1,0 +1,38 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Alexander=20Thei=C3=9Fen?= <alex@theissen.io>
+Date: Thu, 12 Nov 2026 23:38:19 +0400
+Subject: [PATCH 109/128] d3d11: Release the device after destroying a deferred
+ context.
+
+MTLD3D11DeferredContext::Release dropped its device reference before it
+deleted itself. When the application had released the device first,
+the current command list held the last device reference, and the
+destructor released it while destroying ctx_state, before the base
+class released the context state. The state then released its private
+references to bound objects after the device was destroyed, among them
+a stream output layout that the device's pipeline cache had freed.
+
+Delete the context first and release the device after, as a deferred
+context keeps its device alive on Windows.
+
+(cherry picked from commit 7a3a06e80f298f889e4bf7cf10737970b576619b)
+---
+ src/d3d11/d3d11_context_def.cpp | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/src/d3d11/d3d11_context_def.cpp b/src/d3d11/d3d11_context_def.cpp
+index d2254010e8ba297af6a9a8f40ce650385acb99a3..ba97f5da2903a35e280235144b556e9fb5bebb86 100644
+--- a/src/d3d11/d3d11_context_def.cpp
++++ b/src/d3d11/d3d11_context_def.cpp
+@@ -156,8 +156,10 @@ public:
+     uint32_t refCount = --this->refcount;
+     D3D11_ASSERT(refCount != ~0u && "try to release a 0 reference object");
+     if (unlikely(!refCount)) {
+-      this->m_parent->Release();
++      // The destructor still uses the device, which this may keep alive
++      auto parent = this->m_parent;
+       delete this;
++      parent->Release();
+     }
+ 
+     return refCount;

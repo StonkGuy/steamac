@@ -4,7 +4,7 @@
 
 ← [マニュアル](README.md)
 
-Venus の背後で動くホストの Vulkan ドライバーは、**Settings → Advanced → Vulkan driver** で選択します (次回起動時に
+Venus の背後で動くホストの Vulkan ドライバーは、**Settings → Display and Graphics → 3D → MoltenVK / KosmicKrisp** で選択します (次回起動時に
 適用)。1 回の起動だけなら `--vulkan-driver moltenvk|kosmickrisp` で指定できます。デフォルトは KosmicKrisp で、
 Mac とビルドが対応している場合 (macOS 26 以降、macOS 26 以降で作られたビルド) に使われ、それ以外では MoltenVK です。
 Settings で選択したドライバーはそのまま維持されます。virglrenderer は
@@ -30,12 +30,20 @@ Metal の初期化前にのみ行われます。後から書き込めなくな�
 
 | オプション | 内容 | 長所と短所 |
 |---|---|---|
-| **KosmicKrisp** — Metal 4 上の Mesa · macOS 26 以降 (`kosmickrisp`、利用可能な環境ではデフォルト) | `host/kosmickrisp/`: Mesa main + オープンな MR (ジオメトリシェーダー !44786、トランスフォームフィードバック !44928、ホストポインターメモリ内のタイルイメージ !44929、デバイスローカルのメモリタイプ !44221、リニアのレンダーターゲット !44782/!44222) + steamac のパッチ (明示的な LINEAR の行ピッチ、LINEAR の入力アタッチメント、DXVK が必要とする `fillModeNonSolid`、8 サンプルの要求を 4 として扱う、vkd3d-proton が必要とするテクセルバッファの単一テクセルアライメントと複数の Metal カウンターヒープにまたがるタイムスタンププール、vkd3d-proton が 12 バイトの構造化バッファをそのように参照する R32G32B32 のユニフォームテクセルバッファ (そうしたビューが The Witcher 3 で VM をクラッシュさせていました、STEAMAC-2Z)、macOS 27 でもすべてのゲストデバイスで共有される 1 つの Metal コンパイラー (そのベータ 1–4 では、デバイスごとのコンパイラーがゲストセッションの開始時にヒープを破損させていました、STEAMAC-31)、要素数ゼロのテクセルバッファビューは null ディスクリプターになり、大きすぎるビューは控えめに公表された上限ではなく、アライメント後の Metal のフォーマットごとの容量 (2^28 テクセル、RGB32 要素あたり 3 つ) に切り詰められます: 無効な幅が Metal に届くことも、非同期の Venus の作成失敗が最初の使用時にゲストを終了させることもありません (Spider-Man、Uncharted、Forza Horizon 6、Dragon's Dogma 2、STEAMAC-3J/3F/3S/3R)、バッファを基にしたテクセルバッファビューはそのバッファのレジデンシーを共有します (約 100 万を超えるビューがレジデンシーセットを使い果たして中断していました、DOOM、Wolfenstein、STEAMAC-3V/3T)、32768 エントリのビジビリティバッファ 1 つを超えるオクルージョンクエリと、プロセスのすべてのゲストデバイスで共有されるカウンターヒープ上のタイムスタンププール (Metal ではプロセスあたり 32 個まで) により、Dota 2 / Counter-Strike 2 のクエリプールの作成が失敗しなくなりました、レンダーエンコーダー外のタイムスタンプ書き込みは resolve をまとめ、16384 回の書き込みごとに記録を分割することで、Metal 4 のコマンドバッファ容量の失敗を回避します (Ratchet & Clank: Rift Apart、#45。131072 を超える書き込みは引き続き 0 を読み取ります)、Metal 4 のプレースメントスパースリソース上のスパースバインディング/レジデンシーと、Apple10 より前でシェーダーによってエミュレートされるサンプラーの min/max リダクションにより、vkd3d-proton は Tiled Resources Tier 2、ひいては D3D12 の機能レベル 12_0 を利用できます、コンパイルプールは予測された plain/minmax プログラムだけをキューに入れ、もう一方は最初の使用時にコンパイルします、depth/stencil の状態はその選択とは独立に作成時に一度だけ構築されるため、バインドで待つことはありません、変換済みのシェーダーキャッシュには `force_robustness` などのコード生成の設定が含まれ、コンパイル済みの Metal オブジェクトは所有権を確認して公開する上限付きの LRU テーブルを使います) | 高速: M1 Max で Stellar Blade Demo が約 29 FPS (MoltenVK では約 18) (画面分割の動画: `docs/media/stellar-blade-moltenvk-vs-kosmickrisp.mp4`)。Steam UI、DXVK のゲーム、Stellar Blade Demo (D3D12、vkd3d-proton) が動作し、初回の実行では M1 Max でシェーダーのコンパイルに約 28 分かかります。macOS 26 以降のみ。ビルドホストが macOS 26 以降の場合にのみビルドされ、それ以外では MoltenVK が使われます。既知の不足 (ホストでの再現): ストリップのジオメトリシェーダーを伴うトランスフォームフィードバックとそのオーバーフローカウンター (ドラフト MR)、1 つのレンダーパス内で、マップされていないタイルへの深度書き込みがタイルメモリに残り、そのパスの後続の描画がそれに対してテストされる (Tiled Resources Tier 2 はこのキャッシュを許容しますが、vkd3d-proton の `test_sparse_depth_stencil_rendering` は破棄されることを期待しています)、スパースな 3D テクスチャはなし (Metal の 3D タイルは Vulkan の標準 3D ブロックではありません)、そのため Tiled Resources Tier 3 はなし |
+| **KosmicKrisp** — Metal 4 上の Mesa · macOS 26 以降 (`kosmickrisp`、利用可能な環境ではデフォルト) | `host/kosmickrisp/`: Mesa 26.3.2 + オープンな MR (ジオメトリシェーダー !44786、トランスフォームフィードバック !44928、ホストポインターメモリ内のタイルイメージ !44929、デバイスローカルのメモリタイプ !44221、リニアのレンダーターゲット !44782/!44222) + steamac のパッチ (明示的な LINEAR の行ピッチ、LINEAR の入力アタッチメント、DXVK が必要とする `fillModeNonSolid`、8 サンプルの要求を 4 として扱う、vkd3d-proton が必要とするテクセルバッファの単一テクセルアライメントと複数の Metal カウンターヒープにまたがるタイムスタンププール、vkd3d-proton が 12 バイトの構造化バッファをそのように参照する R32G32B32 のユニフォームテクセルバッファ (そうしたビューが The Witcher 3 で VM をクラッシュさせていました、STEAMAC-2Z)、macOS 27 でもすべてのゲストデバイスで共有される 1 つの Metal コンパイラー (そのベータ 1–4 では、デバイスごとのコンパイラーがゲストセッションの開始時にヒープを破損させていました、STEAMAC-31)、要素数ゼロのテクセルバッファビューは null ディスクリプターになり、大きすぎるビューは控えめに公表された上限ではなく、アライメント後の Metal のフォーマットごとの容量 (2^28 テクセル、RGB32 要素あたり 3 つ) に切り詰められます: 無効な幅が Metal に届くことも、非同期の Venus の作成失敗が最初の使用時にゲストを終了させることもありません (Spider-Man、Uncharted、Forza Horizon 6、Dragon's Dogma 2、STEAMAC-3J/3F/3S/3R)、バッファを基にしたテクセルバッファビューはそのバッファのレジデンシーを共有します (約 100 万を超えるビューがレジデンシーセットを使い果たして中断していました、DOOM、Wolfenstein、STEAMAC-3V/3T)、32768 エントリのビジビリティバッファ 1 つを超えるオクルージョンクエリと、プロセスのすべてのゲストデバイスで共有されるカウンターヒープ上のタイムスタンププール (Metal ではプロセスあたり 32 個まで) により、Dota 2 / Counter-Strike 2 のクエリプールの作成が失敗しなくなりました、レンダーエンコーダー外のタイムスタンプ書き込みは resolve をまとめ、16384 回の書き込みごとに記録を分割することで、Metal 4 のコマンドバッファ容量の失敗を回避します (Ratchet & Clank: Rift Apart、#45。131072 を超える書き込みは引き続き 0 を読み取ります)、Metal 4 のプレースメントスパースリソース上のスパースバインディング/レジデンシーと、Apple10 より前でシェーダーによってエミュレートされるサンプラーの min/max リダクションにより、vkd3d-proton は Tiled Resources Tier 2、ひいては D3D12 の機能レベル 12_0 を利用できます、コンパイルプールは予測された plain/minmax プログラムだけをキューに入れ、もう一方は最初の使用時にコンパイルします、depth/stencil の状態はその選択とは独立に作成時に一度だけ構築されるため、バインドで待つことはありません、変換済みのシェーダーキャッシュには `force_robustness` などのコード生成の設定が含まれ、コンパイル済みの Metal オブジェクトは所有権を確認して公開する上限付きの LRU テーブルを使います) | 高速: M1 Max で Stellar Blade Demo が約 29 FPS (MoltenVK では約 18) (画面分割の動画: `docs/media/stellar-blade-moltenvk-vs-kosmickrisp.mp4`)。Steam UI、DXVK のゲーム、Stellar Blade Demo (D3D12、vkd3d-proton) が動作し、初回の実行では M1 Max でシェーダーのコンパイルに約 28 分かかります。macOS 26 以降のみ。ビルドホストが macOS 26 以降の場合にのみビルドされ、それ以外では MoltenVK が使われます。既知の不足 (ホストでの再現): ストリップのジオメトリシェーダーを伴うトランスフォームフィードバックとそのオーバーフローカウンター (ドラフト MR)、1 つのレンダーパス内で、マップされていないタイルへの深度書き込みがタイルメモリに残り、そのパスの後続の描画がそれに対してテストされる (Tiled Resources Tier 2 はこのキャッシュを許容しますが、vkd3d-proton の `test_sparse_depth_stencil_rendering` は破棄されることを期待しています)、スパースな 3D テクスチャはなし (Metal の 3D タイルは Vulkan の標準 3D ブロックではありません)、そのため Tiled Resources Tier 3 はなし |
 | **MoltenVK** — Metal 3 · macOS 15 以降 (`moltenvk`) | `host/moltenvk/`: UTM のフォーク + steamac のパッチ | 対応するすべての Mac。macOS 15 と KosmicKrisp を含まないビルドではデフォルト (macOS 15 でのソースビルド。リリース版の DMG は 1.7 以降 KosmicKrisp を含みます) |
 
 切り替えると Venus のドライバー識別情報 (パイプラインキャッシュの UUID) が変わるため、Steam とゲームは
 シェーダーキャッシュを再構築します。ホストのドライバーが構築できないパイプラインは virglrenderer ではプレースホルダーになります。その描画と
 ディスパッチは破棄され、ドライバーが `VK_NULL_HANDLE` を受け取ることはありません。
+
+**KosmicKrisp で DOOM Eternal（782330）を起動する場合。** パッチ 0132 を含むビルドで Proton Stable を選び、Steam でゲームの**プロパティ → 一般 → 起動オプション**を開きます。現在の設定を控えてから次の 1 行を貼り付けると、id ランチャーの GPU チェックをスキップし、ホストのドライバーがディスクリプターセットを割り当てます。
+
+```sh
+VN_PERF=no_async_present,no_async_set_alloc bash -c 'exec "${@/launcher\/idTechLauncher.exe/DOOMEternalx64vk.exe}"' -- %command%
+```
+
+ランチャーの MOD 設定は使えません。テクスチャが正しく表示されない場合があります。元に戻すには以前の起動オプションを復元してください。
 
 ホストのドライバーは、そのままでは VM 全体を終了させる Metal のアサーションを引き起こす Vulkan の入力を拒否し、
 Vulkan の引数をログに記録します。KosmicKrisp: レイヤー範囲が空または範囲外のイメージビュー、
@@ -70,6 +78,7 @@ Metal のエンコーダーを作成する前に、KosmicKrisp はコマンド�
 記録し (`metal_instrumentation` タグ: `libMetalMetricsInterpose` は HUD がオフでも macOS のフレームペーシングを通じて
 読み込まれます)、VM のフットプリントが 30 秒で 8 GiB を超えて増えたときには VM タグ別の内訳を記録します (STEAMAC-AK/AP/AN/AX:
 フットプリントが 52 GB から 95 GB に跳ね上がった後に IOGPU のコマンドストレージの割り当てが失敗しました。原因はまだ分かっていません)。
+KosmicKrisp がアイドル状態のプールに保持する Metal コマンド用ヒープは合計 256 MiB までです。空のプールをトリムするか、リソースを解放する指定でリセットすると、そのヒープが解放されます。記録済みまたは実行中のコマンドにはこの上限は適用されません。
 頂点関数がライブラリ内で解決されないレンダーパイプラインは、Metal のプロセス中断
 `vertexFunction must not be nil` の代わりに、他のコンパイル失敗と同様に失敗し、名前、ライブラリの関数、プログラムの MSL ハッシュとともにログに記録されます
 (STEAMAC-BN/BP。`REPRO_CASE=sentry-bn`)。パスの開始前に破棄されたイメージビューをフレームバッファが参照している
@@ -127,7 +136,7 @@ KosmicKrisp 上の共有 Vulkan イメージは、非公開のタイルヒープ
 Linux での実際のエクスポート/インポートされた Vulkan の fd)。これが検証するのは共有の仕組みであり、MSFS 2024 ではありません:
 MoltenVK のホストの `OPTIMAL` のケースは、中断する代わりに既知の行ピッチの制限をスキップします。
 
-**Allow DXMT (Mac の Metal 上の D3D11)、実験的機能。** Settings → Advanced → **Allow DXMT (D3D11 on
+**Allow DXMT (Mac の Metal 上の D3D11)、実験的機能。** Settings → Display and Graphics → 3D → DXMT → **Allow DXMT (D3D11 on
 the Mac's Metal)** はデフォルトでオフで、次回起動時に適用されます (1 回の起動だけなら `--wmtr-lib PATH` または `--no-wmtr`)。
 アプリには `libwmtr_host.dylib` が同梱されており、ゲストのレイヤーには DXMT の
 `{d3d11,dxgi,d3d10core,winemetal}.dll` と `winemetal.so` が含まれます。macOS が Metal のドローアブルを提供できない場合 (
@@ -157,7 +166,7 @@ Proton のソースは管理対象のツールを無効にします。マッピ�
 標準の Proton の初回起動前でも同様です。トグルをオフにすると `steamac.gfx=vulkan` で起動します。
 以前のレイヤーは x86-64 の Proton に DXMT を直接組み込んでいました。`steam-gfx-path` は起動のたびにそれらの Proton の元のファイルを復元します。
 
-Steam の起動前に、`steam-compat-default` は **プロファイルで DXMT を選択したゲームにだけ**、
+Steam の起動前に、`steam-compat-default` は **既定値またはプロファイルで DXMT が選択されたゲームに**、
 ゲームごとのマッピングを優先度 250 で与えます: ARM64EC のツールが利用可能であればそれへ、そうでなければ x86-64 のツールへ。
 これは DXMT が有効な起動時にのみ行われます。古い x86-64 専用のペイロードは、ARM64EC の Wine では winemetal を
 初期化できません。ネイティブの PE の DLL とネイティブの Unix ライブラリの両方が必要です。
@@ -266,4 +275,7 @@ descriptors: soft limit 256 → N” としてログに記録されます)。vir
 VM なしでの確認: `host/kosmickrisp/build.sh` は、配置されたドライバーで `host/moltenvk/probe` と再現テスト
 (`REPRO_DRIVER=kosmickrisp host/moltenvk/repro/run.sh <dylib>`、Khronos のローダー経由、テスト
 専用) を実行します。`host/virglrenderer/build.sh` は、インストールされた各ドライバーで `venus_check` を実行します。
+
+ディスクキャッシュが有効な場合、KosmicKrisp はゲームの Vulkan パイプラインキャッシュごとに最大 64 MiB のシェーダーデータを保持し、残りはキーのみを保存します。Mac のメモリ使用量が減り、ゲームがキャッシュの保存に必要とするバッファも小さくなります。ディスクキャッシュを消去すると、一部のシェーダーが再コンパイルされることがあります。
+
 パイプラインの作成で問題が起きる場合は、[Fossilize によるパイプラインのキャプチャと再生](../../host/kosmickrisp/FOSSILIZE.md)を参照してください。

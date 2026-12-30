@@ -11,7 +11,7 @@ enum GraphicsPathSelfTest {
         log("selftest-graphics-path: resolved \(resolved.graphicsPath.rawValue), cmdline \(resolved.cmdline)")
         check(resolved.cmdline.split(separator: " ").contains("steamac.gfx=\(resolved.graphicsPath.rawValue)"),
               "kernel command line lacks steamac.gfx=\(resolved.graphicsPath.rawValue)")
-        for path in [resolved.graphicsPath] + LauncherSettings.GraphicsPath.allCases.filter({ $0 != resolved.graphicsPath }) {
+        for path in resolved.graphicsPath == .dxmt ? [GuestGraphicsPath.dxmt, .vulkan] : [.vulkan, .dxmt] {
             var o = resolved
             o.wmtrLibrary = path == .dxmt ? (resolved.wmtrLibrary ?? LauncherSettings.Wmtr.path(for: "")) : nil
             // left over from a shell or an earlier start: must not survive the Vulkan path

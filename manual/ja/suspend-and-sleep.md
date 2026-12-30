@@ -6,9 +6,9 @@
 
 ## サスペンド
 
-**方法:** Settings → General → “When closing the window” → **Suspend** — ウィンドウを閉じると、
+**方法:** Settings → Launcher → “When closing the window” → **Suspend** — ウィンドウを閉じると、
 VM はシャットダウンする代わりにサスペンドします。または **FX Steam Launcher → Suspend** (Ctrl+Cmd+S、
-ゲストがキーボードを使っているときも動作します) を使います。`krun_pause` (libkrun パッチ 0011) がすべての vCPU と
+ゲストがキーボードを使っているときも動作します) を使います。`krun_vmm_handle_pause` (libkrun パッチ 0011) がすべての vCPU と
 ゲストの音声を止め、ウィンドウは非表示になり、メニューバーに ⏸ アイコンが表示されます: “SteamOS suspended”、
 いつからか、メモリの使用量、**Resume**、**Shut Down SteamOS**。サスペンド中の VM は
 CPU を使いません (約 0%)。Mac はスリープできます。
@@ -17,6 +17,8 @@ CPU を使いません (約 0%)。Mac はスリープできます。
 アイコンを使う、またはメニューから **Resume** を選択します。ウィンドウが戻り (フルスクリーンモードだった場合は
 それも含めて)、マウスのキャプチャも元に戻ります。“Resuming…” の進捗表示は、ゲストの最初の新しい
 フレームまで表示されます (静止した Steam のインターフェースのようにゲストの GPU がアイドルなら 0.5 秒、最大 2.5 秒)。
+仮想 CPU が 1 つでも再開の準備に失敗すると、CPU 間の時刻のずれを防ぐため VM は終了します。
+未保存の進行状況は失われます。サスペンドする前にゲームを保存してください。
 
 **時計:** ゲストのモノトニック時計は一時停止を認識しません (libkrun は QEMU と同様に仮想タイマーをずらします)
 — sched_ext スケジューラーやウォッチドッグは発火しません。再開の直後に、
@@ -46,9 +48,9 @@ s2idle を起こすものがありません — 以前の SteamOS はこれで�
 `systemd-hybrid-sleep` も同様に。ハイバネーションは `sleep.conf.d` で無効化されています)
 `fx-progress-agent sleep` に置き換えます: これは `system-sleep` フック (`pre`) を実行し、
 `sleep <action> <token>` を virtio ポート `fx.sleep` に書き込んで応答を待ちます。ランチャーは
-VM をサスペンドします (`krun_pause`、Suspend と同様 — CPU 約 0%、Mac はスリープできます) が、ウィンドウは
+VM をサスペンドします (`krun_vmm_handle_pause`、Suspend と同様 — CPU 約 0%、Mac はスリープできます) が、ウィンドウは
 開いたままで、「SteamOS is sleeping」カードがフレームに重なって表示されます。クリック、キー入力、ゲームパッドのボタン、または Dock
-アイコンで起こせます: `krun_resume` の後、`wake <token> <unix_ns>` がゲストに送られ、コマンドが
+アイコンで起こせます: `krun_vmm_handle_resume` の後、`wake <token> <unix_ns>` がゲストに送られ、コマンドが
 壁時計を調整し (clock-sync と同様)、`post` フックを実行して終了します — logind が
 PrepareForSleep(false) を送り、Steam が起動します。「Waking up…」の進行状況ピルは最初のフレームまで表示されます。
 ゲストを起こしたクリックやキー入力はゲストには渡されません。

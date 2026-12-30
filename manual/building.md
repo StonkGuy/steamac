@@ -1,6 +1,6 @@
 # Building from source
 
-**English** · [Русский](ru/building.md) · [简体中文](zh/building.md)
+**English** · [Русский](ru/building.md) · [简体中文](zh/building.md) · [日本語](ja/building.md)
 
 ← [Manual](README.md)
 
@@ -8,13 +8,12 @@
 
 - Apple Silicon Mac, macOS 15+, ~150 GB of free space (the disk image is sparse).
   The launcher needs Hypervisor.framework on the Mac itself: inside a macOS virtual machine (Paravirtual GPU,
-  `kern.hv_vmm_present`) or without `kern.hv_support` it explains that and exits before starting the VM
-  instead of reporting libkrun's `krun_start_enter failed: -22` (STEAMAC-15).
+  `kern.hv_vmm_present`) or without `kern.hv_support` it explains that and exits before starting the VM (STEAMAC-15).
 - Xcode 26+ (full installation: its `actool` builds the app icon from an Icon Composer document), Homebrew, rustup.
 - KosmicKrisp (optional, alternative Vulkan driver): built only on macOS 26+; `host/kosmickrisp/build.sh`
   installs its Homebrew dependencies (`llvm spirv-llvm-translator spirv-tools vulkan-loader glslang`).
 - OrbStack (or Docker with arm64 and `--privileged`): the kernel, Mesa, and disk image are built in Linux containers.
-- Homebrew packages: `meson ninja pkg-config dtc xz lld sshpass go` (`go`: license inventory of the bundled gvproxy/desync).
+- Homebrew packages: `meson ninja pkg-config xz sshpass go` (`go`: license inventory of the bundled gvproxy/desync).
 - libepoxy 1.5.10 is built from pinned sources by `host/libepoxy/build.sh`, before virglrenderer and
   libkrun; all three use `MACOSX_DEPLOYMENT_TARGET=15.0`, including on macOS 26/27 build hosts.
   Bundling rejects Mach-O deployment targets above macOS 15.0 (KosmicKrisp alone may require 26.0).
@@ -31,23 +30,33 @@ Build parts separately: `./build.sh host`, `./build.sh guest`, or the scripts in
 The SteamOS image is downloaded from Valve's servers (a signed RAUC bundle); its signature and
 sha256 are verified.
 
-Guest release artifacts have adjacent `.inputs.json` build receipts binding their selected Git
-working-tree inputs to their output bytes. Relevant dirty edits invalidate them; unrelated commits
-do not. `host/launcher/bundle.sh` refuses missing/stale receipts before modifying the app;
-`dist.sh` also validates the receipts and resources inside an existing app before packaging it.
-The error names the step to rerun. To refresh guest artifacts without touching an existing SteamOS
-disk: `guest/kernel/build.sh` (only when its inputs changed or its receipt is missing),
-`scripts/build-image.sh builder rootfs`, `guest/mesa/build.sh`, `guest/fossilize/build.sh` (shader pre-compilation replayer), then
-`scripts/build-image.sh initramfs layer`; finally `host/launcher/build.sh`. An unstamped artifact
-needs its normal build once; kernel builds reuse the build volume without `clean`.
+Everything prebuilt that goes into the app, on the guest and the Mac side, has an `.inputs.json` build
+receipt in `work/out` (`scripts/guest-artifacts.py`) binding its selected Git working-tree inputs
+(sources, pins, patches) to its output bytes. Relevant dirty edits invalidate them; unrelated commits
+do not. The guest layer refuses Mesa, Neptune, DXMT and Fossilize parts with missing/stale receipts, and
+`host/launcher/bundle.sh` any part before modifying the app; `dist.sh` also validates the receipts and
+resources inside an existing app before packaging it. The error names the step to rerun. To refresh the guest artifacts for packaging, run
+`./build.sh guest-artifacts` and then `host/launcher/build.sh`. The first command builds the kernel,
+initramfs and guest layer, reuses verified Mesa libraries when available, and skips SteamOS disk
+assembly. Kernel builds reuse the build volume without `clean`.
+For shader precompilation, build the optional replayer with `guest/fossilize/build.sh`
+before building the guest artifacts.
 `ALLOW_NO_VENUS=1` layers are test-only and cannot be released.
+Keep `initramfs.cpio.gz.busybox-version`, `initramfs.cpio.gz.busybox-copyright` and
+`steamac-layer.img.rustc-version` with the images. The build receipts cover these license inputs too.
+
+On ARM64 Debian Linux, set `STEAMAC_GUEST_MODE=native` when running
+`scripts/build-image.sh` with the image builder's dependencies installed locally.
+The layer step also needs a Rust toolchain with the `aarch64-unknown-linux-musl`
+target and verified guest Mesa and Neptune outputs. Initramfs and disk work require device
+or mount privileges. Native images are for testing only. Rebuild with Docker for release receipts.
 
 VM options: `./run.sh --display 1920x1080 --cpus 10 --mem 24576` (full list:
 `work/out/steamac-vm --help`).
 
 Frame pacing: `./run.sh --perf-stats` (or `STEAMAC_PERF_STATS=1`) prints guest-frame and on-screen
 frame intervals to the terminal every 5 s (p50/p95/p99/max, number of intervals > 25 and > 50 ms).
-The guest's virtual refresh (Settings → Display → Refresh rate) is not phase-locked to the Mac's
+The guest's virtual refresh (Settings → Display and Graphics → Display → Refresh rate) is not phase-locked to the Mac's
 display, so a guest frame flushed near a refresh boundary used to appear one refresh early or late:
 a 60 Hz guest on a 120 Hz display held frames for one, two or three refreshes (`vsyncs(120 Hz)
 1:16 2:275 3:10`). Each frame is now presented with a minimum on-screen time of the whole display
@@ -80,6 +89,10 @@ a hash of MoltenVK's `pipelineCacheUUID`). Background processing does most of th
 idle; what is left shows as “Processing Vulkan shaders” when a game starts and can be skipped with
 **Skip**. To turn it off: Steam → Settings → Downloads → Enable Shader Pre-caching (and/or Allow
 background processing of Vulkan shaders).
+
+In Gaming Mode, SteamOS starts reclaiming memory above 1 GiB for Steam's Vulkan shader
+replayer and separately above 1 GiB for the launcher's replayer. These are soft thresholds,
+not limits on Steam or games. Large archives can take longer to process.
 
 Stock Steam keeps background processing off (`EnableShaderBackgroundProcessing` absent from
 `~/.local/share/Steam/config/config.vdf` reads as 0). Before Steam starts,
@@ -155,7 +168,7 @@ probe changes nothing. An existing value is only prefixed, never replaced, a val
 `~/.config/steamac/title-defaults.json`, which also keeps the previous value).
 Profile `env` words override the built-in entry; without a profile override, DD2 keeps the feature-gated default.
 
-SteamOS takes the Mac's time zone and 12/24-hour clock format (Settings > General
+SteamOS takes the Mac's time zone and 12/24-hour clock format (Settings → Launcher
 **Use the Mac's time zone and clock format**, on by default, applies on the next start).
 On every boot the launcher adds `steamac.tz=<IANA zone of the Mac>` (`TimeZone.current`) and
 `steamac.clock24=0|1` (the localized `j` hour template, honoring macOS's **24-hour time** switch).
@@ -177,8 +190,7 @@ With the launcher setting off, no zone or format is touched. A test can explicit
 Boot and shutdown progress does not disappear before `ready`: the first click or keypress in the
 window collapses the full-screen overlay into a progress pill at the bottom center (stage,
 percentage, bar, detail line such as `378 / 564 MB · 1.9 MB/s`; input reaches the guest). Clicking
-the pill or View → Show Boot Progress expands it again; with the overlay disabled (Settings >
-General), the pill appears immediately. While a new disk is being prepared or the Steam client is
+the pill or View → Show Boot Progress expands it again; with the overlay disabled (Settings → Launcher), the pill appears immediately. While a new disk is being prepared or the Steam client is
 being downloaded / installed, clicks and keypresses do not collapse the overlay, and an overlay
 previously collapsed by clicking expands automatically (`overlay: expanded for
 steam-download`); one collapsed via View → Show Boot Progress remains a pill until `ready`. Before
@@ -200,7 +212,7 @@ guest agent has also stopped sending heartbeats (> 5 s), it says “SteamOS is n
 (this applies regardless of focus). An idle Steam interface sends no GPU commands for minutes and
 does not trigger the indicator. It disappears on the very next GPU command or when focus leaves the
 game; every occurrence is logged (`stall: gpu idle 3.1 s (guest alive, …)`). With `--perf-stats`, a line
-`perf: gpu ctrl/s=… ring/s=… longest-idle=…` is added every 5 s. Disable it in Settings > General. The agent runs in each
+`perf: gpu ctrl/s=… ring/s=… longest-idle=…` is added every 5 s. Toggle frame-pacing logging in **Settings → Help and Diagnostics**. The agent runs in each
 gamescope session (gaming and Desktop Mode): when a session ends (Switch to Desktop, Return to Gaming
 Mode), no heartbeat is expected until the new session's agent sends one; while the VM is suspended or
 asleep the indicator is off, and after resume, guest wake, and Mac sleep, idle and heartbeat timers
@@ -213,9 +225,12 @@ modal loops that stop the main queue (which delivers heartbeats) while SteamOS r
 |---|---|
 | Ctrl+Cmd+F | full screen (macOS turns on Game Mode: Info.plist declares a game — `LSApplicationCategoryType` `public.app-category.games`, `GCSupportsGameMode`, `LSSupportsGameMode`; `gamepolicyd` logs “Game mode status is now on”) |
 | Ctrl+Cmd+G | manually capture / release the mouse |
-| Ctrl+Cmd+P | toggle Apple's Metal Performance HUD (FPS, frame interval, GPU time, memory); also View → Show Metal Performance HUD and Settings > Display. The HUD library is loaded only if the HUD is on when the VM boots: turning it on takes effect after a restart, turning it off hides it at once and unloads it at the next restart. Apple's HUD has crashed the VM with KosmicKrisp (Metal 4) on macOS 26, even with the overlay hidden (STEAMAC-59/7K/7Q/9X/9Y), so turning it on with KosmicKrisp asks for confirmation; as an alternative without Apple's HUD, Settings > General > Log frame-pacing statistics records guest display timing (not game FPS). Crash reports carry the requested and effective HUD state, whether its library was injected, and the driver |
+| Ctrl+Cmd+P | toggle Apple’s Metal Performance HUD (see [Help and Diagnostics](settings.md#help-and-diagnostics) for restart requirements and risks) |
 | Ctrl+Option | release the captured mouse |
-| close window | shut down the guest (power button) |
+| close window | shut down or suspend SteamOS, as chosen in **Settings → Launcher** |
+
+If Metal's compiler is denied
+access to its module cache, restart the VM to use a separate cache until the next macOS update.
 
 Mouse (`--mouse auto`, by default): the SteamOS cursor follows the Mac cursor precisely, and the Mac
 cursor is hidden over the picture so only gamescope's cursor shows (it reappears over the black bars,
@@ -245,7 +260,7 @@ Guest access: `ssh -p 2222 steamos@127.0.0.1`, password `steamos` (change via
 `STEAMOS_PASSWORD=... scripts/build-image.sh disk`). The hvc0 console is in the terminal running
 `run.sh`.
 
-SSH is toggled with one switch: **Settings → Advanced → Enable SSH** (or `--ssh-port N` /
+SSH is toggled with one switch: **Settings → Network and Streaming → SSH → Enable SSH** (or `--ssh-port N` /
 `--no-ssh`). On each boot the launcher passes `steamac.ssh=0|1`: with 0, the Mac port is not opened
 at all (gvproxy without forwarding), and initramfs masks sshd in SteamOS. By default SSH is enabled
 in the dev launcher (`work/out/steamac-vm`, `./run.sh`, port 2222) and disabled in
@@ -260,10 +275,106 @@ in the dev launcher, the password is generated only via the button (Docker-built
 password. From the terminal, `steamac-vm --ssh-password <disk>` prints the user, password, and
 status.
 
+## Proton FX (experimental)
+
+[`proton-fx`](../guest/proton-fx/proton-fx) makes a separate copy of **Proton Experimental
+(ARM64)** without modifying Steam's stock tool. It replaces the x64 entry stubs of Wine's
+`GetCurrentThreadId` and `TlsGetValue` with native x64 code so those calls don't leave translated
+code. `TlsGetValue` still calls the ARM64EC implementation for indices of 64 or more. Both
+signatures must match for the build to proceed.
+
+1. Install Proton Experimental (ARM64) in Steam. Copy `guest/proton-fx/proton-fx` to the guest
+   (using SSH, above, or the shared folder) and run `python3 proton-fx build` as the Steam user.
+   Allow about 2 GB for the copy, plus another 2 GB temporarily when updating it.
+2. Restart Steam and choose **Proton Experimental ARM64 + FX patches** in the game's
+   **Properties → Compatibility**. To switch back, choose the stock tool in the same menu.
+3. Run `python3 proton-fx status` to see whether the copy still matches stock. After Steam
+   updates Proton, quit any games using the FX tool and rerun `build`. To uninstall the copy,
+   switch games back to stock, quit them, run `python3 proton-fx remove`, and restart Steam.
+   The script refuses to replace or remove an existing directory it doesn't manage.
+
+To compare behavior, build
+[`fxtest.c`](../guest/proton-fx/test/fxtest.c) with
+`x86_64-w64-mingw32-gcc -O2 -o fxtest.exe guest/proton-fx/test/fxtest.c`
+and run it under both tools. The program output should match except for `TIMING` lines.
+
+## D3DMetal (GPTK)
+
+The normal build includes the Neptune client in the guest layer and the Intel worker and adapter
+in the app. It does not need or redistribute Apple's framework. [Enable GPTK in Settings](settings.md#gptk).
+For a build without a SteamOS disk, run `./build.sh guest-artifacts` then `./build.sh host`.
+`./build.sh d3dmetal` only rebuilds components; rebuild the layer and app to package them.
+
+For [Windows Vulkan and D3D9/10](../guest/neptune/dozen/README.md), set `DXIL_DLL` and `DXIL_X86`
+before running `./build.sh d3dmetal`. The diagnostic runner uses `work/out/gptk` when present
+and the standard D3D11/12 payload otherwise. Shut down the VM first.
+```sh
+D3DMETAL_FRAMEWORK_PATH="/path/to/D3DMetal.framework" \
+  sh scripts/test/run-d3dmetal-vm.sh "/path/to/steamos.img" work/out
+```
+
+## Experimental: CPU-side tuning for games bound by one thread
+
+A game translated by FEX under Proton is often limited by one thread handing work to others
+thousands of times a second. These tuning options are experimental; compare them one at a time
+on your own game and Mac.
+
+**Idle polling (guest kernel patch 0009).** Under libkrun, a sleeping vCPU's host thread is parked;
+waking it costs an interprocessor interrupt (IPI) and a host thread wakeup. An idle vCPU can poll
+instead, allowing another CPU to wake it without either cost. `idle_poll_us=N` sets the maximum
+polling window in microseconds. A vCPU polls only if more than half of its last eight idle periods
+were shorter than that window; it returns to sleep if no work arrives. `idle_poll_cpus=N` caps the
+number of vCPUs that may poll at once. Both default to `0`: polling off, no cap. Change either on
+the kernel command line or at run time as root in `/sys/module/kernel/parameters/`.
+
+In one adaptive prototype test (Noita, M5 Max, 8 vCPUs, KosmicKrisp), polling off gave an estimated
+56–58 FPS at 3.1–3.3 host cores; 200 µs gave 60 FPS at 4.6–4.7 cores, or 4.1–4.2 with a four-vCPU
+cap. Those were two eight-second runs per setting with unmatched scenes, not a battery or
+long-session measurement. `guest/kernel/smoke-test.sh` checks behavior under QEMU TCG with a
+wider 1 ms window; it cannot measure wakeup latency or CPU cost under libkrun.
+
+Earlier measurements used a prototype that polled before **every** sleep, not the adaptive policy
+above. In Schedule I (Unity, x86-64, Proton Experimental ARM64, M5 Ultra, 8 vCPUs, KosmicKrisp),
+the prototype reduced rescheduling IPIs from about 44,000 to 4,700 per second and a
+cross-CPU `perf bench sched pipe` round trip from 16.0 to 6.7 µs. Its host CPU cost was:
+
+| Prototype `idle_poll_us` | Host CPU of the VM | Main thread's time in the kernel |
+|---|---|---|
+| 200 | 731–757 % | 5–6 % |
+| 100 | 649–672 % | 6 % |
+| 50 | 542–615 % | 7–8 % |
+| 0 (off) | 458 % | 14 % |
+
+The guest was busy on 2.9–3.5 of its 8 CPUs in each row. The rows came from 7, 2, 5 and 1
+measurement windows of 12–20 s in one session; one 25 µs window gave 527 % and 9 %.
+At 200 µs, vCPUs the guest counted as idle still used about 40 % of a host core each; the
+performance cluster ran at about 4.24 GHz instead of its 4.61 GHz top state. Whether 100 µs
+changed that was not measured.
+
+**The kernel's own scheduler instead of `scx_lavd`.** SteamOS starts a sched_ext scheduler
+(`scx.service`). `systemd.mask=scx.service` on the kernel command line leaves the kernel's
+EEVDF scheduler in charge. Alternating between the schedulers in one session with the earlier
+200 µs polling prototype, EEVDF reduced the game's main thread's kernel time from 17.7–19.7 %
+to 9.7–10.7 %, the pipe round trip from 7.15 to 3.43 µs, and rescheduling IPIs from 4,200–4,500
+to 520–750 per second.
+
+**Transparent huge pages.** The guest kernel defaults to `madvise`. In Schedule I only 174 MB
+of the game's 3.2 GB of anonymous memory were in huge pages. `transparent_hugepage=always`
+changes that policy; a player noticed a small difference, but the effect on returning unused
+memory to macOS was not measured.
+
+The launcher adds none of these tuning arguments. `--cmdline` replaces its default
+`console=hvc0 loglevel=4 rootwait`; the launcher still fills in its own arguments, including
+`fsck.repair=yes` and the `steamac.*` settings, unless the supplied string sets them. For example:
+
+```sh
+./run.sh --cmdline "console=hvc0 loglevel=4 rootwait systemd.mask=scx.service transparent_hugepage=always idle_poll_us=100 idle_poll_cpus=4"
+```
+
 ## Creating the SteamOS disk without Docker
 
 The app user does not need Docker: the launcher creates the disk itself — through the setup
-assistant's **Install SteamOS** at first launch or **Settings → Advanced → Create New Disk…** (Set Up:
+assistant's **Install SteamOS** at first launch or **Settings → SteamOS → Create New Disk…** (Set Up:
 location with the space it needs, Steam client and crash reports, with the stable/rc branch, home size and
 password for user `steamos` under Advanced; then Valve's license; then the installation with its phase,
 progress, time left, Stop, and Resume). Only stable
@@ -408,7 +519,7 @@ A notarytool profile must be stored in Keychain once:
 
 Licenses: `bundle.sh` puts all third-party license texts for bundled components and the
 `THIRD-PARTY-NOTICES.txt` index (component, version, SPDX, location in the bundle, sources; generated
-by `host/launcher/licenses.sh` in `work/out/licenses`, including libkrun crates and Go modules from
+by `host/launcher/licenses.sh` from the staged resources, including libkrun crates and Go modules from
 gvproxy/desync) in `Contents/Resources/licenses`, plus the project's `LICENSE` and `NOTICE` in
 `licenses/steamac/`. `dist.sh` calls `scripts/gpl-sources.sh` and places
 `work/out/dist/FX-Steam-Launcher-<version>-gpl-sources.tar` alongside the DMG — the complete source

@@ -24,23 +24,40 @@ async function request(path, body, options = {}) {
   await waitOnExecutionContext(ctx);
   return response;
 }
-let migrated;
+let migrated, gptkMigration;
 beforeAll(async () => {
   await applyD1Migrations(env.DB, env.TEST_MIGRATIONS.slice(0, 1));
   // Exercise 0002 against real v1 data, including the quota and name triggers.
   for (const rating of [false, true]) {
     const row = validate({ ...sample(), rating: "well" }, rating);
     delete row.gfx; delete row.env;
+    row.received = "2025-01-01";
     await env.DB.prepare(`INSERT INTO ${rating ? "ratings" : "sessions"} (${Object.keys(row).join(",")}) VALUES (${Object.keys(row).map(() => "?").join(",")})`).bind(...Object.values(row)).run();
   }
   const quota = await env.DB.prepare("SELECT sum(requests) AS n FROM daily_usage").first("n");
-  await applyD1Migrations(env.DB, env.TEST_MIGRATIONS.slice(1));
+  await applyD1Migrations(env.DB, env.TEST_MIGRATIONS.slice(1, 3));
   migrated = {
     session: await env.DB.prepare("SELECT v, gfx, env FROM sessions").first(),
     rating: await env.DB.prepare("SELECT v, gfx, env FROM ratings").first(),
     quotaBefore: quota, quotaAfter: await env.DB.prepare("SELECT sum(requests) AS n FROM daily_usage").first("n"),
     game: await env.DB.prepare("SELECT game FROM game_names").first("game"),
   };
+
+  const session = sample({ v: 2, gfx: "dxmt", env: "WINE_A=1", game: "Session name" });
+  const rating = sample({ v: 2, gfx: "vulkan", env: "DXVK_A=2", rating: "issues", game: "Latest rating name" });
+  expect((await request("/v1/sessions", session)).status).toBe(201);
+  expect((await request("/v1/ratings", rating)).status).toBe(200);
+  expect((await request(`/v1/games/${session.appid}`)).status).toBe(200);
+  const snapshot = async () => (await env.DB.batch([
+    env.DB.prepare("SELECT * FROM sessions ORDER BY id"),
+    env.DB.prepare("SELECT * FROM ratings ORDER BY id"),
+    env.DB.prepare("SELECT * FROM daily_usage ORDER BY install, received"),
+    env.DB.prepare("SELECT * FROM game_names ORDER BY appid"),
+    env.DB.prepare("SELECT * FROM responses ORDER BY key"),
+  ])).map(({ results }) => results);
+  const before = await snapshot();
+  await applyD1Migrations(env.DB, env.TEST_MIGRATIONS.slice(3));
+  gptkMigration = { before, after: await snapshot() };
 });
 beforeEach(async () => {
   host++;
@@ -122,6 +139,17 @@ it("upserts ratings per installation/game, clears them and validates reduced VM 
   expect((await request("/v1/ratings", { ...rating, rating: "none" })).status).toBe(200);
   expect(await env.DB.prepare("SELECT count(*) AS n FROM ratings").first("n")).toBe(0);
 });
+it("allows a withdrawal after a rename without accepting invalid metadata on writes", async () => {
+  const rating = sample({ v: 2, rating: "well" });
+  const other = sample({ rating: "issues" });
+  for (const body of [rating, other]) expect((await request("/v1/ratings", body)).status).toBe(200);
+  const renamed = { ...rating, game: "x".repeat(129) };
+  expect((await request("/v1/ratings", renamed)).status).toBe(400);
+  const remove = { ...renamed, rating: "none" };
+  expect((await request("/v1/ratings", { ...remove, install: "" })).status).toBe(400);
+  expect((await request("/v1/ratings", remove)).status).toBe(200);
+  expect((await env.DB.prepare("SELECT install FROM ratings").all()).results).toEqual([{ install: other.install }]);
+});
 it("computes exact medians, launch and early-exit rates and config ratings without exposing individual sessions", async () => {
   const install = crypto.randomUUID();
   for (const [index, fps] of [20, 40, 60, 80].entries()) {
@@ -144,6 +172,23 @@ it("computes exact medians, launch and early-exit rates and config ratings witho
   }
   expect(game.play_hours).toBeCloseTo(300 / 3600);
   expect(response.headers.get("Access-Control-Allow-Origin")).toBe("*");
+});
+it("reports session means separately from medians, excluding missing FPS but counting measured zero", async () => {
+  for (const fps of [0, 30, 90, null]) {
+    const body = sample();
+    if (fps === null) delete body.fps;
+    else body.fps = { ...body.fps, avg: fps, low1: fps / 2 };
+    expect((await request("/v1/sessions", body)).status).toBe(201);
+  }
+  const other = { ...sample().mac, chip: "Apple M2" };
+  expect((await request("/v1/ratings", sample({ mac: other, rating: "issues" }))).status).toBe(200);
+  const { configs } = await (await request("/v1/games/1091500")).json();
+  expect(configs.find(c => c.chip === "Apple M3 Max")).toMatchObject({
+    sessions: 4, fps_samples: 3, fps_avg_mean: 40, fps_low1_mean: 20, fps_avg_median: 30,
+  });
+  expect(configs.find(c => c.chip === "Apple M2")).toMatchObject({
+    sessions: 0, fps_samples: 0, fps_avg_mean: null, fps_low1_mean: null, ratings: { issues: 1 },
+  });
 });
 it("supports rating-only games and JSON routing errors", async () => {
   expect((await request("/v1/ratings", { ...sample(), rating: "well" })).status).toBe(200);
@@ -308,6 +353,9 @@ describe("per-game profile statistics", () => {
       quotaBefore: 2, quotaAfter: 2, game: "Cyberpunk 2077",
     });
   });
+  it("preserves v1 and v2 graphics reports, names, quotas and cached responses through the graphics migrations", () => {
+    expect(gptkMigration.after).toEqual(gptkMigration.before);
+  });
   it("accepts v2 for both reports and canonicalizes safe assignments", async () => {
     const body = sample({ v: 2, gfx: "dxmt", env: "WINE_A=old DXVK_A=1 WINE_A=new VK_= MTL_0=.,:;+-" });
     for (const rating of [false, true]) {
@@ -322,7 +370,7 @@ describe("per-game profile statistics", () => {
     expect(validate(sample({ v: 2, env: `WINE_A=${"x".repeat(249)}` })).env).toHaveLength(256);
   });
   it.each([
-    ["gfx", null], ["gfx", "default"], ["gfx", "DXMT"], ["gfx", 1],
+    ["gfx", null], ["gfx", "default"], ["gfx", "DXMT"], ["gfx", "d3dmetal"], ["gfx", 1],
     ["env", null], ["env", 1], ["env", " WINE_A=1"], ["env", "WINE_A=1 "], ["env", "WINE_A=1  DXVK_A=2"],
     ["env", "WINE_A=1\tDXVK_A=2"], ["env", "WINE_A=1\n"], ["env", "HOME=x"], ["env", "WINE=1"],
     ["env", "WINE_lower=1"], ["env", "WINE_A"], ["env", "WINE_A=a=b"], ["env", "WINE_A=$HOME"],
@@ -335,7 +383,7 @@ describe("per-game profile statistics", () => {
   });
   it("keeps v1 profiles null and maps only legacy non-wmtr reports to Vulkan", async () => {
     for (const wmtr of [false, true]) {
-      const body = sample({ gfx: "dxmt", env: "HOME=ignored" }); body.vm.wmtr = wmtr;
+      const body = sample({ gfx: "gptk", env: "HOME=ignored" }); body.vm.wmtr = wmtr;
       expect((await request("/v1/sessions", body)).status).toBe(201);
       expect((await request("/v1/ratings", { ...body, rating: "well" })).status).toBe(200);
     }
@@ -346,11 +394,25 @@ describe("per-game profile statistics", () => {
     expect(game.configs.find((c) => c.wmtr)).toMatchObject({ gfx: null, env: null, sessions: 1, ratings: { well: 1 } });
     expect(game.recommended).toBeNull();
   });
+  it("keeps v2 reports without a graphics path out of Vulkan profiles when wmtr is off", async () => {
+    for (const gfx of [undefined, undefined, "vulkan"]) {
+      const body = sample({ v: 2, gfx });
+      expect((await request("/v1/sessions", body)).status).toBe(201);
+      expect((await request("/v1/ratings", { ...body, rating: "well" })).status).toBe(200);
+    }
+    const game = await (await request("/v1/games/1091500")).json();
+    expect(game.recommended).toBeNull();
+    expect(game.configs).toMatchObject([
+      { gfx: null, sessions: 2, ratings: { well: 2 } },
+      { gfx: "vulkan", sessions: 1, ratings: { well: 1 } },
+    ]);
+  });
   it("groups by chip, RAM, driver, effective gfx and canonical env, not wmtr", async () => {
     for (const [gfx, envWords, wmtr, chip, ram, driver] of [
       ["vulkan", "WINE_A=1 DXVK_A=2", false, "Apple M3 Max", 64, "kosmickrisp"],
       ["vulkan", "DXVK_A=2 WINE_A=1", true, "Apple M3 Max", 64, "kosmickrisp"],
       ["dxmt", "WINE_A=1 DXVK_A=2", true, "Apple M3 Max", 64, "kosmickrisp"],
+      ["gptk", "WINE_A=1 DXVK_A=2", false, "Apple M3 Max", 64, "kosmickrisp"],
       ["vulkan", "WINE_A=2", false, "Apple M3 Max", 64, "kosmickrisp"],
       ["vulkan", "WINE_A=2", false, "Apple M1", 64, "kosmickrisp"],
       ["vulkan", "WINE_A=2", false, "Apple M3 Max", 32, "kosmickrisp"],
@@ -361,8 +423,9 @@ describe("per-game profile statistics", () => {
       expect((await request("/v1/ratings", { ...body, rating: "well" })).status).toBe(200);
     }
     const game = await (await request("/v1/games/1091500")).json();
-    expect(game.configs).toHaveLength(6);
+    expect(game.configs).toHaveLength(7);
     expect(game.configs.find((c) => c.sessions === 2)).toMatchObject({ gfx: "vulkan", env: "DXVK_A=2 WINE_A=1", wmtr: true, ratings: { well: 2 } });
+    expect(game.configs.find((c) => c.gfx === "gptk")).toMatchObject({ env: "DXVK_A=2 WINE_A=1", sessions: 1, wmtr: false, ratings: { well: 1 } });
   });
   async function reports({ gfx = "vulkan", driver = "kosmickrisp", envWords = "", ratings = ["well", "well"], session = true, launched = true, early = false, ram = 64, chips = ["Apple M1", "Apple M3 Max"], installs } = {}) {
     for (const [index, rating] of ratings.entries()) {
@@ -436,6 +499,24 @@ describe("per-game profile statistics", () => {
     expect((await (await request("/v1/games/1091500")).json()).recommended).toBeNull();
     await reports({ ratings: ["issues", "issues"] }); host++;
     expect((await (await request("/v1/games/1091500")).json()).recommended.gfx).toBe("vulkan");
+  });
+  it("includes GPTK in hardware-filtered stats but never recommends it", async () => {
+    await reports({ gfx: "gptk", ram: 16 });
+    await reports({ gfx: "vulkan", ratings: ["issues", "issues"] });
+    const path = "/v1/games/1091500";
+    const game = await (await request(path)).json();
+    expect(game).toMatchObject({ sessions: 4, ratings: { well: 2, issues: 2 }, recommended: { gfx: "vulkan" } });
+
+    const list = await (await request("/v1/games?max_ram_gb=16")).json();
+    expect(list.games[0]).toMatchObject({ sessions: 2, ratings: { well: 2, issues: 0 } });
+    const filtered = await (await request(`${path}?max_ram_gb=16`)).json();
+    expect(filtered).toMatchObject({
+      sessions: 2, ratings: { well: 2, issues: 0 }, recommended: null,
+      configs: [
+        { gfx: "gptk", sessions: 1, ratings: { well: 1 } },
+        { gfx: "gptk", sessions: 1, ratings: { well: 1 } },
+      ],
+    });
   });
   it("applies the same My Mac scope to recommendation scores and install thresholds", async () => {
     await reports({ gfx: "dxmt", ram: 64 });

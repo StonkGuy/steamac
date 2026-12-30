@@ -6,7 +6,7 @@
 
 ## Clipboard
 
-Settings → General → **Share clipboard with SteamOS** (on by default, applies now): text (UTF-8)
+Settings → Launcher → **Share clipboard with SteamOS** (on by default, applies now): text (UTF-8)
 and PNG images copied on the Mac can be pasted in SteamOS (Ctrl+V — in Steam's text fields, games
 and Desktop Mode apps) and the other way round; limits 1 MiB of text and 16 MiB per image (larger
 items are skipped with a log line). Items that password managers mark as concealed or transient
@@ -33,7 +33,7 @@ Klipper's restored history) is not sent to the Mac; the shared content is offere
 
 ## Shared folder
 
-**Settings → Advanced → Shared folder** (next start) exposes one Mac folder to SteamOS as a
+**Settings → SteamOS → Shared folder** (next start) exposes one Mac folder to SteamOS as a
 virtio-fs device tagged `macshare`, mounted at **Mount point in SteamOS** (default
 `/home/steamos/MacShare`) on every boot. Files are read and written in place, nothing is copied:
 games stored on the Mac load at the Mac disk's speed, and what SteamOS writes there is on the Mac
@@ -76,7 +76,7 @@ not mounted”**; it is not a usable install location until the share returns. T
 both the list and marker alone in that case, never creating a substitute library on the guest
 disk. Keep an external volume connected before starting the VM; reconnect and restart if missing.
 
-The launcher adds the device with `krun_add_virtiofs4` (`KRUN_SEMANTICS_LINUX_SIMPLIFIED`: the
+The launcher adds the device with `krun_fs_device_new` (`KRUN_PERMISSION_SEMANTICS_LINUX_SIMPLIFIED`: the
 guest sees its own uid/gid on every file, so the `steamos` user reads and writes without ownership
 mapping; no DAX window) and passes `steamac.share=PATH` on the kernel command line. The initramfs
 ("shared folder" section) checks the path — a subdirectory of `/home/steamos/`, no empty, `.` or `..`

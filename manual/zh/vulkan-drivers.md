@@ -4,7 +4,7 @@
 
 ← [手册](README.md)
 
-Venus 背后的宿主 Vulkan 驱动在**设置 → 高级 → Vulkan 驱动**选择（下次启动生效），单次启动用 `--vulkan-driver moltenvk|kosmickrisp`。默认 Mac 与构建都有 KosmicKrisp 处用它
+Venus 背后的宿主 Vulkan 驱动在**设置 → 显示与图形 → 3D → MoltenVK / KosmicKrisp**选择（下次启动生效），单次启动用 `--vulkan-driver moltenvk|kosmickrisp`。默认 Mac 与构建都有 KosmicKrisp 处用它
 （macOS 26+、macOS 26+ 上构建），否则 MoltenVK；设置中选定则保持。virglrenderer
 运行时打开驱动（无 Vulkan loader）：启动器在虚拟机启动前设置 `VKR_VULKAN_DRIVER` 为
 `@rpath/libMoltenVK.dylib` 或 `@rpath/libvulkan_kosmickrisp.dylib`。启动覆盖层显示驱动（“Venus → KosmicKrisp”）；崩溃报告带 `vulkan_driver` 与驱动补丁版本。
@@ -21,10 +21,18 @@ Metal 初始化前，启动器检查运行时编译器的模块缓存是否可�
 
 | 选项 | 是什么 | 利弊 |
 |---|---|---|
-| **KosmicKrisp** — Mesa on Metal 4 · macOS 26+（`kosmickrisp`，可用时默认） | `host/kosmickrisp/`：Mesa 主线 + 未合并 MR（几何着色器 !44786、transform feedback !44928、宿主指针内存中的平铺图像 !44929、device-local 内存类型 !44221、线性渲染目标 !44782/!44222）+ steamac 补丁（显式 LINEAR 行距、LINEAR 输入附件、DXVK 所需的 `fillModeNonSolid`、8 倍采样请求按 4 倍处理、vkd3d-proton 所需的 texel 缓冲单 texel 对齐与跨多个 Metal 计数器堆的时间戳池；R32G32B32 uniform texel 缓冲——vkd3d-proton 以此格式查看步长 12 字节的结构化缓冲（这样的视图曾在 The Witcher 3 中使 VM 崩溃，STEAMAC-2Z）；所有客户机设备共用一个 Metal 编译器，macOS 27 上也是如此（在其 beta 1–4 上每个设备各用一个编译器会在客户机会话启动时破坏堆，STEAMAC-31）；零元素 texel 缓冲视图成为 null 描述符，过大的视图按对齐前缀之后 Metal 对该格式的容量截断（2^28 个 texel，RGB32 每元素三个），而非保守的通告上限：无效宽度不会进入 Metal，Venus 异步创建错误也不会在首次使用时杀死客户机进程（Spider-Man、Uncharted、Forza Horizon 6、Dragon's Dogma 2，STEAMAC-3J/3F/3S/3R）；基于缓冲的 texel 缓冲视图共用其缓冲的驻留（约 1M 个以上视图曾耗尽驻留集并中止，DOOM、Wolfenstein，STEAMAC-3V/3T）；遮挡查询可超出单个 32768 条目的可见性缓冲，时间戳池使用进程内所有客户机设备共享的计数器堆（Metal 每进程只允许 32 个），因此 Dota 2 / Counter-Strike 2 的查询池不再创建失败；渲染编码器之外的时间戳写入合并 resolve，每 16384 次写入拆分录制，避免 Metal 4 命令缓冲容量不足（Ratchet & Clank: Rift Apart，#45；超过 131072 的写入仍读为 0）；基于 Metal 4 placement sparse resources 的稀疏绑定与驻留，在 Apple10 之前的 GPU 上用着色器模拟采样器 min/max reduction，为 vkd3d-proton 提供 Tiled Resources Tier 2，从而支持 D3D12 功能级别 12_0；编译池仅排队预测会使用的 plain/minmax 程序，另一程序首次使用时编译；depth/stencil 状态在创建时独立于程序选择只构建一次，因此绑定不等待编译；翻译后着色器缓存包含 `force_robustness` 等代码生成设置，已编译 Metal 对象使用有界 LRU 表并在发布时检查所有权） | 更快：M1 Max 上 Stellar Blade 试玩版约 29 FPS，MoltenVK 约 18（分屏视频：`docs/media/stellar-blade-moltenvk-vs-kosmickrisp.mp4`）；Steam UI、DXVK 游戏和 Stellar Blade 试玩版（D3D12，vkd3d-proton）可运行，后者在 M1 Max 上首次运行需约 28 分钟编译着色器。仅 macOS 26+；构建机也必须运行 macOS 26+，否则使用 MoltenVK。已知缺口（宿主复现）：带条带几何着色器的 transform feedback 及其溢出计数器（草案 MR）；同一渲染通道内，对未映射图块的深度写入保留在图块内存中，后续绘制仍会用这些值做深度测试（Tiled Resources Tier 2 允许该缓存；vkd3d-proton 的 `test_sparse_depth_stencil_rendering` 则期望丢弃）；不支持稀疏 3D 纹理（Metal 的 3D 图块不符合 Vulkan 标准 3D 块布局），因此没有 Tiled Resources Tier 3 |
+| **KosmicKrisp** — Mesa on Metal 4 · macOS 26+（`kosmickrisp`，可用时默认） | `host/kosmickrisp/`：Mesa 26.3.2 + 未合并 MR（几何着色器 !44786、transform feedback !44928、宿主指针内存中的平铺图像 !44929、device-local 内存类型 !44221、线性渲染目标 !44782/!44222）+ steamac 补丁（显式 LINEAR 行距、LINEAR 输入附件、DXVK 所需的 `fillModeNonSolid`、8 倍采样请求按 4 倍处理、vkd3d-proton 所需的 texel 缓冲单 texel 对齐与跨多个 Metal 计数器堆的时间戳池；R32G32B32 uniform texel 缓冲——vkd3d-proton 以此格式查看步长 12 字节的结构化缓冲（这样的视图曾在 The Witcher 3 中使 VM 崩溃，STEAMAC-2Z）；所有客户机设备共用一个 Metal 编译器，macOS 27 上也是如此（在其 beta 1–4 上每个设备各用一个编译器会在客户机会话启动时破坏堆，STEAMAC-31）；零元素 texel 缓冲视图成为 null 描述符，过大的视图按对齐前缀之后 Metal 对该格式的容量截断（2^28 个 texel，RGB32 每元素三个），而非保守的通告上限：无效宽度不会进入 Metal，Venus 异步创建错误也不会在首次使用时杀死客户机进程（Spider-Man、Uncharted、Forza Horizon 6、Dragon's Dogma 2，STEAMAC-3J/3F/3S/3R）；基于缓冲的 texel 缓冲视图共用其缓冲的驻留（约 1M 个以上视图曾耗尽驻留集并中止，DOOM、Wolfenstein，STEAMAC-3V/3T）；遮挡查询可超出单个 32768 条目的可见性缓冲，时间戳池使用进程内所有客户机设备共享的计数器堆（Metal 每进程只允许 32 个），因此 Dota 2 / Counter-Strike 2 的查询池不再创建失败；渲染编码器之外的时间戳写入合并 resolve，每 16384 次写入拆分录制，避免 Metal 4 命令缓冲容量不足（Ratchet & Clank: Rift Apart，#45；超过 131072 的写入仍读为 0）；基于 Metal 4 placement sparse resources 的稀疏绑定与驻留，在 Apple10 之前的 GPU 上用着色器模拟采样器 min/max reduction，为 vkd3d-proton 提供 Tiled Resources Tier 2，从而支持 D3D12 功能级别 12_0；编译池仅排队预测会使用的 plain/minmax 程序，另一程序首次使用时编译；depth/stencil 状态在创建时独立于程序选择只构建一次，因此绑定不等待编译；翻译后着色器缓存包含 `force_robustness` 等代码生成设置，已编译 Metal 对象使用有界 LRU 表并在发布时检查所有权） | 更快：M1 Max 上 Stellar Blade 试玩版约 29 FPS，MoltenVK 约 18（分屏视频：`docs/media/stellar-blade-moltenvk-vs-kosmickrisp.mp4`）；Steam UI、DXVK 游戏和 Stellar Blade 试玩版（D3D12，vkd3d-proton）可运行，后者在 M1 Max 上首次运行需约 28 分钟编译着色器。仅 macOS 26+；构建机也必须运行 macOS 26+，否则使用 MoltenVK。已知缺口（宿主复现）：带条带几何着色器的 transform feedback 及其溢出计数器（草案 MR）；同一渲染通道内，对未映射图块的深度写入保留在图块内存中，后续绘制仍会用这些值做深度测试（Tiled Resources Tier 2 允许该缓存；vkd3d-proton 的 `test_sparse_depth_stencil_rendering` 则期望丢弃）；不支持稀疏 3D 纹理（Metal 的 3D 图块不符合 Vulkan 标准 3D 块布局），因此没有 Tiled Resources Tier 3 |
 | **MoltenVK** — Metal 3 · macOS 15+（`moltenvk`） | `host/moltenvk/`：UTM 分支 + steamac 补丁 | 所有受支持 Mac；macOS 15 默认，无 KosmicKrisp 的构建也默认（macOS 15 源码构建；1.7 起发布 DMG 含 KosmicKrisp） |
 
 切换改变 Venus 驱动身份（管线缓存 UUID），Steam 与游戏重建着色器缓存。宿主驱动建不出的管线在 virglrenderer 中是占位：其绘制与派发被丢弃，驱动永远见不到 `VK_NULL_HANDLE`。
+
+**在 KosmicKrisp 上运行 DOOM Eternal（782330）。** 使用包含补丁 0132 的版本和 Proton Stable，在 Steam 中打开此游戏的**属性 → 通用 → 启动选项**。保存原有选项，然后粘贴以下命令，跳过 id 启动器的显卡检查，并让宿主机驱动分配描述符集。
+
+```sh
+VN_PERF=no_async_present,no_async_set_alloc bash -c 'exec "${@/launcher\/idTechLauncher.exe/DOOMEternalx64vk.exe}"' -- %command%
+```
+
+此方式会跳过启动器的模组选项，部分纹理可能显示异常。恢复原有启动选项即可撤销更改。
 
 宿主驱动拒绝会触发 Metal 断言、进而终止整个虚拟机的 Vulkan 输入，并把 Vulkan 参数写入日志。KosmicKrisp：层范围为空或越界、或在块大小不同的颜色格式之间创建的图像视图返回 `VK_ERROR_FORMAT_NOT_SUPPORTED`（STEAMAC-62/3）；着色器使用而管线布局缺少的描述符读为零、写入被丢弃（STEAMAC-6H）；经中转缓冲的图像复制不超出 mip 边界并覆盖体纹理的所有切片（STEAMAC-5E/5F）；mip 级别、层、深度或采样数超出格式查询所报告范围的 LINEAR 图像在 `vkCreateImage` 时被拒绝（STEAMAC-3F/6Y）；缓存的预编译 NIR 着色器附带 BLAKE3，反序列化前先校验，损坏的条目视为缓存未命中而不是崩溃。`vkCreateComputePipelines` 中的 STEAMAC-6M/6K/7J/7H/7P 崩溃另有原因：Mesa 的 NIR 序列化器只用 20 位保存源索引，超过 2^20 个对象的着色器反序列化后，源会指向无关对象；更大的索引现在另用一个字写出（`host/kosmickrisp/test/nir_object_ids.c` 随 KosmicKrisp 构建往返校验一个含一百多万个 def 的着色器）。嵌套超过 128 层的分支改为带已保存条件的并列块输出，因为 Metal 拒绝括号嵌套超过 256 层的源码（STEAMAC-G 报告；`sentry-g-brackets.sh` 在 GPU 上校验 320 路发散分支阶梯）。对可复现的 KosmicKrisp 卡顿，启动 macOS 启动器时（而不是作为游戏参数）设置 `MESA_KK_DEBUG=syncs,cbs`，会追踪队列同步以及每次超过一秒的 CPU 等待（STEAMAC-94）。源缓冲或目标缓冲为 NULL 的缓冲复制会被跳过并仅警告一次，而不是让虚拟机进程崩溃（Dota 2，STEAMAC-9S/9T；`host/kosmickrisp/test/copy-buffer-null.py`）。Mesa 在 macOS 上的屏障回退实现可能让 `util_queue_finish` 在销毁设备（着色器磁盘缓存）时永久挂起；`host/kosmickrisp/test/util_queue_finish.c` 随 KosmicKrisp 构建运行。MoltenVK：对 Metal 无法混合的附件（R32_UINT）启用混合的管线创建失败（STEAMAC-3A）；顶点阶段辅助缓冲打包进 Metal 的 31 个缓冲槽（STEAMAC-67）；支持完整 32 位 specialization constant ID（STEAMAC-6A）；导入宿主内存中的 optimal 图像获得 placement heap，3D 图像的 2D 视图用作渲染附件时不再访问缺失的 heap（STEAMAC-76/77）；管线创建失败时日志记录完整的小型着色器、Metal 描述符、混合状态和片段输出索引（STEAMAC-41/75）；若着色器没有第二个输出，该附件的双源混合因子对它取零（Vulkan 中其值未定义，而 Metal 会拒绝该管线，STEAMAC-75）；在 M1 上，带 sample 限定的透视投影改在 `get_sample_position(sample_id)` 处插值，避开 Metal 缺失的 `llvm.agx2.sample.itrproj` 内建函数（STEAMAC-8J）。SPIRV-Cross 修复 STEAMAC-33/6D/6E/5M/5K/2N/5C/6V 的 MSL 错误，在打包输出时保留双源混合的第二个索引（STEAMAC-75），保留带间隔的接口块成员显式 Location（Location 0 与 2 曾变成 `locn0`/`locn1`），并把 object 着色器负载中的 `locations` 声明为 `uint[32][4]`（布局相同）：Apple 编译器在对 `uint4 locations[32]` 做部分写入时崩溃，表现为内部错误或 XPC 连接中断（STEAMAC-41/R）；编译服务中断的报告附带宿主内存压力与 swap（STEAMAC-3X）。Workgroup（共享内存）数组中的 `vec3` 成员按 Vulkan 填充规则所计的大小紧凑存放，968 个 `{float; vec3; float}` 只需 19360 字节，而不是 Metal 布局下超过 32768 的 46464 字节（STEAMAC-57）。同一 Location 上比片段输入更窄的顶点输出（float3 → float4）会加宽到输入宽度；缺失的 varying 与不同数值类型仍不支持（STEAMAC-2M/88）。名为 `rgb9e5` 的着色器函数会被重命名，以免与 Metal 的 `rgb9e5` 像素类型冲突（STEAMAC-A9）；只写入 `ClipDistance` 的几何/网格阶段也会写入片段着色器读取的 `user(clip0)` 副本（STEAMAC-A2）。`host/moltenvk/repro/sentry-msl.sh` 编译每个重建的着色器。wmtr（DXMT）只拒绝无效或已释放的对象句柄，在游戏上下文消失时结束其未关闭的编码器（包括存活对象超过 65,536 个时，STEAMAC-70），并拒绝没有顶点函数的渲染管线（STEAMAC-6S/6Z）；`wmtr/tests/wmtr_dxmt_test.m` 在 GPU 上通过发布的执行器运行 DXMT 自己的命令列表。
 
@@ -39,7 +47,7 @@ Metal 初始化前，启动器检查运行时编译器的模块缓存是否可�
 在 robustBufferAccess2 下，值在循环之后仍被使用的加载改为在赋值处清零，而不是在每次使用时套上引用循环内临时变量的边界检查（`use of undeclared identifier`，STEAMAC-CB/CF；`sentry-cb-robust-hoist.sh`）。
 每种不同的缓冲区/图像复制形态只记录一次（`[mvk-copy] shape`，每进程至多 128 种）；超出其 Metal 纹理或缓冲区范围的复制会记录日志并跳过，不再交给驱动（STEAMAC-5/D3/D4：编码纹理回读时在 AGX 内崩溃；具体是哪次复制尚不清楚；`REPRO_CASE=sentry-5-copy-range`）。
 
-**允许 DXMT（通过 Mac 的 Metal 运行 D3D11），实验性。** 设置 → 高级 →
+**允许 DXMT（通过 Mac 的 Metal 运行 D3D11），实验性。** 设置 → 显示与图形 → 3D → DXMT →
 **允许 DXMT（通过 Mac 的 Metal 运行 D3D11）**默认关闭，下次启动生效（单次启动用 `--wmtr-lib PATH` 或 `--no-wmtr`）。
 应用捆绑 `libwmtr_host.dylib`；客户机层包含 DXMT 的
 `{d3d11,dxgi,d3d10core,winemetal}.dll` 与 `winemetal.so`。若 macOS 无法提供 Metal drawable（例如图层尺寸为零或 drawable 超时），DXMT 会跳过该帧，而不是提交 `nil`（Metal 会因此断言并终止虚拟机，STEAMAC-98）；日志中有限次记录此事，渲染从下一个 drawable 继续。开启时，启动器提供 libkrun 的
@@ -47,7 +55,7 @@ wmtr virtio-gpu 上下文（补丁 0013，capset 30），并以 `steamac.gfx=dxm
 客户机的 `steam-dxmt-tool` 会在 Steam 启动前基于已安装的 Proton 构建轻量兼容工具：有可选 ARM64EC 载荷时，从 **Proton 11.0 (ARM64)** 构建 **SteamMac DXMT (ARM64EC)**；有 x86-64 载荷时，从 **Proton 10.0** 构建 **SteamMac DXMT (x86-64)**。ARM64EC 工具使用 DXMT 上游的 ARM64X DLL 与 AArch64 ELF 格式的 `winemetal.so`，让 Wine 与 DXMT 原生运行，FEX 只转换游戏的 x86-64 代码；x86-64 工具中 Wine 与 DXMT 均经 FEX 运行。每个轻量工具包含指向已安装 Proton 的符号链接、约 13 MB 的 DXMT 文件，以及私有前缀模板和需修复的条目，而不是完整的 1.9 GB 副本。不会写入任何原版 Proton 文件，因此在 Steam 中设为任意原版 Proton（包括 Proton 10.0）的游戏仍使用 DXVK，Proton 更新也直接通过链接生效。
 Proton 根据启动它时的路径确定自身目录，并在每次启动时把其 DXVK 组件复制到前缀中：工具中该位置上 DXMT 的 `d3d11`/`dxgi`/`d3d10core` 由此进入前缀；游戏改回 Steam 默认工具后，下次启动又会得到 DXVK。Wine 本身仍是原版；`winemetal` 通过 `WINEDLLPATH` 加载：Proton 11.0 从环境变量加入工具的 `dxmt/` 目录，而 Proton 10.0 自行把 `WINEDLLPATH` 设为工具自己的 `files/lib/wine`，因此 `winemetal` 放在那里，与指向原版内置库的链接并列。工具的 `run` 入口在游戏前缀中保留 `winemetal.dll` 条目，`files/lib/wine/.steamac-dxmt` 为游戏统计标记该工具。工具的 Proton 或载荷变化时，工具于 Steam 启动前重建；有游戏正在使用时推迟更新。源 Proton 被删除或不受支持时，托管工具不可用，映射会回退，而不会继续使用失效或不匹配的链接。即使原版 Proton 尚未首次运行，也会在私有前缀模板及需修复的条目中应用 SteamPipe 的空目录和只读权限修复（其他文件仅在需要修复权限时复制）。关闭后以 `steamac.gfx=vulkan` 启动。早期版本的层曾直接在 x86-64 Proton 中替换 DXMT；`steam-gfx-path` 会在每次启动时恢复这些 Proton 的原始文件。
 
-Steam 启动前，`steam-compat-default` **仅为配置中选择 DXMT 的游戏**写入单独的映射，优先级 250，且仅限启用 DXMT 的启动：有 ARM64EC 工具时指向它，否则指向 x86-64 工具。旧的仅 x86-64 载荷无法在 ARM64EC Wine 下初始化 winemetal；原生 PE DLL 与原生 Unix 库缺一不可。
+Steam 启动前，`steam-compat-default` **为默认或单独选择 DXMT 的游戏**写入单独的映射，优先级 250，且仅限启用 DXMT 的启动：有 ARM64EC 工具时指向它，否则指向 x86-64 工具。旧的仅 x86-64 载荷无法在 ARM64EC Wine 下初始化 winemetal；原生 PE DLL 与原生 Unix 库缺一不可。
 适用对象为未被用户指定兼容工具的已安装 Windows
 游戏（依据 `libraryfolders.vdf` 与 `appcache/appinfo.vdf`：类型为 game/demo/application，oslist 含 windows
 不含 linux）。其余游戏保持 Steam 默认工具 **Proton 11.0 ARM64**，使用 Venus 上的 DXVK/vkd3d-proton。
@@ -125,4 +133,9 @@ descriptors: soft limit 256 → N”）；virglrenderer 记录失败 shm 或描�
 
 无虚拟机检查：`host/kosmickrisp/build.sh` 对暂存驱动运行 `host/moltenvk/probe` 与复现
 （`REPRO_DRIVER=kosmickrisp host/moltenvk/repro/run.sh <dylib>`，经 Khronos loader，仅测试）；`host/virglrenderer/build.sh` 对各已装驱动运行 `venus_check`。
+
+KosmicKrisp 在所有空闲命令池中合计最多保留 256 MiB 的 Metal 命令堆。裁剪空闲池或重置时指定释放资源即可释放这些堆。此限制不适用于已录制或正在执行的命令。
+
+启用磁盘缓存后，KosmicKrisp 在游戏的每个 Vulkan 管线缓存中最多保留 64 MiB 的着色器数据，其余只存储键。这样既能减少 Mac 的内存占用，也能缩小游戏保存缓存所需的缓冲区。清空磁盘缓存后，游戏可能需要重新编译部分着色器。
+
 如遇管线创建错误，请参阅[使用 Fossilize 捕获和重放管线](../../host/kosmickrisp/FOSSILIZE.md)。

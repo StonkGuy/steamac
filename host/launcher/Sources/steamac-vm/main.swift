@@ -22,9 +22,27 @@ do {
     MainActor.assumeIsolated { AppBundle.alertIfLaunchedFromFinder("FX Steam Launcher cannot start", error.localizedDescription) }
     exit(2)
 }
+if !Supervisor.isChild, let id = options.launchGame, let disk = options.disks.first {
+    switch GameLaunchChannel.forward(id, disk: disk.path) {
+    case .accepted:
+        log("shortcut: running SteamOS accepted \(id)")
+        exit(0)
+    case .unavailable:
+        MainActor.assumeIsolated { AppBundle.shortcutFailed(id) }
+        exit(1)
+    case .noSession:
+        // An older launcher can own the disk without supporting game shortcuts.
+        if DiskLock.inUse(disk.path) {
+            MainActor.assumeIsolated { AppBundle.shortcutFailed(id) }
+            exit(1)
+        }
+        log("shortcut: starting SteamOS for \(id)")
+    }
+}
 if Supervisor.isChild, let driver = Supervisor.profileDriver { options.vulkanDriver = driver }
 settings.bootedDriver = Supervisor.isChild ? options.vulkanDriver : nil
 settings.bootedDXMT = Supervisor.isChild ? options.wmtrLibrary != nil : nil
+settings.bootedGPTK = Supervisor.isChild ? options.gptk != nil : nil
 
 // Decide before anything can initialise Metal: off means no Apple HUD completion handlers,
 // not just a hidden overlay. Enabling the HUD later takes effect on the next VM boot.
@@ -95,7 +113,7 @@ if let disk = options.shrinkDisk {
 if let disk = options.showSSHPassword {
     guard let id = GuestPassword.identity(ofDisk: disk) else { fatal("\(disk): not a GPT disk image") }
     guard let state = GuestPassword.state(disk: id), let pw = GuestPassword.password(disk: id) else {
-        fatal("no generated SSH password for \(disk) (disk \(id)); enable SSH in Settings > Advanced")
+        fatal("no generated SSH password for \(disk) (disk \(id)); enable SSH in Settings > Network and Streaming")
     }
     print("user \(GuestPassword.user)\npassword \(pw)\nstate \(state.rawValue)\ndisk \(id)")
     exit(0)
@@ -112,7 +130,11 @@ if let reason = hostEnvironment.rejection {
 // The process the user runs supervises one VM process per boot (see Supervisor); it re-reads
 // the settings before every boot.
 if !Supervisor.isChild {
-    Supervisor.run { try Options.resolve(CommandLine.arguments, settings: LauncherSettings()).0 }
+    if !options.headless {
+        NSApplication.shared.setActivationPolicy(.accessory)
+        NSApplication.shared.yieldActivation(toApplicationWithBundleIdentifier: Bundle.main.bundleIdentifier ?? "")
+    }
+    Supervisor.run(launchGame: options.launchGame) { try Options.resolve(CommandLine.arguments, settings: LauncherSettings()).0 }
 }
 if options.needsDisk { FirstRun.run(settings: settings) }
 settings.noteBoot(overrides: settingsOverrides, autoCapture: options.autoCapture)
@@ -141,8 +163,8 @@ final class Lifecycle: NSObject, NSApplicationDelegate {
     var settingsWindow: SettingsWindowController?
     var settingsContext: SettingsContext?
     var suspender: SuspendController?
-    /// Opens Report a Problem over the VM window.
     var gameProfiles: GameProfileController?
+    /// Opens Report a Problem over the VM window.
     var report: (() -> Void)?
     private var requestedAt: Date?
     /// SteamOS can take ~2 min to stop (systemd stop-job timeouts) before libkrun exits.
@@ -333,8 +355,7 @@ extension Lifecycle: NSMenuItemValidation {
             item.state = LauncherSettings.shared.metalHUD ? .on : .off
             // libMTLHud's own item (MainMenu.adoptHUDMenuItems): titled and ticked like the View menu item.
             if item.tag == MainMenu.adoptedHUDItemTag { item.title = String(localized: "Show Metal Performance HUD (Ctrl+Cmd+P)") }
-            item.toolTip = (MetalHUD.driver == .kosmickrisp ? MetalHUD.kosmicKrispNote : MetalHUD.restartNote)
-                + " " + MetalHUD.dxmtCpuNote
+            item.toolTip = MetalHUD.crashWarning + " " + MetalHUD.restartNote + " " + MetalHUD.dxmtCpuNote
         }
         if item.action == #selector(menuCheckForUpdates) {
             item.title = UpdateChecker.shared.menuTitle
@@ -411,11 +432,13 @@ do {
     }
     // Log bundles and compact-disk replies share fx.progress with BootProgress.
     let guestLogs = GuestLogs(port: progressPort)
+    let gameIcons = GameIcons(port: progressPort)
     let diskCompact = DiskCompact(port: progressPort)
     let memoryReclaim = MemoryReclaim(port: progressPort, automatic: options.memoryReclaim)
     progressPort.start { line in
         if MainActor.assumeIsolated({ VRRelay.current?.guestLine(line) }) == true { return }
         if guestLogs.handle(line) { return }
+        if gameIcons.handle(line) { return }
         if diskCompact.handle(line) { return }
         if memoryReclaim.handle(line) { return }
         progress.guestLine(line)
@@ -431,11 +454,10 @@ do {
         log("guest is rebooting: the VM will be restarted")
     }
     progress.onGameName = { id, name in settings.setGameName(name, for: id) }
-    // `appid` tag of crash/error reports (the window and GamePause chain their handlers after this).
     progress.onFocus = { focus in
-        CrashReporting.focusedGame(focus)
         if case .game(let appid) = focus { ShaderStore.setApp(appid) } else { ShaderStore.setApp(nil) }
     }
+    CrashReporting.trackGameContext(progress)
     lifecycle.gameProfiles = GameProfileController(settings: settings, progress: progress, port: progressPort,
         options: options, window: { lifecycle.window?.window }, restart: { lifecycle.requestRestart() })
     progress.onProvision = { ok, reason in Provision.finished(ok: ok, reason: reason, payload: options.provisionPayload) }
@@ -468,8 +490,8 @@ do {
     // The store commits within a second anyway; libkrun ends this process with _exit (no atexit)
     progress.onShutdown = { [weak gamepad] _ in gamepad?.guestStopping(); ShaderStore.flush() }
     let sound = SoundControl()
-    if vm.hasSound {
-        sound.attach(ctx: vm.ctx, settings: settings)
+    if let control = vm.soundControl {
+        sound.attach(control: control, settings: settings)
         if let missing = sound.missingAPILogReason { log("sound: live controls unavailable: \(missing)") }
     } else {
         if options.sound {
@@ -559,6 +581,7 @@ do {
     if let f = Supervisor.windowFrame, !f.isEmpty { wc.window.setFrame(NSRectFromString(f), display: false) }
     presenter.view = wc.view
     wc.view.guestRefreshRate = options.refreshRate
+    wc.view.cursorSize = options.cursorSize
     PerfStats.instance.attach(view: wc.view)
     // framebufferOnly stays true (a readable drawable forfeits direct-to-display, so every
     // presented frame would be resolved/copied); the frame-dump paths flip it off for the one
@@ -575,15 +598,15 @@ do {
         _ = progressPort.send("cursor-track \(tracking ? 1 : 0)")
     }
     wc.view.onCursorTrackingChange = { sendCursorTracking($0) }
+    wc.view.onGuestFrameLimit = { _ = progressPort.send("fps-limit \($0)") }
     progress.onCursorReady = { [weak wc] in
         wc?.view.guestCursorVisibility(false)
         sendCursorTracking(wc?.view.cursorTracking ?? false)
     }
     sendCursorTracking(wc.view.cursorTracking)
-    let ctxId = vm.ctx
     let gpuCounters: () -> StallMonitor.Counters? = {
         var ctrl: UInt64 = 0, ring: UInt64 = 0
-        let r = krun_gpu_get_activity(ctxId, &ctrl, &ring)
+        let r = krun_gpu_get_activity(&ctrl, &ring)
         return r == 0 || r == -ENOTSUP ? (ctrl, ring) : nil
     }
     let stall = StallMonitor(view: wc.stallView, sample: gpuCounters)
@@ -598,6 +621,8 @@ do {
     // Settings > General "Pause the game" in the background; no GPU-idle card while frozen.
     let gamePause = GamePause(settings: settings, progress: progress) { progressPort.send($0) }
     gamePause.onChange = { stall.paused = $0; compiles.gamePaused = $0 }
+    // Settings > Display "Game frame rate limit" and General "Lower the game's frame rate" (DXMT presents).
+    let frameCap = GameFrameCap(settings: settings, window: wc.window)
     // Game statistics (Settings > Games): one report per game run, frames counted while it has focus.
     let gameStats = GameSessionTracker(options: options, progress: progress) { [weak wc] in wc?.window }
     DebugControl.gameStats = gameStats
@@ -620,14 +645,14 @@ do {
         wc?.beginStreamDisplay(width: min(maxSide, max(2, width & ~1)),
                                height: min(maxSide, max(2, height & ~1)))
     }, end: { [weak wc] in wc?.endStreamDisplay() })
-    let streamEnvironment = StreamEnvironment(ctx: vm.ctx, capture: streamCapture, input: streamInput,
+    let streamEnvironment = StreamEnvironment(capture: streamCapture, input: streamInput,
                                               sound: sound, display: streamDisplay)
     let streamHost = GameStreamHost(environment: streamEnvironment, hostName: StreamPairingPrompt.hostName)
     let streamPrompt = StreamPairingPrompt(host: streamHost)
     let streamStatusSubscription = streamHost.$status.sink { status in
         if case .streaming = status { gamePause.streaming = true } else { gamePause.streaming = false }
     }
-    let suspender = SuspendController(ctx: vm.ctx, clock: clockPort, sleepPort: sleepPort, window: wc, presenter: presenter,
+    let suspender = SuspendController(vm: vm, clock: clockPort, sleepPort: sleepPort, window: wc, presenter: presenter,
                                       stall: stall, gamePause: gamePause, gpuCounters: gpuCounters)
     suspender.onShutdown = { lifecycle.requestShutdown() }
     // Suspended or asleep: the Mac may sleep.
@@ -648,6 +673,24 @@ do {
         }
     }
     lifecycle.suspender = suspender
+    lifecycle.gameProfiles?.sessions = gameStats
+    lifecycle.gameProfiles?.onLaunch = { [weak wc, weak gameStats] id, running in
+        guard let wc, let gameStats, wc.noticeView.isHidden else { return }
+        let detail = running ? String(localized: "This game is already running in Steam.")
+                             : String(localized: "Asking Steam to start the game…")
+        wc.noticeView.show(symbol: "play.fill", tint: 0x66c0f4, title: gameStats.title(of: id),
+                           detail: detail, duration: 3)
+    }
+    let gameLaunchChannel = options.disks.first.flatMap { disk in
+        GameLaunchChannel(disk: disk.path) { id in
+            guard lifecycle.canPause, let profiles = lifecycle.gameProfiles else { return false }
+            suspender.resume(origin: "game shortcut")
+            if wc.window.isMiniaturized { wc.window.deminiaturize(nil) }
+            wc.show()
+            suspender.whenAwake { profiles.launch(id) }
+            return true
+        }
+    }
     let streamSubscription = settings.$streamingHost.receive(on: DispatchQueue.main).sink { on in
         streamHost.setEnabled(on && !suspender.paused)
     }
@@ -655,9 +698,10 @@ do {
     wc.onWakeRequest = { what in suspender.resume(origin: what) }
     wc.onGuestSizeRequest = { w, h in vm.resizeDisplay(width: w, height: h) }
     let settingsContext = SettingsContext(settings: settings, sound: sound, restart: { lifecycle.requestRestart() },
-                                          vmHasPad: gamepad != nil, vmHasSound: vm.hasSound,
+                                          gamepad: gamepad, vmHasSound: vm.soundControl != nil,
                                           diskPath: options.disks.first?.path, streamHost: streamHost,
                                           compactDisk: diskCompact)
+    settingsContext.gameIcons = gameIcons
     gamepad?.onInputMonitoringNeeded = { needed in
         settingsContext.needsInputMonitoring = needed
     }
@@ -687,6 +731,8 @@ do {
     // the player saw closes after a short session or under memory pressure
     // (GameSessionTracker.offersReportAfterExit), a notice offers Report… with this session's logs.
     gameStats.onGameEnd = { id, title, report, how in
+        settings.recommendations.gameEnded(id, settings: settings)
+        wc.noticeView.hideGameEngine(appid: id)
         guard how == .exit, report.launched,
               GameSessionTracker.offersReportAfterExit(playS: report.playS,
                                                        hostPressure: CrashReporting.HostMemory.current().pressure)
@@ -702,15 +748,53 @@ do {
     }
     // A game starting while macOS is under memory pressure: the VM's RAM gets compressed and
     // swapped, and games stutter or close (a 24 GB Mac with 28 GB of swap in use, STEAMAC report).
-    gameStats.onGameStart = { id in
+    gameStats.onGameStart = { [weak gameStats] id in
+        settings.recommendations.gameStarted(id, settings: settings, store: .shared)
         let memory = CrashReporting.HostMemory.current()
-        guard memory.pressure == "warning" || memory.pressure == "critical" else { return }
+        guard let gameStats, memory.pressure == "warning" || memory.pressure == "critical" else { return }
         log("memory: \(id) started under host memory pressure (\(memory.summary))")
         wc.noticeView.show(symbol: "memorychip.fill", tint: 0xf0a030,
                            title: String(localized: "Your Mac is low on memory"),
                            detail: String(localized: "\(gameStats.title(of: id)) may stutter or close. Quit other apps to free memory."),
                            duration: 10)
     }
+    // `game-gfx` is what the running game chose; the Vulkan driver is fixed for this VM boot.
+    let bootedDriver = options.vulkanDriver
+    gameStats.onGameGraphics = { id, title, path in
+        guard progress.state.phase == .running, !wc.overlay.shown, !wc.pill.shown else { return }
+        wc.noticeView.showGameEngine(appid: id, title: title, path: path, driver: bootedDriver)
+    }
+    progress.onHomeFull = {
+        guard !options.headless, let disk = settingsContext.diskPath else { return }
+        let alert = NSAlert()
+        alert.alertStyle = .critical
+        alert.messageText = String(localized: "The SteamOS disk is full")
+        alert.informativeText = String(localized: "Steam cannot start without free space. Grow the disk to make room; your games and saves stay.")
+        alert.addButton(withTitle: String(localized: "Grow Disk…"))
+        alert.addButton(withTitle: String(localized: "Not Now"))
+        alert.beginSheetModal(for: wc.window) { response in
+            guard response == .alertFirstButtonReturn else { return }
+            alert.window.orderOut(nil)
+            settingsContext.growDisk(disk)
+        }
+    }
+    // The Mac's disk filling up: SteamOS then gets write errors (HostDiskSpace).
+    let hostDisk = options.disks.first { !$0.readOnly }.map { disk in
+        HostDiskSpace(diskPath: disk.path) { level, free in
+            // While SteamOS starts only a full disk matters: it may be why Steam never appears.
+            let booting = progress.state.phase == .boot
+            guard !wc.overlay.shown || (booting && level == .full) else { return false }
+            let left = String(format: "%.1f", Double(free) / 1e9)
+            wc.noticeView.show(symbol: "externaldrive.fill.badge.exclamationmark", tint: 0xf0a030,
+                               title: level == .full ? String(localized: "Your Mac's disk is almost full")
+                                   : String(localized: "Your Mac is running out of disk space"),
+                               detail: booting ? String(localized: "\(left) GB left. SteamOS may not start. Free up space on the Mac, then restart SteamOS.")
+                                   : String(localized: "\(left) GB left. When it is full, SteamOS cannot save games. Free up space on the Mac."),
+                               duration: level == .full ? 60 : 20)
+            return true
+        }
+    }
+    hostDisk?.start()
     MainActor.assumeIsolated { ReportControl.open = { openReport("control", on: wc.window) } }
     MainMenu.install(target: lifecycle, settings: #selector(Lifecycle.menuSettings), report: #selector(Lifecycle.menuReport),
                      checkForUpdates: #selector(Lifecycle.menuCheckForUpdates),
@@ -763,14 +847,16 @@ do {
             })
         }
     }
-    withExtendedLifetime((presenter, gamepad, progressPort, keyboardLayouts, supervisorWatch, perfSubscription, gamePause, suspender, clipboard,
-                          gameStats, vrRelay, streamCapture, streamInput, streamHost, streamPrompt, streamSubscription,
+    let mainWatchdog = MainThreadWatchdog()
+    mainWatchdog.start()
+    withExtendedLifetime((presenter, gamepad, progressPort, keyboardLayouts, supervisorWatch, perfSubscription, gamePause, frameCap, suspender, clipboard,
+                          gameStats, gameLaunchChannel, hostDisk, vrRelay, streamCapture, streamInput, streamHost, streamPrompt, streamSubscription,
                           streamStatusSubscription)) {
         app.run()
     }
 } catch let error as DiskLock.InUse {
     log("error: \(error)")
-    MainActor.assumeIsolated { AppBundle.alertIfLaunchedFromFinder("SteamOS is already running", error.localizedDescription) }
+    MainActor.assumeIsolated { AppBundle.diskInUse(error, game: Supervisor.profileLaunchAppID) }
     exit(CrashReporting.startupRejectedStatus)
 } catch let error as DiskLock.AccessDenied {
     log("error: \(error)")

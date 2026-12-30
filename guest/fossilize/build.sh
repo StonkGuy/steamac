@@ -3,7 +3,8 @@
 #   0001 replay archives merged from several applications at Vulkan 1.3 with every device
 #        feature (the first application info decided both, and a Vulkan 1.1 one dropped every
 #        SPIR-V 1.6 module of DXVK).
-#   0002 add --pipeline-timeout <seconds> per-pipeline diagnostic watchdog for single-process
+#   0002 skip compute entries known to exceed the replay device's shared memory (STEAMAC-57).
+#   0901 add --pipeline-timeout <seconds> per-pipeline diagnostic watchdog for single-process
 #        multi-threaded replay and scope 0001's raised VkApplicationInfo per ThreadedReplayer.
 # steam-shader-precache (guest/layer) runs it over Steam's pipeline caches while no game runs,
 # so KosmicKrisp compiles the Metal programs into the Mac's caches before a game needs them.
@@ -29,6 +30,7 @@ if [ "${1:-}" = clean ]; then
     rm -rf "$WORK" "$OUT"
     exit 0
 fi
+inputs=$(python3 "$REPO/scripts/guest-artifacts.py" begin fossilize)
 mkdir -p "$WORK"
 
 src=$WORK/src
@@ -71,4 +73,5 @@ install -m 0755 "$bin" "$OUT.new/usr/lib/steamac/fossilize-replay"
 } > "$OUT.new/FOSSILIZE.txt"
 rm -rf "$OUT"
 mv "$OUT.new" "$OUT"
+python3 "$REPO/scripts/guest-artifacts.py" finish fossilize "$inputs"
 echo ">> $OUT/usr/lib/steamac/fossilize-replay"

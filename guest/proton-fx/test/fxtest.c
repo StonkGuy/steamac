@@ -1,6 +1,7 @@
 /* fxtest: observable behaviour and cost of TlsGetValue, GetCurrentThreadId,
  * GetCurrentProcessId, GetLastError, and SetLastError, for comparing a stock
- * and a patched Proton. Lines starting with TIMING may differ; every other line must match. */
+ * and a patched Proton. Lines starting with TIMING may differ; every other line must be identical.
+ * Build: x86_64-w64-mingw32-gcc -O2 -o fxtest.exe fxtest.c */
 #include <windows.h>
 #include <stdio.h>
 
@@ -44,6 +45,10 @@ int main(void)
         indexes[count++] = index;
         TlsSetValue(index, (void *)(ULONG_PTR)(0x1000 + index));
     }
+    if (count < 80) {
+        fprintf(stderr, "fxtest: TlsAlloc returned only %d indices; at least 80 are required\n", count);
+        return 1;
+    }
     printf("allocated %d indexes, highest %lu\n", count, (unsigned long)indexes[count - 1]);
     for (i = 0; i < count; i++) {
         SetLastError(0xdeadbeef);
@@ -56,6 +61,8 @@ int main(void)
     }
     printf("read-back failures: %d\n", failures);
 
+    /* The index is a DWORD: garbage in the upper half of the register must not matter. */
+    /* Through a volatile pointer: the compiler replaces a visibly mistyped call by a trap. */
     volatile tls_get_wide wide_call = (tls_get_wide)(void *)GetProcAddress(GetModuleHandleA("kernelbase.dll"), "TlsGetValue");
     void *wide = wide_call(0xdeadbeef00000000ull | indexes[3]);
     printf("upper half ignored: %d\n", wide == (void *)(ULONG_PTR)(0x1000 + indexes[3]));

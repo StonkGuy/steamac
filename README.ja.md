@@ -53,7 +53,10 @@ SteamOS から利用されます。Steam、Proton、FEX は Valve のハード�
   ローカルネットワークでの **Moonlight** ストリーミングと **Steam Remote Play**。
 - 2 種類の Vulkan ドライバー：**KosmicKrisp**（Metal 4、macOS 26 以降ではデフォルト）と **MoltenVK**（Metal 3）。
 - **DXMT**（Direct3D 11 を Metal で直接実行、実験的）：デフォルトでは無効です。
-  **Settings → Advanced → Allow DXMT** を有効にすると、ゲームごとのプロファイルで選択できます。
+  **Settings → 3D → DXMT → Allow DXMT** を有効にすると、ゲームごとのプロファイルで選択できます。
+- macOS 26 以降の対応 Mac では、4 種類のエンジンで [MetalFX のフレーム生成](manual/ja/settings.md#metalfx)を利用できます。全体またはゲームごとに設定できます。
+- [GPTK (D3D11/12)](manual/ja/settings.md#gptk) は既定でオフです。**Settings → 3D → GPTK → Allow GPTK** で
+  ご自身の `D3DMetal.framework` を指定し、**Settings → Games** でゲームごとに **GPTK** を選びます。
 
 どのゲームがどの程度動作するかは、プレイヤーからの報告をまとめた[ゲーム統計](https://fxgl.github.io/steamac/games.html)で確認できます。
 
@@ -62,6 +65,7 @@ SteamOS から利用されます。Steam、Proton、FEX は Valve のハード�
 - DirectX 12 の機能レベル 12_1 や 6.0 を超えるシェーダーモデルを必要とするゲーム（Unreal Engine 5 のゲームなど）は起動しません。
 - 仮想マシンをブロックするアンチチートを使用したゲームはプレイできません。
 - 初めて表示されるエフェクトは Metal がコンパイルする際に一度だけカクつきます（約 50～100 ms）。以後はキャッシュが使われます。
+  **Settings → Shaders** で削除に失敗したと表示された場合、キャッシュされたシェーダーが引き続き使われることがあります。
 
 詳細は[ステータスと制限事項](manual/ja/status.md)を参照してください。
 
@@ -72,6 +76,7 @@ SteamOS から利用されます。Steam、Proton、FEX は Valve のハード�
 - **GitHub で**：[issue を作成](https://github.com/fxgl/steamac/issues/new/choose)し（不具合、ゲームの互換性、
   機能の提案）、レポートを送信した場合は Report ID を記載してください。
 - **お使いの Mac でのゲームの動作**：**Settings → Games** でゲーム統計を有効にし、ゲームを評価してください。
+  評価の取り下げが拒否された場合は、同じ画面で **Retry Rating Change** を押してください。以前の評価が公開されたままの可能性があります。
 
 ## 仕組み
 
@@ -105,7 +110,7 @@ Xcode 26 以降、Homebrew、rustup、OrbStack（または arm64 と特権コン
 | [ランチャーの使い方](manual/ja/using.md) | アプリ、アンインストール、言語、Steam クライアント、サインイン |
 | [設定](manual/ja/settings.md) | 設定ウィンドウの各タブとゲームごとのプロファイル |
 | [コントローラー](manual/ja/controllers.md) | ゲームパッド、DualSense パススルー、Steam Controller、マウスとキーボード |
-| [Vulkan ドライバー](manual/ja/vulkan-drivers.md) | MoltenVK と KosmicKrisp の対応機能と切り替え方法 |
+| [Vulkan ドライバー](manual/ja/vulkan-drivers.md) | MoltenVK と KosmicKrisp の対応機能、切り替え方法、DOOM Eternal の起動オプション |
 | [ストリーミングとリモートプレイ](manual/ja/streaming.md) | LAN、Steam Remote Play、Moonlight |
 | [サスペンドとスリープ](manual/ja/suspend-and-sleep.md) | SteamOS のメモリへのサスペンドと SteamOS 自体のスリープ |
 | [デスクトップモード](manual/ja/desktop-mode.md) | 仮想マシン内の Plasma デスクトップ |

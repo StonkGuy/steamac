@@ -6,9 +6,9 @@
 
 ## Suspend
 
-**How:** Settings → General → “When closing the window” → **Suspend** — closing the window then
+**How:** Settings → Launcher → “When closing the window” → **Suspend** — closing the window then
 suspends the VM instead of shutting it down; or use **FX Steam Launcher → Suspend** (Ctrl+Cmd+S,
-works even when the guest has the keyboard). `krun_pause` (libkrun patch 0011) stops all vCPUs and
+works even when the guest has the keyboard). `krun_vmm_handle_pause` (libkrun patch 0011) stops all vCPUs and
 guest audio, the window is hidden, and a ⏸ icon appears in the menu bar: “SteamOS suspended”,
 since when and how much memory is in use, **Resume**, **Shut Down SteamOS**. A suspended VM uses
 no CPU (~0%); the Mac can sleep.
@@ -17,6 +17,8 @@ no CPU (~0%); the Mac can sleep.
 icon, or choose **Resume** from the menu. The window returns (including full-screen mode, if it was
 active), mouse capture is restored; the “Resuming…” progress pill stays until the first new guest
 frame (if the guest GPU is idle, as with a static Steam interface, 0.5 s; at most 2.5 s).
+If any virtual CPU fails to prepare for resume, the VM stops rather than running with inconsistent
+clocks. Unsaved progress is lost. Save your game before suspending.
 
 **Clocks:** the guest's monotonic clock does not see the pause (libkrun shifts the virtual timer,
 as QEMU does) — the sched_ext scheduler and watchdogs do not fire. Immediately after resume,
@@ -46,9 +48,9 @@ replaces `ExecStart` in `systemd-suspend.service` (and `systemd-suspend-then-hib
 `systemd-hybrid-sleep` likewise; hibernation is disabled in `sleep.conf.d`) with
 `fx-progress-agent sleep`: it runs the `system-sleep` hooks (`pre`), writes
 `sleep <action> <token>` to the virtio port `fx.sleep`, and waits for a response. The launcher
-suspends the VM (`krun_pause`, as with Suspend — CPU ~0%, the Mac can sleep), but the window stays
+suspends the VM (`krun_vmm_handle_pause`, as with Suspend — CPU ~0%, the Mac can sleep), but the window stays
 open: a “SteamOS is sleeping” card overlays the frame. A click, keypress, gamepad button, or Dock
-icon wakes it: `krun_resume`, `wake <token> <unix_ns>` is sent to the guest, the command adjusts
+icon wakes it: `krun_vmm_handle_resume`, `wake <token> <unix_ns>` is sent to the guest, the command adjusts
 the wall clock (as with clock-sync), runs the `post` hooks, and exits — logind sends
 PrepareForSleep(false), Steam wakes; the “Waking up…” progress pill stays until the first frame.
 The click or keypress that woke the guest is not passed to the guest.

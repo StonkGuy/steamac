@@ -9,10 +9,10 @@ import SwiftUI
 /// `shareGameStats` is on. Main thread only.
 ///
 /// Upload: one request at a time, sessions first, then ratings. A session recorded while sharing
-/// was off stays pending and goes out once it is on (the consent panel says so); a game whose
-/// sharing switch is off sends nothing, and its rating is withdrawn from the service (`none`).
-/// 2xx = done; 400/413 = the service will never take it (dropped, logged); anything else (429,
-/// 5xx, network) = retried 10 minutes later or at the next session end / boot. The service URL is
+/// was off stays pending and goes out once it is on (the consent panel says so). For a game
+/// with sharing off, only a request to withdraw a shared rating (`none`) can go out.
+/// HTTP 400/413 stops retries for a session or pauses a rating until the player retries.
+/// Other failures are retried 10 minutes later or at the next session end / boot. The service URL is
 /// Info.plist `SteamacGameStatsURL`; development builds (work/out/steamac-vm) upload only with
 /// STEAMAC_GAME_STATS_URL set (also the test hook).
 final class GameStatsStore: ObservableObject {
@@ -43,6 +43,11 @@ final class GameStatsStore: ObservableObject {
         return (Bundle.main.object(forInfoDictionaryKey: "SteamacGameStatsURL") as? String).flatMap(URL.init(string:))
     }
 
+    /// Public read-only lookups are available even in a build that cannot upload reports.
+    static var lookupURL: URL? {
+        serviceURL ?? (Bundle.main.object(forInfoDictionaryKey: "SteamacGameStatsURL") as? String).flatMap(URL.init(string:))
+    }
+
     enum SessionState: String, Codable {
         /// Not uploaded yet.
         case pending
@@ -61,11 +66,12 @@ final class GameStatsStore: ObservableObject {
     struct Game: Codable, Identifiable, Equatable {
         let appid: Int
         var name: String?
-        /// Per-game switch: off = nothing about this game leaves the Mac.
+        /// Per-game switch: off permits only withdrawal of a shared rating.
         var sharing = true
         var rating: GameRating?
-        /// The rating the service has from this Mac (nil = none).
+        /// Last rating confirmed by the service (nil = none).
         var sentRating: GameRating?
+        var ratingRejected: Bool?
         var totalSessions = 0
         var totalPlayS = 0
         var lastPlayed: Date?
@@ -73,6 +79,29 @@ final class GameStatsStore: ObservableObject {
         var id: Int { appid }
 
         var title: String { name ?? String(localized: "App \(String(appid))", comment: "Game without a known name; Steam app ID") }
+
+        var wantedRating: GameRating? { sharing ? rating : nil }
+
+        func ratingReport(install: String) -> GameRatingReport? {
+            guard ratingRejected != true, wantedRating != sentRating else { return nil }
+            // The deployed service validates optional metadata even on deletion.
+            let removing = wantedRating == nil
+            let last = removing ? nil : sessions.first?.report
+            var mac = GameStatsMac.current
+            if removing { mac.pcores = nil; mac.gpuCores = nil }
+            return GameRatingReport(
+                install: install, launcher: GameStatsStore.launcherVersion, appid: appid, game: removing ? nil : name,
+                rating: wantedRating?.rawValue ?? "none", mac: mac,
+                vm: GameStatsVM(driver: last?.vm.driver ?? LauncherSettings.shared.vulkanDriver.rawValue,
+                                wmtr: last?.vm.wmtr ?? LauncherSettings.shared.wmtr),
+                gfx: last?.gfx, env: last?.env)
+        }
+
+        mutating func finishRating(_ submitted: GameRating?, accepted: Bool) {
+            if accepted { sentRating = submitted }
+            // A refusal for an older request must not block a change made while it was in flight.
+            ratingRejected = !accepted && wantedRating == submitted ? true : nil
+        }
     }
 
     private struct File: Codable {
@@ -174,14 +203,19 @@ final class GameStatsStore: ObservableObject {
     }
 
     func setRating(_ rating: GameRating?, for appid: Int) {
-        update(appid) { $0.rating = rating }
+        update(appid) { $0.rating = rating; $0.ratingRejected = nil }
         log("game stats: \(appid) rated \(rating?.rawValue ?? "none")")
         flush()
     }
 
     func setSharing(_ on: Bool, for appid: Int) {
-        update(appid) { $0.sharing = on }
+        update(appid) { $0.sharing = on; $0.ratingRejected = nil }
         log("game stats: sharing for \(appid) \(on ? "on" : "off")")
+        flush()
+    }
+
+    func retryRating(for appid: Int) {
+        update(appid) { $0.ratingRejected = nil }
         flush()
     }
 
@@ -198,9 +232,6 @@ final class GameStatsStore: ObservableObject {
         return e
     }()
 
-    /// What the service should have for `g`: its rating while the game is shared.
-    private func wantedRating(_ g: Game) -> GameRating? { g.sharing ? g.rating : nil }
-
     private func nextJob() -> Job? {
         for g in games where g.sharing {
             if let s = g.sessions.last(where: { $0.state == .pending }),
@@ -208,16 +239,10 @@ final class GameStatsStore: ObservableObject {
                 return .session(appid: g.appid, sid: s.report.sid, body: body)
             }
         }
-        for g in games where wantedRating(g) != g.sentRating {
-            let wanted = wantedRating(g)
-            let last = g.sessions.first?.report
-            let report = GameRatingReport(
-                install: install, launcher: GameStatsStore.launcherVersion, appid: g.appid, game: g.name,
-                rating: wanted?.rawValue ?? "none", mac: .current,
-                vm: GameStatsVM(driver: last?.vm.driver ?? LauncherSettings.shared.vulkanDriver.rawValue,
-                                wmtr: last?.vm.wmtr ?? LauncherSettings.shared.wmtr),
-                gfx: last?.gfx, env: last?.env)
-            if let body = try? GameStatsStore.encoder.encode(report) { return .rating(appid: g.appid, rating: wanted, body: body) }
+        for g in games {
+            if let report = g.ratingReport(install: install), let body = try? GameStatsStore.encoder.encode(report) {
+                return .rating(appid: g.appid, rating: g.wantedRating, body: body)
+            }
         }
         return nil
     }
@@ -269,7 +294,7 @@ final class GameStatsStore: ObservableObject {
             }
         case .rating(let appid, let rating, _):
             if done || refused {
-                update(appid) { $0.sentRating = rating }
+                update(appid) { $0.finishRating(rating, accepted: done) }
                 log("game stats: rating \(rating?.rawValue ?? "none") of \(appid) \(done ? "sent" : "refused (HTTP \(code!)): \(detail)")")
             }
         }
@@ -342,7 +367,7 @@ final class GameStatsStore: ObservableObject {
                 log(line)
             }
         case "flush": flush()
-        case "ask": showConsent(beside: NSApp.windows.first { $0.isVisible && $0 !== panel?.window })
+        case "ask": showConsent(beside: NSApp.windows.first { $0.isVisible && $0 is VMWindow })
         case "press":
             guard panel?.window.isVisible == true else { log("control: stats: the question is not shown"); return }
             switch args.dropFirst().first {
@@ -377,12 +402,12 @@ final class GameStatsStore: ObservableObject {
 /// The one-time "Share game statistics?" question: a panel beside the VM window that does not
 /// take the keyboard or a captured mouse (as UpdatePanel).
 final class GameStatsConsentPanel {
-    let window: NSPanel
+    let window: VMCompanionPanel
     static let width: CGFloat = 480
 
     init(answer: @escaping (Bool) -> Void) {
-        window = NSPanel(contentRect: NSRect(x: 0, y: 0, width: GameStatsConsentPanel.width, height: 200),
-                         styleMask: [.titled], backing: .buffered, defer: false)
+        window = VMCompanionPanel(contentRect: NSRect(x: 0, y: 0, width: GameStatsConsentPanel.width, height: 200),
+                                  styleMask: [.titled], backing: .buffered, defer: false)
         window.title = String(localized: "Game Statistics")
         window.isReleasedWhenClosed = false
         window.hidesOnDeactivate = false
@@ -397,6 +422,7 @@ final class GameStatsConsentPanel {
         size.width = GameStatsConsentPanel.width
         let frame = window.frameRect(forContentRect: NSRect(origin: .zero, size: size))
         window.setFrame(UpdatePanel.placement(frame.size, beside: vm), display: false)
+        window.followNotchLevel(of: vm)
         window.orderFront(nil)
     }
 }
@@ -405,9 +431,11 @@ final class GameStatsConsentPanel {
 enum GameStatsText {
     static let summary = String(localized: "How your games run in SteamOS goes to the public game statistics, so every Mac player can see which games start and how fast they run on which Mac.")
     static let whatIsSent = [
+        String(localized: "At launch, shared games request recommendations using the Steam App ID, RAM, GPU cores and performance cores."),
+        String(localized: "Opening a shared game’s details requests player statistics by Steam App ID. The chip is matched on this Mac."),
         String(localized: "Each game session: the game's Steam app ID and name, how long it ran and was played, whether its window appeared, frame rate, memory use, Proton version, resolution, graphics path and sanitized graphics launch settings."),
         String(localized: "This Mac: model, chip, CPU and GPU cores, memory, macOS version; the VM's size, Vulkan driver and SteamOS build; the launcher version."),
-        String(localized: "Your rating of a game, if you set one in Settings > Games."),
+        String(localized: "Your rating of a game, if you set one in Settings > My Games."),
         String(localized: "A random install ID (not linked to you or to crash reports) to count Macs."),
         String(localized: "Never: your name, user or computer name, IP address, Steam account, files or other text you type."),
     ]
@@ -428,7 +456,7 @@ private struct GameStatsConsentView: View {
                             .fixedSize(horizontal: false, vertical: true)
                     }
                 }
-                Text("Sessions already recorded on this Mac are included. You can rate games, turn sharing off for single games or altogether in Settings > Games.")
+                Text("Sessions already recorded on this Mac are included. You can rate games, turn sharing off for single games or altogether in Settings > My Games.")
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 HStack {
                     Link("Open Statistics Page", destination: GameStatsStore.pageURL).font(.caption)

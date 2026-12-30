@@ -81,10 +81,10 @@ enum VRHost {
 
     /// Called once per boot before libkrun creates the wmtr context (VM.start). Never fatal: VR stays off
     /// with a log line when the host cannot start.
-    /// With a virtio-snd device (`sound`) it also creates the VR audio region (docs/vr-interfaces.md section 6),
+    /// With the control of a virtio-snd device (`sound`) it also creates the VR audio region (docs/vr-interfaces.md section 6),
     /// attaches it to libkrun and hands it to the host (--audio-fd): the guest's audio follows a connected
     /// headset and is the Mac's again whenever none is connected (the host clears the region's headset word).
-    static func apply(_ o: Options, ctx: UInt32, sound: Bool) {
+    static func apply(_ o: Options, sound: KrunSndControl?) {
         for k in envKeys { unsetenv(k) }
         guard o.vr else { return }
         if let reason = unavailableReason(o) {
@@ -94,7 +94,7 @@ enum VRHost {
         if o.vrVirtualDesktop && isOfficialVDStreamerRunning() {
             log("vr: Virtual Desktop Streamer is running and holds ports 38810-38850; quit it before starting VR")
         }
-        let audioFD = sound ? audioRegion(ctx: ctx) : -1
+        let audioFD = sound.map(audioRegion) ?? -1
         defer { if audioFD >= 0 { close(audioFD) } } // mapped by libkrun, inherited by the host
         do {
             let r = try start(extraArgs: hostArgs(o), logPath: logPath, audioFD: audioFD)
@@ -154,15 +154,20 @@ enum VRHost {
 
     /// A new VR audio region attached to libkrun (local output silenced while a headset plays), or -1 with
     /// a log line: VR video still works, the guest's audio then stays on the Mac.
-    static func audioRegion(ctx: UInt32) -> Int32 {
+    static func audioRegion(_ sound: KrunSndControl) -> Int32 {
+        typealias SetVRAudio = @convention(c) (KrunSndControl?, Int32, UInt32) -> Int32
+        guard let attach = krunSoundSymbol("krun_snd_control_set_vr_audio", SetVRAudio.self) else {
+            log("vr: no headset audio, this libkrun has no krun_snd_control_set_vr_audio")
+            return -1
+        }
         let fd = steamac_vra_create()
         guard fd >= 0 else {
             log("vr: no headset audio, region: \(String(cString: strerror(-fd)))")
             return -1
         }
-        let rc = krun_snd_set_vr_audio(ctx, fd, UInt32(KRUN_SND_VR_MUTE_LOCAL))
+        let rc = attach(sound, fd, 1) // KRUN_SND_VR_MUTE_LOCAL
         guard rc == 0 else {
-            log("vr: no headset audio, krun_snd_set_vr_audio: \(rc)")
+            log("vr: no headset audio, krun_snd_control_set_vr_audio: \(rc)")
             close(fd)
             return -1
         }
@@ -286,7 +291,7 @@ enum VRSelfTest {
         var off = resolved
         off.vr = false
         setenv("WMTR_VR_FD", "99", 1)   // left over from a shell: must not survive VR off
-        VRHost.apply(off, ctx: 0, sound: true)
+        VRHost.apply(off, sound: nil)
         check(getenv("WMTR_VR_FD") == nil && getenv("WMTR_VR_MACH_NAME") == nil, "VR off: link environment left set")
         check(VRHost.running == nil, "VR off: host started")
         check(Options().vr == false, "VR must default off")
