@@ -1,0 +1,57 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Alexander=20Thei=C3=9Fen?= <alex@theissen.io>
+Date: Wed, 25 Nov 2026 23:00:43 -0500
+Subject: [PATCH 111/128] airconv: Leave out the triangles past the end of a
+ strip with adjacency.
+
+The vertex function of a triangle strip with adjacency gives each thread
+past the end of the draw the strip's last vertex, so those threads are
+valid and so are the triangles whose vertices they hold: a draw of 6
+vertices ran the geometry shader on 14 triangles, one of 64 on 42.
+D3D11 has n / 2 - 2 triangles in a strip with adjacency of n vertices.
+
+The object function now leaves a triangle of such a strip out of the
+valid primitive mask unless its place in the draw is below n / 2 - 2.
+The last vertex still serves as the adjacent vertex of the strip's last
+triangle. Other topologies generate the code they did.
+
+Not covered: cut indices in a strip with adjacency, and which vertex
+the last triangle of a strip with an odd number of vertices takes as
+its adjacent one.
+
+(cherry picked from commit 10233319ba504efd7d484efe3c6948679df88439)
+---
+ src/airconv/dxbc_converter_gs.cpp | 13 +++++++++++++
+ 1 file changed, 13 insertions(+)
+
+diff --git a/src/airconv/dxbc_converter_gs.cpp b/src/airconv/dxbc_converter_gs.cpp
+index d97798da3bc554caa5f277c124f9b1eaf47f1440..0efb443d8a61b8cda2fc6bcdb05c4b1cf5846367 100644
+--- a/src/airconv/dxbc_converter_gs.cpp
++++ b/src/airconv/dxbc_converter_gs.cpp
+@@ -874,6 +874,15 @@ convert_dxbc_vertex_for_geometry_shader(
+ 
+   pvalue valid_primitive_mask = builder.getInt32(0);
+   auto valid_vertex_result = builder.CreateLoad(types._int, valid_vertex_mask);
++  // The threads past the end of a triangle strip with adjacency read its last
++  // vertex, so the vertices of the triangles past its end are valid too: of n
++  // vertices it has n / 2 - 2 triangles, the first of them warp_first / 2
++  pvalue triadj_strip_triangles = nullptr;
++  if (is_triadj_strip)
++    triadj_strip_triangles = builder.CreateSub(
++        builder.CreateSub(builder.CreateLShr(vertex_count, builder.getInt32(1)), builder.getInt32(2)),
++        builder.CreateMul(warp_id, builder.getInt32(warp_primitive_count))
++    );
+ 
+   for (unsigned primitive_id = 0; primitive_id < warp_primitive_count; primitive_id++) {
+     pvalue primitive_valid_result = builder.getInt1(1);
+@@ -919,6 +928,10 @@ convert_dxbc_vertex_for_geometry_shader(
+         builder.CreateAnd(builder.getInt32(primitive_vertices_mask), valid_vertex_result),
+         builder.getInt32(primitive_vertices_mask)
+     );
++    if (triadj_strip_triangles)
++      primitive_valid_result = builder.CreateAnd(
++          primitive_valid_result, builder.CreateICmpSLT(builder.getInt32(primitive_id), triadj_strip_triangles)
++      );
+ 
+     valid_primitive_mask = builder.CreateOr(
+         valid_primitive_mask,

@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 01:56:32 +0100
+Subject: [PATCH 128/128] airconv: fork revision 5; STEAMAC-README: row 26
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ STEAMAC-README.md            | 1 +
+ src/airconv/airconv_public.h | 2 +-
+ 2 files changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/STEAMAC-README.md b/STEAMAC-README.md
+index b427e0db380b858209e44fc4c30c5648bd559fbf..65ff1f767debbb2c10d342d9f2515714a658a5fc 100644
+--- a/STEAMAC-README.md
++++ b/STEAMAC-README.md
+@@ -54,6 +54,7 @@ original author and names its source commit; a follow-up commit of ours adapts i
+ | 23 | d3d11: bound the frame queue once frames are exported | StonkGuy | steamac (vr-export 6b9fb22) | only after the first export |
+ | 24 | dxmt: wake the queue threads until they exit | steamac | fxgl/steamac host/dxmt 0028 | exit hang: a lost notify left the encode/finish threads asleep in ~CommandQueue; notify until both leave |
+ | 25 | d3d11: a stalled event query commits its own chunk once | StonkGuy | problem described in Orbiters-cc/dxmt ed73857, own implementation | a poll with `DONOTFLUSH` no longer splits the frame at every look, PERF |
++| 26 | 29 Direct3D 11 fixes (`-x` names each source commit) | athei | athei/dxmt `macos-patched` | crashes and use after free (device and deferred context teardown, keyed mutex events, staging renames, open queries of a command list), leaks (shared textures, D3D10 views, EDR reads), calls that Metal aborts on (3D depth textures, sRGB copies, clear depth), resolve/clear/strip-adjacency correctness; found with Wine's d3d11 tests. Fork revision 5 |
+ 
+ PERF rows: kept or dropped on the measurement in "Performance" below.
+ 
+diff --git a/src/airconv/airconv_public.h b/src/airconv/airconv_public.h
+index 6eee90fbf65084260de327ff8b28285ba5e62e6c..a581ca261d76575320cd85dc6f9761f8647b0bd9 100644
+--- a/src/airconv/airconv_public.h
++++ b/src/airconv/airconv_public.h
+@@ -9,7 +9,7 @@
+ /* Codegen revisions of this fork on top of upstream's AIRCONV_VERSION (bump with each fork change to airconv's
+    output). Only the shader cache version mixes it in, above upstream's range, so a cache written by this fork never
+    shares a version with an upstream build: upstream keeps numbering AIRCONV_VERSION on its own. */
+-#define AIRCONV_FORK_REVISION 4
++#define AIRCONV_FORK_REVISION 5
+ #define AIRCONV_CACHE_VERSION (AIRCONV_VERSION | (AIRCONV_FORK_REVISION << 16))
+ 
+ #ifdef __cplusplus

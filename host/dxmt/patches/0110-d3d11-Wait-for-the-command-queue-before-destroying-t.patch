@@ -1,0 +1,52 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Alexander=20Thei=C3=9Fen?= <alex@theissen.io>
+Date: Wed, 25 Nov 2026 03:21:29 -0500
+Subject: [PATCH 110/128] d3d11: Wait for the command queue before destroying
+ the device.
+
+MTLD3D11DXGIDevice declares its D3D11 device after the Device that owns
+the command queue, so the D3D11 device, its immediate context and its
+pipeline cache were destroyed while the queue's encode thread could
+still be encoding a chunk the last Flush committed. A draw's command
+calls GetPipeline on a pipeline the cache owns and waits there for its
+compilation; with the cache freed, it called into a freed object or
+waited on freed memory, and ~CommandQueue could not join the thread.
+A process that released its device right after a draw crashed or hung.
+
+Commit what is left and wait until the queue has finished every chunk
+before the device frees what the chunks use, as the swap chain's
+destructor does before it releases its Metal view.
+
+Skip the wait when the device is destroyed during DLL detach at process
+exit: the other threads, the queue's finish thread among them, are
+already gone by then, so nothing would signal the wait, and neither the
+encode thread nor a compile worker is left to use what the device frees.
+
+(cherry picked from commit dca4a363e377528fd7eb5b3016ca7093b131dc8d)
+---
+ src/d3d11/d3d11_device.cpp | 12 ++++++++++++
+ 1 file changed, 12 insertions(+)
+
+diff --git a/src/d3d11/d3d11_device.cpp b/src/d3d11/d3d11_device.cpp
+index 6d1fe1187db687951601642c8a4c1cc7e1ec41d4..d2ab6122879d85d40714dc32774487153e974f8e 100644
+--- a/src/d3d11/d3d11_device.cpp
++++ b/src/d3d11/d3d11_device.cpp
+@@ -67,6 +67,18 @@ public:
+     format_inspector_.Inspect(GetMTLDevice());
+   }
+ 
++  ~MTLD3D11DeviceImpl() {
++    // The command queue outlives this device, and its threads encode the
++    // committed chunks with the pipelines and states the device owns, waiting
++    // for their compilation. Commit what is left and wait until the queue has
++    // finished every chunk before they are freed.
++    // During DLL detach at process exit the other threads, the queue's
++    // finish thread among them, are already gone: nothing would signal the
++    // wait, and nothing is left to use what the device frees.
++    if (!this_thread::isInModuleDetachment())
++      context_->WaitUntilGPUIdle();
++  }
++
+   HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid,
+                                            void **ppvObject) override {
+     return container_->QueryInterface(riid, ppvObject);

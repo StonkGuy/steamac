@@ -1,0 +1,33 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Alexander=20Thei=C3=9Fen?= <alex@theissen.io>
+Date: Fri, 25 Dec 2026 10:49:32 -0600
+Subject: [PATCH 123/128] d3d11: Copy to the sRGB twin of a format through a
+ view.
+
+A copy between textures whose formats differ only in sRGB went to Metal with two
+pixel formats. The copied data was right, but Metal's API validation ends the
+process on it.
+
+Give Metal a view of the destination in the source's format. The view is made
+once per texture, and there is no second copy as in the way through a buffer.
+
+(cherry picked from commit 904f36658c581548cc7bed76160ea321bcdeff96)
+---
+ src/d3d11/d3d11_context_impl.cpp | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/src/d3d11/d3d11_context_impl.cpp b/src/d3d11/d3d11_context_impl.cpp
+index 435e8b68dfa49c1535e1ec4814ba5b3cb4a89aa4..bd43534c57f30158526f1e664dfe87f20dab3348 100644
+--- a/src/d3d11/d3d11_context_impl.cpp
++++ b/src/d3d11/d3d11_context_impl.cpp
+@@ -4535,6 +4535,10 @@ public:
+             cmd_cptex.origin = cmd.DstOrigin;
+             return;
+           }
++          // Metal copies between equal formats only. A view that just adds or
++          // drops sRGB needs no usage flag
++          if (dst_format != src_format)
++            dst = dst_->view(dst_->checkViewUseFormat(dst_->fullView, src_format)).texture;
+           auto &cmd_cptex = enc.encodeBlitCommand<wmtcmd_blit_copy_from_texture_to_texture>();
+           cmd_cptex.type = WMTBlitCommandCopyFromTextureToTexture;
+           cmd_cptex.src = src;

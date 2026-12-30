@@ -1,0 +1,60 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Alexander=20Thei=C3=9Fen?= <alex@theissen.io>
+Date: Wed, 11 Nov 2026 19:14:05 +0400
+Subject: [PATCH 105/128] d3d11: Answer ID3D10Device on devices that created a
+ context state.
+
+A device D3D11CreateDevice() creates has no ID3D10Device or
+ID3D10Device1 on Windows until CreateDeviceContextState() has created a
+context state, so the GetDevice() of the D3D10 interfaces of its
+resources returns NULL. DXMT answered both only on a device
+D3D10CoreCreateDevice() created. Also answer them on any device once it
+has created a context state; d3d10, d3d10_1 and d2d1 get their D3D10
+device one of these two ways.
+
+(cherry picked from commit 0aeaab8b773672deb1ff2e98369fb1c03ee8a3e0)
+---
+ src/d3d11/d3d11_device.cpp | 8 ++++++--
+ 1 file changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/src/d3d11/d3d11_device.cpp b/src/d3d11/d3d11_device.cpp
+index 62009d5e600094500778e8c9ca6a0724397f3db8..6d1fe1187db687951601642c8a4c1cc7e1ec41d4 100644
+--- a/src/d3d11/d3d11_device.cpp
++++ b/src/d3d11/d3d11_device.cpp
+@@ -62,6 +62,7 @@ public:
+     pipeline_cache_ = InitializePipelineCache(this);
+     context_ = InitializeImmediateContext(this, device_.queue());
+     d3d10_ = std::make_unique<MTLD3D10Device>(this, context_.get());
++    d3d10_exposed_ = GetDirectXVersion() == 10;
+     is_traced_ = !!::GetModuleHandle("dxgitrace.dll");
+     format_inspector_.Inspect(GetMTLDevice());
+   }
+@@ -767,6 +768,7 @@ public:
+       return S_FALSE;
+     }
+     *ppContextState = ref(new MTLD3D11DeviceContextState(this));
++    d3d10_exposed_ = true;
+     return S_OK;
+   }
+ 
+@@ -1134,6 +1136,9 @@ private:
+   /** ensure destructor called first */
+   std::unique_ptr<MTLD3D11DeviceContextBase> context_;
+   std::unique_ptr<MTLD3D10Device> d3d10_;
++  /* A device answers for ID3D10Device only when D3D10CoreCreateDevice
++     created it, or once it has created a context state */
++  std::atomic<bool> d3d10_exposed_;
+   D3D11Multithread d3dmt_;
+ };
+ 
+@@ -1200,9 +1205,8 @@ public:
+     }
+ 
+     if (riid == __uuidof(ID3D10Device) || riid == __uuidof(ID3D10Device1)) {
+-      if (!(d3d11_device_.feature_flags_ & 0x80000000)) {
++      if (!d3d11_device_.d3d10_exposed_)
+         return E_NOINTERFACE;
+-      }
+       *ppvObject = ref_and_cast<ID3D10Device>(d3d11_device_.d3d10_.get());
+       return S_OK;
+     }
