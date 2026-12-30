@@ -1,0 +1,63 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Alexander=20Thei=C3=9Fen?= <alex@theissen.io>
+Date: Thu, 24 Dec 2026 12:51:40 -0600
+Subject: [PATCH 119/128] d3d11: Unbind the UAVs that new render targets
+ conflict with.
+
+OMSetRenderTargetsAndUnorderedAccessViews with
+D3D11_KEEP_UNORDERED_ACCESS_VIEWS left every UAV bound. D3D11 unbinds
+those in slots below NumRTVs and those that share a subresource with a new
+target, so a shader could store to a render target of its own pass.
+
+Both go now, and the render pass ends with them, as it does for a target
+that a new UAV unbinds. The other UAVs and their counters stay.
+
+(cherry picked from commit e5179a19faea44d1370ffffdd2ef087fd222350f)
+---
+ src/d3d11/d3d11_context_impl.cpp | 26 ++++++++++++++++++++++++++
+ 1 file changed, 26 insertions(+)
+
+diff --git a/src/d3d11/d3d11_context_impl.cpp b/src/d3d11/d3d11_context_impl.cpp
+index c60b6a3607b3e3e7cc7e4f8548102433e1da52b0..c9cf8c04568d5426762ab67bae737cb2b08caaf6 100644
+--- a/src/d3d11/d3d11_context_impl.cpp
++++ b/src/d3d11/d3d11_context_impl.cpp
+@@ -3088,6 +3088,30 @@ public:
+     return hazard;
+   }
+ 
++  /**
++  Resolve hazards when OM RTVs are updated while UAVs are kept: a UAV goes if the render targets take its slot, a null
++  one too, or if it shares a subresource with one of them. No DSV check as DSV^UAV = 1
++  */
++  bool
++  OMResolveUAVHazard() {
++    bool hazard = false;
++    auto &UAVs = state_.OutputMerger.UAVs;
++
++    for (const auto &[Slot, Bound] : UAVs) {
++      bool conflict = Slot < state_.OutputMerger.NumRTVs;
++      for (unsigned i = 0; i < state_.OutputMerger.NumRTVs; i++)
++        conflict |= CheckOverlap(state_.OutputMerger.RTVs[i].ptr(), Bound.View.ptr());
++      if (conflict && UAVs.unbind(Slot)) {
++        EmitST([=, Slot = Slot](ArgumentEncodingContext &enc) {
++          enc.bindOutputBuffer<PipelineStage::Pixel>(Slot, {}, 0, {}, {});
++        });
++        hazard = true;
++      }
++    }
++
++    return hazard;
++  }
++
+   template <PipelineStage Stage, typename TViewOrBuffer>
+   bool
+   ResolveSRVHazard(TViewOrBuffer *pViewOrBuffer) {
+@@ -3256,6 +3280,8 @@ public:
+         if (NumRTVs != D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL)
+           should_invalidate_pass |= OMResolveRTVHazard(pUAV);
+       }
++    } else if (NumRTVs != D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL) {
++      should_invalidate_pass |= OMResolveUAVHazard();
+     }
+ 
+     if (should_invalidate_pass) {

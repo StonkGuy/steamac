@@ -25,8 +25,18 @@
  *      buffer in the record (with one per render pass, Steam's web helper's command buffer of 77 blits took twice the
  *      GPU time). The indexed draws of 2. and 3. take 2 Metal command buffers: the update and the unrolls, the render
  *      pass.
+ *   6. UINT32_MAX is an index when restart is off. With restart enabled, preserve both triangles
+ *      across runs of markers spanning several workgroups' worth of indices and ignore a culled draw.
+ *   7. Direct indexed lists of 12, 60, 90 and 120 indices end in the only two visible triangles.
+ *      All but 90 need exactly a multiple of 16 bytes.
+ *   8. STEAMAC-P4/CX: 600 render passes of one indexed draw each in one command buffer, the shape of the OpenGL games
+ *      whose recording took 77 GB. A Metal command buffer costs 2.8 MB of allocator storage, so only the first ones
+ *      of a recording may have one per render pass: at most 40 and 600 MB (1.7 GB with one each). Then 60 render
+ *      passes of all cells: past those the unroll kernels end the render pass, up to 8 times in each. Every draw loads
+ *      what the ones before it left, all colors must be right.
  * The GPU times come from the records.
  */
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -40,7 +50,7 @@
 
 static VkDevice dev;
 static VkPipelineLayout pl;
-static VkPipeline pipes[4];
+static VkPipeline pipes[5];
 
 static VkShaderModule load_shader(const char *dir, const char *name)
 {
@@ -84,6 +94,12 @@ static const uint16_t index_sets[2][10] = {
 	{ 0, 1, 2, 3, 0, 1, 2, 3, 4, 5 },
 	{ 4, 5, 6, 7, 0, 1, 2, 3, 4, 5 },
 };
+
+enum { RESTART_PAD = 4097, STRIP_INDICES = 2 * RESTART_PAD + 6 };
+#define EXTRA_OFFSET (4 * sizeof(index_sets[0]))
+/* Use the same suffix for every list. A short or skipped unroll leaves the cell blank. */
+enum { LIST_INDICES = 120 };
+#define LIST_OFFSET (EXTRA_OFFSET + (4 + STRIP_INDICES) * sizeof(uint32_t))
 
 /* the window buffer: LINEAR B8G8R8A8 in imported host memory, as virglrenderer gives zink */
 struct target {
@@ -135,19 +151,22 @@ static void make_target(struct target *t, VkPhysicalDevice pd)
 
 /* Draws the 12 cells into t in one render pass: direct draws (index_set < 0), or indexed draws of index_set from
  * index_buf. With indirect_buf, the indexed draws are indirect (one command per cell there), and cell 2 is drawn
- * through the geometry shader. */
-static void draw_cells(VkCommandBuffer cmd, const struct target *t, int index_set, VkBuffer index_buf,
-		       VkBuffer indirect_buf)
+ * through the geometry shader. only_cell below 12 draws that one; load keeps what the target holds. */
+static void draw_some_cells(VkCommandBuffer cmd, const struct target *t, int index_set, VkBuffer index_buf,
+			    VkBuffer indirect_buf, uint32_t only_cell, bool load)
 {
 	VkDeviceSize index_offset = index_set > 0 ? sizeof(index_sets[0]) * 2 : 0;
-	VkImageMemoryBarrier b = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
-		.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+	VkImageMemoryBarrier b = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+		.srcAccessMask = load ? VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT : 0,
+		.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | (load ? VK_ACCESS_COLOR_ATTACHMENT_READ_BIT : 0),
+		.oldLayout = load ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
 		.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .image = t->image,
 		.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } };
-	vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, NULL,
-			     0, NULL, 1, &b);
+	vkCmdPipelineBarrier(cmd, load ? VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+			     VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, NULL, 0, NULL, 1, &b);
 	VkRenderingAttachmentInfo att = { VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = t->view,
-		.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+		.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+		.loadOp = load ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR,
 		.storeOp = VK_ATTACHMENT_STORE_OP_STORE };
 	VkRenderingInfo ri = { VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = { { 0, 0 }, { W, H } }, .layerCount = 1,
 		.colorAttachmentCount = 1, .pColorAttachments = &att };
@@ -158,9 +177,27 @@ static void draw_cells(VkCommandBuffer cmd, const struct target *t, int index_se
 		uint32_t t = cell_topology(cell);
 		uint32_t count = t == 2 ? 6 : 4, instances = cell == 6 ? 2 : 1; /* cells 6 and 7: one instanced draw */
 		int gs = indirect_buf && cell == 2;
+		if (only_cell < 12 && cell != only_cell) {
+			cell += instances - 1;
+			continue;
+		}
 		vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipes[gs ? 3 : t]);
 		vkCmdPushConstants(cmd, pl, VK_SHADER_STAGE_VERTEX_BIT, 0, 4, &t);
-		if (gs)
+		if (index_set == 2 && cell == 0) {
+			/* -1, 0, 1, 2 with base vertex 1 address vertices 0 through 3. */
+			vkCmdBindIndexBuffer(cmd, index_buf, EXTRA_OFFSET, VK_INDEX_TYPE_UINT32);
+			vkCmdDrawIndexed(cmd, 4, 1, 0, 1, 0);
+		} else if (index_set == 2 && cell == 1) {
+			vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipes[4]);
+			vkCmdDrawIndexedIndirect(cmd, indirect_buf, sizeof(VkDrawIndexedIndirectCommand), 1,
+						 sizeof(VkDrawIndexedIndirectCommand));
+			vkCmdDrawIndexed(cmd, STRIP_INDICES, 1, 4, 8, 0);
+			vkCmdBindIndexBuffer(cmd, index_buf, index_offset, VK_INDEX_TYPE_UINT16);
+		} else if (index_set >= 0 && !indirect_buf && t == 2) {
+			uint32_t n = index_set == 1 ? (cell == 10 ? 90 : LIST_INDICES) : (cell == 10 ? 12 : 60);
+			vkCmdBindIndexBuffer(cmd, index_buf, LIST_OFFSET, VK_INDEX_TYPE_UINT16);
+			vkCmdDrawIndexed(cmd, n, 1, LIST_INDICES - n, (int32_t)cell * 8, 0);
+		} else if (gs)
 			vkCmdDraw(cmd, count, instances, cell * 8, 0);
 		else if (indirect_buf)
 			vkCmdDrawIndexedIndirect(cmd, indirect_buf, cell * sizeof(VkDrawIndexedIndirectCommand), 1,
@@ -174,6 +211,25 @@ static void draw_cells(VkCommandBuffer cmd, const struct target *t, int index_se
 	vkCmdEndRendering(cmd);
 }
 
+static void draw_cells(VkCommandBuffer cmd, const struct target *t, int index_set, VkBuffer index_buf,
+		       VkBuffer indirect_buf)
+{
+	draw_some_cells(cmd, t, index_set, index_buf, indirect_buf, 12, false);
+}
+
+/* 8. `passes` render passes in one command buffer, each of one indexed draw (the cells in turn) or of all of them. The
+ * indices are those record_cells wrote before. */
+#define GAME_PASSES 600
+static void record_passes(VkCommandBuffer cmd, const struct target *t, VkBuffer index_buf, uint32_t passes, bool all)
+{
+	VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+		.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
+	CK(vkBeginCommandBuffer(cmd, &bi));
+	for (uint32_t i = 0; i < passes; i++)
+		draw_some_cells(cmd, t, 0, index_buf, VK_NULL_HANDLE, all ? 12 : i % 12, i > 0);
+	CK(vkEndCommandBuffer(cmd));
+}
+
 /* Records the 12 cells into t (draw_cells), the indices of index_set written into index_buf by vkCmdUpdateBuffer first
  * (its memory holds zeros: degenerate triangles) */
 static void record_cells(VkCommandBuffer cmd, const struct target *t, int index_set, VkBuffer index_buf,
@@ -184,7 +240,7 @@ static void record_cells(VkCommandBuffer cmd, const struct target *t, int index_
 	CK(vkBeginCommandBuffer(cmd, &bi));
 	VkDeviceSize index_offset = index_set > 0 ? sizeof(index_sets[0]) * 2 : 0;
 	if (index_set >= 0) {
-		vkCmdUpdateBuffer(cmd, index_buf, index_offset, sizeof(index_sets[0]), index_sets[index_set]);
+		vkCmdUpdateBuffer(cmd, index_buf, index_offset, sizeof(index_sets[0]), index_sets[index_set == 2 ? 0 : index_set]);
 		VkBufferMemoryBarrier ib = { VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
 			.dstAccessMask = VK_ACCESS_INDEX_READ_BIT, .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
 			.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .buffer = index_buf, .offset = index_offset,
@@ -307,7 +363,7 @@ static int child(const char *spv_dir)
 	make_target(&targets[1], pd);
 
 	/* host-visible index memory, zeros until a command buffer writes its index set */
-	VkBufferCreateInfo bci = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = sizeof(index_sets[0]) * 4,
+	VkBufferCreateInfo bci = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = LIST_OFFSET + LIST_INDICES * sizeof(uint16_t),
 		.usage = VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT };
 	VkBuffer index_buf;
 	CK(vkCreateBuffer(dev, &bci, NULL, &index_buf));
@@ -327,6 +383,14 @@ static int child(const char *spv_dir)
 	void *bmap;
 	CK(vkMapMemory(dev, bmem, 0, VK_WHOLE_SIZE, 0, &bmap));
 	memset(bmap, 0, breq.size);
+	uint32_t *extra = (uint32_t *)((char *)bmap + EXTRA_OFFSET);
+	memset(extra, 0xff, (4 + STRIP_INDICES) * sizeof(*extra));
+	extra[1] = 0; extra[2] = 1; extra[3] = 2;
+	extra[4] = 0; extra[5] = 1; extra[6] = 2;
+	extra[7 + RESTART_PAD] = 2; extra[8 + RESTART_PAD] = 1; extra[9 + RESTART_PAD] = 3;
+	uint16_t *list = (uint16_t *)((char *)bmap + LIST_OFFSET);
+	for (uint16_t i = 0; i < 6; i++)
+		list[LIST_INDICES - 6 + i] = i;
 
 	/* 4.: one indexed indirect draw per cell */
 	VkBufferCreateInfo ibci = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = 12 * sizeof(VkDrawIndexedIndirectCommand),
@@ -357,12 +421,12 @@ static int child(const char *spv_dir)
 		{ VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = fs, .pName = "main" },
 		{ VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_GEOMETRY_BIT, .module = gs, .pName = "main" },
 	};
-	/* strips, fans, lists, strips through the geometry shader */
-	for (uint32_t p = 0; p < 4; p++) {
-		uint32_t t = p == 3 ? 0 : p;
+	/* strips, fans, lists, strips through the geometry shader, strips with restart */
+	for (uint32_t p = 0; p < 5; p++) {
+		uint32_t t = p >= 3 ? 0 : p;
 		VkPipelineVertexInputStateCreateInfo vi = { VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO };
 		VkPipelineInputAssemblyStateCreateInfo ia = { VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
-			.topology = topologies[t].topology };
+			.topology = topologies[t].topology, .primitiveRestartEnable = p == 4 };
 		VkViewport vp = { 0, 0, W, H, 0, 1 };
 		VkRect2D sc = { { 0, 0 }, { W, H } };
 		VkPipelineViewportStateCreateInfo vps = { VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
@@ -391,8 +455,8 @@ static int child(const char *spv_dir)
 	VkCommandPool pool;
 	CK(vkCreateCommandPool(dev, &cpci, NULL, &pool));
 	VkCommandBufferAllocateInfo cbai = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = pool,
-		.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 6 };
-	VkCommandBuffer cmds[6];
+		.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 9 };
+	VkCommandBuffer cmds[9];
 	CK(vkAllocateCommandBuffers(dev, &cbai, cmds));
 	int fails = 0;
 
@@ -466,6 +530,24 @@ static int child(const char *spv_dir)
 	CK(vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE));
 	CK(vkQueueWaitIdle(queue));
 	fails += check_cells(&targets[0], -1, "direct draws after blits");
+
+	/* One invisible indirect strip with the same restart padding, then the visible one. */
+	indirect[1] = (VkDrawIndexedIndirectCommand){ .indexCount = STRIP_INDICES, .firstIndex = 4 };
+	memset(targets[0].host, 0, targets[0].layout.offset + targets[0].layout.size);
+	record_cells(cmds[6], &targets[0], 2, index_buf, indirect_buf);
+	si.pCommandBuffers = &cmds[6];
+	CK(vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE));
+	CK(vkQueueWaitIdle(queue));
+	fails += check_cells(&targets[0], 0, "restart disabled, long restart runs and culled indirect draw");
+
+	for (int all = 0; all < 2; all++) {
+		memset(targets[0].host, 0, targets[0].layout.offset + targets[0].layout.size);
+		record_passes(cmds[7 + all], &targets[0], index_buf, all ? GAME_PASSES / 10 : GAME_PASSES, all);
+		si.pCommandBuffers = &cmds[7 + all];
+		CK(vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE));
+		CK(vkQueueWaitIdle(queue));
+		fails += check_cells(&targets[0], 0, all ? "60 render passes of all cells" : "600 render passes of one draw");
+	}
 	fflush(stdout);
 	/* KosmicKrisp logs the records when the command buffers' feedback comes, the device's destruction waits for it */
 	vkDestroyDevice(dev, NULL);
@@ -490,7 +572,19 @@ int main(int argc, char **argv)
 	FILE *f = fopen(err_path, "r");
 	char line[4096], records[6][4096] = { "", "", "", "", "", "" };
 	unsigned count = 0;
+	bool unroll_logged = false;
+	unsigned long long storage = 0;
+	unsigned metal_buffers = 0;
 	while (f && fgets(line, sizeof(line), f)) {
+		/* KK 0138: command buffer B's largest unrolled draw, whose size no other line has */
+		if (strstr(line, "kk: unrolled draws=") && strstr(line, "largest direct indices=120 instances=1 prim=4 "))
+			unroll_logged = true;
+		const char *passes = strstr(line, "kk: command storage before=end-recording"), *bytes, *pre, *metal;
+		if (passes && strstr(line, " render=600 ") && (bytes = strstr(line, " bytes=")) &&
+		    (pre = strstr(line, " pre-bytes=")) && (metal = strstr(line, " metal-buffers="))) {
+			storage = strtoull(bytes + 7, NULL, 10) + strtoull(pre + 11, NULL, 10);
+			metal_buffers = strtoul(metal + 15, NULL, 10);
+		}
 		if (strstr(line, "kk: command buffer") && strstr(line, "of provoking_last") && strstr(line, "draws") &&
 		    count < 6) {
 			line[strcspn(line, "\n")] = '\0';
@@ -528,6 +622,12 @@ int main(int argc, char **argv)
 		       shown ? shown + strlen("provoking_last: ") : "no record");
 		fails += !ok;
 	}
+	printf("%-4s the largest unrolled draw is logged with its 120 indices\n", unroll_logged ? "OK" : "FAIL");
+	fails += !unroll_logged;
+	bool bounded = metal_buffers > 0 && metal_buffers <= 40 && storage <= 600ull * 1000 * 1000;
+	printf("%-4s 600 render passes with an unroll each: %u Metal command buffers, %llu MB of command storage\n",
+	       bounded ? "OK" : "FAIL", metal_buffers, storage / 1000000);
+	fails += !bounded;
 	if (fails) { printf("provoking_last: %d failure(s)\n", fails); return 1; }
 	return 0;
 }

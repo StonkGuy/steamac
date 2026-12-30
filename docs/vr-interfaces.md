@@ -291,9 +291,9 @@ warning and does not prevent the VR host from serving a headset.
 ## 6. VR audio region: steamac-vm / libkrun ↔ steamac-vrhost [decided, M5, implemented]
 
 Game audio goes to the headset and the headset microphone comes back through one shared-memory region, contract in
-`host/vrhost/include/vraudio.h` (plain C, mirrored in Rust by libkrun patch 0020 with a layout test).
+`host/vrhost/include/vraudio.h` (plain C, mirrored in Rust by libkrun patch 0035 with a layout test).
 
-* steamac-vm creates the region (`vra_region_init`), hands it to libkrun (`krun_snd_set_vr_audio`) and passes the fd
+* steamac-vm creates the region (`vra_region_init`), hands it to libkrun (`krun_snd_control_set_vr_audio`) and passes the fd
   to the host as `--audio-fd N`.
 * Two lock-free SPSC rings of interleaved S16LE frames (play: stereo, mic: mono, 8192 frames each); each side polls on
   its own clock (libkrun: CoreAudio callback / virtio-snd pump; vrhost: `AudioBridge` 5 ms tick, the WiVRn quantum).

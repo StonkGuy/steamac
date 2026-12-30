@@ -272,6 +272,27 @@ int main(void) { @autoreleasepool {
   struct unixcall_generic_obj_obj_ret enc={cb.ret,0}; before=dispatched;
   CHECK(call(a,30,&enc,sizeof enc)==STATUS_INVALID_PARAMETER && enc.ret==0 && dispatched==before && a->faulted);
   destroy_host(a);
+  /* STEAMAC-ZB: encoders one after another on a buffer, also with another buffer's open in between; one
+   * more while the first is open must not reach Metal ("already encoding to this command buffer"). */
+  a=new_host(); CHECK(call(a,10,&pa,sizeof pa)==0);
+  qr=(struct unixcall_generic_obj_ret){0}; CHECK(call(a,62,&qr,sizeof qr)==0);
+  struct unixcall_generic_obj_obj_ret cb2={qr.ret,0};
+  cb=(struct unixcall_generic_obj_obj_ret){qr.ret,0};
+  CHECK(call(a,11,&cb,sizeof cb)==0 && call(a,11,&cb2,sizeof cb2)==0);
+  struct unixcall_generic_obj_obj_ret other={cb2.ret,0}; CHECK(call(a,30,&other,sizeof other)==0 && other.ret);
+  for (int i=0; i<3; i++) {
+    enc=(struct unixcall_generic_obj_obj_ret){cb.ret,0}; CHECK(call(a,30,&enc,sizeof enc)==0 && enc.ret);
+    uint64_t ended=enc.ret; CHECK(call(a,33,&ended,8)==0);
+  }
+  enc=(struct unixcall_generic_obj_obj_ret){cb.ret,0}; CHECK(call(a,30,&enc,sizeof enc)==0 && enc.ret && !a->faulted);
+  enc=(struct unixcall_generic_obj_obj_ret){cb.ret,0}; before=dispatched;
+  CHECK(call(a,30,&enc,sizeof enc)==STATUS_INVALID_PARAMETER && enc.ret==0 && dispatched==before && a->faulted);
+  destroy_host(a);
+  /* STEAMAC-Z9/ZA: an archive serialized without a path is refused; the client goes on. */
+  a=new_host(); CHECK(call(a,4,&owned,sizeof owned)==0);
+  struct unixcall_mtlbinaryarchive_serialize ser={.archive=owned.ret}; before=dispatched;
+  CHECK(call(a,113,&ser,sizeof ser)==STATUS_INVALID_PARAMETER && dispatched==before && !a->faulted);
+  destroy_host(a); CHECK(alive==0);
   /* 1.9.8 silently stopped registering objects at 65536 live handles. An encoder created after
    * that limit still entered the virtual pool, but teardown could not find and end it. Use real
    * objects and a real Metal encoder: before the fix destroy aborts in vpool_pop with

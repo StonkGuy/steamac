@@ -1,0 +1,49 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Alexander=20Thei=C3=9Fen?= <alex@theissen.io>
+Date: Sun, 27 Dec 2026 10:41:14 -0600
+Subject: [PATCH 127/128] dxmt: Resolve in the format that the resolve names.
+
+A typeless target can have a view in one format and be resolved in another.
+The format of the resolve says how to read and average the samples (5.6.6
+and 19.2.2 in the D3D11.3 specification): half 0 and half 1 give 128 of 255
+as UNORM and 188 as UNORM_SRGB, which is averaged in linear space.
+
+A resolve that became the end of the pass before it took the format of that
+pass's view, for its source and its destination, so an sRGB view with a
+UNORM resolve gave 188, and the other way around 128. With a Flush between
+the draw and the resolve the values were right.
+
+Let the pass do the resolve only if its view has the format of the resolve.
+Another format costs one pass for each resolve.
+
+(cherry picked from commit fc8ef7bbcca1bed4ca4a522978c34dac6cb4e661)
+---
+ src/dxmt/dxmt_context.cpp | 11 +----------
+ 1 file changed, 1 insertion(+), 10 deletions(-)
+
+diff --git a/src/dxmt/dxmt_context.cpp b/src/dxmt/dxmt_context.cpp
+index c5213f44dd40c681a64702aa08607e2a4be1d852..a9fc589b0e38031f3fa3c8a2725b68a7d78a6a8a 100644
+--- a/src/dxmt/dxmt_context.cpp
++++ b/src/dxmt/dxmt_context.cpp
+@@ -2996,20 +2996,11 @@ ArgumentEncodingContext::isResolveSignatureMatched(RenderEncoderData *render, Re
+       continue;
+     if (color.attachment->allocation != resolve->src->allocation)
+       continue;
++    // the format says how to average, so a view of another format is not enough
+     if (color.attachment->key == resolve->src->key) {
+       ret.src = &color;
+       ret.dst = resolve->dst;
+       break;
+-    };
+-    auto &descriptor_src = resolve->src->allocation->descriptor;
+-    auto &descriptor_dst = resolve->dst->allocation->descriptor;
+-    auto color_format = descriptor_src->pixelFormat(color.attachment->key);
+-    auto view_src_in_color_format = descriptor_src->checkViewUseFormat(resolve->src->key, color_format);
+-    if (color.attachment->key == view_src_in_color_format) {
+-      auto view_dst_in_color_format = descriptor_dst->checkViewUseFormat(resolve->dst->key, color_format);
+-      ret.src = &color;
+-      ret.dst = descriptor_dst->view(view_dst_in_color_format, resolve->dst->allocation);
+-      break;
+     }
+   }
+   return ret;

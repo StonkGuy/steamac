@@ -58,7 +58,7 @@ Epic Games、VRChat 及 DXMT 作者均无关联。
 
 ## 选择图形路径
 
-设置 > 高级 > **允许 DXMT（通过 Mac 的 Metal 运行 D3D11）**：开启为 DXMT 路径，关闭为 Vulkan 路径；下次启动时生效。
+设置 > 3D > DXMT > **允许 DXMT（通过 Mac 的 Metal 运行 D3D11）**：开启为 DXMT 路径，关闭为 Vulkan 路径；下次启动时生效。
 无需为每个游戏单独设置：Steam 启动时，每个已安装的 Proton 都会获得 DXMT，并由 Proton 放入每个游戏的前缀（还可在 设置 > 游戏
 中为游戏指定配置：选择 DXMT 的配置会把没有自己兼容性工具的游戏改用 Proton 10.0，因为 DXMT 需要 x86-64 的 Proton）。
 关闭后会原样恢复 Proton 自带的文件。
@@ -71,14 +71,19 @@ Proton：该 Proton 工具 > 属性 > 已安装文件 > **验证工具文件的�
 | **DXMT** | 在其上渲染正确的 Direct3D 11/10 游戏。在我们能比较的每款游戏上实测都更快（见 [docs/eac-performance.md](docs/eac-performance.md)） |
 | **Vulkan** | Direct3D 12 游戏；使用 D3D11 流输出（几何着色器或顶点着色器的流输出并进行光栅化，例如 Unigine Superposition，在 DXMT 上会出现黑色阴影区域）的游戏；在 DXMT 上无法运行或显示异常的任何游戏 |
 
-**Metal 性能 HUD** 在两条路径上都能显示帧率：设置 > 显示、“显示”菜单或 Ctrl+Cmd+P。游戏运行时可随时开关。
+**Metal 性能 HUD** 在两条路径上都能显示帧率：设置 > 帮助与诊断、“显示”菜单或 Ctrl+Cmd+P。游戏运行时可随时开关。
+
+在运行 macOS 26 或更高版本的兼容 Mac 上，四种引擎均支持 [MetalFX 帧生成](manual/zh/settings.md#metalfx)，可全局设置或为每个游戏单独设置。
+
+[GPTK (D3D11/12)](manual/zh/settings.md#gptk) 默认关闭。在**设置 > 3D > GPTK > 允许 GPTK** 中选择自己从 Apple 获取的
+`D3DMetal.framework`，再在**设置 > 游戏**中为指定游戏选择 **GPTK**。
 
 ## Easy Anti-Cheat
 
 EAC 在 SteamOS 内由 Valve 的 FEX 模拟器运行。本分支打过补丁的 FEX 可通过 VRChat 的 EAC 检查，Mini Royale 也能通过（EAC `301`；未越过其账号登录提示继续游玩）。结果因游戏而异：每款游戏都有自己的 EAC 版本和检查，未测试的游戏可能可以运行，也可能不行。目前 VRChat 需要两个手动
 步骤，均计划自动化：
 
-1. 安装打过补丁的 FEX：启用 SSH（设置 > 高级），然后在客户机中运行 `build-fex.sh` 和 `install-fex-tool.sh`
+1. 安装打过补丁的 FEX：启用 SSH（设置 > 网络与串流），然后在客户机中运行 `build-fex.sh` 和 `install-fex-tool.sh`
    （[fex-eac/README.md](fex-eac/README.md)）。
 2. 设置 VRChat 的 Steam 启动选项（`EAC_LAUNCHERDIR`、`PROTON_EAC_RUNTIME`、`WINE_CPU_TOPOLOGY` 等），完全照
    [fex-eac/README.md](fex-eac/README.md) 与 [SETUP.md](SETUP.md) 所给。
@@ -104,14 +109,14 @@ EAC 在 SteamOS 内由 Valve 的 FEX 模拟器运行。本分支打过补丁的 
 
 ## 内存
 
-虚拟机内存在 设置 > 高级 > **内存** 中设置（自动：Mac 内存的一半，4–16 GB）。Mac 的 GPU 显存来自同一块内存，因此虚拟机越大，留给 macOS 和游戏图形的就越少。客户机不再使用的内存会归还给 Mac：
+虚拟机内存在 设置 > SteamOS > **内存** 中设置（自动：Mac 内存的一半，4–16 GB）。Mac 的 GPU 显存来自同一块内存，因此虚拟机越大，留给 macOS 和游戏图形的就越少。客户机不再使用的内存会归还给 Mac：
 
 | 机制 | 作用 | 默认 | 实测（M2、16 GB、虚拟机 8 GiB） |
 |---|---|---|---|
 | 空闲页报告（libkrun v1.19.8） | 客户机释放的页面会立即从 Mac 上虚拟机的内存占用中移除（原版 libkrun 在 macOS 上仍计入这些页面） | 开启 | 启动后空闲时低 0.7–0.8 GiB |
 | 启动后页缓存清理（`steamac-mem-trim`） | 启动 150 秒后，客户机丢弃一次干净的页缓存，使其也被报告为空闲；每次启动只运行一次，游戏期间不做任何事 | 开启；内核命令行中的 `steamac.mem_trim=0` 可关闭 | 虚拟机空闲内存占用 8.92 -> 7.39 GiB |
 | 游戏结束后清理（`steamac-mem-trim-games`） | 最后一个运行中的游戏结束（或被终止）时，客户机丢弃干净的页缓存并整理空闲内存，使游戏用过的内存以完整的 2 MiB 块被报告为空闲；每 10 秒检查一次，游戏期间不做任何事 | 开启；`steamac.mem_trim=0` 可关闭 | VRChat 因内存不足被终止后，整理内存使虚拟机内存占用从 13 降到 8.5 GiB |
-| DXMT 内存池清理（`wmtr/`，libkrun 补丁 0022） | DXMT 路径：加载高峰后，超出 128 MiB 保留量且空闲 1 秒的共享缓冲区会归还给 Mac | 开启；`WMTR_ARENA_KEEP_MB`、`WMTR_ARENA_TRIM_MS`，`-1` 表示全部保留 | 离线测试：高峰后 504 -> 203 MiB；实机验证待进行 |
+| DXMT 内存池清理（`wmtr/`，libkrun 补丁 0013） | DXMT 路径：加载高峰后，超出 128 MiB 保留量且空闲 1 秒的共享缓冲区会归还给 Mac | 开启；`WMTR_ARENA_KEEP_MB`、`WMTR_ARENA_TRIM_MS`，`-1` 表示全部保留 | 离线测试：高峰后 504 -> 203 MiB；实机验证待进行 |
 | 已结束游戏的 DXMT 对象（`wmtr/`） | 游戏退出或被终止时，它仍持有的 Metal 对象（纹理、缓冲区、管线）会立即释放；此前它们会留在虚拟机中直到关机 | 开启 | VRChat 因内存不足被终止后约 1.1 GiB 图形内存残留；离线测试，实机验证待进行 |
 
 客户机内的交换空间：与虚拟机内存一样大的 zram，使用 zstd 压缩（SteamOS 自带的是内存的一半，lzo-rle），其后是 /home 上大小为虚拟机内存一半的交换文件，仅在 zram 用满后才使用（`steamac.swap_fallback=0` 关闭并删除该文件）。只用 SteamOS 自带的 zram 时，在 8 GiB 虚拟机中切换到大型 VRChat 世界会占满内存和 zram，客户机内核随即终止游戏。
@@ -125,9 +130,10 @@ EAC 在 SteamOS 内由 Valve 的 FEX 模拟器运行。本分支打过补丁的 
 - VR（通过 WiVRn 连接 Meta Quest 3）为实验性功能，默认关闭：见 [docs/vr.md](docs/vr.md)。
 - DXMT：Direct3D 11/10。其 Direct3D 12 受限（功能级别 11_1，仅 DXBC，无 DXIL，无光线追踪；ExecuteIndirect 会使 GPU 停顿）；Direct3D 12 游戏请用 *Vulkan*。
 - DXMT：上游未实现带光栅化或来自几何着色器的 Direct3D 11 流输出；此类游戏在 DXMT 上渲染异常（Unigine Superposition：黑色阴影区域）。请用 *Vulkan* 运行它们。
-- 不包含 D3DMetal。
+- 不包含 D3DMetal；使用 GPTK 需要自备副本。
+- 新特效在 Metal 编译时会卡顿一次（约 50–100 毫秒），之后走缓存。如果**设置 > 着色器**提示清除失败，游戏可能仍在使用缓存的着色器。
 - DXMT 设置对所有游戏生效；此时游戏的 Metal 层覆盖整个虚拟机视图（窗口化游戏或 alt-tab 会显示游戏层）。
-- 内存需求超过虚拟机所得（设置 > 高级）的游戏会使用交换。
+- 内存需求超过虚拟机所得（设置 > SteamOS）的游戏会使用交换。
 - 切换图形路径会在下次启动时更改所有已安装的 Proton；若某个 Proton 中留下了 DXMT 的文件，修复方法见*选择图形路径*。
 - 构建中包含异步管线编译，但默认关闭且不推荐（实测更差）。
 - 麦克风测试很少；麦克风启动后卡死的可能性尚未完全排除。重新构建或重新签名的应用会再次请求麦克风权限。

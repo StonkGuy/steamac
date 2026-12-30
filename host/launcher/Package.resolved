@@ -1,14 +1,6 @@
 {
-  "originHash" : "725981ca62875190f7b706705ebd762f5ad0ce92d7ad58c1cfd225460f6e84e7",
+  "originHash" : "b3c85925916c4d8387ca49cbe5771fb51b79d688e3ecb42ec3d3fc3ce55d67cb",
   "pins" : [
-    {
-      "identity" : "kscrash",
-      "kind" : "remoteSourceControl",
-      "location" : "https://github.com/getsentry/KSCrash.git",
-      "state" : {
-        "revision" : "18a633dec20c265f03386294f9d82d208bb13094"
-      }
-    },
     {
       "identity" : "sentry-cocoa",
       "kind" : "remoteSourceControl",

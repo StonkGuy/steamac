@@ -1,4 +1,5 @@
 import AppKit
+import CFrameGeneration
 import Darwin
 import Foundation
 import MachO
@@ -11,14 +12,13 @@ enum WmtrHostBridge {
     private static let lock = NSLock()
     private static var cachedHandle: UnsafeMutableRawPointer?
     private static var lastBacking: (widthPx: UInt32, heightPx: UInt32, scale: Float, viewW: Float, viewH: Float)?
-    private static var lastFX: (spatial: Bool, frameInterp: Bool, upscaleCap: Double?, renderScale: Double)?
+    private static var lastFX: (spatial: Bool, upscaleCap: Double?, renderScale: Double)?
     private static var lastCursorImage: (data: Data, width: Int, height: Int, bytesPerRow: Int, generation: UInt64)?
 
     private typealias SetBackingFn = @convention(c) (UInt32, UInt32, Float, Float, Float) -> Void
     private typealias CursorImageFn = @convention(c) (UnsafeRawPointer?, UInt32, UInt32, UInt32, UInt64) -> Void
     private typealias CursorStateFn = @convention(c) (Int32, Int32, Float, Float, Float, Float) -> Void
     private typealias FXConfigureFn = @convention(c) (Int32, Int32, Float, Float) -> Void
-    private typealias FISupportedFn = @convention(c) () -> Int32
 
     private static var lastDiscoverAttempt: CFTimeInterval = -.infinity
     private static var allResolved = false
@@ -26,7 +26,6 @@ enum WmtrHostBridge {
     private static var cachedCursorImage: CursorImageFn?
     private static var cachedCursorState: CursorStateFn?
     private static var cachedFXConfigure: FXConfigureFn?
-    private static var cachedFISupported: FISupportedFn?
 
     private static func resolveHandleLocked(allowDyldScan: Bool) -> UnsafeMutableRawPointer? {
         if let h = cachedHandle { return h }
@@ -65,11 +64,8 @@ enum WmtrHostBridge {
         if cachedFXConfigure == nil, let s = dlsym(handle, "wmtr_fx_configure") {
             cachedFXConfigure = unsafeBitCast(s, to: FXConfigureFn.self)
         }
-        if cachedFISupported == nil, let s = dlsym(handle, "wmtr_fx_frame_interpolation_supported") {
-            cachedFISupported = unsafeBitCast(s, to: FISupportedFn.self)
-        }
         allResolved = cachedSetBacking != nil && cachedCursorImage != nil && cachedCursorState != nil
-            && cachedFXConfigure != nil && cachedFISupported != nil
+            && cachedFXConfigure != nil
     }
 
     private static func ensureResolved(forceDiscovery: Bool = false) {
@@ -122,13 +118,13 @@ enum WmtrHostBridge {
         return true
     }
 
-    static func configureFX(spatial: Bool, frameInterp: Bool, upscaleCap: Double?, renderScale: Double) {
+    static func configureFX(spatial: Bool, upscaleCap: Double?, renderScale: Double) {
         ensureResolved()
         let fn = lock.withLock { () -> FXConfigureFn? in
-            lastFX = (spatial, frameInterp, upscaleCap, renderScale)
+            lastFX = (spatial, upscaleCap, renderScale)
             return cachedFXConfigure
         }
-        fn?(spatial ? 1 : 0, frameInterp ? 1 : 0, Float(upscaleCap ?? 0), Float(renderScale))
+        fn?(spatial ? 1 : 0, 0, Float(upscaleCap ?? 0), Float(renderScale))
     }
 
     static func replayCached() {
@@ -137,7 +133,7 @@ enum WmtrHostBridge {
             (lastFX, lastBacking, lastCursorImage, cachedFXConfigure, cachedSetBacking, cachedCursorImage)
         }
         if let fx, let fxFn {
-            fxFn(fx.spatial ? 1 : 0, fx.frameInterp ? 1 : 0, Float(fx.upscaleCap ?? 0), Float(fx.renderScale))
+            fxFn(fx.spatial ? 1 : 0, 0, Float(fx.upscaleCap ?? 0), Float(fx.renderScale))
         }
         if let backing, let backingFn {
             backingFn(backing.widthPx, backing.heightPx, backing.scale, backing.viewW, backing.viewH)
@@ -148,12 +144,6 @@ enum WmtrHostBridge {
                          UInt32(cursor.bytesPerRow), cursor.generation)
             }
         }
-    }
-
-    static func frameInterpolationSupported() -> Bool? {
-        ensureResolved()
-        guard let fn = lock.withLock({ cachedFISupported }) else { return nil }
-        return fn() != 0
     }
 }
 
@@ -208,7 +198,10 @@ final class Presenter: DisplaySink {
     // DisplaySink (GPU thread)
     func scanoutConfigured(_ s: Scanout, changed: Bool) {
         guard s.id == 0, changed, let g = s.geometry else { return }
-        DispatchQueue.main.async { [weak self] in self?.onScanoutResize?(g.width, g.height) }
+        DispatchQueue.main.async { [weak self] in
+            if let view = self?.view, view.renderer.generatingFrames { fx_framegen_invalidate(view.metalLayer) }
+            self?.onScanoutResize?(g.width, g.height)
+        }
     }
 
     /// A guest mode switch is disable_scanout (x2) followed by configure_scanout 10-80 ms later:
@@ -351,6 +344,7 @@ final class VMView: NSView {
     /// Transparent image layer above remoted game layers (DXMT), carrying only the X cursor
     /// when not promoted into D2D Metal cursor mode.
     private let cursorLayer = CALayer()
+    var cursorSize = LauncherSettings.CursorSize.standard
     var onStreamChange: (() -> Void)?
     var onUncoverScanout: ((Bool) -> Void)?
     private var streamLayerPolicies: [CAMetalLayer: Bool] = [:]
@@ -429,6 +423,70 @@ final class VMView: NSView {
         }
     }
 
+    var frameGenerationGame: Int? { didSet { updateFrameGeneration() } }
+    private weak var generatingLayer: CAMetalLayer?
+
+    /// The scanout layer is framebuffer-only (direct-to-display) except while the generator copies into it.
+    private var clearedFramebufferOnly = false
+
+    // Vulkan and Neptune/GPTK present through Gamescope. A visible DXMT overlay
+    // replaces that picture: never interpolate the underlying desktop too.
+    var frameGenerationTarget: CAMetalLayer? {
+        guard gameLayersVisible, frameGenerationGame != nil, !vrPreviewPaused, !streamCaptureActive else { return nil }
+        return activeGameLayer ?? metalLayer
+    }
+
+    @objc private func updateFrameGeneration() {
+        let target = window?.occlusionState.contains(.visible) == true ? frameGenerationTarget : nil
+        if let old = generatingLayer, old !== target { fx_framegen_configure(old, nil, 0) }
+        if let target, let game = frameGenerationGame {
+            fx_framegen_configure(target, window, game)
+            generatingLayer = fx_framegen_for_layer(target) != nil ? target : nil
+        } else {
+            generatingLayer = nil
+        }
+        let generatesScanout = generatingLayer === metalLayer
+        if generatesScanout, metalLayer.framebufferOnly {
+            metalLayer.framebufferOnly = false
+            clearedFramebufferOnly = true
+        } else if !generatesScanout, clearedFramebufferOnly {
+            metalLayer.framebufferOnly = true
+            clearedFramebufferOnly = false
+        }
+        renderer.generationGame = generatesScanout ? frameGenerationGame : nil
+        // The generator times the frames. A synced layer queues them as well: on a busy GPU nextDrawable then took
+        // 15 ms, a third of the game's frames were lost and the rest came 105 ms late instead of 30. DXMT turns sync
+        // off on its layers itself.
+        let synced = generatingLayer !== metalLayer
+        if metalLayer.displaySyncEnabled != synced { metalLayer.displaySyncEnabled = synced }
+        updateGuestFrameLimit()
+        if generatingLayer == nil {
+            frameGenerationTimer?.invalidate()
+            frameGenerationTimer = nil
+            FrameGenerationMonitor.shared.stopped()
+        } else if frameGenerationTimer == nil {
+            let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
+                guard let self, let layer = self.generatingLayer else { return }
+                FrameGenerationMonitor.shared.update(fx_framegen_status(layer))
+            }
+            RunLoop.main.add(timer, forMode: .common)
+            frameGenerationTimer = timer
+        }
+    }
+    private var frameGenerationTimer: Timer?
+
+    /// A game drawn by gamescope is held to the generator's rate in the guest, where it also stops rendering the
+    /// rest. DXMT games wait in the generator. Only for a virtual display faster than that rate.
+    var onGuestFrameLimit: ((Int) -> Void)?
+    private(set) var guestFrameLimit = 0
+    private func updateGuestFrameLimit() {
+        let cap = Int(fx_framegen_cap(Double(window?.screen?.maximumFramesPerSecond ?? 0)))
+        let limit = renderer.generatingFrames && guestRefreshRate > cap + 2 ? cap : 0
+        guard limit != guestFrameLimit else { return }
+        guestFrameLimit = limit
+        onGuestFrameLimit?(limit)
+    }
+
     private func updateStreamLayers() {
         let current = allGameLayers
         if streamCaptureActive {
@@ -493,7 +551,7 @@ final class VMView: NSView {
                                       image: CGSize(width: glyph.image.width, height: glyph.image.height),
                                       hotspot: CGPoint(x: glyph.xhot, y: glyph.yhot),
                                       shown: CGRect(x: 0, y: 0, width: window.width, height: window.height),
-                                      parent: .zero, flipped: true)
+                                      parent: .zero, flipped: true, cursorSize: cursorSize)
         return "tracking=\(cursorTracking) image=\(glyph.image.width)x\(glyph.image.height)"
             + " hotspot=\(glyph.xhot),\(glyph.yhot) window=\(window.width)x\(window.height)"
             + " size-game-px=\(pixels.size) frame-pt=\(lastCursorFrame) metal-cursor=\(promotedGameLayer != nil)"
@@ -592,6 +650,7 @@ final class VMView: NSView {
 
     deinit {
         displayDiagnosticTimer?.invalidate()
+        frameGenerationTimer?.invalidate()
         NotificationCenter.default.removeObserver(self)
     }
 
@@ -617,7 +676,10 @@ final class VMView: NSView {
         displayDiagnosticTimer = nil
         let nc = NotificationCenter.default
         nc.removeObserver(self)
+        updateFrameGeneration()
         guard let window else { return }
+        nc.addObserver(self, selector: #selector(updateFrameGeneration),
+                       name: NSWindow.didChangeOcclusionStateNotification, object: window)
         nc.addObserver(self, selector: #selector(displayConfigurationChanged(_:)),
                        name: NSWindow.didChangeScreenNotification, object: window)
         nc.addObserver(self, selector: #selector(displayConfigurationChanged(_:)),
@@ -644,6 +706,7 @@ final class VMView: NSView {
     /// Recomputed when the window changes screens or a screen's mode changes: whole refreshes
     /// of this screen per guest frame.
     private func updateFramePacing() {
+        updateGuestFrameLimit()
         guard guestRefreshRate > 0, let screen = window?.screen else { return }
         let d = Renderer.minimumFrameDuration(guestRefresh: guestRefreshRate,
                                               refreshInterval: screen.minimumRefreshInterval,
@@ -859,6 +922,7 @@ final class VMView: NSView {
         } else if promotedGameLayer != nil {
             demoteGameLayer()
         }
+        updateFrameGeneration()
         refreshSkipScanoutDraw()
     }
 
@@ -910,18 +974,24 @@ final class VMView: NSView {
         updateCursorLayer()
     }
 
-    /// gamescope's GetDesiredSize clamps 36 * floor(H / 720) to 36...256. getTexture
+    /// Gamescope's GetDesiredSize scales by the output height and clamps to 36...256. getTexture
     /// first shrinks oversized images to that square (integer hotspots); paint then enlarges
     /// smaller images by desired/contentHeight. Apply that rule in game pixels before view mapping.
+    /// The native-size presets instead use the X cursor bitmap and hotspot as reported.
     static func cursorFrame(position: CGPoint, window: CGSize, image: CGSize, hotspot: CGPoint,
-                            shown: CGRect, parent: CGRect, flipped: Bool) -> CGRect {
-        let desired = min(256, max(36, 36 * floor(window.height / 720)))
-        let shrink = image.width > desired || image.height > desired
-        let size = shrink ? CGSize(width: desired, height: desired)
+                            shown: CGRect, parent: CGRect, flipped: Bool, cursorSize: LauncherSettings.CursorSize) -> CGRect {
+        var size = image
+        var hot = hotspot
+        let scaleHeight = CGFloat(cursorSize.scaleHeight)
+        if scaleHeight > 0 {
+            let desired = min(256, max(36, 36 * floor(window.height / scaleHeight)))
+            let shrink = image.width > desired || image.height > desired
+            size = shrink ? CGSize(width: desired, height: desired)
                           : CGSize(width: image.width * desired / image.height, height: desired)
-        let hot = shrink
-            ? CGPoint(x: floor(hotspot.x * desired / image.width), y: floor(hotspot.y * desired / image.height))
-            : CGPoint(x: hotspot.x * desired / image.height, y: hotspot.y * desired / image.height)
+            hot = shrink
+                ? CGPoint(x: floor(hotspot.x * desired / image.width), y: floor(hotspot.y * desired / image.height))
+                : CGPoint(x: hotspot.x * desired / image.height, y: hotspot.y * desired / image.height)
+        }
         let sx = shown.width / window.width, sy = shown.height / window.height
         let w = size.width * sx, h = size.height * sy
         let left = shown.minX + (position.x - hot.x) * sx
@@ -981,7 +1051,7 @@ final class VMView: NSView {
                                      window: contentSize,
                                      image: CGSize(width: glyph.image.width, height: glyph.image.height),
                                      hotspot: CGPoint(x: glyph.xhot, y: glyph.yhot), shown: initialGeometry.shown,
-                                     parent: initialGeometry.parentBounds, flipped: initialGeometry.flipped)
+                                     parent: initialGeometry.parentBounds, flipped: initialGeometry.flipped, cursorSize: cursorSize)
         lastCursorFrame = frame
 
         if initialGeometry.parentBounds.width > 0, initialGeometry.parentBounds.height > 0 {
@@ -1000,7 +1070,8 @@ final class VMView: NSView {
                                          window: contentSize,
                                          image: CGSize(width: glyph.image.width, height: glyph.image.height),
                                          hotspot: CGPoint(x: glyph.xhot, y: glyph.yhot), shown: fallback.shown,
-                                         parent: fallback.parentBounds, flipped: fallback.flipped)
+                                         parent: fallback.parentBounds, flipped: fallback.flipped,
+                                         cursorSize: cursorSize)
                 lastCursorFrame = frame
             }
         }
@@ -1044,8 +1115,8 @@ final class VMView: NSView {
         onStreamChange?()
     }
 
-    /// `stamp`: the guest flush of a new frame (perf stats), empty for a plain redraw.
-    func redraw(stamp: PerfStats.FrameStamp = .init()) {
+    /// `stamp`: the guest flush of a new frame (perf stats), nil for a plain redraw.
+    func redraw(stamp: PerfStats.FrameStamp? = nil) {
         if !shouldSkipScanoutDraw {
             renderer.enqueueDraw(to: metalLayer, stamp: stamp)
         }

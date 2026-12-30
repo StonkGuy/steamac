@@ -4,7 +4,7 @@
 
 ← [Manual](README.md)
 
-The host Vulkan driver behind Venus is chosen in **Settings → Advanced → Vulkan driver** (applies on
+The host Vulkan driver behind Venus is chosen in **Settings → Display and Graphics → 3D → MoltenVK / KosmicKrisp** (applies on
 next start) or for one launch with `--vulkan-driver moltenvk|kosmickrisp`. The default is KosmicKrisp
 where the Mac and the build have it (macOS 26+, a build made on macOS 26+), MoltenVK otherwise; a
 driver chosen in Settings stays. virglrenderer opens the
@@ -30,12 +30,23 @@ with an invalid buffer binding (STEAMAC-83).
 
 | Option | What it is | Pros and cons |
 |---|---|---|
-| **KosmicKrisp** — Mesa on Metal 4 · macOS 26+ (`kosmickrisp`, default where available) | `host/kosmickrisp/`: Mesa main + open MRs (geometry shaders !44786, transform feedback !44928, tiled images in host-pointer memory !44929, device-local memory type !44221, linear render targets !44782/!44222) + steamac's patches (explicit LINEAR row pitch, LINEAR input attachments, `fillModeNonSolid`, which DXVK requires, 8-sample requests as 4, single texel alignment for texel buffers and timestamp pools over several Metal counter heaps, which vkd3d-proton requires; R32G32B32 uniform texel buffers, as which vkd3d-proton views 12-byte structured buffers (such a view crashed the VM in The Witcher 3, STEAMAC-2Z); one Metal compiler shared by all guest devices, also on macOS 27 (on its betas 1–4 a compiler per device corrupted the heap when a guest session started, STEAMAC-31); zero-element texel buffer views become null descriptors and oversized views are clamped to Metal's per-format capacity after alignment (2^28 texels, three per RGB32 element), not to the conservative advertised limit: no invalid width reaches Metal and no asynchronous Venus creation failure kills the guest at first use (Spider-Man, Uncharted, Forza Horizon 6, Dragon's Dogma 2, STEAMAC-3J/3F/3S/3R); buffer-backed texel buffer views share their buffer's residency (over ~1M views exhausted the residency set and aborted, DOOM, Wolfenstein, STEAMAC-3V/3T); occlusion queries past one 32768-entry visibility buffer and timestamp pools on counter heaps shared by every guest device of the process (Metal allows 32 per process), so query pools of Dota 2 / Counter-Strike 2 no longer fail to create; timestamp writes outside render encoders coalesce resolves and split recordings every 16384 writes, avoiding Metal 4 command-buffer capacity failures (Ratchet & Clank: Rift Apart, #45; writes beyond 131072 still read 0); sparse binding/residency on Metal 4 placement sparse resources and sampler min/max reduction emulated in shaders before Apple10, which give vkd3d-proton Tiled Resources Tier 2 and so D3D12 feature level 12_0; a compile pool queues only the predicted plain/minmax program and compiles the other at first use; depth/stencil state is built once at creation independently of that choice, so bind never waits; translated shader caches include codegen settings such as `force_robustness`, and compiled Metal objects use bounded LRU tables with ownership-checked publication) | faster: Stellar Blade Demo ~29 FPS against ~18 on MoltenVK on an M1 Max (split-screen video: `docs/media/stellar-blade-moltenvk-vs-kosmickrisp.mp4`); Steam UI, DXVK games and Stellar Blade Demo (D3D12, vkd3d-proton) run, its first run spends ~28 min compiling shaders on an M1 Max. macOS 26+ only; built only when the build host runs macOS 26+, otherwise MoltenVK is used. Known gaps (host repros): transform feedback with strip geometry shaders and its overflow counter (draft MR); within one render pass, depth writes to unmapped tiles stay in tile memory and later draws of the pass test against them (Tiled Resources Tier 2 allows this cache; vkd3d-proton's `test_sparse_depth_stencil_rendering` expects them dropped); no sparse 3D textures (Metal's 3D tiles are not Vulkan's standard 3D blocks), hence no Tiled Resources Tier 3 |
+| **KosmicKrisp** — Mesa on Metal 4 · macOS 26+ (`kosmickrisp`, default where available) | `host/kosmickrisp/`: Mesa 26.3.2 + open MRs (geometry shaders !44786, transform feedback !44928, tiled images in host-pointer memory !44929, device-local memory type !44221, linear render targets !44782/!44222) + steamac's patches (explicit LINEAR row pitch, LINEAR input attachments, `fillModeNonSolid`, which DXVK requires, 8-sample requests as 4, single texel alignment for texel buffers and timestamp pools over several Metal counter heaps, which vkd3d-proton requires; R32G32B32 uniform texel buffers, as which vkd3d-proton views 12-byte structured buffers (such a view crashed the VM in The Witcher 3, STEAMAC-2Z); one Metal compiler shared by all guest devices, also on macOS 27 (on its betas 1–4 a compiler per device corrupted the heap when a guest session started, STEAMAC-31); zero-element texel buffer views become null descriptors and oversized views are clamped to Metal's per-format capacity after alignment (2^28 texels, three per RGB32 element), not to the conservative advertised limit: no invalid width reaches Metal and no asynchronous Venus creation failure kills the guest at first use (Spider-Man, Uncharted, Forza Horizon 6, Dragon's Dogma 2, STEAMAC-3J/3F/3S/3R); buffer-backed texel buffer views share their buffer's residency (over ~1M views exhausted the residency set and aborted, DOOM, Wolfenstein, STEAMAC-3V/3T); occlusion queries past one 32768-entry visibility buffer and timestamp pools on counter heaps shared by every guest device of the process (Metal allows 32 per process), so query pools of Dota 2 / Counter-Strike 2 no longer fail to create; timestamp writes outside render encoders coalesce resolves and split recordings every 16384 writes, avoiding Metal 4 command-buffer capacity failures (Ratchet & Clank: Rift Apart, #45; writes beyond 131072 still read 0); sparse binding/residency on Metal 4 placement sparse resources and sampler min/max reduction emulated in shaders before Apple10, which give vkd3d-proton Tiled Resources Tier 2 and so D3D12 feature level 12_0; a compile pool queues only the predicted plain/minmax program and compiles the other at first use; depth/stencil state is built once at creation independently of that choice, so bind never waits; translated shader caches include codegen settings such as `force_robustness`, and compiled Metal objects use bounded LRU tables with ownership-checked publication) | faster: Stellar Blade Demo ~29 FPS against ~18 on MoltenVK on an M1 Max (split-screen video: `docs/media/stellar-blade-moltenvk-vs-kosmickrisp.mp4`); Steam UI, DXVK games and Stellar Blade Demo (D3D12, vkd3d-proton) run, its first run spends ~28 min compiling shaders on an M1 Max. macOS 26+ only; built only when the build host runs macOS 26+, otherwise MoltenVK is used. Known gaps (host repros): transform feedback with strip geometry shaders and its overflow counter (draft MR); within one render pass, depth writes to unmapped tiles stay in tile memory and later draws of the pass test against them (Tiled Resources Tier 2 allows this cache; vkd3d-proton's `test_sparse_depth_stencil_rendering` expects them dropped); no sparse 3D textures (Metal's 3D tiles are not Vulkan's standard 3D blocks), hence no Tiled Resources Tier 3 |
 | **MoltenVK** — Metal 3 · macOS 15+ (`moltenvk`) | `host/moltenvk/`: the UTM fork + steamac's patches | every supported Mac; the default on macOS 15 and in builds without KosmicKrisp (source builds on macOS 15; the release DMG includes KosmicKrisp since 1.7) |
 
 Switching changes the Venus driver identity (pipeline cache UUID), so Steam and games rebuild their
 shader caches. A pipeline the host driver cannot build is a placeholder in virglrenderer: its draws
 and dispatches are dropped, the driver never sees `VK_NULL_HANDLE`.
+
+**DOOM Eternal (782330) on KosmicKrisp.** With patch 0132 and Proton Stable, open the game's
+**Properties → General → Launch Options** in Steam. Save your current options, then paste this line
+to bypass the id launcher’s GPU check and let the host allocate descriptor sets.
+
+```sh
+VN_PERF=no_async_present,no_async_set_alloc bash -c 'exec "${@/launcher\/idTechLauncher.exe/DOOMEternalx64vk.exe}"' -- %command%
+```
+
+This skips the launcher’s mod options. Textures may render incorrectly. Restore the previous launch
+options to undo the change.
 
 The host drivers refuse the Vulkan inputs that would otherwise trip a Metal assertion that ends the
 whole VM, and log the Vulkan arguments. KosmicKrisp: an image view with an empty or out-of-range layer
@@ -70,6 +81,9 @@ upload memory (`REPRO_CASE=command-allocator`), and the launcher records which A
 loaded (`metal_instrumentation` tag: `libMetalMetricsInterpose` also loads through macOS frame pacing with the
 HUD off) and a VM-tag breakdown when the VM footprint grows by more than 8 GiB in 30 s (STEAMAC-AK/AP/AN/AX:
 an IOGPU command-storage allocation failed after the footprint jumped from 52 to 95 GB; cause not yet known).
+KosmicKrisp keeps at most 256 MiB of Metal command allocator heaps across idle pools. Trimming an
+idle pool or resetting it with resource release frees those heaps. Recorded or running commands
+are outside this limit.
 A render pipeline whose vertex function does not resolve in its library fails like any other compile failure,
 logged with the name, the library's functions and the program's MSL hashes, instead of Metal's process abort
 `vertexFunction must not be nil` (STEAMAC-BN/BP; `REPRO_CASE=sentry-bn`). A render pass whose framebuffer names
@@ -148,7 +162,7 @@ contract only for the KosmicKrisp renderer; MoltenVK's legacy-tiling refusal is 
 real exported/imported Vulkan fds in Linux). This verifies the sharing primitive, not MSFS 2024:
 MoltenVK's host `OPTIMAL` case skips its known row-pitch limitation rather than aborting.
 
-**Allow DXMT (D3D11 on the Mac's Metal), experimental.** Settings → Advanced → **Allow DXMT (D3D11 on
+**Allow DXMT (D3D11 on the Mac's Metal), experimental.** Settings → Display and Graphics → 3D → DXMT → **Allow DXMT (D3D11 on
 the Mac's Metal)** is off by default and applies on next start (`--wmtr-lib PATH` or `--no-wmtr` for one launch).
 The app bundles `libwmtr_host.dylib`; the guest layer carries DXMT's
 `{d3d11,dxgi,d3d10core,winemetal}.dll` and `winemetal.so`. If macOS cannot supply a Metal drawable (for
@@ -180,7 +194,7 @@ even before stock Proton's first launch. Turning the toggle off boots with `stea
 Earlier layers swapped DXMT into x86-64 Protons in place; `steam-gfx-path` puts those Protons'
 original files back on every boot.
 
-Before Steam starts, `steam-compat-default` gives **only games whose profile selects DXMT** a
+Before Steam starts, `steam-compat-default` gives **games using DXMT by default or by profile** a
 per-game mapping, at priority 250 and only on a DXMT-enabled boot: to the ARM64EC tool when
 available, else to the x86-64 tool. The old x86-64-only payload cannot initialize winemetal under
 ARM64EC Wine; both the native PE DLLs and the native Unix library are required.
@@ -290,4 +304,9 @@ operation (“… failed: Too many open files (RLIMIT_NOFILE 256)”).
 Checks without a VM: `host/kosmickrisp/build.sh` runs `host/moltenvk/probe` and the repros
 (`REPRO_DRIVER=kosmickrisp host/moltenvk/repro/run.sh <dylib>`, through the Khronos loader, test
 only) on the staged driver; `host/virglrenderer/build.sh` runs `venus_check` with each installed driver.
+
+With disk caching enabled, KosmicKrisp keeps up to 64 MiB of shader data in each game's Vulkan
+pipeline cache, plus keys for the rest. This reduces both host memory use and the guest buffer
+needed to save a large cache. Clearing the disk cache can make the game recompile those shaders.
+
 For pipeline creation bugs, see [capturing and replaying a pipeline with Fossilize](../host/kosmickrisp/FOSSILIZE.md).

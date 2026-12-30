@@ -13,7 +13,7 @@ enum L10nSelfTest {
     /// GPU-idle card, Settings > VR, the pairing PIN in the window title, VR host errors) whose
     /// translation must be present in every language.
     static var probes: [String] {
-        ["Allow DXMT", "DXMT (lean)", "Vulkan (classic)", "Applies from the next start.",
+        ["Default 3D engine", "Frame generation", "Game frame rate limit", "Lower the game's frame rate",
          "Not available here: %@; MoltenVK is used.", "Render scale", "Off (1.0×)", "Upscale lower game resolutions",
          "Frame latency", "Experimental game support", "Loading…", "not included in this build (%@)",
          "VR (experimental)", "VR pairing PIN %@", "Pairing PIN", "Let new headsets ask to pair", "Start in VR",
@@ -58,10 +58,11 @@ enum L10nSelfTest {
         exit(failures == 0 ? 0 : 1)
     }
 
-    /// Conversions of a printf-style format by position (%1$@ and %@ alike), %% ignored; "lld" and "d" are both "d".
+    /// Conversions of a printf-style format by position (%1$@ and %@ alike), %% ignored; "lld" and "d" are both "d". No string uses the
+    /// space flag, and "1% low" is text.
     static func formatArguments(_ s: String) -> [Int: Character] {
         var out: [Int: Character] = [:], seq = 0
-        let re = try! NSRegularExpression(pattern: #"%(?:(\d+)\$)?[-+ #0']*\d*(?:\.\d+)?(?:hh|h|ll|l|q|z|t|j|L)?([@dDiuUxXoOfFeEgGaAcCsSp%])"#)
+        let re = try! NSRegularExpression(pattern: #"%(?:(\d+)\$)?[-+#0']*\d*(?:\.\d+)?(?:hh|h|ll|l|q|z|t|j|L)?([@dDiuUxXoOfFeEgGaAcCsSp%])"#)
         for m in re.matches(in: s, range: NSRange(s.startIndex..., in: s)) {
             let conv = Character(String(s[Range(m.range(at: 2), in: s)!]).lowercased())
             if conv == "%" { continue }

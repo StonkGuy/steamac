@@ -5,7 +5,7 @@
  * src/devices/src/virtio/snd/audio_backends/vr_audio.rs, with a layout test).
  *
  * One shared-memory region (a shm_open'ed and unlinked object, or any mmap-able fd), created by steamac-vm with
- * vra_region_init(), mapped by libkrun (krun_snd_set_vr_audio) and by steamac-vrhost (--audio-fd). No locks and
+ * vra_region_init(), mapped by libkrun (krun_snd_control_set_vr_audio) and by steamac-vrhost (--audio-fd). No locks and
  * no wake-ups cross the boundary: two single-producer single-consumer rings of interleaved S16LE frames, each side
  * polls on its own clock (libkrun: the CoreAudio render callback / the virtio-snd pump; vrhost: a 5 ms tick, the
  * WiVRn audio quantum).

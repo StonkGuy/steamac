@@ -2,6 +2,7 @@
 # Build the host virglrenderer (Venus over MoltenVK or KosmicKrisp) that libkrun links against.
 #
 #   host/virglrenderer/build.sh        build/refresh work/out/host/{lib,include}/virgl...
+#   host/virglrenderer/build.sh --neptune  also build the Intel render worker for D3DMetal
 #   host/virglrenderer/build.sh clean  drop the source/build tree (next build is from scratch)
 #
 # Source: UTM's virglrenderer fork (github.com/utmapp/virglrenderer, branch macos-next) at its
@@ -55,7 +56,15 @@
 # teardown, i.e. freed memory). Unattached and non-shm reply streams stay fatal; destroy
 # lines name the context. The ring/main-thread interleaving is not reproduced here (no
 # host-only ring harness); reply-resource.py and context-diagnostics.py still pass.
-# Patch 0025 adds atomic refcounting on vkr_resource and pins looked-up resources across
+# Patch 0025 distinguishes returned failures from asynchronous pipeline placeholders
+# using the wire reply flag, and identifies failed pipelines and image views (STEAMAC-G).
+# Patch 0027 refuses device memory once all contexts together hold 3/4 of Metal's working set
+# (only for an allocation whose guest waits for the result, guest/mesa 0007) and logs which
+# program holds how much from 4 GiB on. VKR_GPU_LIMIT_MIB overrides the limit, 0 disables it.
+# With --neptune, 0030 destroys a context without blocking the other contexts' commands and
+# 0031 keeps a new context's socket open until the client has it;
+# test/exit_while_compiling.c checks 0030 in a guest.
+# Patch 0901 adds atomic refcounting on vkr_resource and pins looked-up resources across
 # device-memory import, allocation failure logging, memory resource property queries, and
 # decoder command-stream execution (vkExecuteCommandStreamsMESA) so concurrent
 # virgl_renderer_ctx_detach_resource / virgl_renderer_resource_unref cannot free a
@@ -63,9 +72,10 @@
 # and ensures vkr_context_destroy_resource publishes VK_RING_STATUS_FATAL_BIT_MESA after
 # stopping an affected ring. test/resource-import-race.c drives a live Venus ring against
 # concurrent detach/unref.
-# Patch 0026 tracks per-queue submit_seq/retired_seq to skip marker fences on idle or
+# Patch 0902 tracks per-queue submit_seq/retired_seq to skip marker fences on idle or
 # already-retired queues, piggyback shm_releases onto unretired tail sync entries, batch
 # fence resets in vkr_queue_thread, and cap vkr_ring_relax backoff at 640 us.
+# Patch 0903 fixes a ring-relax regression and the shm and concurrency findings of an audit.
 #
 # Installation never rewrites a file in place (a running VM may have the dylib mapped): meson
 # installs into a staging DESTDIR and every file is moved into work/out/host (new inode).
@@ -85,15 +95,19 @@ root=$(cd "$here/../.." && pwd)
 work=$root/work/build/host-virglrenderer
 src=$work/src
 build=$work/build
+worker=$work/worker-x86
 stage=$work/stage
 out=$root/work/out/host
 mvk_lib=$out/lib/libMoltenVK.dylib
 kk_lib=$out/lib/libvulkan_kosmickrisp.dylib
 
-if [ "${1:-}" = clean ]; then
-	rm -rf "$work"
-	exit 0
-fi
+case ${1:-} in
+	'') neptune=false ;;
+	--neptune) neptune=true ;;
+	clean) rm -rf "$work"; exit 0 ;;
+	*) echo "usage: $0 [--neptune|clean]" >&2; exit 64 ;;
+esac
+inputs=$(python3 "$root/scripts/guest-artifacts.py" begin virglrenderer)
 
 for dep in $BREW_DEPS; do
 	brew list --versions "$dep" > /dev/null 2>&1 || brew install "$dep"
@@ -140,22 +154,63 @@ for p in "$here"/patches/*.patch; do
 	git -C "$src" apply --whitespace=nowarn "$p"
 done
 
+if [ "$neptune" = true ]; then
+	# Keep SteamAC's Venus source and pair UTM's Neptune decoder with the guest.
+	. "$root/guest/neptune/source.env"
+	if ! git -C "$src" cat-file -e "$NEPTUNE_SERVER_COMMIT^{commit}" 2>/dev/null; then
+		git -C "$src" fetch -q "$REPO" "$NEPTUNE_SERVER_COMMIT"
+	fi
+	neptune_stage=$work/neptune-stage
+	rm -rf "$neptune_stage"
+	mkdir -p "$neptune_stage"
+	git -C "$src" archive -o "$neptune_stage/source.tar" "$NEPTUNE_SERVER_COMMIT" \
+		src/neptune src/neptune_hw.h subprojects/directx-native.wrap
+	tar -xf "$neptune_stage/source.tar" -C "$neptune_stage"
+	rm -rf "$src/src/neptune"
+	mv "$neptune_stage/src/neptune" "$neptune_stage/src/neptune_hw.h" "$src/src/"
+	mv "$neptune_stage/subprojects/directx-native.wrap" "$src/subprojects/"
+	rm -rf "$neptune_stage"
+	for p in "$here"/neptune-patches/*.patch; do
+		echo ">> applying $(basename "$p")"
+		git -C "$src" apply --whitespace=nowarn "$p"
+	done
+fi
+
 # --- build-time python (src/gallium needs PyYAML, venus-protocol 1.1.3 needs Mako)
 if [ ! -x "$work/venv/bin/python3" ]; then
 	python3 -m venv "$work/venv"
 fi
 "$work/venv/bin/pip" -q install "pyyaml==$PYYAML_VERSION" "mako==$MAKO_VERSION"
 
-rm -rf "$build" "$stage"
+rm -rf "$build" "$worker" "$stage"
 PATH="$work/venv/bin:$PATH" meson setup "$build" "$src" \
-	--prefix="$out" --libdir=lib --buildtype=release \
+	--prefix="$out" --libdir=lib --buildtype=release --force-fallback-for=directx-native \
 	-Dvenus=true -Dvulkan-dload=true \
 	-Drender-server-mode=thread -Drender-server-worker=thread \
-	-Dneptune=false -Dvtest=false -Dtests=false -Dvideo=false \
+	-Dneptune="$neptune" -Dvtest=false -Dtests=false -Dvideo=false \
 	-Dcheck-gl-errors=false
 ninja -C "$build"
 DESTDIR="$stage" ninja -C "$build" install
 staged=$stage$out
+
+if [ "$neptune" = true ]; then
+	# The ARM64 VM keeps Venus in process. D3DMetal runs in an Intel worker.
+	# Install only the executable: the host libvirglrenderer.dylib is ARM64.
+	PKG_CONFIG_PATH='' PKG_CONFIG_LIBDIR='' PATH="$work/venv/bin:$PATH" \
+		meson setup "$worker" "$src" --cross-file "$here/neptune-x86_64.ini" \
+		--buildtype=release --default-library=static --force-fallback-for=directx-native \
+		-Dvrend=false -Dvenus=false -Dneptune=true \
+		-Drender-server-mode=process -Drender-server-worker=process \
+		-Dvtest=false -Dtests=false -Dvideo=false
+	ninja -C "$worker" server/virgl_render_server
+	install -d "$staged/libexec"
+	install -m 755 "$worker/server/virgl_render_server" "$staged/libexec/virgl_render_server"
+	codesign --force -s - "$staged/libexec/virgl_render_server"
+	if otool -L "$staged/libexec/virgl_render_server" | grep -q 'libvirglrenderer.*\.dylib'; then
+		echo "Intel render worker requires an uninstalled libvirglrenderer dylib" >&2
+		exit 1
+	fi
+fi
 
 lib=$staged/lib/libvirglrenderer.1.dylib
 install_name_tool -id @rpath/libvirglrenderer.1.dylib "$lib"
@@ -179,6 +234,10 @@ fi
 	mv -f "$staged/$f" "$out/$f"
 done
 rm -rf "$stage"
+if [ "$neptune" = false ]; then
+	# A Venus-only install cannot launch the worker left by an earlier build.
+	rm -f "$out/libexec/virgl_render_server"
+fi
 
 echo ">> $out/lib/libvirglrenderer.1.dylib"
 otool -L "$out/lib/libvirglrenderer.1.dylib"
@@ -204,14 +263,18 @@ clang -std=c11 -Wall -Wextra -Werror -fsanitize=address -o "$race" "$here/test/r
 if [ "${MVK_SKIP_REPRO:-0}" = 1 ]; then
 	echo ">> resource-import-race: MoltenVK skipped: MVK_SKIP_REPRO=1"
 else
-	echo ">> resource-import-race: MoltenVK (0025)"
+	echo ">> resource-import-race: MoltenVK (0901)"
 	"$race" "$out/lib/libvirglrenderer.1.dylib"
 fi
 if [ -f "$kk_lib" ]; then
 	if [ "${KK_SKIP_HOST_TESTS:-0}" = 1 ]; then
 		echo ">> resource-import-race: KosmicKrisp skipped: KK_SKIP_HOST_TESTS=1"
 	else
-		echo ">> resource-import-race: KosmicKrisp (0025)"
+		echo ">> resource-import-race: KosmicKrisp (0901)"
 		VKR_VULKAN_DRIVER=@rpath/libvulkan_kosmickrisp.dylib "$race" "$out/lib/libvirglrenderer.1.dylib"
 	fi
+fi
+# The app needs both halves: a Venus-only build gets no receipt.
+if [ "$neptune" = true ]; then
+	python3 "$root/scripts/guest-artifacts.py" finish virglrenderer "$inputs"
 fi

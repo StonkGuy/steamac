@@ -25,7 +25,7 @@ struct steamac_store_stats {
    uint64_t budget;
    uint64_t hits;
    uint64_t misses;
-   uint64_t puts;
+   uint64_t puts; /* accepted puts */
    uint64_t evicted;
    uint64_t corrupt;
 };
@@ -47,6 +47,7 @@ int32_t steamac_store_open(const char *dir, uint64_t budget_bytes);
 void steamac_store_close(void);
 void steamac_store_set_app(uint32_t steam_app_id);
 void steamac_store_set_budget(uint64_t budget_bytes);
+/* Both clears return 0 on commit, -1 on failure or without a store. */
 int32_t steamac_store_clear(void);
 int32_t steamac_store_clear_app(uint32_t steam_app_id);
 int32_t steamac_store_stats(struct steamac_store_stats *out);
@@ -63,7 +64,8 @@ int32_t steamac_store_available(void);
 int32_t steamac_store_get(const char *ns, const uint8_t *key, size_t key_len, uint8_t **value,
                           size_t *value_len);
 void steamac_store_free(uint8_t *value, size_t len);
-/* 0 queued (or no store), -1 invalid arguments; namespace <= 64 bytes, key 1..4096 bytes */
+/* 0 queued (or no store), -1 invalid arguments, -2 not queued (backlog full or writer closed).
+ * Does not wait for the writer. Namespace <= 64 bytes, key 1..4096 bytes. */
 int32_t steamac_store_put(const char *ns, const uint8_t *key, size_t key_len, const uint8_t *value,
                           size_t value_len);
 /* 0 on success, -1 on failure or without a store */

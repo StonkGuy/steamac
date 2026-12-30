@@ -1,8 +1,6 @@
 #!/usr/bin/env bash
 # Builds the guest Venus (virtio) Vulkan ICD and a zink-only GL stack for the Steam Frame
-# SteamOS image, from the pinned Mesa plus the backports in patches/:
-#   0001 zink: update pipelines when only vertex input changes (upstream backport).
-#   0002 Venus: 386f3238, zero external image handleType behaves as absent (#58).
+# SteamOS image, from the pinned Mesa plus the local fixes in patches/:
 #   0003 Venus: ask KosmicKrisp about external legacy tiling (#58); requires KK 0088
 #        and virglrenderer 0020, not a native dma-buf tiling workaround.
 #   0004 Venus: a blocking acquire no longer holds acquire_mutex while the async
@@ -12,7 +10,11 @@
 #   0006 zink: a swap interval change selects the present mode per present
 #        (VK_EXT_swapchain_maintenance1) instead of recreating the swapchain (Noita
 #        switches vsync off and on at runtime; its cursor jumped under gamescope).
-#   0007 Venus: replace vn_ring_wait_all in vn_get_target_ring() with wraparound-safe
+#   0007 Venus: an allocation past the advertised heap waits for the host's result, so
+#        virglrenderer 0027 can refuse it (asynchronous allocations cannot report failure).
+#   0008 zink: a batch is flushed at 1000 renderpasses, not only at 30000 draws (games with a
+#        renderpass per draw recorded 26000 into one command buffer, tens of GB on the host).
+#   0901 Venus: replace vn_ring_wait_all in vn_get_target_ring() with wraparound-safe
 #        per-object primary-ring seqno tracking, load ring->shared.tail atomically in
 #        vn_ring_ge_seqno(), cap RING_SEQNO relax backoff, and use wall-clock watchdog intervals.
 #   aarch64 (native: Steam, Proton ARM64EC/WoW64 unix side, gamescope, zink)

@@ -1,0 +1,29 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Alexander=20Thei=C3=9Fen?= <alex@theissen.io>
+Date: Mon, 19 Oct 2026 12:18:24 +0800
+Subject: [PATCH 102/128] dxgi: Check the arguments of
+ RegisterVideoMemoryBudgetChangeNotificationEvent.
+
+IDXGIAdapter3::RegisterVideoMemoryBudgetChangeNotificationEvent wrote the
+cookie without checking the pointer and crashed on a NULL one, where
+Windows fails with DXGI_ERROR_INVALID_CALL for a missing event or cookie
+(Wine's dxgi test_video_memory_budget_notification). Check both first.
+
+(cherry picked from commit 00c97939ecccb6f5fcccf73fd66930c780947d83)
+---
+ src/dxgi/dxgi_adapter.cpp | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/src/dxgi/dxgi_adapter.cpp b/src/dxgi/dxgi_adapter.cpp
+index 99f415616635a9ed01479537e4a2cc4f7f382673..9cec4741d0c1927baf2af7e9e9f62ca7bc994423 100644
+--- a/src/dxgi/dxgi_adapter.cpp
++++ b/src/dxgi/dxgi_adapter.cpp
+@@ -274,6 +274,8 @@ public:
+ 
+   HRESULT STDMETHODCALLTYPE RegisterVideoMemoryBudgetChangeNotificationEvent(
+       HANDLE event, DWORD *cookie) override {
++    if (!event || !cookie)
++      return DXGI_ERROR_INVALID_CALL;
+     *cookie = 0;
+     SetEvent(event);
+     return S_OK;

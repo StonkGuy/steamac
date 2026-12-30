@@ -5,8 +5,8 @@ import Foundation
 import QuartzCore
 
 /// In-memory suspend of the running VM (Settings > General "When closing the window: Suspend",
-/// menu Suspend / Ctrl+Cmd+S): krun_pause stops every vCPU and the guest's audio (libkrun patch
-/// 0011), the window hides and a menu-bar item offers Resume / Shut Down SteamOS while the app
+/// menu Suspend / Ctrl+Cmd+S): libkrun pauses the vCPUs and guest audio, the window hides, and a
+/// menu-bar item offers Resume / Shut Down SteamOS while the app
 /// keeps running (Dock icon). Nothing is written to disk: the guest's memory and the host's GPU
 /// state (virglrenderer, MoltenVK, Metal) cannot be saved, so the suspended state lives only as
 /// long as this process. Resume (Dock icon, the menu-bar item, the app menu, opening the app
@@ -26,7 +26,7 @@ import QuartzCore
 /// guest too); a shutdown or restart wakes it first and presses the power key only once the
 /// guest's sleep job is over (`awake`), since logind ignores the key while one runs.
 final class SuspendController: NSObject, NSMenuDelegate {
-    private let ctx: UInt32
+    private let vm: VM
     private let clock: ClockPort?
     private let sleepPort: SleepPort?
     private weak var window: WindowController?
@@ -42,7 +42,7 @@ final class SuspendController: NSObject, NSMenuDelegate {
     private(set) var suspended = false
     /// The guest asked to sleep (`sleep` on fx.sleep): VM paused, "SteamOS is sleeping".
     private(set) var asleep = false
-    /// krun_pause'd, for either reason.
+    /// The VM is paused for either reason.
     var paused: Bool { suspended || asleep }
     /// The menu-bar item's button and menu (control FIFO `status`).
     var statusButton: NSStatusBarButton? { statusItem?.button }
@@ -70,9 +70,9 @@ final class SuspendController: NSObject, NSMenuDelegate {
     /// No `awake` by then (older guest, hooks hanging): run the waiting actions anyway.
     static let awakeTimeout: TimeInterval = 10
 
-    init(ctx: UInt32, clock: ClockPort?, sleepPort: SleepPort?, window: WindowController, presenter: Presenter,
+    init(vm: VM, clock: ClockPort?, sleepPort: SleepPort?, window: WindowController, presenter: Presenter,
          stall: StallMonitor, gamePause: GamePause, gpuCounters: @escaping () -> StallMonitor.Counters?) {
-        self.ctx = ctx
+        self.vm = vm
         self.clock = clock
         self.sleepPort = sleepPort
         self.window = window
@@ -111,7 +111,7 @@ final class SuspendController: NSObject, NSMenuDelegate {
         else { log("wake: cannot send the time to the guest (fx.clock)") }
     }
 
-    /// krun_pause with the window's input released, the GPU-idle indicator and game pause off.
+    /// Pause with the window's input released, the GPU-idle indicator and game pause off.
     private func pauseVM(_ what: String, origin: String) -> Bool {
         guard let wc = window else { return false }
         wasCaptured = wc.pointerCaptured
@@ -119,9 +119,10 @@ final class SuspendController: NSObject, NSMenuDelegate {
         gamePause.vmSuspended = true
         stall.stop()
         let t0 = CACurrentMediaTime()
-        let r = krun_pause(ctx)
-        guard r == 0 else {
-            log("\(what): krun_pause failed: \(r) (\(String(cString: strerror(-r))))")
+        do {
+            try vm.pause()
+        } catch {
+            log("\(what): \(error)")
             gamePause.vmSuspended = false
             stall.resumeAfterSuspend()
             return false
@@ -166,6 +167,13 @@ final class SuspendController: NSObject, NSMenuDelegate {
         guard paused, let wc = window else { return }
         let seconds = pausedAt.map { Date().timeIntervalSince($0) } ?? 0
         let wasSuspended = suspended
+        let before = gpuCounters()
+        do {
+            try vm.resume()
+        } catch {
+            log("resume: \(error)")
+            return
+        }
         if suspended {
             if quitPrompt != nil {
                 log("quit while suspended: prompt closed, SteamOS resumes (\(origin))")
@@ -187,8 +195,6 @@ final class SuspendController: NSObject, NSMenuDelegate {
             : String(localized: "Resuming…", comment: "The whole VM is resuming after an in-memory suspend, not a paused game"))
         chipShownAt = CACurrentMediaTime()
         presenter.onNextFrame = { [weak self] in self?.endChip("first guest frame") }
-        // The guest is still frozen: these are the counters it left off with.
-        let before = gpuCounters()
         let idle = DispatchWorkItem { [weak self] in
             guard let self else { return }
             let now = self.gpuCounters()
@@ -202,10 +208,7 @@ final class SuspendController: NSObject, NSMenuDelegate {
             wc.show()
             if wasFullScreen && !wc.window.styleMask.contains(.fullScreen) { wc.window.toggleFullScreen(nil) }
         }
-        let r = krun_resume(ctx)
-        if r != 0 {
-            log("resume: krun_resume failed: \(r) (\(String(cString: strerror(-r))))")
-        } else if let wakeToken {
+        if let wakeToken {
             // The guest's sleep command steps the wall clock itself: no fx.clock line (two
             // services stepping by the same difference at once would double it).
             if sleepPort?.sendWake(token: wakeToken) == true { expectAwake(wakeToken) }
@@ -566,43 +569,29 @@ final class SleepPort {
 /// "Resuming…" ("Waking up…" after a guest sleep) chip at the top of the VM picture (FX overlay
 /// style), from Resume until the guest's next frame (0.5 s while the guest's GPU is idle, 2.5 s
 /// at most).
-final class ResumeChipView: NSView {
-    private let chip = CALayer()
+final class ResumeChipView: OverlayCardView {
     private let dot = CALayer()
     private let label = CATextLayer()
-    private(set) var shown = false
     private(set) var text = String(localized: "Resuming…", comment: "The whole VM is resuming after an in-memory suspend, not a paused game")
 
-    override init(frame: NSRect) {
-        super.init(frame: frame)
-        wantsLayer = true
-        layer = CALayer()
-        autoresizingMask = [.width, .height]
-        chip.backgroundColor = OverlayView.color(0x171a21, 0.88)
-        chip.borderColor = OverlayView.color(0x66c0f4, 0.22)
-        chip.borderWidth = 1
+    init(frame: NSRect) {
+        super.init(frame: frame, fillAlpha: 0.88)
+        card.shadowOpacity = 0
         dot.backgroundColor = OverlayView.color(0x66c0f4)
-        label.alignmentMode = .left
-        label.truncationMode = .end
-        chip.addSublayer(dot)
-        chip.addSublayer(label)
-        layer!.addSublayer(chip)
-        alphaValue = 0
-        isHidden = true
+        card.addSublayer(dot)
+        addTextLayers([label])
     }
 
     required init?(coder: NSCoder) { fatalError() }
 
-    override func hitTest(_ point: NSPoint) -> NSView? { nil }
-    override var isOpaque: Bool { false }
-
     func show(_ text: String) {
         self.text = text
-        shown = true
-        isHidden = false
-        needsLayout = true
-        layoutSubtreeIfNeeded()
-        alphaValue = 1
+        if shown {
+            needsLayout = true
+            layoutSubtreeIfNeeded()
+        } else {
+            showCard(duration: 0)
+        }
         let pulse = CABasicAnimation(keyPath: "opacity")
         pulse.fromValue = 1
         pulse.toValue = 0.25
@@ -613,47 +602,21 @@ final class ResumeChipView: NSView {
     }
 
     func hide(animated: Bool = true) {
-        guard shown else { return }
-        shown = false
-        let done = { [weak self] in
-            guard let self, !self.shown else { return }
-            self.isHidden = true
-            self.dot.removeAllAnimations()
-        }
-        guard animated else {
-            alphaValue = 0
-            done()
-            return
-        }
-        NSAnimationContext.runAnimationGroup({ ctx in
-            ctx.duration = 0.25
-            animator().alphaValue = 0
-        }, completionHandler: done)
-    }
-
-    override func viewDidChangeBackingProperties() {
-        super.viewDidChangeBackingProperties()
-        needsLayout = true
-    }
-
-    override func setFrameSize(_ newSize: NSSize) {
-        super.setFrameSize(newSize)
-        needsLayout = true
+        hideCard(duration: animated ? 0.25 : 0)
     }
 
     override func layout() {
         super.layout()
-        let s = max(0.85, min(1.6, min(bounds.width / 1280, bounds.height / 800)))
-        let text = NSAttributedString(string: self.text, attributes: [
-            .font: NSFont.systemFont(ofSize: 13 * s, weight: .medium),
-            .foregroundColor: OverlayView.color(0xc7d5e0)])
+        let s = scaleFactor
+        let text = styledText(self.text, size: 13, weight: .medium, color: 0xc7d5e0)
         let size = text.size()
         let padX = 14 * s, dotD = 8 * s, gap = 8 * s, h = ceil(size.height) + 12 * s
         let w = padX + dotD + gap + ceil(size.width) + padX
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        chip.frame = CGRect(x: (bounds.width - w) / 2, y: bounds.height - h - 18 * s, width: w, height: h)
-        chip.cornerRadius = h / 2
+        let top = bounds.height - ((window as? VMWindow)?.notchInset ?? 0)   // below the camera housing
+        card.frame = CGRect(x: (bounds.width - w) / 2, y: top - h - 18 * s, width: w, height: h)
+        card.cornerRadius = h / 2
         dot.frame = CGRect(x: padX, y: (h - dotD) / 2, width: dotD, height: dotD)
         dot.cornerRadius = dotD / 2
         label.string = text

@@ -1,0 +1,31 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Alexander=20Thei=C3=9Fen?= <alex@theissen.io>
+Date: Tue, 22 Dec 2026 03:21:09 -0600
+Subject: [PATCH 115/128] dxmt: Write the padding bytes of a D32S8X24 readback.
+
+cs_copy_to_buffer_d32s8 wrote only the depth and the stencil byte of each
+8-byte texel, so the other 3 bytes kept what the buffer held before. A
+32-bit staging buffer is heap memory that is not zeroed, and any staging
+buffer keeps what an earlier Map wrote. Wine's d3d11
+test_compressed_format_compatibility reads these bytes and expects 0.
+
+(cherry picked from commit b73ebbbd0dc0e21439dc080f27dc44fb72991fdd)
+---
+ src/dxmt/dxmt_command.metal | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/src/dxmt/dxmt_command.metal b/src/dxmt/dxmt_command.metal
+index c52a9495925e5006e0451fd30f799f41706dbd5e..9b885f45b1337c618d0fd8b8a8d912ca4c806941 100644
+--- a/src/dxmt/dxmt_command.metal
++++ b/src/dxmt/dxmt_command.metal
+@@ -509,8 +509,8 @@ struct linear_texture_desc {
+                         + pos.y * desc.bytes_per_row;
+   if (width > pos.x && height > pos.y) {
+     auto dst = reinterpret_cast<device packed_d32s8x24 *>(buffer + buffer_offset);
+-    dst->depth = tex_depth.read(pos).x;
+-    dst->stencil = tex_stencil.read(pos).x;
++    // The padding too: the buffer can hold other data there.
++    *dst = packed_d32s8x24{tex_depth.read(pos).x, uchar(tex_stencil.read(pos).x), {0, 0, 0}};
+   }
+ }
+ 

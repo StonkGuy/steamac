@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
 # Generate the app's complete host and guest third-party license inventory from the
 # pinned source trees, binary Go build metadata and target-specific Cargo graphs.
-# Rebuild work/out/licenses atomically; Go downloads are cached outside the bundle.
+# licenses.sh [staged Resources directory]; standalone output goes to work/out/licenses.
 set -euo pipefail
 
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/../.." && pwd)
 export STEAMAC_ROOT="$ROOT"
-python3 - <<'PY'
+python3 - "$@" <<'PY'
 import atexit
+import configparser
 import json
 import os
 from pathlib import Path
@@ -20,7 +21,12 @@ import tarfile
 import tempfile
 
 root = Path(os.environ['STEAMAC_ROOT'])
-out = root / 'work/out/licenses'
+if len(sys.argv) > 1:
+    resources = bindir = Path(sys.argv[1])
+else:
+    resources = root / 'work/out'
+    bindir = resources / 'host/bin'
+out = resources / 'licenses'
 cache = root / 'work/cache/licenses/go-modcache'
 cache.mkdir(parents=True, exist_ok=True)
 stage = Path(tempfile.mkdtemp(prefix='.licenses.', dir=out.parent))
@@ -99,13 +105,61 @@ host = 'Contents/Frameworks'
 res = 'Contents/Resources'
 launcher = 'Contents/MacOS/steamac-vm'
 krun = root / 'work/build/host-libkrun/src'
-source('libkrun', '1.19.8', 'Apache-2.0', host + '/libkrun.1.dylib',
-       'https://github.com/libkrun/libkrun/tree/v1.19.8', krun)
-source('libkrun-rutabaga-gfx', '1.19.8', 'BSD-3-Clause', host + '/libkrun.1.dylib',
-       'https://github.com/google/crosvm/tree/main/rutabaga_gfx',
-       krun / 'src/rutabaga_gfx', ('ffi/LICENSE',))
-source('virglrenderer', '5d26f605+aafa9bd2', 'MIT', host + '/libvirglrenderer.1.dylib',
-       'https://github.com/utmapp/virglrenderer', root / 'work/build/host-virglrenderer/src')
+krun_build = (root / 'host/libkrun/build.sh').read_text()
+krun_pin = dict(re.findall(r'^(TAG|RUTABAGA_VERSION|FEATURES)=([\w.,-]+)$', krun_build, re.M))
+krun_location = host + '/libkrun.2.dylib'
+source('libkrun', krun_pin['TAG'].removeprefix('v'), 'Apache-2.0', krun_location,
+       'https://github.com/libkrun/libkrun/tree/' + krun_pin['TAG'], krun)
+source('libkrun-rutabaga-gfx', krun_pin['RUTABAGA_VERSION'], 'BSD-3-Clause', krun_location,
+       'https://crates.io/crates/rutabaga_gfx/' + krun_pin['RUTABAGA_VERSION'], krun / 'src/rutabaga_gfx')
+virgl = root / 'work/build/host-virglrenderer/src'
+virgl_location = f'{host}/libvirglrenderer.1.dylib, {res}/virgl_render_server'
+source('virglrenderer', '5d26f605+aafa9bd2', 'MIT', virgl_location,
+       'https://github.com/utmapp/virglrenderer', virgl)
+
+# Ordinary app builds ship both Intel components and the matching guest payload.
+# The Neptune source files are MIT; the generated protocol code is Apache-2.0.
+neptune = dict(re.findall(r'^([A-Z][A-Z0-9_]*)=(.*)$',
+                          require(root / 'guest/neptune/source.env').read_text(), re.M))
+server_pin = neptune['NEPTUNE_SERVER_COMMIT']
+client_pin = neptune['NEPTUNE_CLIENT_COMMIT']
+client_repo = neptune['NEPTUNE_CLIENT_REPO'].removesuffix('.git')
+adapter_location = host + '/libd3dmetal-native.dylib'
+protocol_license_pin = 'b0152e59f068f04138520fe471a96263c8888860'
+neptune_docs = [
+    ('LICENSE-neptune-protocol', pinned_text('neptune-protocol-' + protocol_license_pin + '-LICENSE',
+        'https://raw.githubusercontent.com/osy/neptune-protocol/' + protocol_license_pin + '/LICENSE')),
+    ('NOTICE', b'Neptune and its generated protocol: Copyright 2026 Turing Software LLC\n'),
+]
+add('virglrenderer-Neptune', server_pin, 'MIT AND Apache-2.0', virgl_location,
+    'https://github.com/utmapp/virglrenderer/tree/' + server_pin,
+    [('COPYING', subprocess.check_output(['git', '-C', str(virgl), 'show', server_pin + ':COPYING']))] + neptune_docs)
+
+adapter_work = root / 'work/build/host-neptune-d3dmetal'
+adapter_script = require(root / 'host/virglrenderer/build-neptune-d3dmetal.sh').read_text()
+adapter_match = re.search(r'^commit=([0-9a-f]{40})$', adapter_script, re.M)
+if not adapter_match:
+    raise RuntimeError('missing pinned d3dmetal-native commit')
+adapter_pin = adapter_match.group(1)
+adapter_repo = 'https://github.com/utmapp/d3dmetal-native'
+archive('d3dmetal-native', adapter_pin, 'MIT', adapter_location, adapter_repo + '/tree/' + adapter_pin,
+        adapter_work / (adapter_pin + '.tar.gz'), ('LICENSE',))
+
+# virglrenderer consumes the DirectX contract headers; the adapter statically
+# links directx-native. The two checkouts can be at different wrap revisions.
+for name, path, location in (
+    ('virglrenderer-Neptune-directx-native', virgl, virgl_location),
+    ('d3dmetal-native-directx-native', adapter_work / 'src', adapter_location),
+):
+    wrap = configparser.ConfigParser()
+    wrap.read_string(require(path / 'subprojects/directx-native.wrap').read_text())
+    wrap_git = wrap['wrap-git']
+    version = wrap_git['revision']
+    repo = wrap_git['url'].removesuffix('.git')
+    dependency = path / 'subprojects/directx-native'
+    if run('git', '-C', str(dependency), 'rev-parse', 'HEAD') != version:
+        raise RuntimeError(f'{name}: expected {repo} at {version}')
+    source(name, version, 'Apache-2.0', location, repo + '/tree/' + version, dependency)
 mvk = root / 'work/build/host-moltenvk/src'
 source('MoltenVK', '05604465', 'Apache-2.0', host + '/libMoltenVK.dylib',
        'https://github.com/utmapp/MoltenVK', mvk)
@@ -229,14 +283,26 @@ def rust_graph(manifest, features, target, prefix, location, runtime_only=False)
     packages = [p for p in metadata['packages'] if p['id'] in resolved and (p.get('source') or '').startswith('registry+')]
     for pkg in sorted(packages, key=lambda p: (p['name'], p['version'])):
         path = Path(pkg['manifest_path']).parent
-        source(prefix + pkg['name'] + '-' + pkg['version'], pkg['version'], pkg.get('license'), location,
-               pkg['homepage'] or pkg['repository'] or f"https://crates.io/crates/{pkg['name']}/{pkg['version']}", path)
+        name = prefix + pkg['name'] + '-' + pkg['version']
+        url = pkg['homepage'] or pkg['repository'] or f"https://crates.io/crates/{pkg['name']}/{pkg['version']}"
+        # These crates omit the parent project's license from their registry archives.
+        if pkg['repository'] == 'https://github.com/mtjhrc/ffier' and pkg['version'] == '0.4.1':
+            # Byte-identical to ffier ef1bfd4c's workspace LICENSE.
+            add(name, pkg['version'], 'Apache-2.0', location, url, [('LICENSE', require(root / 'LICENSE').read_bytes())])
+        elif (pkg['name'], pkg['version']) == ('magma-gpu', '0.1.90'):
+            notices = sorted({line[3:] for f in path.rglob('*.rs') for line in f.read_bytes().splitlines()
+                              if line.startswith(b'// Copyright ')})
+            add(name, pkg['version'], 'MIT', location, url,
+                [('NOTICE', b'\n'.join(notices) + b'\n'), ('LICENSE', require(root / 'LICENSES/MIT.txt').read_bytes())])
+        else:
+            source(name, pkg['version'], pkg.get('license'), location, url, path)
     counts[prefix] = len(packages)
     print(f'{prefix}: {len(packages)} registry crates / {len(packages)} resolved registry crates')
 
-rust_graph(krun / 'Cargo.toml', 'blk,net,gpu,input,snd', 'aarch64-apple-darwin', 'libkrun-crate-', host + '/libkrun.1.dylib')
+rust_graph(krun / 'src/libkrun/Cargo.toml', krun_pin['FEATURES'], 'aarch64-apple-darwin',
+           'libkrun-crate-', krun_location, runtime_only=True)
 rust_graph(root / 'guest/progress-agent/Cargo.toml', '', 'aarch64-unknown-linux-musl',
-           'progress-agent-crate-', res + '/steamac-layer.img:/usr/bin/fx-progress-agent')
+           'progress-agent-crate-', res + '/steamac-layer.img:/usr/lib/steamac/fx-progress-agent')
 rust_graph(root / 'host/shader-store/Cargo.toml', '', 'aarch64-apple-darwin', 'shader-store-crate-',
            host + '/libsteamac_shader_store.dylib', runtime_only=True)
 
@@ -245,7 +311,7 @@ rust_graph(root / 'host/shader-store/Cargo.toml', '', 'aarch64-apple-darwin', 's
 goenv = dict(os.environ, GOMODCACHE=str(cache), GOWORK='off')
 for binary in ('gvproxy', 'desync'):
     location = res + '/' + binary
-    lines = run('go', 'version', '-m', str(root / 'work/out/host/bin' / binary)).splitlines()
+    lines = run('go', 'version', '-m', str(bindir / binary)).splitlines()
     go_version = lines[0].split()[-1]
     if not re.fullmatch(r'go[0-9]+\.[0-9]+(?:\.[0-9]+)?', go_version):
         raise RuntimeError(f'{binary}: unknown embedded Go toolchain version: {go_version}')
@@ -280,39 +346,15 @@ for line in (root / 'scripts/config.env').read_text().splitlines():
     if match:
         config[match[1]] = match[2]
 host_rust = re.search(r'^RUST_TOOLCHAIN=\$\{RUST_TOOLCHAIN:-([0-9.]+)\}',
-                      (root / 'host/libkrun/build.sh').read_text(), re.M)
+                      krun_build, re.M)
 if not host_rust:
     raise RuntimeError('missing pinned host libkrun Rust toolchain')
-# The guest Rust version and the builder's busybox-static come from the build containers. Without
-# Docker (the app assembled on another machine than the one that built the guest images) they are
-# read from the record scripts/guest-toolchain.sh wrote there; it must name the same pinned images.
-def docker_available():
-    if not shutil.which('docker'):
-        return False
-    try:
-        return subprocess.run(
-            ['docker', 'info'],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=5,
-        ).returncode == 0
-    except (OSError, subprocess.TimeoutExpired):
-        return False
-
-if docker_available():
-    guest = None
-    guest_rust = run('docker', 'run', '--rm', '--platform', 'linux/arm64',
-                     config['RUST_IMAGE'], 'rustc', '--version').split()[1]
-else:
-    guest = json.loads(require(root / 'work/out/guest-toolchain.json').read_text())
-    if (guest.get('version') != 1 or guest.get('rust_image') != config['RUST_IMAGE']
-            or guest.get('builder_image') != config['BUILDER_IMAGE']):
-        raise RuntimeError('work/out/guest-toolchain.json does not describe the images pinned in '
-                           'scripts/config.env: rerun scripts/guest-toolchain.sh where the guest was built')
-    guest_rust = guest['rust_version']
+guest_rust = require(resources / 'steamac-layer.img.rustc-version').read_text().strip()
+if not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', guest_rust):
+    raise RuntimeError(f'invalid guest Rust toolchain version: {guest_rust}')
 for kind, version, location in (
-    ('host', host_rust.group(1), host + '/libkrun.1.dylib'),
-    ('guest', guest_rust, res + '/steamac-layer.img:/usr/bin/fx-progress-agent')):
+    ('host', host_rust.group(1), krun_location),
+    ('guest', guest_rust, res + '/steamac-layer.img:/usr/lib/steamac/fx-progress-agent')):
     url = 'https://github.com/rust-lang/rust/tree/' + version
     add('rust-runtime-' + kind, version, 'Apache-2.0 OR MIT', location, url,
         [(license, pinned_text('rust-' + version + '-' + license,
@@ -325,24 +367,14 @@ kernel_version = '7.2.9'
 archive('linux-kernel', kernel_version, 'GPL-2.0-only WITH Linux-syscall-note', image,
         'https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-' + kernel_version + '.tar.xz',
         root / f'work/cache/kernel/linux-{kernel_version}.tar.xz', ('COPYING', 'LICENSES/exceptions/Linux-syscall-note', 'LICENSES/preferred/GPL-2.0'))
-# busybox is the Debian snapshot's busybox-static; retrieve the matching installed
-# package copyright instead of pretending a GPL text from another release is sufficient.
-builder = config['BUILDER_IMAGE']
-if guest:
-    builder_hash, busybox_version = guest['builder_id'], guest['busybox_version']
-else:
-    builder_hash = run('docker', 'image', 'inspect', '-f', '{{.Id}}', builder).split(':')[-1][:16]
-    busybox_version = run('docker', 'run', '--rm', '--platform', 'linux/arm64', builder,
-                          'dpkg-query', '-W', '-f=${Version}', 'busybox-static')
-busybox_copyright = root / 'work/cache/licenses' / ('busybox-' + builder_hash + '-copyright')
-if not guest and not busybox_copyright.is_file():
-    data = subprocess.check_output(['docker', 'run', '--rm', '--platform', 'linux/arm64',
-                                    builder, 'cat', '/usr/share/doc/busybox-static/copyright'])
-    busybox_copyright.parent.mkdir(parents=True, exist_ok=True)
-    busybox_copyright.write_bytes(data)
+# Use the package metadata recorded when the BusyBox binary was copied into the initramfs.
+busybox_version = require(resources / 'initramfs.cpio.gz.busybox-version').read_text().strip()
+if not busybox_version:
+    raise RuntimeError('missing BusyBox package version in initramfs.cpio.gz.busybox-version')
+busybox_copyright = require(resources / 'initramfs.cpio.gz.busybox-copyright')
 add('busybox-static', busybox_version, 'GPL-2.0-only', init + ':/bin/busybox',
     'https://sources.debian.org/src/busybox/',
-    [('copyright', require(busybox_copyright).read_bytes()),
+    [('copyright', busybox_copyright.read_bytes()),
      ('GPL-2.0', require(stage / 'linux-kernel/LICENSES/preferred/GPL-2.0').read_bytes())])
 archive('dosfstools', config['DOSFSTOOLS_VERSION'], 'GPL-3.0-or-later', init + ':/bin/{fsck.fat,mkfs.fat}',
         config['DOSFSTOOLS_URL'], root / f"work/cache/dosfstools/{config['DOSFSTOOLS_VERSION']}/dosfstools-{config['DOSFSTOOLS_VERSION']}.tar.gz",
@@ -363,6 +395,37 @@ add('Mesa', versions['MESA_COMMIT'], 'MIT', layer + ':/usr/lib and /usr/share/gu
     versions['MESA_URL'], [('license.rst', pinned_text(
         'mesa-' + versions['MESA_COMMIT'] + '-license.rst',
         'https://gitlab.freedesktop.org/mesa/mesa/-/raw/' + versions['MESA_COMMIT'] + '/docs/license.rst'))])
+client_raw = client_repo.replace('https://github.com/', 'https://raw.githubusercontent.com/', 1)
+neptune_layer = layer + ':/usr/lib/steamac/neptune-payload'
+add('Neptune-guest', client_pin, 'MIT AND Apache-2.0', neptune_layer,
+    client_repo + '/tree/' + client_pin,
+    neptune_docs + [(p, pinned_text(f'neptune-client-{client_pin}-{Path(p).name}', f'{client_raw}/{client_pin}/{p}'))
+                    for p in ('docs/license.rst', 'licenses/MIT', 'licenses/Apache-2.0')])
+
+# The guest Windows DLLs include CRT startup and compiler runtime code. Read the
+# actual toolchain's notices, including when a local build chose an override.
+toolchain = require(root / 'guest/neptune/toolchains.sh').read_text()
+mingw_match = re.search(r'^LLVM_MINGW_VERSION=([0-9]+)$', toolchain, re.M)
+if not mingw_match:
+    raise RuntimeError('missing pinned Neptune LLVM-MinGW release')
+mingw_version = mingw_match.group(1)
+mingw_name = f'llvm-mingw-{mingw_version}-ucrt-macos-universal'
+default_mingw = root / 'work/cache/toolchains' / mingw_name
+mingw = Path(os.environ.get('LLVM_MINGW') or default_mingw)
+mingw_url = f'https://github.com/mstorsjo/llvm-mingw/releases/download/{mingw_version}/{mingw_name}.tar.xz'
+llvm_version, llvm_url = mingw_version, mingw_url
+if mingw.resolve() != default_mingw.resolve():
+    llvm_version = run(str(mingw / 'bin/x86_64-w64-mingw32-clang'), '--version').splitlines()[0]
+    llvm_url = 'https://github.com/llvm/llvm-project'
+    mingw_version = 'toolchain override: ' + llvm_version
+    mingw_url = 'https://github.com/mingw-w64/mingw-w64'
+pe_location = f'{neptune_layer}/x86_64-windows/*.dll, {neptune_layer}/aarch64-windows/nptunix.dll'
+add('Neptune-guest-LLVM', llvm_version, 'Apache-2.0 WITH LLVM-exception', pe_location, llvm_url,
+    [('LICENSE.TXT', require(mingw / 'LICENSE.TXT').read_bytes())])
+mingw_docs = mingw / 'x86_64-w64-mingw32/share/mingw32'
+add('Neptune-guest-MinGW-w64', mingw_version, None, pe_location, mingw_url,
+    [(p, require(mingw_docs / p).read_bytes())
+     for p in ('COPYING', 'COPYING.MinGW-w64.txt', 'COPYING.MinGW-w64-runtime.txt')])
 if dxmt_guest:
     dxmt_location = layer + ':/usr/lib/steamac/dxmt/'
     dlls = ', '.join(f'{dxmt_location}{a}-windows/{{d3d11,dxgi,d3d10core,winemetal}}.dll' for a in dxmt_arches)
