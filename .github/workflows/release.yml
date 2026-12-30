@@ -111,6 +111,10 @@ jobs:
           sh scripts/test/install-fex-tool.sh
           ONLINE=1 sh scripts/test/build-fex-pin.sh
           sh scripts/test/launch-options.sh
+          bash scripts/test/boot-good-gate.sh
+          bash scripts/test/steam-client.sh
+          sudo mount -o remount,exec /run # the runner mounts it noexec, SteamOS does not
+          sudo bash scripts/test/rauc-post-install.sh
           bash -n scripts/steps/30-layer.sh
 
   dxmt:
