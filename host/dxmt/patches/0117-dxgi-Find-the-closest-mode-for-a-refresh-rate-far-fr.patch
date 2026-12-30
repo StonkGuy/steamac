@@ -1,0 +1,28 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Alexander=20Thei=C3=9Fen?= <alex@theissen.io>
+Date: Thu, 24 Dec 2026 13:31:38 -0600
+Subject: [PATCH 117/128] dxgi: Find the closest mode for a refresh rate far
+ from every mode.
+
+FindClosestMatchingMode kept the smallest difference of the refresh rates, a
+64-bit number, in 32 bits. With a requested rate of 1/4294967295 no mode had the
+truncated difference, and the call answered DXGI_ERROR_NOT_FOUND.
+
+(cherry picked from commit bfccce5b1d70c362d9f93ab50d61bfcc7b21f8e7)
+---
+ src/dxgi/dxgi_output.cpp | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/dxgi/dxgi_output.cpp b/src/dxgi/dxgi_output.cpp
+index 43acbd02add65663c833d63dd757c5e7326d336b..6de7b08f62300bbc88c11d1079e79144b4c7e4c4 100644
+--- a/src/dxgi/dxgi_output.cpp
++++ b/src/dxgi/dxgi_output.cpp
+@@ -108,7 +108,7 @@ void FilterModesByDesc(std::vector<DXGI_MODE_DESC1> &Modes,
+   }
+ 
+   // Filter by closest refresh rate
+-  uint32_t minDiffRefreshRate = 0;
++  uint64_t minDiffRefreshRate = 0;
+ 
+   if (TargetMode.RefreshRate.Numerator && TargetMode.RefreshRate.Denominator) {
+     minDiffRefreshRate = std::accumulate(

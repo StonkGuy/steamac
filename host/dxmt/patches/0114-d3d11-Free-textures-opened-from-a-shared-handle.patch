@@ -1,0 +1,30 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Alexander=20Thei=C3=9Fen?= <alex@theissen.io>
+Date: Sat, 19 Dec 2026 15:15:28 -0600
+Subject: [PATCH 114/128] d3d11: Free textures opened from a shared handle.
+
+ImportSharedTextureInternal() wrapped the new texture in ref() before
+storing it in a Com pointer, whose constructor adds a reference of its
+own. The texture reached the caller with two references and one owner,
+so the last Release() left one and the texture, its imported Metal
+allocation and its keyed mutex were never freed. Let the Com pointer
+take the only reference besides the caller's, as the create paths do.
+
+(cherry picked from commit d505458e0aafbe106a2dd7a3880b9b020844995b)
+---
+ src/d3d11/d3d11_texture_device.cpp | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/d3d11/d3d11_texture_device.cpp b/src/d3d11/d3d11_texture_device.cpp
+index dec965693e324d4ac4bf05440858f44aaa914479..c3beb94d941fc16489474c87455c81b2386e5a60 100644
+--- a/src/d3d11/d3d11_texture_device.cpp
++++ b/src/d3d11/d3d11_texture_device.cpp
+@@ -564,7 +564,7 @@ ImportSharedTextureInternal(
+   if (hSharedKeyedMutex & 0xc0000000)
+     keyed_mutex = KeyedMutex::import(pDevice->GetMTLDevice(), hSharedKeyedMutex);
+ 
+-  Com<DeviceTexture<tag>> device_texture = (ref(new DeviceTexture<tag>(&finalDesc, std::move(texture), std::move(keyed_mutex), pDevice)));
++  Com<DeviceTexture<tag>> device_texture = new DeviceTexture<tag>(&finalDesc, std::move(texture), std::move(keyed_mutex), pDevice);
+   return device_texture->QueryInterface(riid, ppTexture);
+ }
+ 

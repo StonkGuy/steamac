@@ -1,0 +1,49 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Alexander=20Thei=C3=9Fen?= <alex@theissen.io>
+Date: Sat, 19 Dec 2026 23:36:24 -0600
+Subject: [PATCH 113/128] d3d11: Retain a keyed mutex's event until the encoder
+ waits on or signals it.
+
+AcquireSync and ReleaseSync queued their wait and signal with the keyed
+mutex's shared event as a plain handle; the encoder thread retained it
+only when it ran the operation. A resource released and destroyed in the
+meantime released its keyed mutex and with it the last reference to the
+event, and the encoder then signaled freed memory: an
+NSInvalidArgumentException from -[IOGPUMetalCommandBuffer
+encodeSignalEvent:value:] in a process that opens a shared texture,
+releases its keyed mutex and lets the texture go.
+
+The queued operation now holds a reference of its own, as Signal and
+Wait do with an ID3D11Fence's event.
+
+(cherry picked from commit 4f88a620f00e98a345d4d6f796c38b092f8348e0)
+---
+ src/d3d11/d3d11_context_imm.cpp | 8 ++++++--
+ 1 file changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/src/d3d11/d3d11_context_imm.cpp b/src/d3d11/d3d11_context_imm.cpp
+index 7eb7652cccd1dae4091cc04e15c39665342b7bde..fa32be301e9c5a222ec017ccfdddf9ad70acae86 100644
+--- a/src/d3d11/d3d11_context_imm.cpp
++++ b/src/d3d11/d3d11_context_imm.cpp
+@@ -773,7 +773,9 @@ public:
+     return resource->keyedMutex()->acquire(
+         [&](uint64_t fence) {
+           InvalidateCurrentPass(true);
+-          EmitOP([event = resource->keyedMutex()->sharedEvent(), fence](ArgumentEncodingContext &enc) mutable {
++          // retained: the resource and its keyed mutex can go before the encoder runs this
++          EmitOP([event = WMT::Reference<WMT::Event>(resource->keyedMutex()->sharedEvent()),
++                  fence](ArgumentEncodingContext &enc) mutable {
+             enc.waitEvent(std::move(event), fence);
+           });
+           Flush();
+@@ -790,7 +792,9 @@ public:
+     return resource->keyedMutex()->release(
+         [&](uint64_t fence) {
+           InvalidateCurrentPass(true);
+-          EmitOP([event = resource->keyedMutex()->sharedEvent(), fence](ArgumentEncodingContext &enc) mutable {
++          // retained: the resource and its keyed mutex can go before the encoder runs this
++          EmitOP([event = WMT::Reference<WMT::Event>(resource->keyedMutex()->sharedEvent()),
++                  fence](ArgumentEncodingContext &enc) mutable {
+             enc.signalEvent(std::move(event), fence);
+           });
+           Flush();

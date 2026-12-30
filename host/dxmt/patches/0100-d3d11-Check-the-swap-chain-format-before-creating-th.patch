@@ -1,0 +1,71 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Alexander=20Thei=C3=9Fen?= <alex@theissen.io>
+Date: Mon, 19 Oct 2026 11:40:17 +0800
+Subject: [PATCH 100/128] d3d11: Check the swap chain format before creating
+ the Metal layer.
+
+DXMT's D3D11 swap chain took every format the Metal layer can display,
+also the ones a flip model swap chain does not take on Windows, and
+checked for the formats the Metal layer cannot display only after the
+window, so a window of another process failed with E_FAIL. Windows
+fails DXGI_FORMAT_UNKNOWN with E_INVALIDARG, takes only
+R16G16B16A16_FLOAT, R10G10B10A2_UNORM, R8G8B8A8_UNORM and
+B8G8R8A8_UNORM for a flip model swap chain (DXGI_ERROR_INVALID_CALL
+otherwise), and fails the other formats the Metal layer cannot display
+with E_INVALIDARG (Wine's dxgi test_create_swapchain and
+test_swapchain_formats). It does so whichever process owns the window.
+
+Check the format first, in that order. The check for the formats the
+Metal layer cannot display moves there from after the window checks.
+
+(cherry picked from commit af8798ea96775284ba0e5eeb5c972ea4659328a3)
+---
+ src/d3d11/d3d11_swapchain.cpp | 28 +++++++++++++++++++++++++---
+ 1 file changed, 25 insertions(+), 3 deletions(-)
+
+diff --git a/src/d3d11/d3d11_swapchain.cpp b/src/d3d11/d3d11_swapchain.cpp
+index ea4821756eb5e85b57e46049fc3286f9fc39491e..25ce3de6415cd2b6bcf7ce0f5f64f77accf287ff 100644
+--- a/src/d3d11/d3d11_swapchain.cpp
++++ b/src/d3d11/d3d11_swapchain.cpp
+@@ -1127,6 +1127,31 @@ CreateSwapChain(
+     return DXGI_ERROR_INVALID_CALL;
+   InitReturnPtr(ppSwapChain);
+ 
++  // The back buffer format is checked as Windows does it, before the Metal
++  // layer, which aborts on formats it cannot display, and whichever process
++  // owns the window
++  if (pDesc->Format == DXGI_FORMAT_UNKNOWN) {
++    WARN("CreateSwapChain: DXGI_FORMAT_UNKNOWN back buffer format");
++    return E_INVALIDARG;
++  }
++  if (pDesc->SwapEffect == DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL ||
++      pDesc->SwapEffect == DXGI_SWAP_EFFECT_FLIP_DISCARD) {
++    switch (pDesc->Format) {
++    case DXGI_FORMAT_R16G16B16A16_FLOAT:
++    case DXGI_FORMAT_R10G10B10A2_UNORM:
++    case DXGI_FORMAT_R8G8B8A8_UNORM:
++    case DXGI_FORMAT_B8G8R8A8_UNORM:
++      break;
++    default:
++      WARN("CreateSwapChain: invalid format ", pDesc->Format, " for a flip swap effect");
++      return DXGI_ERROR_INVALID_CALL;
++    }
++  }
++  if (ConvertSwapChainFormat(pDesc->Format) == WMTPixelFormatInvalid) {
++    WARN("CreateSwapChain: unsupported back buffer format ", pDesc->Format);
++    return E_INVALIDARG;
++  }
++
+   DWORD window_process_id;
+   GetWindowThreadProcessId(hWnd, &window_process_id);
+   if (GetProcessId(GetCurrentProcess()) != window_process_id) {
+@@ -1144,9 +1169,6 @@ CreateSwapChain(
+       pDesc->BufferCount != 1) {
+     WARN("CreateSwapChain: unsupported swap effect ", pDesc->SwapEffect, " with backbuffer size ", pDesc->BufferCount);
+   }
+-  if (ConvertSwapChainFormat(pDesc->Format) == WMTPixelFormatInvalid) {
+-    return E_INVALIDARG;
+-  }
+   if (env::getEnvVar("DXMT_METALFX_SPATIAL_SWAPCHAIN") == "1") {
+     if (pDevice->GetMTLDevice().supportsFXSpatialScaler()) {
+       *ppSwapChain = new MTLD3D11SwapChain<true>(
