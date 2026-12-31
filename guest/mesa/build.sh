@@ -17,6 +17,8 @@
 #   0901 Venus: replace vn_ring_wait_all in vn_get_target_ring() with wraparound-safe
 #        per-object primary-ring seqno tracking, load ring->shared.tail atomically in
 #        vn_ring_ge_seqno(), cap RING_SEQNO relax backoff, and use wall-clock watchdog intervals.
+#   0902 Venus: fence and semaphore waits with a finite timeout of 5 s or more last at least
+#        60 s (DXVK 3.2 takes a 5 s wait for a lost device; VRChat froze with empty caches).
 #   aarch64 (native: Steam, Proton ARM64EC/WoW64 unix side, gamescope, zink)
 #   x86_64 + i386 (FEX-emulated x86 apps; installed into the fex-mesa pressure-vessel provider),
 #   plus the x86_64 fault reporter for emulated games (/usr/lib/steamac/x86_64/fault-report.so)

@@ -1,0 +1,86 @@
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Subject: [PATCH] venus: give waits that check for a GPU hang more time
+
+DXVK 3.2 treats a submission that takes longer than 5 s as a lost device
+("DxvkSubmissionQueue: Timeout occured, GPU likely hung."). On this host the
+driver compiles the shaders of a submission while it executes it. With empty
+shader caches, as in the first start after an update, dispatches wait for
+their programs one after the other, 1 to 2 s each, and the sum passes 5 s
+although the submission completes later.
+
+Seen with VRChat on DXVK v3.2.1: it froze for good while the first world
+loaded, in 5 of 5 starts with empty caches. The same start reached the world
+with DXVK's timeout turned off (d3d11.reproducibleCommandStream).
+
+vkWaitForFences and vkWaitSemaphores with a finite timeout of 5 s or more now
+wait for at least 60 s. Vulkan allows a timeout to be reported late. Shorter
+timeouts and UINT64_MAX are unchanged, and so is a wait that ends because the
+work completed or the device was lost. A hang that no error reports is noticed
+later. The option venus_min_long_wait_timeout sets the seconds; 0 uses the
+timeout as requested.
+
+--- a/src/virtio/vulkan/vn_drirc_gen.py	2026-12-31 14:11:41
++++ b/src/virtio/vulkan/vn_drirc_gen.py	2026-12-31 14:11:41
+@@ -25,6 +25,9 @@
+         B("venus_wsi_multi_plane_modifiers", False,
+           "Enable support of multi-plane format modifiers for wsi images",
+           c_name="enable_wsi_multi_plane_modifiers"),
++        drirc_gen.DrircInt("venus_min_long_wait_timeout", 60, 0, 3600,
++          "Seconds that fence and semaphore waits of 5 s or more last at least before they time out (0: as requested)",
++          c_name="min_long_wait_timeout"),
+     ]
+ 
+     drirc_gen.add_common_vk_options(debug_options, [], [], valid_options=VALID_COMMON_VK_OPTIONS)
+--- a/src/virtio/vulkan/vn_sync.c	2026-12-31 14:11:41
++++ b/src/virtio/vulkan/vn_sync.c	2026-12-31 14:12:05
+@@ -11,6 +11,7 @@
+ #include "vn_protocol_driver_transport.h"
+ 
+ #include "vn_device.h"
++#include "vn_instance.h"
+ #include "vn_physical_device.h"
+ #include "vn_queue.h"
+ #include "vn_renderer.h"
+@@ -189,6 +190,24 @@
+    return result;
+ }
+ 
++/* Shortest finite timeout that is taken for a check whether the GPU hangs. */
++#define VN_LONG_WAIT_NS (5ull * 1000 * 1000 * 1000)
++
++/* The host may still compile the shaders of a submission when it executes it,
++ * which can take several seconds with empty caches. An application that takes
++ * a timeout for a lost device then gives up on a submission that completes
++ * later. A timeout may be reported late, so waits this long get more time.
++ */
++static uint64_t
++vn_sync_wait_timeout(const struct vn_instance *instance, uint64_t timeout)
++{
++   const uint64_t min_timeout =
++      (uint64_t)instance->drirc.performance.min_long_wait_timeout *
++      1000 * 1000 * 1000;
++
++   return timeout < VN_LONG_WAIT_NS ? timeout : MAX2(timeout, min_timeout);
++}
++
+ VKAPI_ATTR VkResult VKAPI_CALL
+ vn_WaitForFences(VkDevice device,
+                  uint32_t fenceCount,
+@@ -203,6 +222,8 @@
+    if (fenceCount == 0)
+       return VK_SUCCESS;
+ 
++   timeout = vn_sync_wait_timeout(dev->instance, timeout);
++
+    STACK_ARRAY(struct vn_renderer_sync *, syncs, fenceCount);
+    STACK_ARRAY(uint64_t, sync_vals, fenceCount);
+ 
+@@ -721,6 +742,8 @@
+    if (!pWaitInfo->semaphoreCount)
+       return VK_SUCCESS;
+ 
++   timeout = vn_sync_wait_timeout(dev->instance, timeout);
++
+    if (!dev->renderer->info.has_timeline_sync)
+       return vn_wait_semaphores_legacy(device, pWaitInfo, timeout);
+ 

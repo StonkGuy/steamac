@@ -117,6 +117,7 @@ jobs:
           sh scripts/test/launch-options.sh
           bash scripts/test/boot-good-gate.sh
           python3 scripts/test/venus-acquire-timeout.py
+          python3 scripts/test/venus-wait-timeout.py
           bash scripts/test/steam-client.sh
           sudo mount -o remount,exec /run # the runner mounts it noexec, SteamOS does not
           sudo bash scripts/test/rauc-post-install.sh
