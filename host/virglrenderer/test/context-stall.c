@@ -11,7 +11,8 @@
 // Needs neither a VM nor a GPU (neptune-patches/0030 and 0904). The driver is this file built
 // with -DSLOW_DRIVER: vkEnumerateInstanceVersion takes 3 s.
 //   clang -std=gnu11 -Wall -Wextra -Werror -DSLOW_DRIVER -dynamiclib context-stall.c -o slow.dylib
-//   clang -std=gnu11 -Wall -Wextra -Werror -Iwork/out/host/include context-stall.c -o context-stall
+//   clang -std=gnu11 -Wall -Wextra -Werror -Iwork/out/host/include context-stall.c \
+//      -Wl,-rpath,$PWD/work/out/host/lib -o context-stall
 //   ./context-stall <libvirglrenderer.1.dylib> <absolute path of slow.dylib>
 #include <stdatomic.h>
 #include <stdint.h>
@@ -272,7 +273,10 @@ int main(int argc, char **argv)
    setvbuf(stdout, NULL, _IOLBF, 0);
    setenv("VKR_VULKAN_DRIVER", argv[2], 1);
    void *driver = dlopen(argv[2], RTLD_NOW), *lib = dlopen(argv[1], RTLD_NOW);
-   CHECK(driver && lib);
+   if (!driver || !lib) {
+      fprintf(stderr, "%s\n", dlerror());
+      return 1;
+   }
    slow_calls_running = dlsym(driver, "slow_calls_running");
    CHECK(slow_calls_running);
 #define LOAD(field, name) CHECK((*(void **)&api.field = dlsym(lib, name)))

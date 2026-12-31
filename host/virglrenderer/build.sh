@@ -282,7 +282,8 @@ if [ "$neptune" = true ]; then
 	slow=$work/slow-driver.dylib
 	stall=$work/context-stall
 	clang -std=gnu11 -Wall -Wextra -Werror -DSLOW_DRIVER -dynamiclib -o "$slow" "$here/test/context-stall.c"
-	clang -std=gnu11 -Wall -Wextra -Werror -o "$stall" "$here/test/context-stall.c" -I"$out/include"
+	clang -std=gnu11 -Wall -Wextra -Werror -o "$stall" "$here/test/context-stall.c" \
+		-I"$out/include" -Wl,-rpath,"$out/lib"
 	"$stall" "$out/lib/libvirglrenderer.1.dylib" "$slow"
 	python3 "$root/scripts/guest-artifacts.py" finish virglrenderer "$inputs"
 fi
