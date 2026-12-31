@@ -27,7 +27,7 @@ final class LauncherSettings: ObservableObject {
              windowSizePreset, retinaResolution, gameFrameLimit, metalHUD, superResolution, frameGeneration, fullscreenBehindNotch,
              renderScale, upscaleLowerResolutions
         // Mouse
-        case autoCaptureGames, cursorSize, gameNames
+        case autoCaptureGames, rawMouse, cursorSize, gameNames
         // Controller
         case virtualPad, padType, dualSensePassthrough, controllerID, additionalPads, swapABXY, stickDeadzone
         // Sound
@@ -404,6 +404,8 @@ final class LauncherSettings: ObservableObject {
     // Mouse
     @Published var cursorSize = CursorSize.standard { didSet { save(.cursorSize, cursorSize.rawValue) } }
     @Published var autoCaptureGames = true { didSet { save(.autoCaptureGames, autoCaptureGames) } }
+    /// Captured motion without macOS pointer acceleration. Read at each capture.
+    @Published var rawMouse = false { didSet { save(.rawMouse, rawMouse) } }
     @Published private(set) var games: [Game] = []
     // Controller
     /// SteamOS gets a gamepad while a controller is connected.
@@ -639,6 +641,7 @@ final class LauncherSettings: ObservableObject {
         bool(.upscaleLowerResolutions, &upscaleLowerResolutions)
         if let v = d.object(forKey: Key.renderScale.rawValue) as? Double { renderScale = min(1, max(0.25, v)) }
         bool(.autoCaptureGames, &autoCaptureGames)
+        bool(.rawMouse, &rawMouse)
         bool(.virtualPad, &virtualPad)
         if let s = d.string(forKey: Key.padType.rawValue).flatMap(PadType.init(rawValue:)) { padType = s }
         bool(.dualSensePassthrough, &dualSensePassthrough)
@@ -769,6 +772,7 @@ final class LauncherSettings: ObservableObject {
         case .upscaleLowerResolutions: guard let b else { return false }; upscaleLowerResolutions = b
         case .renderScale: guard let d, (0.25...1.0).contains(d) else { return false }; renderScale = d
         case .autoCaptureGames: guard let b else { return false }; autoCaptureGames = b
+        case .rawMouse: guard let b else { return false }; rawMouse = b
         case .cursorSize:
             guard let i, let size = CursorSize(rawValue: i) else { return false }
             cursorSize = size
@@ -863,6 +867,7 @@ final class LauncherSettings: ObservableObject {
         fullscreenBehindNotch = fresh.fullscreenBehindNotch
         renderScale = fresh.renderScale; upscaleLowerResolutions = fresh.upscaleLowerResolutions
         autoCaptureGames = fresh.autoCaptureGames
+        rawMouse = fresh.rawMouse
         cursorSize = fresh.cursorSize
         virtualPad = fresh.virtualPad; padType = fresh.padType; dualSensePassthrough = fresh.dualSensePassthrough
         controllerID = fresh.controllerID; additionalPads = fresh.additionalPads; swapABXY = fresh.swapABXY
