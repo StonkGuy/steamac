@@ -76,6 +76,8 @@
 # already-retired queues, piggyback shm_releases onto unretired tail sync entries, batch
 # fence resets in vkr_queue_thread, and cap vkr_ring_relax backoff at 640 us.
 # Patch 0903 fixes a ring-relax regression and the shm and concurrency findings of an audit.
+# With --neptune, 0904 lets no context wait for another one's ring, whose thread can be in the
+# driver for minutes. test/context-stall.c checks it with a slow stand-in for the driver.
 #
 # Installation never rewrites a file in place (a running VM may have the dylib mapped): meson
 # installs into a staging DESTDIR and every file is moved into work/out/host (new inode).
@@ -276,5 +278,12 @@ if [ -f "$kk_lib" ]; then
 fi
 # The app needs both halves: a Venus-only build gets no receipt.
 if [ "$neptune" = true ]; then
+	echo ">> context-stall (0030, 0904)"
+	slow=$work/slow-driver.dylib
+	stall=$work/context-stall
+	clang -std=gnu11 -Wall -Wextra -Werror -DSLOW_DRIVER -dynamiclib -o "$slow" "$here/test/context-stall.c"
+	clang -std=gnu11 -Wall -Wextra -Werror -o "$stall" "$here/test/context-stall.c" \
+		-I"$out/include" -Wl,-rpath,"$out/lib"
+	"$stall" "$out/lib/libvirglrenderer.1.dylib" "$slow"
 	python3 "$root/scripts/guest-artifacts.py" finish virglrenderer "$inputs"
 fi

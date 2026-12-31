@@ -1,0 +1,449 @@
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Subject: [PATCH] render-server: do not wait for a ring under the shared lock
+
+Patch 0030 destroys a context without holding renderer_mutex, which every
+context's commands, fences and blobs take. Three more places waited for a ring
+with it: detaching the memory of a ring when its program exits, vkDestroyRingMESA
+(both join the ring's thread) and vkWaitRingSeqnoMESA. The ring's thread may be in
+a driver call that takes minutes: since KosmicKrisp 0150 a device that has not
+submitted anything creates pipelines no faster than they compile, and is
+destroyed only after the last of them. Then no program of the guest could draw
+or start until those compiles were done.
+
+Ask such a ring to stop and leave it: it is joined once its thread has
+finished, at the next ring that goes, or with the context. A ring now holds a
+reference to its resource, as its streams do. A context's own operations no
+longer take renderer_mutex for Venus. Ring threads run the same commands without
+it, and only the list of contexts needed it, which has its own mutex now.
+
+test/context-stall.c: with a driver call of 3 s, other contexts waited 2.9 s in
+each of the three cases, and 1 ms or less with this patch.
+---
+diff --git a/server/render_state.c b/server/render_state.c
+index 34c6fbd9..32024b78 100644
+--- a/server/render_state.c
++++ b/server/render_state.c
+@@ -71,6 +71,23 @@ render_state_unlock(mtx_t **mtx)
+    mtx_unlock(*mtx);
+ }
+ 
++static mtx_t *
++render_state_lock_context(const struct render_context *ctx)
++{
++#ifdef ENABLE_VENUS
++   if (ctx->backend == RENDER_BACKEND_VENUS)
++      return NULL;
++#endif
++   return render_state_lock(&state.renderer_mutex);
++}
++
++static void
++render_state_unlock_context(mtx_t **mtx)
++{
++   if (*mtx)
++      mtx_unlock(*mtx);
++}
++
+ #define SCOPE_LOCK_STATE()                                                               \
+    mtx_t *_state_mtx __attribute__((cleanup(render_state_unlock), unused)) =             \
+       render_state_lock(&state.state_mutex)
+@@ -79,10 +96,19 @@ render_state_unlock(mtx_t **mtx)
+    mtx_t *_renderer_mtx __attribute__((cleanup(render_state_unlock), unused)) =          \
+       render_state_lock(&state.renderer_mutex)
+ 
++/* For an operation of one context, on that context's thread. A Venus command may
++ * wait for a ring, whose thread may wait minutes for the driver's shader
++ * compiles, and ring threads run the same commands without any lock: Venus locks
++ * what contexts share itself. */
++#define SCOPE_LOCK_CONTEXT(ctx)                                                          \
++   mtx_t *_context_mtx __attribute__((cleanup(render_state_unlock_context), unused)) =   \
++      render_state_lock_context(ctx)
++
+ #else
+ 
+ #define SCOPE_LOCK_STATE()
+ #define SCOPE_LOCK_RENDERER()
++#define SCOPE_LOCK_CONTEXT(ctx)
+ 
+ #endif /* ENABLE_RENDER_SERVER_WORKER_THREAD */
+ 
+@@ -340,7 +366,7 @@ render_state_submit_cmd(uint32_t ctx_id, void *cmd, uint32_t size)
+    if (!ctx)
+       return false;
+ 
+-   SCOPE_LOCK_RENDERER();
++   SCOPE_LOCK_CONTEXT(ctx);
+    switch (ctx->backend) {
+ #ifdef ENABLE_VENUS
+    case RENDER_BACKEND_VENUS:
+@@ -365,7 +391,7 @@ render_state_submit_fence(uint32_t ctx_id,
+    if (!ctx)
+       return false;
+ 
+-   SCOPE_LOCK_RENDERER();
++   SCOPE_LOCK_CONTEXT(ctx);
+    switch (ctx->backend) {
+ #ifdef ENABLE_VENUS
+    case RENDER_BACKEND_VENUS:
+@@ -396,7 +422,7 @@ render_state_create_resource(uint32_t ctx_id,
+    if (!ctx)
+       return false;
+ 
+-   SCOPE_LOCK_RENDERER();
++   SCOPE_LOCK_CONTEXT(ctx);
+    switch (ctx->backend) {
+ #ifdef ENABLE_VENUS
+    case RENDER_BACKEND_VENUS:
+@@ -426,7 +452,7 @@ render_state_import_resource(uint32_t ctx_id,
+    if (!ctx)
+       return false;
+ 
+-   SCOPE_LOCK_RENDERER();
++   SCOPE_LOCK_CONTEXT(ctx);
+    switch (ctx->backend) {
+ #ifdef ENABLE_VENUS
+    case RENDER_BACKEND_VENUS:
+@@ -448,7 +474,7 @@ render_state_destroy_resource(uint32_t ctx_id, uint32_t res_id)
+    if (!ctx)
+       return;
+ 
+-   SCOPE_LOCK_RENDERER();
++   SCOPE_LOCK_CONTEXT(ctx);
+    switch (ctx->backend) {
+ #ifdef ENABLE_VENUS
+    case RENDER_BACKEND_VENUS:
+diff --git a/src/venus/vkr_context.c b/src/venus/vkr_context.c
+index a553e40f..6d074d6b 100644
+--- a/src/venus/vkr_context.c
++++ b/src/venus/vkr_context.c
+@@ -609,6 +609,39 @@ vkr_context_import_resource(struct vkr_context *ctx,
+    return vkr_context_import_resource_internal(ctx, res_id, size, fd_type, fd, NULL);
+ }
+ 
++/* Join and free the retired rings whose threads have finished. */
++static void
++vkr_context_reap_rings(struct vkr_context *ctx)
++{
++   list_for_each_entry_safe (struct vkr_ring, ring, &ctx->retired_rings, head) {
++      if (atomic_load(&ring->finished)) {
++         vkr_ring_join(ring);
++         vkr_ring_destroy(ring);
++      }
++   }
++}
++
++/* The guest is done with a ring, but its thread may be in a driver call that
++ * takes minutes: destroying a device or creating a pipeline can wait for shader
++ * compiles. Nothing here needs the result, and the guest's next commands and the
++ * VMM wait for the caller. So only ask the thread to stop and leave the ring to
++ * a later reap or to vkr_context_destroy. The ring holds references to the
++ * resources its thread uses. */
++bool
++vkr_context_retire_ring(struct vkr_context *ctx, struct vkr_ring *ring)
++{
++   if (!vkr_ring_request_stop(ring))
++      return false;
++
++   mtx_lock(&ctx->ring_mutex);
++   list_del(&ring->head);
++   mtx_unlock(&ctx->ring_mutex);
++
++   vkr_context_reap_rings(ctx);
++   list_addtail(&ring->head, &ctx->retired_rings);
++   return true;
++}
++
+ void
+ vkr_context_destroy_resource(struct vkr_context *ctx, uint32_t res_id)
+ {
+@@ -639,14 +672,12 @@ vkr_context_destroy_resource(struct vkr_context *ctx, uint32_t res_id)
+                  "(CS error)", res_id, ring->id, ctx->ctx_id, ctx->debug_name);
+ 
+          mtx_unlock(&ctx->ring_mutex);
+-         vkr_ring_stop(ring);
++         vkr_context_retire_ring(ctx, ring);
+          /* vkr_ring_thread only sets the status bit when it exits on ret < 0;
+           * publish it here too in case stop raced ahead of cs_fatal_error. */
+          vkr_ring_set_status_bits(ring, VK_RING_STATUS_FATAL_BIT_MESA);
+          vkr_context_on_ring_fatal(ctx);
+          mtx_lock(&ctx->ring_mutex);
+-
+-         vkr_ring_destroy(ring);
+       }
+    }
+    mtx_unlock(&ctx->ring_mutex);
+@@ -854,8 +885,10 @@ vkr_context_destroy(struct vkr_context *ctx)
+    /* TODO Move the entire teardown process to a separate thread so that the main thread
+     * cannot get blocked by the vkDeviceWaitIdle upon device destruction.
+     */
+-   list_for_each_entry_safe (struct vkr_ring, ring, &ctx->rings, head) {
+-      vkr_ring_stop(ring);
++   list_for_each_entry_safe (struct vkr_ring, ring, &ctx->rings, head)
++      vkr_context_retire_ring(ctx, ring);
++   list_for_each_entry_safe (struct vkr_ring, ring, &ctx->retired_rings, head) {
++      vkr_ring_join(ring);
+       vkr_ring_destroy(ring);
+    }
+    mtx_destroy(&ctx->ring_mutex);
+@@ -973,6 +1006,7 @@ vkr_context_create(uint32_t ctx_id,
+       goto err_ctx_ring_mutex;
+ 
+    list_inithead(&ctx->rings);
++   list_inithead(&ctx->retired_rings);
+ 
+    return ctx;
+ 
+diff --git a/src/venus/vkr_context.h b/src/venus/vkr_context.h
+index 563c9156..d5d6f9d0 100644
+--- a/src/venus/vkr_context.h
++++ b/src/venus/vkr_context.h
+@@ -65,6 +65,9 @@ struct vkr_context {
+ 
+    mtx_t ring_mutex;
+    struct list_head rings;
++   /* Rings the guest is done with whose threads may still run a command
++    * (vkr_context_retire_ring). Only the context's own thread uses the list. */
++   struct list_head retired_rings;
+ 
+    struct {
+       mtx_t mutex;
+@@ -328,6 +331,9 @@ vkr_context_get_wait_ring_seqno(struct vkr_context *ctx,
+ void
+ vkr_context_on_ring_fatal(struct vkr_context *ctx);
+ 
++bool
++vkr_context_retire_ring(struct vkr_context *ctx, struct vkr_ring *ring);
++
+ bool
+ vkr_context_wait_ring_seqno(struct vkr_context *ctx,
+                             struct vkr_ring *ring,
+diff --git a/src/venus/vkr_renderer.c b/src/venus/vkr_renderer.c
+index b9abecfc..8e7f64d6 100644
+--- a/src/venus/vkr_renderer.c
++++ b/src/venus/vkr_renderer.c
+@@ -14,7 +14,9 @@
+ struct vkr_renderer_state {
+    const struct vkr_renderer_callbacks *cbs;
+ 
+-   /* track the vkr_context */
++   /* track the vkr_context; the mutex covers the list only: a context is used by
++    * one thread, which also destroys it */
++   mtx_t contexts_mutex;
+    struct list_head contexts;
+ };
+ 
+@@ -82,6 +84,9 @@ vkr_renderer_init(uint32_t flags, const struct vkr_renderer_callbacks *cbs)
+    if (cbs->debug_logger)
+       virgl_log_set_handler(cbs->debug_logger, NULL, NULL);
+ 
++   if (mtx_init(&vkr_state.contexts_mutex, mtx_plain) != thrd_success)
++      return false;
++
+    vkr_state.cbs = cbs;
+    list_inithead(&vkr_state.contexts);
+ 
+@@ -101,6 +106,7 @@ vkr_renderer_fini(void)
+       vkr_context_destroy(ctx);
+ 
+    list_inithead(&vkr_state.contexts);
++   mtx_destroy(&vkr_state.contexts_mutex);
+ 
+    vkr_state.cbs = NULL;
+ }
+@@ -108,12 +114,18 @@ vkr_renderer_fini(void)
+ static struct vkr_context *
+ vkr_renderer_lookup_context(uint32_t ctx_id)
+ {
++   struct vkr_context *found = NULL;
++
++   mtx_lock(&vkr_state.contexts_mutex);
+    list_for_each_entry (struct vkr_context, ctx, &vkr_state.contexts, head) {
+-      if (ctx->ctx_id == ctx_id)
+-         return ctx;
++      if (ctx->ctx_id == ctx_id) {
++         found = ctx;
++         break;
++      }
+    }
++   mtx_unlock(&vkr_state.contexts_mutex);
+ 
+-   return NULL;
++   return found;
+ }
+ 
+ bool
+@@ -140,7 +152,9 @@ vkr_renderer_create_context(uint32_t ctx_id,
+    if (!ctx)
+       return false;
+ 
++   mtx_lock(&vkr_state.contexts_mutex);
+    list_addtail(&ctx->head, &vkr_state.contexts);
++   mtx_unlock(&vkr_state.contexts_mutex);
+ 
+    return true;
+ }
+@@ -149,8 +163,11 @@ struct vkr_context *
+ vkr_renderer_unlink_context(uint32_t ctx_id)
+ {
+    struct vkr_context *ctx = vkr_renderer_lookup_context(ctx_id);
+-   if (ctx)
++   if (ctx) {
++      mtx_lock(&vkr_state.contexts_mutex);
+       list_del(&ctx->head);
++      mtx_unlock(&vkr_state.contexts_mutex);
++   }
+    return ctx;
+ }
+ 
+diff --git a/src/venus/vkr_ring.c b/src/venus/vkr_ring.c
+index b959d149..e089ef1d 100644
+--- a/src/venus/vkr_ring.c
++++ b/src/venus/vkr_ring.c
+@@ -127,6 +127,7 @@ vkr_ring_create(const struct vkr_ring_layout *layout,
+ 
+    vkr_ring_init_buffer(ring, layout);
+    vkr_ring_init_extra(ring, layout);
++   atomic_fetch_add_explicit(&ring->resource->refcount, 1, memory_order_relaxed);
+ 
+    ring->cmd = malloc(ring->buffer.size);
+    if (!ring->cmd)
+@@ -159,6 +160,7 @@ err_cs_encoder_init:
+ err_cs_decoder_init:
+    free(ring->cmd);
+ err_cmd_malloc:
++   vkr_resource_unref(ring->resource);
+ err_init_control:
+    free(ring);
+    return NULL;
+@@ -175,6 +177,7 @@ vkr_ring_destroy(struct vkr_ring *ring)
+    mtx_destroy(&ring->mutex);
+    cnd_destroy(&ring->cond);
+    free(ring->cmd);
++   vkr_resource_unref(ring->resource);
+    free(ring);
+ }
+ 
+@@ -394,6 +397,7 @@ out:
+       vkr_context_on_ring_fatal(ctx);
+    }
+ 
++   atomic_store(&ring->finished, true);
+    return ret;
+ }
+ 
+@@ -410,7 +414,7 @@ vkr_ring_start(struct vkr_ring *ring)
+ }
+ 
+ bool
+-vkr_ring_stop(struct vkr_ring *ring)
++vkr_ring_request_stop(struct vkr_ring *ring)
+ {
+    mtx_lock(&ring->mutex);
+    if (thrd_equal(ring->thread, thrd_current())) {
+@@ -423,11 +427,16 @@ vkr_ring_stop(struct vkr_ring *ring)
+    mtx_unlock(&ring->mutex);
+    vkr_ring_wake_relax(ring);
+ 
+-   thrd_join(ring->thread, NULL);
+-
+    return true;
+ }
+ 
++void
++vkr_ring_join(struct vkr_ring *ring)
++{
++   assert(!ring->started);
++   thrd_join(ring->thread, NULL);
++}
++
+ void
+ vkr_ring_notify(struct vkr_ring *ring)
+ {
+diff --git a/src/venus/vkr_ring.h b/src/venus/vkr_ring.h
+index 48a690c3..539c45f3 100644
+--- a/src/venus/vkr_ring.h
++++ b/src/venus/vkr_ring.h
+@@ -23,7 +23,7 @@
+  * discarded by vkr_ring_create.
+  */
+ struct vkr_ring_layout {
+-   const struct vkr_resource *resource;
++   struct vkr_resource *resource;
+ 
+    struct vkr_region head;
+    struct vkr_region tail;
+@@ -78,8 +78,9 @@ struct vkr_ring {
+    vkr_object_id id;
+    struct list_head head;
+ 
+-   /* ring regions */
+-   const struct vkr_resource *resource;
++   /* ring regions, in a resource the ring holds a reference to: its thread may
++    * outlive the guest's use of it (vkr_context_retire_ring) */
++   struct vkr_resource *resource;
+    struct vkr_ring_control control;
+    struct vkr_ring_buffer buffer;
+    struct vkr_ring_extra extra;
+@@ -99,6 +100,8 @@ struct vkr_ring {
+    bool prio_valid;
+    int prio;
+    atomic_bool started;
++   /* the thread is done with the ring: joining it does not wait */
++   atomic_bool finished;
+    atomic_bool pending_notify;
+    atomic_bool monitor;
+    atomic_uint wake_seq;
+@@ -116,8 +119,14 @@ vkr_ring_destroy(struct vkr_ring *ring);
+ void
+ vkr_ring_start(struct vkr_ring *ring);
+ 
++/* Ask the ring thread to stop after the command it is running. False on that
++ * thread itself. */
+ bool
+-vkr_ring_stop(struct vkr_ring *ring);
++vkr_ring_request_stop(struct vkr_ring *ring);
++
++/* Wait for a ring thread that was asked to stop. */
++void
++vkr_ring_join(struct vkr_ring *ring);
+ 
+ void
+ vkr_ring_notify(struct vkr_ring *ring);
+diff --git a/src/venus/vkr_transport.c b/src/venus/vkr_transport.c
+index 51aa580a..41ad3fa1 100644
+--- a/src/venus/vkr_transport.c
++++ b/src/venus/vkr_transport.c
+@@ -122,7 +122,7 @@ lookup_ring(struct vkr_context *ctx, uint64_t ring_id)
+ 
+ static bool
+ vkr_ring_layout_init(struct vkr_ring_layout *layout,
+-                     const struct vkr_resource *res,
++                     struct vkr_resource *res,
+                      const VkRingCreateInfoMESA *info)
+ {
+    *layout = (struct vkr_ring_layout){
+@@ -210,7 +210,7 @@ vkr_dispatch_vkCreateRingMESA(struct vn_dispatch_context *dispatch,
+       return;
+    }
+ 
+-   const struct vkr_resource *res = vkr_context_get_resource(ctx, info->resourceId);
++   struct vkr_resource *res = vkr_context_get_resource(ctx, info->resourceId);
+    if (!res || res->fd_type != VIRGL_RESOURCE_FD_SHM) {
+       vkr_context_set_fatal(ctx);
+       return;
+@@ -289,14 +289,8 @@ vkr_dispatch_vkDestroyRingMESA(struct vn_dispatch_context *dispatch,
+    }
+ 
+    struct vkr_ring *ring = lookup_ring(ctx, args->ring);
+-   if (!ring || !vkr_ring_stop(ring)) {
++   if (!ring || !vkr_context_retire_ring(ctx, ring))
+       vkr_context_set_fatal(ctx);
+-      return;
+-   }
+-
+-   mtx_lock(&ctx->ring_mutex);
+-   vkr_ring_destroy(ring);
+-   mtx_unlock(&ctx->ring_mutex);
+ }
+ 
+ static void
