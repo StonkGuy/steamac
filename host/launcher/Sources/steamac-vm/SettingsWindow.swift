@@ -810,6 +810,11 @@ private struct MouseTab: View {
                            detail: String(localized: "While a game has focus, a click captures the pointer (relative motion for mouse-look)."),
                            key: .autoCaptureGames)
                 }
+                Toggle(isOn: $settings.rawMouse) {
+                    Label2(title: "Raw mouse input", systemImage: "scope",
+                           detail: String(localized: "While the mouse is captured, games get the mouse's own motion without macOS pointer acceleration, so the same hand movement always turns the view the same amount. Game sensitivity may need a new value."),
+                           key: .rawMouse)
+                }
                 LabeledContent {
                     Text("Ctrl+Option  (Ctrl+Cmd+G toggles)").foregroundStyle(.secondary)
                 } label: {

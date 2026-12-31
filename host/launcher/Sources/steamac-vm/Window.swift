@@ -3,6 +3,7 @@ import AppKit
 import Carbon.HIToolbox
 import CoreGraphics
 import Foundation
+import GameController
 import QuartzCore
 
 /// Routes key events to the guest before AppKit's key-equivalent/menu machinery (which would
@@ -199,6 +200,9 @@ final class WindowController: NSObject, NSWindowDelegate {
     // Captured relative motion is summed and sent at most every relInterval: high-rate mice (3-6k
     // events/s measured on a swipe) flood Wine's raw input under FEX and stall the game's frames.
     private var relPending: (Int32, Int32) = (0, 0)
+    /// Raw mouse input: this capture has had a GCMouse delta, so NSEvent's accelerated ones are ignored.
+    private var rawMouseActive = false
+    private var mouseConnectObserver: NSObjectProtocol?
     private var relLastSent: CFTimeInterval = 0
     private var relFlushScheduled = false
     private static let relInterval: CFTimeInterval = 0.004
@@ -1249,6 +1253,7 @@ extension WindowController {
         captured = true
         relRemainder = (0, 0)
         relPending = (0, 0)
+        attachRawMice()
         CGAssociateMouseAndMouseCursorPosition(0)
         NSCursor.hide()
         view.setCursorSuppressed(true)
@@ -1262,6 +1267,7 @@ extension WindowController {
         guard captured else { return }
         releaseButtons()
         captured = false
+        detachRawMice()
         CGAssociateMouseAndMouseCursorPosition(1)
         NSCursor.unhide()
         lastAbs = (-1, -1)
@@ -1271,6 +1277,35 @@ extension WindowController {
         updateTitle()
         window.invalidateCursorRects(for: pill)
         refreshHostCursor()
+    }
+
+    /// Raw mouse input (Settings > Mouse): while captured, motion comes from GCMouse, which has no pointer acceleration. NSEvent
+    /// stays the source until the first raw delta, so a device without GCMouse input still moves.
+    private func attachRawMice() {
+        rawMouseActive = false
+        guard settings.rawMouse else { return }
+        GCMouse.mice().forEach(attachRawMouse)
+        mouseConnectObserver = NotificationCenter.default.addObserver(forName: .GCMouseDidConnect, object: nil, queue: .main) {
+            [weak self] in ($0.object as? GCMouse).map { self?.attachRawMouse($0) }
+        }
+    }
+
+    private func attachRawMouse(_ mouse: GCMouse) {
+        mouse.mouseInput?.mouseMovedHandler = { [weak self] _, dx, dy in self?.rawMouseMoved(dx: Double(dx), dy: Double(dy)) }
+    }
+
+    private func detachRawMice() {
+        rawMouseActive = false
+        mouseConnectObserver.map(NotificationCenter.default.removeObserver)
+        mouseConnectObserver = nil
+        GCMouse.mice().forEach { $0.mouseInput?.mouseMovedHandler = nil }
+    }
+
+    /// GCMouse counts up as positive, the guest down.
+    func rawMouseMoved(dx: Double, dy: Double) {
+        guard captured, !pauseView.shown, !guestAsleep else { return }
+        rawMouseActive = true
+        moveRelative(dx: dx, dy: -dy)
     }
 
     private func releaseButtons() {
@@ -1542,7 +1577,7 @@ extension WindowController {
                 lastPointerMotion = Date()
                 if e.deltaX != 0 || e.deltaY != 0 { lookMoved = true }
             }
-            moveRelative(dx: Double(e.deltaX), dy: Double(e.deltaY))
+            if !rawMouseActive { moveRelative(dx: Double(e.deltaX), dy: Double(e.deltaY)) }
         } else if inPicture(e) || NSEvent.pressedMouseButtons != 0 {
             if usesTablet { moveTablet(e) } else { moveEmulated(e) }
         } else {

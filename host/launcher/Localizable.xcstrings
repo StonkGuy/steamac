@@ -8671,6 +8671,34 @@
         }
       }
     },
+    "Raw mouse input" : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "マウスの生入力"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "마우스 원시 입력"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Необработанный ввод мыши"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "原始鼠标输入"
+          }
+        }
+      }
+    },
     "Reading the bundle manifest…" : {
       "localizations" : {
         "ru" : {
@@ -14618,6 +14646,34 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "头显连接期间，客户机声音在头显中播放，头显麦克风作为客户机输入（仅在游戏录音时开启麦克风）。关闭时：声音留在 Mac 上。"
+          }
+        }
+      }
+    },
+    "While the mouse is captured, games get the mouse's own motion without macOS pointer acceleration, so the same hand movement always turns the view the same amount. Game sensitivity may need a new value." : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "マウスを取り込んでいる間、ゲームは macOS のポインタの加速を通さないマウス本来の動きを受け取るため、同じ手の動きで視点が常に同じだけ回ります。ゲーム内の感度の再調整が必要な場合があります。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "마우스가 캡처된 동안 게임은 macOS 포인터 가속이 적용되지 않은 마우스 자체의 움직임을 받으므로, 같은 손동작은 항상 시점을 같은 만큼 돌립니다. 게임 감도를 다시 조정해야 할 수 있습니다."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Когда мышь захвачена, игры получают собственное движение мыши без ускорения указателя macOS, поэтому одно и то же движение руки всегда поворачивает обзор на одинаковый угол. Возможно, чувствительность в игре придётся настроить заново."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "捕获鼠标时，游戏会收到鼠标本身的移动，不经过 macOS 指针加速，因此相同的手部动作总是让视角转动相同的幅度。可能需要重新设置游戏内灵敏度。"
           }
         }
       }
