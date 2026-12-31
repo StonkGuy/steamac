@@ -1,0 +1,124 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 01:39:15 +0100
+Subject: [PATCH 146/147] tests: cover fence waits out of the window and Com
+ self-assignment
+
+Both fail without the fixes.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ tests/regression/com_self_assign.cpp       | 33 ++++++++++++++++
+ tests/regression/deptrack_fence_window.cpp | 44 ++++++++++++++++++++++
+ tests/regression/meson.build               |  7 ++++
+ 3 files changed, 84 insertions(+)
+ create mode 100644 tests/regression/com_self_assign.cpp
+ create mode 100644 tests/regression/deptrack_fence_window.cpp
+
+diff --git a/tests/regression/com_self_assign.cpp b/tests/regression/com_self_assign.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..90f14b717984b91d968e2bb366157c1ce2da60e4
+--- /dev/null
++++ b/tests/regression/com_self_assign.cpp
+@@ -0,0 +1,33 @@
++// Assigning the pointer a Com already holds, while it holds the last reference, keeps the object alive.
++#include "com/com_pointer.hpp"
++#include <cstdio>
++
++struct Object {
++  int refs = 0;
++  bool destroyed = false;
++  void AddRef() { ++refs; }
++  void Release() { destroyed |= --refs == 0; }
++  void AddRefPrivate() { AddRef(); }
++  void ReleasePrivate() { Release(); }
++};
++
++template <bool Public>
++static bool
++check() {
++  Object a, b;
++  dxmt::Com<Object, Public> held = &a;
++  held = held.ptr();
++  bool ok = !a.destroyed && a.refs == 1;
++  held = &b;
++  ok &= a.destroyed && a.refs == 0 && b.refs == 1;
++  held = static_cast<Object *>(nullptr);
++  return ok && b.destroyed && held.ptr() == nullptr;
++}
++
++int
++main() {
++  if (check<true>() && check<false>())
++    return 0;
++  std::puts("Com released the object it was assigned");
++  return 1;
++}
+diff --git a/tests/regression/deptrack_fence_window.cpp b/tests/regression/deptrack_fence_window.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..2500d7a205753161a1bc240a00459b661a31c117
+--- /dev/null
++++ b/tests/regression/deptrack_fence_window.cpp
+@@ -0,0 +1,44 @@
++// An exclusive access waits only for encoders a FenceSet can name.
++//
++// A FenceSet keeps encoder ids modulo kParityLane. A writer older than that must not be added to the waits: its bit
++// stands for an unrelated, more recent encoder, and as a strong fence it hides the weak fence of the same lane.
++#include "../../src/dxmt/dxmt_deptrack.hpp"
++#include <cstdio>
++
++using namespace dxmt;
++
++static int failures;
++
++template <typename Access>
++static void
++check(const char *name, Access &&access) {
++  // One encoder back is the same render pass's vertex stage for a fragment access, which takes a barrier instead.
++  for (EncoderId age : {2, 3, 63, 64, 65, 255, 256, 257, 300, 1000}) {
++    constexpr EncoderId writer = 5000;
++    const EncoderId id = writer + age;
++    GenericAccessTracker tracker{};
++    EncoderBarrierState barriers{};
++    FenceSet first, waits;
++    access(tracker, writer, first, barriers);
++    access(tracker, id, waits, barriers);
++    for (EncoderId offset = 1; offset < kParityLane; ++offset) {
++      const bool expected = age < kLane && offset == age;
++      if (waits.test(id - offset) != expected) {
++        std::printf("%s: writer %llu encoders back, wait for the one %llu back: %d, expected %d\n", name,
++                    (unsigned long long)age, (unsigned long long)offset, !expected, expected);
++        ++failures;
++      }
++    }
++  }
++}
++
++int
++main() {
++  check("fragment", [](auto &tracker, EncoderId id, FenceSet &waits, auto &barriers) {
++    tracker.accessExclusiveFragment(id, waits, barriers, false);
++  });
++  check("pre-raster", [](auto &tracker, EncoderId id, FenceSet &waits, auto &barriers) {
++    tracker.accessExclusivePreRaster(id, waits, barriers, false);
++  });
++  return failures != 0;
++}
+diff --git a/tests/regression/meson.build b/tests/regression/meson.build
+index 635b0218ec2b00dcbef09f011540d371b0261fbf..1fee246cfa79e3be700c473e7f4d4f6977d075d2 100644
+--- a/tests/regression/meson.build
++++ b/tests/regression/meson.build
+@@ -175,6 +175,13 @@ test('dxmt-rb-perf2', executable('dxmt-rb-perf2',
+        meson.current_source_dir() / '../../src/dxmt/dxmt_texture.cpp',
+        meson.current_source_dir() / '../../src/dxmt/dxmt_staging.cpp',
+      ], timeout: 30)
++test('deptrack-fence-window', executable('deptrack-fence-window',
++     'deptrack_fence_window.cpp',
++     '../../src/dxmt/dxmt_deptrack.cpp',
++     include_directories: [inc, include_directories('../../include')],
++     cpp_args: ['-DDXMT_PAGE_SIZE=4096']))
++test('com-self-assign', executable('com-self-assign', 'com_self_assign.cpp',
++     include_directories: inc))
+ test('deptrack-clz-equiv', executable('deptrack-clz-equiv',
+      'deptrack_clz_equiv.cpp',
+      '../../src/dxmt/dxmt_deptrack.cpp',

@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Alexander=20Thei=C3=9Fen?= <alex@theissen.io>
 Date: Wed, 25 Nov 2026 03:21:29 -0500
-Subject: [PATCH 110/128] d3d11: Wait for the command queue before destroying
+Subject: [PATCH 110/147] d3d11: Wait for the command queue before destroying
  the device.
 
 MTLD3D11DXGIDevice declares its D3D11 device after the Device that owns

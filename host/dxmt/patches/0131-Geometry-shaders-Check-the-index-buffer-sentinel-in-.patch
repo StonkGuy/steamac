@@ -1,0 +1,146 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Jan=20Drl=C3=BD?= <jd@jandrly.cz>
+Date: Wed, 11 Nov 2026 13:51:55 +0100
+Subject: [PATCH 131/147] Geometry shaders: Check the index buffer sentinel in
+ the GS vertex stage (port of upstream 0df8610) (#165)
+
+* fix(airconv): correct index buffer sentinel value check in gs converter
+
+Fix #258
+
+Signed-off-by: Feifan He <feifan@codeweavers.com>
+
+* Geometry shaders: Test the vertex stage of a non-indexed draw with the native airconv
+
+Before 0df8610 my airconv took the indexed branch for a geometry-shader draw without an index
+buffer and asked the function for argument ~0u. The native airconv of my e02a4d6 build crashes
+with SIGSEGV (exit 139) on `airconv -S -O0 vs.dxbc --geometry-after-vertex gs.dxbc`, while the
+same VS converts alone and the same GS converts with --vertex-before-geometry.
+
+The meson test airconv-gs-vertex (suite gw2, run by the x86_64 CI job) converts that pair, Wine's
+test_geometry_shader shaders since GW2 ships no geometry shader, and checks that the stage's
+index_check block goes straight to active. Against the e02a4d6 airconv it fails on the crash.
+
+Written by an AI agent (Claude Code).
+
+---------
+
+Signed-off-by: Feifan He <feifan@codeweavers.com>
+Co-authored-by: Feifan He <feifan@codeweavers.com>
+(cherry picked from commit 3205f088fa2612ee7f9a008cae0da93a47ab53fc)
+---
+ src/airconv/darwin/meson.build  | 11 ++++-
+ tests/gw2/airconv_gs_vertex.zsh | 79 +++++++++++++++++++++++++++++++++
+ 2 files changed, 88 insertions(+), 2 deletions(-)
+ create mode 100755 tests/gw2/airconv_gs_vertex.zsh
+
+diff --git a/src/airconv/darwin/meson.build b/src/airconv/darwin/meson.build
+index 2843968607ed76a33e0abf895ba328ace4144b90..5162022aeaab0d2468daf22342a82950b0d06819 100644
+--- a/src/airconv/darwin/meson.build
++++ b/src/airconv/darwin/meson.build
+@@ -36,10 +36,17 @@ airconv_dep_darwin = declare_dependency(
+   link_args           : [ llvm_ld_flags_darwin, llvm_deps ] # meh
+ )
+ 
+-executable('airconv', airconv_src + airconv_cli_src,
++airconv_cli_darwin = executable('airconv', airconv_src + airconv_cli_src,
+   include_directories : [ dxmt_include_path, llvm_include_path_darwin ],
+   cpp_args            : [ airconv_args ],
+   dependencies        : [ dxbc_parser_native_dep ],
+   link_args           : [ llvm_ld_flags_darwin, llvm_deps ],
+   native              : dxmt_crossbuild
+-)
+\ No newline at end of file
++)
++
++# gw2 (#161): the vertex stage of a geometry-shader draw without an index buffer, converted by the
++# airconv above (no Metal device needed)
++test('airconv-gs-vertex', find_program('../../../tests/gw2/airconv_gs_vertex.zsh'),
++  args  : [ airconv_cli_darwin, meson.current_build_dir() / 'airconv-gs-vertex' ],
++  suite : [ 'gw2' ]
++)
+diff --git a/tests/gw2/airconv_gs_vertex.zsh b/tests/gw2/airconv_gs_vertex.zsh
+new file mode 100755
+index 0000000000000000000000000000000000000000..cd86b9ce33b2bc6c951f3f54d578c216fc322043
+--- /dev/null
++++ b/tests/gw2/airconv_gs_vertex.zsh
+@@ -0,0 +1,79 @@
++#!/bin/zsh
++# gw2 (jdrly/dxmt #161): the vertex stage of a geometry-shader draw without an index buffer. Run by
++# meson (test airconv-gs-vertex, suite gw2) with the native airconv it builds:
++#
++#   tests/gw2/airconv_gs_vertex.zsh <airconv> <scratch dir>
++#
++# The shaders are test_geometry_shader's vs_code and gs_code from Wine's dlls/d3d11/tests/d3d11.c
++# (Wine 11.21, LGPL 2.1 or later): a pass-through VS and a GS that turns a point into a quad. GW2
++# ships no geometry shader, so I have none of my own.
++#
++# airconv's CLI gives the vertex stage no input layout, which is a draw without an index buffer. With
++# the sentinel check of upstream 914ae9a (`else if (index_buffer_idx)`) that draw took the indexed
++# branch and asked for argument ~0u, and airconv crashed. Since 0df8610 the stage's index_check block
++# has to go straight to active, with the vertex id unread from any index buffer.
++emulate -L zsh
++setopt err_exit pipe_fail no_unset
++
++airconv=${1:?usage: airconv_gs_vertex.zsh <airconv> <scratch dir>}
++dir=${2:?usage: airconv_gs_vertex.zsh <airconv> <scratch dir>}
++mkdir -p $dir
++
++# dxbc <file> <dwords...>: write the little-endian words
++dxbc() { local out=$1; shift; perl -e 'print pack("V*", map { hex } @ARGV)' $@ >$out }
++
++dxbc $dir/vs.dxbc \
++  0x43425844 0xd5b32785 0x35332906 0x4d05e031 0xf66a58af 0x00000001 0x00000144 0x00000003 \
++  0x0000002c 0x00000080 0x000000d4 0x4e475349 0x0000004c 0x00000002 0x00000008 0x00000038 \
++  0x00000000 0x00000000 0x00000003 0x00000000 0x00000f0f 0x00000044 0x00000000 0x00000000 \
++  0x00000003 0x00000001 0x00000f0f 0x505f5653 0x5449534f 0x004e4f49 0x4f4c4f43 0xabab0052 \
++  0x4e47534f 0x0000004c 0x00000002 0x00000008 0x00000038 0x00000000 0x00000001 0x00000003 \
++  0x00000000 0x0000000f 0x00000044 0x00000000 0x00000000 0x00000003 0x00000001 0x0000000f \
++  0x505f5653 0x5449534f 0x004e4f49 0x4f4c4f43 0xabab0052 0x52444853 0x00000068 0x00010040 \
++  0x0000001a 0x0300005f 0x001010f2 0x00000000 0x0300005f 0x001010f2 0x00000001 0x04000067 \
++  0x001020f2 0x00000000 0x00000001 0x03000065 0x001020f2 0x00000001 0x05000036 0x001020f2 \
++  0x00000000 0x00101e46 0x00000000 0x05000036 0x001020f2 0x00000001 0x00101e46 0x00000001 \
++  0x0100003e
++
++dxbc $dir/gs.dxbc \
++  0x43425844 0x70616045 0x96756e1f 0x1caeecb8 0x3749528c 0x00000001 0x0000034c 0x00000003 \
++  0x0000002c 0x00000080 0x000000d4 0x4e475349 0x0000004c 0x00000002 0x00000008 0x00000038 \
++  0x00000000 0x00000001 0x00000003 0x00000000 0x00000f0f 0x00000044 0x00000000 0x00000000 \
++  0x00000003 0x00000001 0x00000f0f 0x505f5653 0x5449534f 0x004e4f49 0x4f4c4f43 0xabab0052 \
++  0x4e47534f 0x0000004c 0x00000002 0x00000008 0x00000038 0x00000000 0x00000001 0x00000003 \
++  0x00000000 0x0000000f 0x00000044 0x00000000 0x00000000 0x00000003 0x00000001 0x0000000f \
++  0x505f5653 0x5449534f 0x004e4f49 0x4f4c4f43 0xabab0052 0x52444853 0x00000270 0x00020040 \
++  0x0000009c 0x05000061 0x002010f2 0x00000001 0x00000000 0x00000001 0x0400005f 0x002010f2 \
++  0x00000001 0x00000001 0x02000068 0x00000001 0x0100085d 0x0100285c 0x04000067 0x001020f2 \
++  0x00000000 0x00000001 0x03000065 0x001020f2 0x00000001 0x0200005e 0x00000004 0x0f000032 \
++  0x00100032 0x00000000 0x80201ff6 0x00000041 0x00000000 0x00000000 0x00004002 0x3e4ccccd \
++  0x3e4ccccd 0x00000000 0x00000000 0x00201046 0x00000000 0x00000000 0x05000036 0x00102032 \
++  0x00000000 0x00100046 0x00000000 0x06000036 0x00102042 0x00000000 0x0020102a 0x00000000 \
++  0x00000000 0x05000036 0x00102082 0x00000000 0x00004001 0x3f800000 0x06000036 0x001020f2 \
++  0x00000001 0x00201e46 0x00000000 0x00000001 0x01000013 0x05000036 0x00102012 0x00000000 \
++  0x0010000a 0x00000000 0x0e000032 0x00100052 0x00000000 0x00201ff6 0x00000000 0x00000000 \
++  0x00004002 0x3e4ccccd 0x00000000 0x3e4ccccd 0x00000000 0x00201106 0x00000000 0x00000000 \
++  0x05000036 0x00102022 0x00000000 0x0010002a 0x00000000 0x06000036 0x00102042 0x00000000 \
++  0x0020102a 0x00000000 0x00000000 0x05000036 0x00102082 0x00000000 0x00004001 0x3f800000 \
++  0x06000036 0x001020f2 0x00000001 0x00201e46 0x00000000 0x00000001 0x01000013 0x05000036 \
++  0x00102012 0x00000000 0x0010000a 0x00000000 0x05000036 0x00102022 0x00000000 0x0010001a \
++  0x00000000 0x06000036 0x00102042 0x00000000 0x0020102a 0x00000000 0x00000000 0x05000036 \
++  0x00102082 0x00000000 0x00004001 0x3f800000 0x06000036 0x001020f2 0x00000001 0x00201e46 \
++  0x00000000 0x00000001 0x01000013 0x05000036 0x00102032 0x00000000 0x00100086 0x00000000 \
++  0x06000036 0x00102042 0x00000000 0x0020102a 0x00000000 0x00000000 0x05000036 0x00102082 \
++  0x00000000 0x00004001 0x3f800000 0x06000036 0x001020f2 0x00000001 0x00201e46 0x00000000 \
++  0x00000001 0x01000013 0x0100003e
++
++# -O0: no pass may fold the block this test reads
++if ! $airconv -S -O0 $dir/vs.dxbc --geometry-after-vertex $dir/gs.dxbc -o $dir/vsgs.ll; then
++  print "FAIL: airconv failed on the vertex stage of a non-indexed geometry-shader draw"
++  exit 1
++fi
++
++# the first instruction after the index_check label
++first=$(awk '/^index_check:/ { found = 1; next } found && NF { print; exit }' $dir/vsgs.ll)
++if [[ $first != *'br label %active' ]]; then
++  print "FAIL: index_check doesn't go straight to active; it starts with: ${first:-(no index_check block)}"
++  exit 1
++fi
++print "ok   the non-indexed vertex stage skips the index buffer ($dir/vsgs.ll)"

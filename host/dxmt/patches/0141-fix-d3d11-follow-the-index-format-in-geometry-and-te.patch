@@ -1,0 +1,93 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ngo Quoc Dat <datlechin@gmail.com>
+Date: Thu, 31 Dec 2026 01:37:10 +0100
+Subject: [PATCH 141/147] fix(d3d11): follow the index format in geometry and
+ tessellation pipelines
+
+Signed-off-by: Ngo Quoc Dat <datlechin@gmail.com>
+
+(cherry picked from commit cfdfc03c803ce1627255368e8f635a95379bb074)
+---
+ src/d3d11/d3d11_context_impl.cpp | 28 +++++++++++++++++++---------
+ 1 file changed, 19 insertions(+), 9 deletions(-)
+
+diff --git a/src/d3d11/d3d11_context_impl.cpp b/src/d3d11/d3d11_context_impl.cpp
+index 6f6d98262155e906d99a91193e5a1b7b21873f3e..c7e18325a374cd84ce2d4a300e809015e4ad4d62 100644
+--- a/src/d3d11/d3d11_context_impl.cpp
++++ b/src/d3d11/d3d11_context_impl.cpp
+@@ -5138,6 +5138,15 @@ public:
+     return ptr ? ptr->GetManagedShader() : nullptr;
+   };
+ 
++  template <bool IndexedDraw>
++  SM50_INDEX_BUFFER_FORMAT
++  GetIndexBufferFormat() {
++    if constexpr (!IndexedDraw)
++      return SM50_INDEX_BUFFER_FORMAT_NONE;
++    return state_.InputAssembler.IndexBufferFormat == DXGI_FORMAT_R32_UINT ? SM50_INDEX_BUFFER_FORMAT_UINT32
++                                                                          : SM50_INDEX_BUFFER_FORMAT_UINT16;
++  }
++
+   template <bool IndexedDraw>
+   void
+   InitializeGraphicsPipelineDesc(MTL_GRAPHICS_PIPELINE_DESC &Desc) {
+@@ -5189,20 +5198,17 @@ public:
+     } else {
+       Desc.GSStripTopology = false;
+     }
+-    if constexpr (IndexedDraw) {
+-      Desc.IndexBufferFormat = state_.InputAssembler.IndexBufferFormat == DXGI_FORMAT_R32_UINT
+-                                   ? SM50_INDEX_BUFFER_FORMAT_UINT32
+-                                   : SM50_INDEX_BUFFER_FORMAT_UINT16;
+-    } else {
+-      Desc.IndexBufferFormat = SM50_INDEX_BUFFER_FORMAT_NONE;
+-    }
++    Desc.IndexBufferFormat = GetIndexBufferFormat<IndexedDraw>();
+     Desc.SampleCount = state_.OutputMerger.SampleCount;
+   }
+ 
+   template <bool IndexedDraw>
+   DrawCallStatus
+   FinalizeTessellationRenderPipeline() {
+-    if (cmdbuf_state == CommandBufferState::TessellationRenderPipelineReady)
++    // The pipeline reads the indices itself, in the format it was made for.
++    const auto IndexBufferFormat = GetIndexBufferFormat<IndexedDraw>();
++    if (cmdbuf_state == CommandBufferState::TessellationRenderPipelineReady &&
++        pipeline_index_format == IndexBufferFormat)
+       return DrawCallStatus::Tessellation;
+     auto HS = GetManagedShader<PipelineStage::Hull>();
+     if (!HS) {
+@@ -5279,6 +5285,7 @@ public:
+     });
+ 
+     cmdbuf_state = CommandBufferState::TessellationRenderPipelineReady;
++    pipeline_index_format = IndexBufferFormat;
+ 
+     if (previous_render_pipeline_state != CommandBufferState::TessellationRenderPipelineReady) {
+       state_.InputAssembler.VertexBuffers.set_dirty();
+@@ -5303,7 +5310,8 @@ public:
+   template <bool IndexedDraw>
+   DrawCallStatus
+   FinalizeGeometryRenderPipeline() {
+-    if (cmdbuf_state == CommandBufferState::GeometryRenderPipelineReady)
++    const auto IndexBufferFormat = GetIndexBufferFormat<IndexedDraw>();
++    if (cmdbuf_state == CommandBufferState::GeometryRenderPipelineReady && pipeline_index_format == IndexBufferFormat)
+       return DrawCallStatus::Geometry;
+     if (!SwitchToRenderEncoder()) {
+       return DrawCallStatus::Invalid;
+@@ -5345,6 +5353,7 @@ public:
+     });
+ 
+     cmdbuf_state = CommandBufferState::GeometryRenderPipelineReady;
++    pipeline_index_format = IndexBufferFormat;
+ 
+     if (previous_render_pipeline_state != CommandBufferState::GeometryRenderPipelineReady) {
+       state_.InputAssembler.VertexBuffers.set_dirty();
+@@ -5879,6 +5888,7 @@ protected:
+   MTLD3D11Device *device;
+   CommandBufferState cmdbuf_state = CommandBufferState::Idle;
+   CommandBufferState previous_render_pipeline_state = CommandBufferState::Idle;
++  SM50_INDEX_BUFFER_FORMAT pipeline_index_format = SM50_INDEX_BUFFER_FORMAT_NONE;
+   ContextInternalState &ctx_state;
+   ContextInternalState::device_mutex_t &mutex;
+ 

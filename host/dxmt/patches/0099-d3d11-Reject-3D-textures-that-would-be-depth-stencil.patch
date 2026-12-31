@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Alexander=20Thei=C3=9Fen?= <alex@theissen.io>
 Date: Mon, 19 Oct 2026 10:02:26 +0800
-Subject: [PATCH 099/128] d3d11: Reject 3D textures that would be depth stencil
+Subject: [PATCH 099/147] d3d11: Reject 3D textures that would be depth stencil
  textures.
 
 D3D11 has no 3D depth stencil textures: Texture3D creation with

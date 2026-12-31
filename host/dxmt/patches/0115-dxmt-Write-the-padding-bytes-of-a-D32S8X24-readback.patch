@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Alexander=20Thei=C3=9Fen?= <alex@theissen.io>
 Date: Tue, 22 Dec 2026 03:21:09 -0600
-Subject: [PATCH 115/128] dxmt: Write the padding bytes of a D32S8X24 readback.
+Subject: [PATCH 115/147] dxmt: Write the padding bytes of a D32S8X24 readback.
 
 cs_copy_to_buffer_d32s8 wrote only the depth and the stencil byte of each
 8-byte texel, so the other 3 bytes kept what the buffer held before. A

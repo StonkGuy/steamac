@@ -1,0 +1,41 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ngo Quoc Dat <datlechin@gmail.com>
+Date: Thu, 31 Dec 2026 01:37:10 +0100
+Subject: [PATCH 142/147] fix(d3d11): check that a dynamic texture was made
+
+Signed-off-by: Ngo Quoc Dat <datlechin@gmail.com>
+
+(cherry picked from commit e94633b65a7186996c4014ee2d27b070386dda5d)
+---
+ src/d3d11/d3d11_texture_dynamic.cpp | 16 ++++++----------
+ 1 file changed, 6 insertions(+), 10 deletions(-)
+
+diff --git a/src/d3d11/d3d11_texture_dynamic.cpp b/src/d3d11/d3d11_texture_dynamic.cpp
+index d7bd920101ab0ca99364c33f345cd8479e939390..9abce60fbf3158bd1c8515d4b9ad17a8b85c6b10 100644
+--- a/src/d3d11/d3d11_texture_dynamic.cpp
++++ b/src/d3d11/d3d11_texture_dynamic.cpp
+@@ -154,18 +154,14 @@ HRESULT CreateDynamicTextureInternal(MTLD3D11Device *pDevice,
+   Flags<TextureAllocationFlag> flags;
+   flags.set(TextureAllocationFlag::GpuManaged);
+   flags.set(TextureAllocationFlag::ShaderReadonly);
+-  if (pInitialData) {
+-    auto default_allocation = texture->allocate(flags);
++  auto default_allocation = texture->allocate(flags);
++  if (!default_allocation->texture())
++    return E_OUTOFMEMORY;
++  if (pInitialData)
+     InitializeTextureData(pDevice, default_allocation->texture(), finalDesc, pInitialData);
+-    texture->rename(std::move(default_allocation));
+-    *ppTexture =
+-        reinterpret_cast<typename tag::COM_IMPL *>(
+-          ref(new DynamicTexture<tag>(&finalDesc, std::move(texture), pDevice, std::move(subresources))));
+-  } else {
+-    texture->rename(texture->allocate(flags));
+-    *ppTexture = reinterpret_cast<typename tag::COM_IMPL *>(
++  texture->rename(std::move(default_allocation));
++  *ppTexture = reinterpret_cast<typename tag::COM_IMPL *>(
+       ref(new DynamicTexture<tag>(&finalDesc, std::move(texture), pDevice, std::move(subresources))));
+-  }
+   return S_OK;
+ }
+ 

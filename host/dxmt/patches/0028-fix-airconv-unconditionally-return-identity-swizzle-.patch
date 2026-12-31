@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Feifan He <feifan@codeweavers.com>
 Date: Mon, 14 Dec 2026 17:52:41 +0800
-Subject: [PATCH 028/128] fix(airconv): unconditionally return identity swizzle
+Subject: [PATCH 028/147] fix(airconv): unconditionally return identity swizzle
  for invalid dxbc component selection mode
 
 Signed-off-by: Feifan He <feifan@codeweavers.com>

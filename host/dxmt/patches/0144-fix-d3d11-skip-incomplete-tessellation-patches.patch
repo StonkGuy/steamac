@@ -1,0 +1,86 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: zhang bo <bobo1146839821@qq.com>
+Date: Thu, 31 Dec 2026 01:37:17 +0100
+Subject: [PATCH 144/147] fix(d3d11): skip incomplete tessellation patches
+
+(cherry picked from commit 3dfb3625fdf93ce354581f0a62037fed2e50996e, without its shader part, which another imported fix covers)
+---
+ src/d3d11/d3d11_context_impl.cpp | 22 ++++++++++++++++++----
+ 1 file changed, 18 insertions(+), 4 deletions(-)
+
+diff --git a/src/d3d11/d3d11_context_impl.cpp b/src/d3d11/d3d11_context_impl.cpp
+index c7e18325a374cd84ce2d4a300e809015e4ad4d62..8407a30ddbd54e045bfa358a37e38d66d6806b76 100644
+--- a/src/d3d11/d3d11_context_impl.cpp
++++ b/src/d3d11/d3d11_context_impl.cpp
+@@ -1759,6 +1759,12 @@ public:
+       UINT NumControlPoint, UINT VertexCountPerInstance, UINT InstanceCount, UINT StartVertexLocation,
+       UINT StartInstanceLocation
+   ) {
++    if (!NumControlPoint)
++      return;
++    const auto PatchCountPerInstance = VertexCountPerInstance / NumControlPoint;
++    if (!PatchCountPerInstance)
++      return;
++
+     auto draw_arguments_offset = PreAllocateArgumentBuffer(sizeof(DXMT_DRAW_ARGUMENTS), 32);
+     auto max_object_threadgroups = max_object_threadgroups_;
+     EmitOP([=](ArgumentEncodingContext &enc) {
+@@ -1772,12 +1778,11 @@ public:
+       draw_argument->InstanceCount = InstanceCount;
+       draw_argument->StartInstance = StartInstanceLocation;
+ 
+-      auto PatchCountPerInstance = VertexCountPerInstance / NumControlPoint;
+       auto PatchPerGroup = 32 / enc.tess_threads_per_patch;
+       auto ThreadsPerPatch = enc.tess_threads_per_patch;
+       auto PatchPerObjectInstance = (PatchCountPerInstance - 1) / PatchPerGroup + 1;
+ 
+-      if (PatchPerObjectInstance * InstanceCount > max_object_threadgroups) {
++      if (uint64_t(PatchPerObjectInstance) * InstanceCount > max_object_threadgroups) {
+         WARN(
+             "Omitted mesh draw (TS) because of too many object threadgroups (", PatchPerObjectInstance, "x",
+             InstanceCount, ")"
+@@ -1802,6 +1807,12 @@ public:
+       UINT NumControlPoint, UINT IndexCountPerInstance, UINT StartIndexLocation, INT BaseVertexLocation,
+       UINT InstanceCount, UINT BaseInstance
+   ) {
++    if (!NumControlPoint)
++      return;
++    const auto PatchCountPerInstance = IndexCountPerInstance / NumControlPoint;
++    if (!PatchCountPerInstance)
++      return;
++
+     auto IndexBufferOffset = state_.InputAssembler.IndexBufferOffset;
+     auto draw_arguments_offset = PreAllocateArgumentBuffer(sizeof(DXMT_DRAW_INDEXED_ARGUMENTS), 32);
+     auto max_object_threadgroups = max_object_threadgroups_;
+@@ -1817,12 +1828,11 @@ public:
+       draw_argument->InstanceCount = InstanceCount;
+       draw_argument->StartInstance = BaseInstance;
+ 
+-      auto PatchCountPerInstance = IndexCountPerInstance / NumControlPoint;
+       auto PatchPerGroup = 32 / enc.tess_threads_per_patch;
+       auto ThreadsPerPatch = enc.tess_threads_per_patch;
+       auto PatchPerObjectInstance = (PatchCountPerInstance - 1) / PatchPerGroup + 1;
+ 
+-      if (PatchPerObjectInstance * InstanceCount > max_object_threadgroups) {
++      if (uint64_t(PatchPerObjectInstance) * InstanceCount > max_object_threadgroups) {
+         WARN(
+             "Omitted mesh draw (TS) because of too many object threadgroups (", PatchPerObjectInstance, "x",
+             InstanceCount, ")"
+@@ -2069,6 +2079,8 @@ public:
+   TessellationDrawIndirect(
+     UINT NumControlPoint, ID3D11Buffer *pBufferForArgs, UINT AlignedByteOffsetForArgs
+   ) {
++    if (!NumControlPoint)
++      return;
+     auto max_object_threadgroups = max_object_threadgroups_;
+     if (auto bindable = GetResourceCommon(pBufferForArgs)) {
+       EmitOP([=, ArgBuffer = bindable->buffer()](ArgumentEncodingContext &enc) {
+@@ -2106,6 +2118,8 @@ public:
+   TessellationDrawIndexedIndirect(
+     UINT NumControlPoint, ID3D11Buffer *pBufferForArgs, UINT AlignedByteOffsetForArgs
+   ) {
++    if (!NumControlPoint)
++      return;
+     auto IndexBufferOffset = state_.InputAssembler.IndexBufferOffset;
+     auto max_object_threadgroups = max_object_threadgroups_;
+ 

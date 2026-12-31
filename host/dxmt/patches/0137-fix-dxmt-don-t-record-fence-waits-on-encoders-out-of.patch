@@ -1,0 +1,62 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Paul Brintet <brintet.paul@gmail.com>
+Date: Thu, 31 Dec 2026 01:37:09 +0100
+Subject: [PATCH 137/147] fix(dxmt): don't record fence waits on encoders out
+ of the fence window
+
+accessExclusiveFragment() and accessExclusivePreRaster() add the previous
+exclusive accessor to the wait set whatever its age, unlike
+accessShared*() and accessExclusive() which only do so when it is less
+than kLane encoders old. A FenceSet stores ids modulo kParityLane (256),
+so a writer older than that sets the bit of an unrelated, more recent
+encoder. This is the usual case for a render target that is written once
+per frame.
+
+The spurious bit is more than a useless wait: it is a "strong" fence, so
+collectAndSimplifyWaits() drops the weak fence of the same lane
+(mergeWithLaneMaskOff). When the bit designates an encoder older than
+that weak fence, the encoder 64 ids back in that lane is no longer
+reachable from the wait set, and a real dependency on it (not recorded
+either, being at the edge of the window) is not synchronized.
+
+Checked with a standalone simulation driving the real tracker with
+random accesses and following the encoded waits transitively
+(60 seeds x 4000 encoders, ~14000 dependencies each): 6 dependencies
+left uncovered before, all at a distance of exactly 64 ids, none after.
+
+No link with the WARNO impostor bug is claimed.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Y37CR8HazCxKFSBhrKzmjY
+
+(cherry picked from commit 0cad3742c59e38383d5b3eb221ae2b15cd56b5af)
+---
+ src/dxmt/dxmt_deptrack.cpp | 8 ++++++--
+ 1 file changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/src/dxmt/dxmt_deptrack.cpp b/src/dxmt/dxmt_deptrack.cpp
+index 7401a41634e3d8e98e6f9c40b921294cffcd8266..ee138ba916f25dc1267be62c8865dedfc7857261 100644
+--- a/src/dxmt/dxmt_deptrack.cpp
++++ b/src/dxmt/dxmt_deptrack.cpp
+@@ -120,7 +120,9 @@ GenericAccessTracker::accessExclusivePreRaster(
+     return;
+   }
+   shared_.enumerate(id, [&](EncoderId id) { wait_fences.set(id); });
+-  if (last_exclusive)
++  // like the other accessors: a fence set can only name the last kParityLane encoders (ids are taken modulo that),
++  // and anything older than kLane is already implied by the weak fences
++  if (id - last_exclusive < kLane)
+     wait_fences.set(last_exclusive);
+ 
+   if (shared_.isLastAccess(id + 1) || shared_.isLastAccess(id)) {
+@@ -218,7 +220,9 @@ GenericAccessTracker::accessExclusiveFragment(
+     return;
+   }
+   shared_.enumerate(id, [&](EncoderId id) { wait_fences.set(id); });
+-  if (last_exclusive)
++  // like the other accessors: a fence set can only name the last kParityLane encoders (ids are taken modulo that),
++  // and anything older than kLane is already implied by the weak fences
++  if (id - last_exclusive < kLane)
+     wait_fences.set(last_exclusive);
+   if (shared_.isLastAccess(id) || shared_.isLastAccess(id - 1)) {
+     if (isSharedPreRaster) {

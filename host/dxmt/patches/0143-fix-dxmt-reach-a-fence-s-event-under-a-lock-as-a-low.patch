@@ -1,0 +1,125 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ngo Quoc Dat <datlechin@gmail.com>
+Date: Thu, 31 Dec 2026 01:37:10 +0100
+Subject: [PATCH 143/147] fix(dxmt): reach a fence's event under a lock, as a
+ lower Signal swaps it
+
+Signed-off-by: Ngo Quoc Dat <datlechin@gmail.com>
+
+(cherry picked from commit 0fa9e59489fc389fb167c3789d16c3675146b70c)
+---
+ src/dxmt/dxmt_fence.cpp | 16 ++++++++++------
+ src/dxmt/dxmt_fence.hpp | 36 ++++++++++++++++++------------------
+ 2 files changed, 28 insertions(+), 24 deletions(-)
+
+diff --git a/src/dxmt/dxmt_fence.cpp b/src/dxmt/dxmt_fence.cpp
+index 37b1e828c064aae01209666ab115735b162bd2e5..9a905ad0d442df0d151f9300ec89305d4a6009fe 100644
+--- a/src/dxmt/dxmt_fence.cpp
++++ b/src/dxmt/dxmt_fence.cpp
+@@ -32,13 +32,17 @@ Fence::decRef() {
+     delete this;
+ };
+ 
+-Fence::Fence(WMT::Device device) : device_(device) {
+-  reset();
+-}
++Fence::Fence(WMT::Device device) : device_(device), event_(device.newSharedEvent()) {}
+ 
+-void
+-Fence::reset() {
+-  this->event_ = device_.newSharedEvent();
++// Under mutex_: false when `value` is the one last signaled.
++bool
++Fence::advance(uint64_t value) {
++  if (value == last_signaled_)
++    return false;
++  if (value < last_signaled_)
++    event_ = device_.newSharedEvent();
++  last_signaled_ = value;
++  return true;
+ }
+ 
+ EventListener::EventListener() :
+diff --git a/src/dxmt/dxmt_fence.hpp b/src/dxmt/dxmt_fence.hpp
+index 652b202c6f5bad5232005653352b88071c1d7a19..12bc640525aaa9c88d44827122cee4510c14659a 100644
+--- a/src/dxmt/dxmt_fence.hpp
++++ b/src/dxmt/dxmt_fence.hpp
+@@ -22,60 +22,60 @@
+ #include "thread.hpp"
+ #include <atomic>
+ #include <cstdint>
++#include <mutex>
+ 
+ namespace dxmt {
+ 
++// Signal with a value below the last one swaps in a new event, as a Metal
++// shared event only counts up, so every use of the event goes through
++// mutex_ or a ref taken under it.
+ class Fence {
+ public:
+   void incRef();
+   void decRef();
+ 
+-  WMT::SharedEvent
++  WMT::Reference<WMT::SharedEvent>
+   sharedEvent() const {
++    std::lock_guard<dxmt::mutex> lock(mutex_);
+     return event_;
+   }
+ 
+   uint64_t
+   completedValue() {
+-    return event_.signaledValue();
++    return sharedEvent().signaledValue();
+   }
+ 
+   void
+   signal(uint64_t value) {
+-    if (value < last_signaled_)
+-      reset();
+-    else if (value == last_signaled_)
+-      return;
+-    event_.signalValue(value);
+-    last_signaled_ = value;
++    std::lock_guard<dxmt::mutex> lock(mutex_);
++    if (advance(value))
++      event_.signalValue(value);
+   };
+ 
+   void
+   signal(WMT::CommandBuffer cmdbuf, uint64_t value) {
+-    if (value < last_signaled_)
+-      reset();
+-    else if (value == last_signaled_)
+-      return;
+-    cmdbuf.encodeSignalEvent(event_, value);
+-    last_signaled_ = value;
++    std::lock_guard<dxmt::mutex> lock(mutex_);
++    if (advance(value))
++      cmdbuf.encodeSignalEvent(event_, value);
+   }
+ 
+   void
+   wait(uint64_t value, uint64_t timeout = ~0ULL) {
+-    event_.waitUntilSignaledValue(value, timeout);
++    sharedEvent().waitUntilSignaledValue(value, timeout);
+   }
+ 
+   void
+   wait(WMT::CommandBuffer cmdbuf, uint64_t value) {
+-    cmdbuf.encodeWaitForEvent(event_, value);
++    cmdbuf.encodeWaitForEvent(sharedEvent(), value);
+   }
+ 
+-  void reset();
+-
+   Fence(WMT::Device device);
+ 
+ private:
++  bool advance(uint64_t value);
++
+   WMT::Device device_;
++  mutable dxmt::mutex mutex_;
+   WMT::Reference<WMT::SharedEvent> event_;
+   uint64_t last_signaled_ = 0;
+   std::atomic<uint32_t> refcount_ = {0u};

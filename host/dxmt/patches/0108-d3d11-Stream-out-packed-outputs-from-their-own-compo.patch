@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Alexander=20Thei=C3=9Fen?= <alex@theissen.io>
 Date: Thu, 12 Nov 2026 00:41:21 +0400
-Subject: [PATCH 108/128] d3d11: Stream out packed outputs from their own
+Subject: [PATCH 108/147] d3d11: Stream out packed outputs from their own
  components.
 
 A stream output entry's StartComponent counts from the first component

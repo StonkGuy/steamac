@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Alexander=20Thei=C3=9Fen?= <alex@theissen.io>
 Date: Thu, 12 Nov 2026 23:38:19 +0400
-Subject: [PATCH 109/128] d3d11: Release the device after destroying a deferred
+Subject: [PATCH 109/147] d3d11: Release the device after destroying a deferred
  context.
 
 MTLD3D11DeferredContext::Release dropped its device reference before it

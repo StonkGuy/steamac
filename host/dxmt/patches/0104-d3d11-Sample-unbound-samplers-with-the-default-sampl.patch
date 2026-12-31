@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Alexander=20Thei=C3=9Fen?= <alex@theissen.io>
 Date: Fri, 23 Oct 2026 11:22:31 +0800
-Subject: [PATCH 104/128] d3d11: Sample unbound samplers with the default
+Subject: [PATCH 104/147] d3d11: Sample unbound samplers with the default
  sampler state.
 
 A shader that samples through a sampler slot with nothing bound gets

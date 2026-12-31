@@ -1,0 +1,86 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Jan=20Drl=C3=BD?= <jd@jandrly.cz>
+Date: Mon, 14 Dec 2026 05:52:08 +0100
+Subject: [PATCH 130/147] Airconv: Preserve packed variants on self-assignment
+ and free replaced storage
+
+I reproduced a bad tag on self-copy, leaked allocations on overwrite and a null source on empty copy. I copy before releasing the destination and terminate on allocation failure in this exception-free build. I checked the list under sanitizers without changing shader generation.
+
+Written by an AI agent.
+
+(cherry picked from commit 84e1d5d511a0c3e167a0450a98f760d0ad7fa384)
+---
+ src/airconv/packed_variant_list.hpp    | 17 ++++++++++---
+ tests/gw2/packed_variant_list_test.cpp | 34 ++++++++++++++++++++++++++
+ 2 files changed, 48 insertions(+), 3 deletions(-)
+ create mode 100644 tests/gw2/packed_variant_list_test.cpp
+
+diff --git a/src/airconv/packed_variant_list.hpp b/src/airconv/packed_variant_list.hpp
+index 4b2a17c7d29041760a62579f719d26c2408f3a3d..68f3e1465f9f0d9fb765128e1c83987dee835208 100644
+--- a/src/airconv/packed_variant_list.hpp
++++ b/src/airconv/packed_variant_list.hpp
+@@ -92,10 +92,21 @@ public:
+ 
+   PackedVariantList(const PackedVariantList &) = delete;
+   PackedVariantList &operator=(const PackedVariantList &copy) {
+-    data = static_cast<std::byte *>(std::malloc(copy.capacity));
+-    capacity = copy.capacity;
++    // gw2 (#191): preserve the source on self-assignment and release the old storage
++    if (this == &copy)
++      return *this;
++
++    std::byte *new_data = nullptr;
++    if (copy.size) {
++      new_data = static_cast<std::byte *>(std::malloc(copy.capacity));
++      if (!new_data)
++        std::terminate();
++      std::memcpy(new_data, copy.data, copy.size);
++    }
++    std::free(data);
++    data = new_data;
++    capacity = new_data ? copy.capacity : 0;
+     size = copy.size;
+-    std::memcpy(data, copy.data, size);
+     return *this;
+   };
+ 
+diff --git a/tests/gw2/packed_variant_list_test.cpp b/tests/gw2/packed_variant_list_test.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..3d1c363f1e53de08151cd7e02d7fa37a38df66ed
+--- /dev/null
++++ b/tests/gw2/packed_variant_list_test.cpp
+@@ -0,0 +1,34 @@
++// gw2-test: pure
++// gw2-build: clang++ -std=c++20 -fno-exceptions -Isrc/airconv tests/gw2/packed_variant_list_test.cpp -o $OUT
++
++#include <cassert>
++#include <cstdint>
++#include <cstdlib>
++#include "packed_variant_list.hpp"
++
++using List = dxmt::PackedVariantList<uint32_t, uint64_t>;
++
++int
++main() {
++  List target;
++  target.push_back(1u);
++  {
++    List source;
++    source.push_back(42u);
++    source.push_back(uint64_t{1} << 40);
++    target = source;
++  }
++  const auto &alias = target;
++  target = alias;
++  unsigned count = 0;
++  target.for_each([&](auto value) {
++    assert(value == (count == 0 ? 42u : uint64_t{1} << 40));
++    ++count;
++  });
++  assert(count == 2);
++
++  target = List{};
++  assert(!target.any([](auto) { return true; }));
++  target.push_back(9u);
++  assert(target.any([](auto value) { return value == 9; }));
++}

@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Alexander=20Thei=C3=9Fen?= <alex@theissen.io>
 Date: Fri, 23 Oct 2026 10:49:58 +0800
-Subject: [PATCH 101/128] d3d11: Allow staging textures of D24_UNORM_S8_UINT
+Subject: [PATCH 101/147] d3d11: Allow staging textures of D24_UNORM_S8_UINT
  and D32_FLOAT_S8X24_UINT.
 
 Metal has no D24S8 format, so both are Depth32Float_Stencil8 textures,
