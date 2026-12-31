@@ -26,10 +26,15 @@ enum StallSelfTest {
     static func run(_ o: Options) -> Never {
         if let error = StallThreadDiagnostics.selfCheck() { fatal(error) }
         log("stall selftest: PASS bounded host thread snapshot includes named waiting worker")
+        if let error = MainThreadWatchdog.selfCheck() { fatal(error) }
+        log("stall selftest: PASS blocked main thread is logged with its stack")
         // A poll observes hb=1 before host paging delays persistence/UI work by 5 s.
         // Re-reading the clock inside evaluate used to report hb=6 against that hb=1 row.
         guard !StallMonitor.heartbeatTimedOut(at: 101, lastAlive: 100, observationStarted: 1, lastPoll: 101),
               !StallMonitor.heartbeatTimedOut(at: 106.1, lastAlive: 100, observationStarted: 1, lastPoll: 101),
+              !StallMonitor.heartbeatTimedOut(at: 105.24, lastAlive: 100, observationStarted: 1, lastPoll: 100.75),
+              !StallMonitor.heartbeatTimedOut(at: 105.49, lastAlive: 100, observationStarted: 105.24, lastPoll: 105.49),
+              StallMonitor.heartbeatTimedOut(at: 110.49, lastAlive: 100, observationStarted: 105.24, lastPoll: 110.24),
               !StallMonitor.heartbeatTimedOut(at: 106.1, lastAlive: 100, observationStarted: 106.1, lastPoll: 106.1),
               StallMonitor.heartbeatTimedOut(at: 112, lastAlive: 100, observationStarted: 106.1, lastPoll: 112),
               !StallMonitor.heartbeatTimedOut(at: 112, lastAlive: 0, observationStarted: 1, lastPoll: 112) else {
@@ -125,6 +130,24 @@ enum StallSelfTest {
             return view.currentDetail.range(of: pattern, options: .regularExpression) != nil
                 ? nil : "detail \"\(view.currentDetail)\" does not match \"\(detail)\""
         }
+        func expectReportLink(_ view: OverlayCardView) -> String? {
+            let card = view.cardFrame, link = view.linkFrame
+            guard view.shown, !link.isEmpty, card.contains(link) else { return "Report… link missing: \(link) in \(card)" }
+            let action = view.convert(NSPoint(x: link.midX, y: link.midY), to: view.superview)
+            let padding = view.convert(NSPoint(x: card.minX + 4, y: card.midY), to: view.superview)
+            guard view.hitTest(action) === view else { return "Report… link cannot be clicked" }
+            return view.hitTest(padding) == nil ? nil : "card intercepted a click outside the link"
+        }
+        func showClosedNotice() {
+            wc.noticeView.show(symbol: "questionmark.circle.fill", tint: 0x66c0f4, title: "Half Sword closed",
+                               detail: "Did it close by itself? Report it with the logs of this session.",
+                               link: "Report…", duration: 30) {}
+        }
+        let gameTitle = "Half Sword"
+        let lowMemory = String(localized: "Your Mac is low on memory")
+        func showEngineNotice() {
+            wc.noticeView.showGameEngine(appid: 4242, title: gameTitle, path: .vulkan, driver: .moltenvk)
+        }
         let steps: [Step] = [
             Step(name: "01-boot-overlay-gpu-idle", action: {}, wait: 3.0) {
                 wc.overlay.shown ? expectHidden("boot overlay up, GPU idle 3 s") : "boot overlay should be shown"
@@ -142,7 +165,7 @@ enum StallSelfTest {
             },
             Step(name: "05-game-idle-2.5s-shown", action: {}, wait: 1.0) {
                 expectShown(title: working, detail: workingDetail)
-                    ?? (view.reportLinkFrame.isEmpty ? nil : "Report… link shown while the guest is alive")
+                    ?? (view.linkFrame.isEmpty ? nil : "Report… link shown while the guest is alive")
             },
             Step(name: "06-resized", action: { wc.window.setContentSize(NSSize(width: 1000, height: 700)) }, wait: 0.6) {
                 let card = view.cardFrame, b = view.bounds
@@ -199,8 +222,7 @@ enum StallSelfTest {
             Step(name: "11-steam-ui-not-responding", action: {}, wait: 3.0) {
                 expectShown(title: String(localized: "SteamOS is not responding…"),
                             detail: String(localized: "waiting (\(sampleSeconds) s)"))
-                    ?? (view.cardFrame.contains(view.reportLinkFrame) && !view.reportLinkFrame.isEmpty
-                        ? nil : "Report… link missing on the not-responding card: \(view.reportLinkFrame) in \(view.cardFrame)")
+                    ?? expectReportLink(view)
                     ?? (stallDiagnostic.map {
                         $0.idle >= StallMonitor.idleThreshold && $0.heartbeatAge > StallMonitor.heartbeatTimeout
                             && $0.history.contains("GPU activity samples")
@@ -209,6 +231,8 @@ enum StallSelfTest {
                             && $0.history.contains(" window=") && !$0.history.contains("window=detached")
                             && $0.memoryHistory.contains("VM memory snapshots")
                             && $0.memoryHistory.contains("malloc-in-use=")
+                            && $0.memoryHistory.contains("graphics-compressed=")
+                            && $0.memoryHistory.contains("vm-regions=")
                             && $0.memoryHistory.contains("malloc-allocated=")
                             && $0.memoryHistory.contains("host-pressure=")
                             && $0.memoryHistory.contains("host-swap-used=")
@@ -237,42 +261,59 @@ enum StallSelfTest {
             Step(name: "14-setting-on", action: { monitor.enabled = true }, wait: 2.6) {
                 expectShown(title: working, detail: workingDetail)
             },
-            // The notice card (main.swift): a game closed, with Report…; low memory, without a link.
+            // The notice card (main.swift): game closed, low memory and the actual graphics engine.
             Step(name: "14a-notice-game-closed", action: {
-                wc.noticeView.show(symbol: "questionmark.circle.fill", tint: 0x66c0f4, title: "Half Sword closed",
-                                   detail: "Did it close by itself? Report it with the logs of this session.",
-                                   link: "Report…", duration: 30) {}
+                showClosedNotice()
+                showEngineNotice()
             }, wait: 0.6) {
-                wc.noticeView.shown && !wc.noticeView.linkFrame.isEmpty ? nil : "notice with a Report… link should be shown"
+                expectReportLink(wc.noticeView)
             },
             Step(name: "14b-notice-low-memory", action: {
-                wc.noticeView.show(symbol: "memorychip.fill", tint: 0xf0a030, title: "Your Mac is low on memory",
-                                   detail: "Half Sword may stutter or close. Quit other apps to free memory.", duration: 30)
+                wc.noticeView.show(symbol: "memorychip.fill", tint: 0xf0a030, title: lowMemory,
+                                   detail: String(localized: "\(gameTitle) may stutter or close. Quit other apps to free memory."),
+                                   duration: 30)
+                showEngineNotice()
             }, wait: 0.6) {
-                wc.noticeView.shown && wc.noticeView.linkFrame.isEmpty ? nil : "low-memory notice (no link) should replace it"
+                let notice = wc.noticeView
+                return notice.shown && notice.linkFrame.isEmpty && notice.currentTitle == lowMemory
+                    ? nil : "the engine notice must not replace the memory warning"
             },
-            Step(name: "14c-notice-hidden", action: { wc.noticeView.hide() }, wait: 0.6) {
+            Step(name: "14c-notice-during-fade", action: {
+                wc.noticeView.hide()
+                showClosedNotice()
+            }, wait: 0.6) {
+                expectReportLink(wc.noticeView) ?? expectShown(title: working, detail: workingDetail)
+            },
+            Step(name: "14d-notice-hidden", action: { wc.noticeView.hide() }, wait: 0.6) {
                 wc.noticeView.isIdle ? nil : "notice should be hidden and idle"
             },
-            Step(name: "15-shutdown", action: { guest("shutdown poweroff\n") }, wait: 0.6) {
-                wc.overlay.shown && progress.state.phase == .shutdown(reboot: false)
+            Step(name: "14e-notice-engine", action: showEngineNotice, wait: 0.6) {
+                let notice = wc.noticeView
+                return notice.shown && notice.linkFrame.isEmpty && notice.currentTitle == gameTitle
+                    && notice.currentDetail.contains("MoltenVK") ? nil : "expected the game's title and the booted Vulkan driver"
+            },
+            Step(name: "15-shutdown", action: {
+                wc.noticeView.hideGameEngine(appid: 4242)
+                guest("shutdown poweroff\n")
+            }, wait: 0.6) {
+                guard wc.noticeView.isIdle else { return "the finished game's engine notice should be gone" }
+                return wc.overlay.shown && progress.state.phase == .shutdown(reboot: false)
                     ? expectHidden("shutdown overlay") : "shutdown overlay should be shown"
             },
         ]
 
         let driver = Thread {
             // Guest picture behind the indicator (quadrants), through the real display vtable.
-            let cb = display.makeCBackend()
-            var inst: UnsafeMutableRawPointer?
-            _ = cb.create!(&inst, cb.create_userdata, nil)
-            let fb = cb.vtable.basic_framebuffer
-            let fmt = UInt32(KRUN_DISPLAY_FORMAT_B8G8R8X8_UNORM)
-            _ = fb.configure_scanout!(inst, 0, UInt32(W), UInt32(H), UInt32(W), UInt32(H), fmt)
-            var ptr: UnsafeMutablePointer<UInt8>?
-            var size = 0
-            let id = fb.alloc_frame!(inst, 0, &ptr, &size)
-            SelfTest.fill(ptr!, width: W, height: H, format: fmt, square: true)
-            _ = fb.present_frame!(inst, 0, UInt32(id), nil)
+            let ctx = display.makeKrunContext()!
+            defer { krun_display_context_destroy(ctx) }
+            let fmt = UInt32(KRUN_RESOURCE_FORMAT_B_G_R_X)
+            _ = krun_display_context_configure_scanout_frame(ctx, 0, UInt32(W), UInt32(H), fmt, nil)
+            var id: UInt32 = 0
+            _ = krun_display_context_alloc_frame(ctx, 0, &id, nil)
+            var frame = KrunBytesMut()
+            _ = krun_display_context_frame_buffer(ctx, id, &frame, nil)
+            SelfTest.fill(frame.data!, width: W, height: H, format: fmt, square: true)
+            _ = krun_display_context_present_frame(ctx, 0, id, nil, nil)
 
             var failures: [String] = []
             for step in steps {

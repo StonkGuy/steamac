@@ -1,0 +1,38 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Alexander=20Thei=C3=9Fen?= <alex@theissen.io>
+Date: Thu, 12 Nov 2026 00:41:21 +0400
+Subject: [PATCH 108/147] d3d11: Stream out packed outputs from their own
+ components.
+
+A stream output entry's StartComponent counts from the first component
+of the output it names. ExtractMTLStreamOutputElements counted it from
+the first component of the register, so an output the signature packs
+behind another one in the same register, such as a float in .z after a
+float2 in .xy, streamed out the components of the other output. Start
+at the lowest bit of the output's mask, as wined3d's
+shader_get_stream_output_register_info does.
+
+(cherry picked from commit c1590de0363e753c00122a3931d068cff7aba0f3)
+---
+ src/d3d11/d3d11_input_layout.cpp | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/src/d3d11/d3d11_input_layout.cpp b/src/d3d11/d3d11_input_layout.cpp
+index 86e1f23f80f527800cb048fadca699efe245d596..bb879608893f003b4b973bdaac516d4723eadc75 100644
+--- a/src/d3d11/d3d11_input_layout.cpp
++++ b/src/d3d11/d3d11_input_layout.cpp
+@@ -237,10 +237,13 @@ HRESULT ExtractMTLStreamOutputElements(
+       return E_INVALIDARG;
+     }
+     auto reg_id = pDesc->Register;
++    // StartComponent counts from the first component of the output, which
++    // shares its register with others when the signature packs them
++    uint32_t first_component = (pDesc->Mask & 0xf) ? __builtin_ctz(pDesc->Mask & 0xf) : 0;
+     for (unsigned i = 0; i < entry.ComponentCount; i++) {
+       auto offset = offsets[entry.OutputSlot];
+       offsets[entry.OutputSlot] += sizeof(float);
+-      auto component = entry.StartComponent + i;
++      auto component = first_component + entry.StartComponent + i;
+       pStreamOut[element_count++] = {.Register = reg_id,
+                                      .Component = component,
+                                      .OutputSlot = entry.OutputSlot,

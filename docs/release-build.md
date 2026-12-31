@@ -44,10 +44,11 @@ built in arm64 Linux containers. The build is therefore split over two kinds of 
 
 | job | runner | steps (the scripts `./build.sh` runs) |
 |---|---|---|
-| `dxmt` | `macos-26`, Xcode 26.6 | `host/dxmt/build.sh fetch llvm native host pe` |
+| `sysroot` | `ubuntu-24.04-arm` | `aarch64_sysroot` of `guest/neptune/toolchains.sh`: the Debian arm64 sysroot, exported from a container |
+| `dxmt` | `macos-26`, Xcode 26.6 | `host/dxmt/build.sh fetch llvm native host pe`, `guest/neptune/build.sh` (its pinned LLVM-MinGW runs on macOS; it takes the sysroot of the job before) |
 | `guest` | `ubuntu-24.04-arm` | `guest/kernel/build.sh`, `scripts/build-image.sh builder rootfs`, `guest/mesa/build.sh`, `scripts/build-image.sh initramfs` |
-| `layer` | `ubuntu-24.04-arm` | `host/dxmt/build.sh fetch client payload`, `scripts/build-image.sh builder layer`, `scripts/guest-toolchain.sh` |
-| `app` | `macos-26`, Xcode 26.6 | `./build.sh host` (MoltenVK, KosmicKrisp, libepoxy, virglrenderer, libkrun, launcher, `bundle.sh`), launcher self-tests, `DIST_SIGN=adhoc host/launcher/dist.sh`, `scripts/test/dist-verify.sh --receipts` |
+| `layer` | `ubuntu-24.04-arm` | `host/dxmt/build.sh fetch client payload`, `scripts/build-image.sh builder layer` |
+| `app` | `macos-26`, Xcode 26.6 | `./build.sh host` (MoltenVK, KosmicKrisp, libepoxy, virglrenderer with the D3DMetal worker and adapter, libkrun, shader store, launcher, `bundle.sh`), launcher self-tests, `DIST_SIGN=adhoc host/launcher/dist.sh`, `scripts/test/dist-verify.sh --receipts` |
 | `release` | `ubuntu-24.04` | `gh release upload` |
 
 The x86 Mesa build and the DXMT guest client run in `linux/amd64` containers under QEMU user emulation on the
@@ -77,16 +78,16 @@ REPRO_DRIVER=kosmickrisp host/moltenvk/repro/run.sh /tmp/fw/libvulkan_kosmickris
 
 ## Why the guest images can move between machines
 
-The guest receipts (`scripts/guest-artifacts.py`, `work/out/*.inputs.json`) record a hash of the selected
-source files and a hash of the output bytes. Neither contains a path or a machine name. The `app` job unpacks
-the images built by `guest`/`layer` into its own checkout of the same commit. `bundle.sh` and `dist.sh` then check
+The receipts (`scripts/guest-artifacts.py`, `work/out/*.inputs.json`) record a hash of the selected
+source files and a hash of the output bytes. Neither contains a path or a machine name. Each part
+travels with its receipt, and the job that takes it checks both. The `app` job unpacks
+the images built by `guest`/`layer` and `libwmtr_host.dylib` into its own checkout of the same commit. `bundle.sh` and `dist.sh` then check
 the receipts against that checkout's sources and the unpacked bytes, as on a single machine. A changed source
 file or a changed byte on the way fails the build there.
 
-Two facts that `host/launcher/licenses.sh` reads from the build containers (the guest Rust version and the
-builder image's busybox-static version and copyright) are written by `scripts/guest-toolchain.sh` on the
-Linux runner. They travel with the images (`work/out/guest-toolchain.json`). `licenses.sh` reads that record only
-on a host without Docker, and only if it names the same pinned images as `scripts/config.env`.
+The guest Rust version and the initramfs' busybox-static version and copyright, which `host/launcher/licenses.sh`
+needs, are files next to the images (`steamac-layer.img.rustc-version`, `initramfs.cpio.gz.busybox-*`); the receipts
+cover them.
 
 ## Caches
 
@@ -99,9 +100,10 @@ needed only to verify Mesa) is not cached.
 
 A tag older than the workflow is built by running the workflow from `main` with `ref` set to the tag. The
 packaging scripts and the one test the tag lacks or has in an older form (`PACKAGING` in the workflow: `dist.sh`,
-`licenses.sh`, `host/dxmt/build.sh`, `guest-toolchain.sh`, `dist-verify.sh`, `wmtr/tests/wmtr_loopback.m`) are
-taken from the workflow's commit, and the log names each one. None of them is an input of a guest receipt or part
-of the app's code.
+`licenses.sh`, `host/dxmt/build.sh`, `host/moltenvk/build.sh`, `dist-verify.sh`, `wmtr/tests/wmtr_loopback.m`) are
+taken from the workflow's commit, and the log names each one. None of them is part of the app's code. Tags before
+v1.14 lack the receipts and the Neptune client this workflow hands from job to job: build them with their own
+workflow (Run workflow > Use workflow from: the tag).
 
 ## Ad hoc signature
 

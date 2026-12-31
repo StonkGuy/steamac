@@ -1,0 +1,45 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Alexander=20Thei=C3=9Fen?= <alex@theissen.io>
+Date: Thu, 24 Dec 2026 05:41:21 -0600
+Subject: [PATCH 116/147] dxmt: Release the view and the window after reading a
+ layer's EDR values.
+
+_MetalLayer_getEDRValue() gets the layer's view and its window, which
+are autoreleased. It runs on the application's thread, which has no
+autorelease pool, so both stayed until the thread ended, and with them
+the layer and a drawable of the swap chain's size. An application that
+creates its swap chain again, for another resolution, or that opens and
+closes windows, grew by about 4 MB for each swap chain of 1024x1024.
+
+Give the function a pool.
+
+From the 50th to the 150th such swap chain, three runs each, the memory
+grew by 410 MB before and by at most 19 MB now.
+
+(cherry picked from commit 02641d88831fc19066e2303e84d09eb054af0fda)
+---
+ src/winemetal/unix/winemetal_unix.c | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/src/winemetal/unix/winemetal_unix.c b/src/winemetal/unix/winemetal_unix.c
+index aa5e7731b499c19119327ccff1643a73b864f904..213aaa7a1b994e43ef1b0f33c3ce128c429cf9eb 100644
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -3337,6 +3337,9 @@ _MetalLayer_getEDRValue(void *obj) {
+   value->maximum_edr_color_component_value = 1.0;
+   value->maximum_potential_edr_color_component_value = 1.0;
+ 
++  /* The application's thread calls this and has no pool: the view and the
++     window, which the getters autorelease, would live as long as the thread. */
++  @autoreleasepool {
+   if (![layer.delegate isKindOfClass:NSView.class])
+     return STATUS_SUCCESS;
+ 
+@@ -3352,6 +3355,7 @@ _MetalLayer_getEDRValue(void *obj) {
+   value->maximum_edr_color_component_value =
+       layer.wantsExtendedDynamicRangeContent ? screen.maximumExtendedDynamicRangeColorComponentValue : 1.0;
+   value->maximum_potential_edr_color_component_value = screen.maximumPotentialExtendedDynamicRangeColorComponentValue;
++  }
+ 
+   return STATUS_SUCCESS;
+ }

@@ -1,0 +1,22 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 01:39:31 +0100
+Subject: [PATCH 147/147] STEAMAC-README: row 28
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ STEAMAC-README.md | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/STEAMAC-README.md b/STEAMAC-README.md
+index b1595f6503a80e907897a410358244de8a9883f5..69efd32ac41adad739dea09b29c3ac257065b03c 100644
+--- a/STEAMAC-README.md
++++ b/STEAMAC-README.md
+@@ -56,6 +56,7 @@ original author and names its source commit; a follow-up commit of ours adapts i
+ | 25 | d3d11: a stalled event query commits its own chunk once | StonkGuy | problem described in Orbiters-cc/dxmt ed73857, own implementation | a poll with `DONOTFLUSH` no longer splits the frame at every look, PERF |
+ | 26 | 29 Direct3D 11 fixes (`-x` names each source commit) | athei | athei/dxmt `macos-patched` | crashes and use after free (device and deferred context teardown, keyed mutex events, staging renames, open queries of a command list), leaks (shared textures, D3D10 views, EDR reads), calls that Metal aborts on (3D depth textures, sRGB copies, clear depth), resolve/clear/strip-adjacency correctness; found with Wine's d3d11 tests. Fork revision 5 |
+ | 27 | six fixes from other forks (`-x` names each source commit) | athei, osy, Jan Drlý, Feifan He, Gigi, ProbabilityEngineer | athei/dxmt, jdrly/dxmt, g-cqd/dxmt, ProbabilityEngineer/dxmt, 3Shain/dxmt 0df8610 | a device released right after its creation could hang on its listener thread; geometry-shader draws without an index buffer crashed the converter; render target views of buffers (Frostbite) no longer fail; no draw with a failed internal pipeline; shader variant lists and idle MetalFX scalers are freed. Fork revision 6 |
++| 28 | thirteen more fixes from other forks (each commit names its source) | Nick Kennedy, Paul Brintet, Firas Dweik, John Chen, Ngo Quoc Dat, zhang bo, Alexander Theißen, recelilious | as named in the commits | a keyed mutex acquire with a timeout failed at once instead of waiting; a render target written once per frame could wait for the wrong encoder; an update after a replayed command list could overwrite data still in use; geometry and tessellation pipelines follow the index format; draws with less than a patch are skipped; send rights, fence event and swap chain lifetimes |
+ 
+ PERF rows: kept or dropped on the measurement in "Performance" below.
+ 

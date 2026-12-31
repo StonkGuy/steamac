@@ -28,7 +28,7 @@ issue forms ask for:
 
 - the Report ID, if you sent a report;
 - the launcher version and your Mac (chip, RAM, macOS version);
-- the Vulkan driver (KosmicKrisp or MoltenVK) and, for games, the graphics path (Vulkan or DXMT);
+- the Vulkan driver (KosmicKrisp or MoltenVK) and, for games, the graphics path (Vulkan, DXMT or GPTK);
 - what you did, what you expected and what happened;
 - the game's name and Steam App ID, if a game is involved.
 
@@ -92,8 +92,8 @@ Homebrew, rustup and OrbStack (or Docker with arm64 and privileged containers). 
 
 ```sh
 ./build.sh          # everything: host stack, guest kernel, Mesa, disk image
-./build.sh host     # only the macOS side: MoltenVK, KosmicKrisp, libepoxy, virglrenderer, libkrun, launcher
-./build.sh guest    # only the guest side: kernel, rootfs, Mesa, initramfs, layer, disk
+./build.sh host     # macOS: Vulkan drivers, libepoxy, virglrenderer, D3DMetal adapter, libkrun, launcher
+./build.sh guest    # guest: kernel, rootfs, Mesa, Neptune, initramfs, layer, disk
 ./build.sh dxmt     # DXMT host executor and guest payload (needs Rosetta and linux/amd64 Docker)
 ./run.sh            # SteamOS in a window; extra arguments go to work/out/steamac-vm
 ```
@@ -101,6 +101,8 @@ Homebrew, rustup and OrbStack (or Docker with arm64 and privileged containers). 
 Everything is built into `work/`, which git ignores. Each step is idempotent and can be re-run on its
 own. Details, including how to rebuild single guest artifacts, are in
 [Building from source](manual/building.md).
+The standard build includes the open-source GPTK integration. Apple's `D3DMetal.framework` and
+Rosetta are only needed to [run games with GPTK](manual/settings.md#gptk), not to build the app.
 
 ### Working on the launcher
 
@@ -124,6 +126,29 @@ The dev binary `work/out/steamac-vm` sends crash reports tagged `environment=dev
 `--no-crash-reports` (or set `STEAMAC_SENTRY=0`) when you do not want them. It uploads no game
 statistics unless `STEAMAC_GAME_STATS_URL` is set and does not check for updates at startup. All options:
 `work/out/steamac-vm --help`.
+
+### Several worktrees
+
+`work/` of one checkout holds hours of builds and tens of GB, and it holds absolute paths (meson and cargo
+build directories, venvs, `prefix=` in `work/out/host/lib/pkgconfig`): a copied or moved tree builds from,
+and installs into, the old one. Worktrees for parallel tasks therefore come from a pool and go back to it,
+always from the main checkout:
+
+```sh
+python3 -B scripts/worktree/clone_worktree.py <branch> [--base <revision>]   # prints the worktree path
+python3 -B scripts/worktree/release_worktree.py <path or branch> [--discard]  # when the task is done
+python3 -B scripts/worktree/release_worktree.py --list                         # free slots
+```
+
+`clone_worktree.py` takes the free worktree whose commit is closest to the branch and switches it in
+place, rewriting only the files that differ, so its `work/` builds stay incremental. With an empty pool it
+checks out `<main checkout>-wt/slot-N` and clones `work/cache` and the upstream sources `work/build/*/src`
+from the main checkout copy-on-write. `release_worktree.py` refuses a worktree with uncommitted changes or
+one a process still uses (a VM booted from its disk, a build, a shell inside it), detaches HEAD, deletes the
+branch if `main` contains it and marks the worktree free; nothing is moved or deleted. Do not
+`git worktree remove`, `rm -rf` or move a worktree; `--drop <slot|all>` deletes free slots when disk space
+is needed. A new worktree has no `work/out/steamos.img`; a test that boots the VM clones one with
+`cp -c <main checkout>/work/out/steamos.img work/out/`, and the clone stays with the worktree.
 
 ## Test
 
@@ -160,7 +185,9 @@ or `bash scripts/test/steam-gfx-path.sh`. `scripts/test/shrink-home.py` covers `
 `provision-test-disk.sh`) need Docker or a throwaway VM; the header of each script says how to run it.
 
 **Graphics stack.** Patch series keep their tests next to them (`host/libkrun/test/`,
-`host/kosmickrisp/test/`, `host/moltenvk/repro/`). Say which games you ran, on which Mac and driver.
+`host/kosmickrisp/test/`, `host/moltenvk/repro/`). For failures that span the guest and host,
+see [how to run and contribute regression tests](tests/README.md).
+Say which games you ran, on which Mac and driver.
 
 **Website.** Serve `docs/` locally (`python3 -m http.server -d docs 8000`) and check the page in all four
 languages. **Statistics service:** `cd services/game-stats && npm install && npm test`.
@@ -176,6 +203,7 @@ languages. **Statistics service:** `cd services/game-stats && npm install && npm
 | `host/dxmt/`, `wmtr/` | Direct3D 11 straight to Metal (experimental) |
 | `guest/` | Guest kernel, Mesa, initramfs and the read-only layer over SteamOS |
 | `scripts/` | Disk image build and test scripts (`scripts/test/`) |
+| `tests/` | Cross-component regression tests and [contributor guide](tests/README.md) |
 | `services/game-stats/` | The public game statistics API |
 | `docs/` | The website (GitHub Pages) |
 | `manual/` | The user and developer manual |

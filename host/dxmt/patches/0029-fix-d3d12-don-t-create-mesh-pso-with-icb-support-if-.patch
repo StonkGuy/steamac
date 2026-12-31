@@ -1,0 +1,25 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Feifan He <feifan@codeweavers.com>
+Date: Mon, 14 Dec 2026 17:56:18 +0800
+Subject: [PATCH 029/147] fix(d3d12): don't create mesh pso with icb support if
+ the device doesn't support it
+
+Signed-off-by: Feifan He <feifan@codeweavers.com>
+---
+ src/d3d12/d3d12_pipeline_graphics.cpp | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/src/d3d12/d3d12_pipeline_graphics.cpp b/src/d3d12/d3d12_pipeline_graphics.cpp
+index 7a7c95678c1aef8bbed596d56ed2207c68d85ae6..41ad598f97edde149aa873deee3c1b579ecc5f33 100644
+--- a/src/d3d12/d3d12_pipeline_graphics.cpp
++++ b/src/d3d12/d3d12_pipeline_graphics.cpp
+@@ -367,7 +367,8 @@ public:
+     }
+ 
+     info.raster_sample_count = pDesc->SampleDesc.Count;
+-    info.support_indirect_command_buffers = true;
++    info.support_indirect_command_buffers =
++        std::is_same_v<RenderPipelineInfo, WMTMeshRenderPipelineInfo> ? device_->mesh_icb_supported : true;
+ 
+     info.alpha_to_coverage_enabled = pDesc->BlendState.AlphaToCoverageEnable && !ref_ps.PixelShader.HasCoverageOutput;
+ 

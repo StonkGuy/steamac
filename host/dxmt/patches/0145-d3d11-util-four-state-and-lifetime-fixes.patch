@@ -1,0 +1,87 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 01:39:15 +0100
+Subject: [PATCH 145/147] d3d11, util: four state and lifetime fixes
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+- Com's raw pointer assignment references the new object before it releases the old one, so assigning the pointer it already
+  holds no longer destroys the object. (Alexander Theißen, 5a18bc74)
+- A swap chain released during DLL detach doesn't wait for the GPU, as the queue's threads are gone. (Alexander Theißen, 2d0ae952)
+- A dynamic texture that a command list writes is marked as the latest, so the immediate context goes on with the new allocation.
+  (recelilious, from d0158f24)
+- The stream output targets are bound again with the other state. (Alexander Theißen, from be6d257b)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/d3d11/d3d11_context_def.cpp  | 2 +-
+ src/d3d11/d3d11_context_impl.cpp | 6 ++++++
+ src/d3d11/d3d11_swapchain.cpp    | 6 +++++-
+ src/util/com/com_pointer.hpp     | 4 +++-
+ 4 files changed, 15 insertions(+), 3 deletions(-)
+
+diff --git a/src/d3d11/d3d11_context_def.cpp b/src/d3d11/d3d11_context_def.cpp
+index c012f2eb88a532df0f87ac47ca94c34f4000268e..d24080e4e09f94dff406fe7fbe3ed7c0d9cad7ef 100644
+--- a/src/d3d11/d3d11_context_def.cpp
++++ b/src/d3d11/d3d11_context_def.cpp
+@@ -273,7 +273,7 @@ public:
+           ret->second = {new_allocation.ptr(), id};
+         }
+         // collect allocated buffers and recycle them when the command list is released
+-        ctx_state.current_cmdlist->used_dynamic_lineartextures.push_back({dynamic, new_allocation, false});
++        ctx_state.current_cmdlist->used_dynamic_lineartextures.push_back({dynamic, new_allocation, true});
+         EmitST([allocation = new_allocation, texture = Rc(dynamic->texture)](ArgumentEncodingContext &enc) mutable {
+           auto _ = texture->rename(forward_rc(allocation));
+         });
+diff --git a/src/d3d11/d3d11_context_impl.cpp b/src/d3d11/d3d11_context_impl.cpp
+index 8407a30ddbd54e045bfa358a37e38d66d6806b76..152ca68d962b3add5a9ff1b360acdeafe38b6fc6 100644
+--- a/src/d3d11/d3d11_context_impl.cpp
++++ b/src/d3d11/d3d11_context_impl.cpp
+@@ -5785,6 +5785,12 @@ public:
+       });
+     }
+ 
++    for (const auto &[slot, entry] : state_.StreamOutput.Targets) {
++      EmitST([=, buffer = entry.Buffer->buffer(), offset = entry.Offset](ArgumentEncodingContext &enc) mutable {
++        enc.bindStreamOutputBuffer(slot, offset, forward_rc(buffer), {});
++      });
++    }
++
+     {
+       RestoreEncodingContextStageState<PipelineStage::Vertex>();
+       RestoreEncodingContextStageState<PipelineStage::Pixel>();
+diff --git a/src/d3d11/d3d11_swapchain.cpp b/src/d3d11/d3d11_swapchain.cpp
+index 25ce3de6415cd2b6bcf7ce0f5f64f77accf287ff..8d34b3af1c6d28f2425ec3accc94f8bd24b060cf 100644
+--- a/src/d3d11/d3d11_swapchain.cpp
++++ b/src/d3d11/d3d11_swapchain.cpp
+@@ -208,7 +208,11 @@ public:
+   };
+ 
+   ~MTLD3D11SwapChain() {
+-    device_context_->WaitUntilGPUIdle();
++    // During DLL detach at process exit the command queue's threads are
++    // already gone, so nothing would signal the wait, and nothing is left to
++    // present into the view
++    if (!this_thread::isInModuleDetachment())
++      device_context_->WaitUntilGPUIdle();
+     WMT::ReleaseMetalView(native_view_);
+     native_view_ = {};
+     CloseHandle(present_semaphore_);
+diff --git a/src/util/com/com_pointer.hpp b/src/util/com/com_pointer.hpp
+index c111d0a9ae5ba4b9d4440a54a9bcb2a18db0abde..40220924c893c1b09df0e20787a5ff21784c2e9b 100644
+--- a/src/util/com/com_pointer.hpp
++++ b/src/util/com/com_pointer.hpp
+@@ -71,9 +71,11 @@ public:
+   Com(Com &&other) : m_ptr(other.m_ptr) { other.m_ptr = nullptr; }
+ 
+   Com &operator=(T *object) {
++    // The object can be the one this holds the last reference to
++    if (object != nullptr)
++      ComRef::incRef(object);
+     this->decRef();
+     m_ptr = object;
+-    this->incRef();
+     return *this;
+   }
+ 

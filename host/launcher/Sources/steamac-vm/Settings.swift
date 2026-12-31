@@ -20,13 +20,14 @@ final class LauncherSettings: ObservableObject {
     /// Preference keys. `nextStart` keys are read once per boot (see Options.applySettings).
     enum Key: String, CaseIterable {
         // General
-        case showOverlay, showStallIndicator, showShaderCompiles, openFullscreen, perfStats, sendCrashReports, muteInBackground, pauseInBackground,
+        case showOverlay, showStallIndicator, showShaderCompiles, openFullscreen, perfStats, sendCrashReports, muteInBackground, pauseInBackground, backgroundFrameLimit,
              closeAction, checkForUpdates, followMacTime, followMacKeyboard, shareClipboard, shareConcealedClipboard, shareGameStats
         // Display
         case dpiSource, fixedDPI, fixedWidthMM, fixedHeightMM, refreshRate, followWindowSize, windowWidth, windowHeight,
-             windowSizePreset, retinaResolution, metalHUD, superResolution, frameInterpolation, renderScale, upscaleLowerResolutions
+             windowSizePreset, retinaResolution, gameFrameLimit, metalHUD, superResolution, frameGeneration, fullscreenBehindNotch,
+             renderScale, upscaleLowerResolutions
         // Mouse
-        case autoCaptureGames, gameNames
+        case autoCaptureGames, rawMouse, cursorSize, gameNames
         // Controller
         case virtualPad, padType, dualSensePassthrough, controllerID, additionalPads, swapABXY, stickDeadzone
         // Sound
@@ -35,7 +36,9 @@ final class LauncherSettings: ObservableObject {
         case streamingHost
         // Advanced
         case cpus, memMiB, sshEnabled, sshPort, network, lanRemotePlay, diskImage, sharedFolder, sharedMount, sharedLibrary,
-             steamosBranch, steamClient, vulkanDriver, graphicsPath, frameLatency, wmtr, wmtrLibrary, dxmtMsaaDiscard, experimentalGameSupport
+             steamosBranch, steamClient, frameLatency, experimentalGameSupport
+        // 3D
+        case gameEngine, vulkanDriver, graphicsPath, wmtr, wmtrLibrary, dxmtMsaaDiscard, gptk, gptkFramework
         // Shaders
         case shaderCacheGiB, asyncShaderCompile, shaderCompilesBackground
         // VR
@@ -48,12 +51,36 @@ final class LauncherSettings: ObservableObject {
                  .windowWidth, .windowHeight, .windowSizePreset, .retinaResolution, .metalHUD, .renderScale, .soundEnabled, .cpus,
                  .memMiB, .sshEnabled, .sshPort, .network, .lanRemotePlay,
                  .diskImage, .sharedFolder, .sharedMount, .sharedLibrary, .steamClient, .followMacTime, .vulkanDriver, .graphicsPath,
-                 .wmtr, .wmtrLibrary, .dxmtMsaaDiscard, .frameLatency, .experimentalGameSupport, .asyncShaderCompile, .vrEnabled,
+                 .wmtr, .wmtrLibrary, .dxmtMsaaDiscard, .frameLatency, .experimentalGameSupport, .gptk, .gptkFramework,
+                 .asyncShaderCompile, .cursorSize, .vrEnabled,
                  .vrAdaptiveBitrate, .vrEyeSize, .vrCodec, .vrPairOnRequest, .vrHeadsetAudio, .vrRenderScale, .vrUpscaler, .vrSharpness,
                  .vrForceSRGB, .vrKeyframeInterval, .vrTCPOnly, .vrVirtualDesktop, .vrSpacewarp, .vrTrackerAppID:
                 return true
             default:
                 return false
+            }
+        }
+    }
+
+    enum CursorSize: Int, CaseIterable {
+        // Keep the stored values for the presets already shipped. Medium now uses a 48px cursor in the guest.
+        case small = 0
+        case medium = 30
+        case standard = 720
+        case large = 360
+        case extraLarge = 240
+
+        var scaleHeight: Int {
+            self == .medium ? 0 : rawValue
+        }
+
+        var title: String {
+            switch self {
+            case .medium: return String(localized: "Medium")
+            case .small: return String(localized: "Small")
+            case .standard: return String(localized: "Default")
+            case .large: return String(localized: "Large")
+            case .extraLarge: return String(localized: "Extra large")
             }
         }
     }
@@ -66,7 +93,7 @@ final class LauncherSettings: ObservableObject {
     enum Latency: String, CaseIterable, Identifiable {
         case low, normal, safe
         var id: String { rawValue }
-        /// Host playback buffer for krun_snd_set_buffer_ms.
+        /// Host playback buffer for krun_snd_control_set_buffer_ms.
         var bufferMs: UInt32 {
             switch self {
             case .low: return 10
@@ -136,7 +163,7 @@ final class LauncherSettings: ObservableObject {
 
     /// Host Vulkan driver behind Venus: virglrenderer, in the VM process, opens its dylib
     /// (VKR_VULKAN_DRIVER, set by VM.start).
-    enum VulkanDriver: String, CaseIterable, Identifiable {
+    enum VulkanDriver: String, Codable, CaseIterable, Identifiable {
         /// MoltenVK with steamac's patches (host/moltenvk): every supported Mac; the default without KosmicKrisp.
         case moltenvk
         /// KosmicKrisp, Mesa's driver on Metal 4 (host/kosmickrisp): macOS 26 or newer, the default there.
@@ -158,8 +185,6 @@ final class LauncherSettings: ObservableObject {
             case .kosmickrisp: return String(localized: "Metal 4 · macOS 26+")
             }
         }
-
-        var title: String { String(localized: "\(name) · \(summary)") }
 
         var detail: String {
             let text: String
@@ -217,66 +242,7 @@ final class LauncherSettings: ObservableObject {
         }
     }
 
-    /// How Windows games draw: through DXMT and the wmtr remoting context straight to Metal (lean), or
-    /// through DXVK, Venus and the host Vulkan driver (classic). The VM process enables the wmtr
-    /// virtio-gpu context (libkrun patch 0016) for the lean path; in the guest, the Proton-lean
-    /// compatibility tool uses DXMT only when that context is there and plain Proton otherwise.
-    enum GraphicsPath: String, CaseIterable, Identifiable {
-        case dxmt
-        case vulkan
-        var id: String { rawValue }
-
-        var name: String {
-            switch self {
-            case .dxmt: return "DXMT"
-            case .vulkan: return "Vulkan"
-            }
-        }
-
-        var title: String {
-            switch self {
-            case .dxmt: return String(localized: "DXMT (lean)")
-            case .vulkan: return String(localized: "Vulkan (classic)")
-            }
-        }
-
-        var detail: String {
-            switch self {
-            case .dxmt:
-                return String(localized: "Direct3D 11 games through DXMT, drawn by Metal on the Mac (games need the Proton-lean compatibility tool, chosen once per game in Steam).")
-            case .vulkan:
-                return String(localized: "Direct3D through DXVK on Vulkan (Venus) and the Vulkan driver below.")
-            }
-        }
-
-        /// The host side of the remoting context, in the app's Frameworks.
-        static let hostLibrary = "libwmtr_host.dylib"
-
-        /// Absolute path of hostLibrary in this bundle (libkrun dlopens STEAMAC_WMTR_LIB), nil if absent.
-        static var hostLibraryPath: String? {
-            guard let dir = Bundle.main.privateFrameworksPath else { return nil }
-            let p = (dir as NSString).appendingPathComponent(hostLibrary)
-            return FileManager.default.fileExists(atPath: p) ? p : nil
-        }
-
-        /// English diagnostic for logs and command-line errors; nil if this build can use the path.
-        var unavailableReason: String? {
-            guard self == .dxmt else { return nil }
-            return Self.hostLibraryPath == nil ? "not included in this build (\(Self.hostLibrary))" : nil
-        }
-
-        var localizedUnavailableReason: String? {
-            guard self == .dxmt else { return nil }
-            return Self.hostLibraryPath == nil ? String(localized: "not included in this build (\(Self.hostLibrary))") : nil
-        }
-
-        /// Classic until the lean path is measured ahead of it in VRChat (same world, EAC, hitch counts).
-        static let preferred: GraphicsPath = .vulkan
-
-        static let switchNote = String(localized: "Applies from the next start.")
-    }
-
-    /// Experimental: the wmtr virtio-gpu context type (libkrun patch 0016, capset 30), which runs
+    /// Experimental: the wmtr virtio-gpu context type (libkrun patches 0013 and 0033, capset 30), which runs
     /// DXMT's winemetal calls on the Mac's Metal through a host executor library. libkrun offers it
     /// only with STEAMAC_WMTR=1 and a loadable STEAMAC_WMTR_LIB (set by VM.start); the library
     /// checks its own ABI version against libkrun's.
@@ -369,9 +335,11 @@ final class LauncherSettings: ObservableObject {
     private var bootSnapshot: [Key: String] = [:]
     private var loading = false
     @Published private(set) var profiles: [Int: GameProfile] = [:]
+    let recommendations = GameRecommendations()
     /// The effective boot driver, including a one-shot profile restart override.
     var bootedDriver: VulkanDriver?
     var bootedDXMT: Bool?
+    var bootedGPTK: Bool?
 
     // General
     @Published var showOverlay = true { didSet { save(.showOverlay, showOverlay) } }
@@ -384,6 +352,10 @@ final class LauncherSettings: ObservableObject {
     /// While the app is not active: mute the guest's sound / freeze the focused game.
     @Published var muteInBackground = true { didSet { save(.muteInBackground, muteInBackground) } }
     @Published var pauseInBackground = false { didSet { save(.pauseInBackground, pauseInBackground) } }
+    /// Frame cap while another app is active (GameFrameCap; 0 = off). Lower still while the window is hidden.
+    @Published var backgroundFrameLimit = 0 { didSet { save(.backgroundFrameLimit, backgroundFrameLimit) } }
+    /// Settings > Display "Game frame rate limit" for DXMT games (GameFrameCap; 0 = off).
+    @Published var gameFrameLimit = 0 { didSet { save(.gameFrameLimit, gameFrameLimit) } }
     /// The Mac's clipboard ↔ SteamOS's (ClipboardSync); concealed (password manager) items only
     /// with the second switch. Both apply now.
     @Published var shareClipboard = true { didSet { save(.shareClipboard, shareClipboard) } }
@@ -417,7 +389,11 @@ final class LauncherSettings: ObservableObject {
     @Published var metalHUD = false { didSet { save(.metalHUD, metalHUD) } }
     /// MetalFX spatial upscaling of the guest picture to the window's pixel size (Renderer); applies now.
     @Published var superResolution = false { didSet { save(.superResolution, superResolution) } }
-    @Published var frameInterpolation = false { didSet { save(.frameInterpolation, frameInterpolation) } }
+    /// Host-only default for the focused game; a game profile may override it.
+    @Published var frameGeneration = false { didSet { save(.frameGeneration, frameGeneration) } }
+    /// Full screen covers the strip beside and behind the camera housing (VMWindow); read each
+    /// time the window enters full screen.
+    @Published var fullscreenBehindNotch = false { didSet { save(.fullscreenBehindNotch, fullscreenBehindNotch) } }
     /// Guest render scale 0.25...1.0 of the window's pixel size (Options.renderScale): the guest
     /// renders fewer pixels and MetalFX super resolution upscales them to the window; next start.
     @Published var renderScale = 1.0 { didSet { save(.renderScale, renderScale) } }
@@ -426,7 +402,10 @@ final class LauncherSettings: ObservableObject {
     /// bilinear above). The window and the Retina guest maximum are unchanged. Applies now.
     @Published var upscaleLowerResolutions = false { didSet { save(.upscaleLowerResolutions, upscaleLowerResolutions) } }
     // Mouse
+    @Published var cursorSize = CursorSize.standard { didSet { save(.cursorSize, cursorSize.rawValue) } }
     @Published var autoCaptureGames = true { didSet { save(.autoCaptureGames, autoCaptureGames) } }
+    /// Captured motion without macOS pointer acceleration. Read at each capture.
+    @Published var rawMouse = false { didSet { save(.rawMouse, rawMouse) } }
     @Published private(set) var games: [Game] = []
     // Controller
     /// SteamOS gets a gamepad while a controller is connected.
@@ -474,6 +453,8 @@ final class LauncherSettings: ObservableObject {
     @Published var steamosBranch = "stable" { didSet { save(.steamosBranch, steamosBranch) } }
     /// Steam client of the next start (`steamac.steam_client=`).
     @Published var steamClient = SteamClient.deck { didSet { save(.steamClient, steamClient.rawValue) } }
+    /// nil follows per-title recommendations; this preference travels with profiles, not boot grants.
+    @Published var gameEngine: GuestGraphicsPath? { didSet { save(.gameEngine, gameEngine?.rawValue ?? "auto") } }
     /// Host Vulkan driver of the next start (VulkanDriver).
     @Published var vulkanDriver = VulkanDriver.preferred { didSet { save(.vulkanDriver, vulkanDriver.rawValue) } }
     /// Experimental wmtr context type (Wmtr) on the next start, and its executor library
@@ -574,6 +555,8 @@ final class LauncherSettings: ObservableObject {
     /// Off by default: the guest's DXVK config is left unchanged.
     @Published var frameLatency = false { didSet { save(.frameLatency, frameLatency) } }
     @Published var experimentalGameSupport = false { didSet { save(.experimentalGameSupport, experimentalGameSupport) } }
+    @Published var gptk = false { didSet { save(.gptk, gptk) } }
+    @Published var gptkFramework = "" { didSet { save(.gptkFramework, gptkFramework) } }
     /// The shader store's budget (ShaderStore, Settings > Shaders); applies now.
     @Published var shaderCacheGiB = ShaderStore.defaultBudgetGiB { didSet { save(.shaderCacheGiB, shaderCacheGiB) } }
     /// KosmicKrisp leaves a draw or dispatch out of its frame while its program compiles instead
@@ -616,6 +599,8 @@ final class LauncherSettings: ObservableObject {
         bool(.sendCrashReports, &sendCrashReports)
         bool(.muteInBackground, &muteInBackground)
         bool(.pauseInBackground, &pauseInBackground)
+        int(.backgroundFrameLimit, &backgroundFrameLimit)
+        int(.gameFrameLimit, &gameFrameLimit)
         bool(.shareClipboard, &shareClipboard)
         bool(.shareConcealedClipboard, &shareConcealedClipboard)
         if let s = d.string(forKey: Key.closeAction.rawValue).flatMap(CloseAction.init(rawValue:)) { closeAction = s }
@@ -641,10 +626,22 @@ final class LauncherSettings: ObservableObject {
         bool(.retinaResolution, &retinaResolution)
         bool(.metalHUD, &metalHUD)
         bool(.superResolution, &superResolution)
-        bool(.frameInterpolation, &frameInterpolation)
+        bool(.frameGeneration, &frameGeneration)
+        // This fork's earlier "MetalFX frame interpolation" switch: carried over once.
+        if let old = d.object(forKey: "frameInterpolation") as? Bool {
+            if old, d.object(forKey: Key.frameGeneration.rawValue) == nil {
+                frameGeneration = true
+                d.set(true, forKey: Key.frameGeneration.rawValue)
+            }
+            d.removeObject(forKey: "frameInterpolation")
+        }
+        bool(.fullscreenBehindNotch, &fullscreenBehindNotch)
+        if let height = d.object(forKey: Key.cursorSize.rawValue) as? Int,
+           let size = CursorSize(rawValue: height) { cursorSize = size }
         bool(.upscaleLowerResolutions, &upscaleLowerResolutions)
         if let v = d.object(forKey: Key.renderScale.rawValue) as? Double { renderScale = min(1, max(0.25, v)) }
         bool(.autoCaptureGames, &autoCaptureGames)
+        bool(.rawMouse, &rawMouse)
         bool(.virtualPad, &virtualPad)
         if let s = d.string(forKey: Key.padType.rawValue).flatMap(PadType.init(rawValue:)) { padType = s }
         bool(.dualSensePassthrough, &dualSensePassthrough)
@@ -676,13 +673,17 @@ final class LauncherSettings: ObservableObject {
             steamosBranch = "stable"
         }
         if let s = d.string(forKey: Key.steamClient.rawValue).flatMap(SteamClient.init(rawValue:)) { steamClient = s }
-        if let v = d.string(forKey: Key.vulkanDriver.rawValue).flatMap(VulkanDriver.init(rawValue:)) { vulkanDriver = v }
+        gameEngine = d.string(forKey: Key.gameEngine.rawValue).flatMap(GuestGraphicsPath.init(rawValue:))
+        if let v = d.string(forKey: Key.vulkanDriver.rawValue).flatMap(VulkanDriver.init(rawValue:)) {
+            vulkanDriver = v
+            if d.object(forKey: Key.gameEngine.rawValue) == nil { gameEngine = .vulkan }
+        }
         bool(.wmtr, &wmtr)
         string(.wmtrLibrary, &wmtrLibrary)
         bool(.dxmtMsaaDiscard, &dxmtMsaaDiscard)
         // The earlier "Graphics path" setting: DXMT there is "Allow DXMT" with the bundled executor here.
         if d.object(forKey: Key.wmtr.rawValue) == nil,
-           d.string(forKey: Key.graphicsPath.rawValue) == GraphicsPath.dxmt.rawValue { wmtr = true }
+           d.string(forKey: Key.graphicsPath.rawValue) == GuestGraphicsPath.dxmt.rawValue { wmtr = true }
         bool(.frameLatency, &frameLatency)
         bool(.vrEnabled, &vrEnabled)
         int(.vrBitrateMbps, &vrBitrateMbps)
@@ -708,6 +709,8 @@ final class LauncherSettings: ObservableObject {
         bool(.vrHideDesktop, &vrHideDesktop)
         bool(.vrShowStats, &vrShowStats)
         bool(.experimentalGameSupport, &experimentalGameSupport)
+        bool(.gptk, &gptk)
+        string(.gptkFramework, &gptkFramework)
         reloadGames()
     }
 
@@ -740,6 +743,8 @@ final class LauncherSettings: ObservableObject {
         case .sendCrashReports: guard let b else { return false }; sendCrashReports = b
         case .muteInBackground: guard let b else { return false }; muteInBackground = b
         case .pauseInBackground: guard let b else { return false }; pauseInBackground = b
+        case .backgroundFrameLimit: guard let i, GameFrameCap.backgroundChoices.contains(i) else { return false }; backgroundFrameLimit = i
+        case .gameFrameLimit: guard let i, GameFrameCap.gameChoices.contains(i) else { return false }; gameFrameLimit = i
         case .shareClipboard: guard let b else { return false }; shareClipboard = b
         case .shareConcealedClipboard: guard let b else { return false }; shareConcealedClipboard = b
         case .closeAction: guard let v = CloseAction(rawValue: text) else { return false }; closeAction = v
@@ -762,10 +767,15 @@ final class LauncherSettings: ObservableObject {
         case .retinaResolution: guard let b else { return false }; retinaResolution = b
         case .metalHUD: guard let b else { return false }; metalHUD = b
         case .superResolution: guard let b else { return false }; superResolution = b
-        case .frameInterpolation: guard let b else { return false }; frameInterpolation = b
+        case .frameGeneration: guard let b else { return false }; frameGeneration = b
+        case .fullscreenBehindNotch: guard let b else { return false }; fullscreenBehindNotch = b
         case .upscaleLowerResolutions: guard let b else { return false }; upscaleLowerResolutions = b
         case .renderScale: guard let d, (0.25...1.0).contains(d) else { return false }; renderScale = d
         case .autoCaptureGames: guard let b else { return false }; autoCaptureGames = b
+        case .rawMouse: guard let b else { return false }; rawMouse = b
+        case .cursorSize:
+            guard let i, let size = CursorSize(rawValue: i) else { return false }
+            cursorSize = size
         case .gameNames: return false
         case .virtualPad: guard let b else { return false }; virtualPad = b
         case .padType: guard let v = PadType(rawValue: text) else { return false }; padType = v
@@ -793,8 +803,12 @@ final class LauncherSettings: ObservableObject {
         case .sharedLibrary: guard let b else { return false }; sharedLibrary = b
         case .steamosBranch: guard DiskCreator.branches.contains(text) else { return false }; steamosBranch = text
         case .steamClient: guard let v = SteamClient(rawValue: text) else { return false }; steamClient = v
+        case .gameEngine:
+            let engine = GuestGraphicsPath(rawValue: text)
+            guard engine != nil || text == "auto" else { return false }
+            gameEngine = engine
         case .vulkanDriver: guard let v = VulkanDriver(rawValue: text) else { return false }; vulkanDriver = v
-        case .graphicsPath: guard let v = GraphicsPath(rawValue: text) else { return false }; wmtr = v == .dxmt
+        case .graphicsPath: guard let v = GuestGraphicsPath(rawValue: text), v != .gptk else { return false }; wmtr = v == .dxmt
         case .wmtr: guard let b else { return false }; wmtr = b
         case .wmtrLibrary: wmtrLibrary = text == "default" ? "" : text
         case .dxmtMsaaDiscard: guard let b else { return false }; dxmtMsaaDiscard = b
@@ -821,12 +835,15 @@ final class LauncherSettings: ObservableObject {
         case .vrHideDesktop: guard let b else { return false }; vrHideDesktop = b
         case .vrShowStats: guard let b else { return false }; vrShowStats = b
         case .experimentalGameSupport: guard let b else { return false }; experimentalGameSupport = b
+        case .gptk: guard let b else { return false }; gptk = b
+        case .gptkFramework: gptkFramework = text
         }
         return true
     }
 
     /// Restore every preference to its default (per-game entries included).
     func resetAll() {
+        recommendations.reset()
         for k in defaults.dictionaryRepresentation().keys
         where Key(rawValue: k) != nil || k.hasPrefix("autoCapture.") || k.hasPrefix("profile.") {
             defaults.removeObject(forKey: k)
@@ -838,6 +855,7 @@ final class LauncherSettings: ObservableObject {
         shaderCompilesBackground = fresh.shaderCompilesBackground
         openFullscreen = fresh.openFullscreen; perfStats = fresh.perfStats; sendCrashReports = fresh.sendCrashReports
         muteInBackground = fresh.muteInBackground; pauseInBackground = fresh.pauseInBackground
+        backgroundFrameLimit = fresh.backgroundFrameLimit; gameFrameLimit = fresh.gameFrameLimit
         shareClipboard = fresh.shareClipboard; shareConcealedClipboard = fresh.shareConcealedClipboard
         closeAction = fresh.closeAction; checkForUpdates = fresh.checkForUpdates; shareGameStats = fresh.shareGameStats
         followMacTime = fresh.followMacTime; followMacKeyboard = fresh.followMacKeyboard
@@ -845,9 +863,12 @@ final class LauncherSettings: ObservableObject {
         fixedHeightMM = fresh.fixedHeightMM; refreshRate = fresh.refreshRate; followWindowSize = fresh.followWindowSize
         windowWidth = fresh.windowWidth; windowHeight = fresh.windowHeight; windowSizePreset = fresh.windowSizePreset
         retinaResolution = fresh.retinaResolution
-        metalHUD = fresh.metalHUD; superResolution = fresh.superResolution; frameInterpolation = fresh.frameInterpolation; renderScale = fresh.renderScale
-        upscaleLowerResolutions = fresh.upscaleLowerResolutions
+        metalHUD = fresh.metalHUD; superResolution = fresh.superResolution; frameGeneration = fresh.frameGeneration
+        fullscreenBehindNotch = fresh.fullscreenBehindNotch
+        renderScale = fresh.renderScale; upscaleLowerResolutions = fresh.upscaleLowerResolutions
         autoCaptureGames = fresh.autoCaptureGames
+        rawMouse = fresh.rawMouse
+        cursorSize = fresh.cursorSize
         virtualPad = fresh.virtualPad; padType = fresh.padType; dualSensePassthrough = fresh.dualSensePassthrough
         controllerID = fresh.controllerID; additionalPads = fresh.additionalPads; swapABXY = fresh.swapABXY
         stickDeadzone = fresh.stickDeadzone; soundEnabled = fresh.soundEnabled; soundOutputUID = fresh.soundOutputUID
@@ -858,6 +879,7 @@ final class LauncherSettings: ObservableObject {
         streamingHost = fresh.streamingHost
         diskImage = fresh.diskImage; sharedFolder = fresh.sharedFolder; sharedMount = fresh.sharedMount
         sharedLibrary = fresh.sharedLibrary; steamosBranch = fresh.steamosBranch; steamClient = fresh.steamClient
+        gameEngine = fresh.gameEngine
         vulkanDriver = fresh.vulkanDriver
         wmtr = fresh.wmtr; wmtrLibrary = fresh.wmtrLibrary; dxmtMsaaDiscard = fresh.dxmtMsaaDiscard
         frameLatency = fresh.frameLatency
@@ -870,6 +892,7 @@ final class LauncherSettings: ObservableObject {
         vrHideDesktop = fresh.vrHideDesktop
         vrShowStats = fresh.vrShowStats
         experimentalGameSupport = fresh.experimentalGameSupport
+        gptk = fresh.gptk; gptkFramework = fresh.gptkFramework
         loading = false
         reloadGames()
         log("settings: reset to defaults")
@@ -900,12 +923,14 @@ final class LauncherSettings: ObservableObject {
             .fixedWidthMM: dpiSource == .mm ? fixedWidthMM : 0, .fixedHeightMM: dpiSource == .mm ? fixedHeightMM : 0,
             .refreshRate: refreshRate, .windowWidth: windowWidth, .windowHeight: windowHeight,
             .windowSizePreset: windowSizePreset, .retinaResolution: retinaResolution, .metalHUD: metalHUD,
+            .cursorSize: cursorSize.rawValue,
             .soundEnabled: soundEnabled, .cpus: cpus, .memMiB: memMiB, .sshEnabled: sshEnabled, .sshPort: sshPort,
             .network: network, .lanRemotePlay: lanRemotePlay,
             .diskImage: diskImage, .sharedFolder: sharedFolder, .sharedMount: sharedMount, .sharedLibrary: sharedLibrary,
             .steamClient: steamClient.rawValue, .followMacTime: followMacTime,
             .vulkanDriver: vulkanDriver.rawValue, .wmtr: wmtr, .wmtrLibrary: wmtrLibrary, .dxmtMsaaDiscard: dxmtMsaaDiscard, .frameLatency: frameLatency,
             .experimentalGameSupport: experimentalGameSupport, .asyncShaderCompile: asyncShaderCompile,
+            .gptk: gptk, .gptkFramework: gptk ? gptkFramework : "",
             .vrEnabled: vrEnabled, .vrAdaptiveBitrate: vrAdaptiveBitrate, .vrEyeSize: vrEyeSize, .vrCodec: vrCodec.rawValue,
             .vrPairOnRequest: vrPairOnRequest, .vrHeadsetAudio: vrHeadsetAudio, .vrRenderScale: vrRenderScale,
             .vrUpscaler: vrUpscaler.rawValue, .vrSharpness: vrSharpness, .vrForceSRGB: vrForceSRGB,
@@ -931,6 +956,10 @@ final class LauncherSettings: ObservableObject {
     // MARK: per-game profiles
 
     func profile(for appid: Int) -> GameProfile { profiles[appid] ?? GameProfile() }
+
+    func frameGenerationEnabled(for appid: Int) -> Bool {
+        profiles[appid]?.frameGeneration ?? frameGeneration
+    }
 
     func setProfile(_ profile: GameProfile, for appid: Int) {
         guard appid > 0 else { return }
@@ -980,6 +1009,7 @@ final class LauncherSettings: ObservableObject {
 
     /// Forget a game (name and per-game setting).
     func removeGame(_ appid: Int) {
+        recommendations.forget(appid)
         defaults.removeObject(forKey: "autoCapture.\(appid)")
         defaults.removeObject(forKey: "profile.\(appid)")
         var names = defaults.dictionary(forKey: Key.gameNames.rawValue) as? [String: String] ?? [:]

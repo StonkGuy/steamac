@@ -27,11 +27,10 @@ Pin: `utmapp/virglrenderer` `5d26f605`. MR state from `.../projects/virgl%2Fvirg
 
 ## libkrun (`host/libkrun`)
 
-Pin: `v1.19.8` (since the steamac 1.10.1 merge, 2026-12-12). It already contains the fixes this fork used to carry as
-BLOB_ALIGNMENT, the SME mask, the two virtio-input config fixes, the partial scanout read, imago 0.2.6 and macOS free
-page reporting, so those patches were dropped; `krun_vm_pause/resume` is still 2.0-only (`main`), so patch 0011 stays.
+Pin: `v2.0.0` (since the steamac 1.14.1 merge). `krun_vm_pause/resume` is native there; patch 0011 only acknowledges it.
+imago 0.2.6 keeps a raw image's size after a discard; this fork's 0032 is only its regression test.
 
-The audio patches (0009, 0012, 0013, 0015, 0017, 0018, 0024, 0029) have no upstream counterpart.
+The audio patches (0009, 0034, 0035) have no upstream counterpart.
 
 ## MoltenVK (`host/moltenvk`, fallback driver)
 

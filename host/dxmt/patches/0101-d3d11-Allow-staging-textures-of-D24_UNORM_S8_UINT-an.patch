@@ -1,0 +1,96 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Alexander=20Thei=C3=9Fen?= <alex@theissen.io>
+Date: Fri, 23 Oct 2026 10:49:58 +0800
+Subject: [PATCH 101/147] d3d11: Allow staging textures of D24_UNORM_S8_UINT
+ and D32_FLOAT_S8X24_UINT.
+
+Metal has no D24S8 format, so both are Depth32Float_Stencil8 textures,
+and DXMT converts to and from the D3D layout when it copies between such
+a texture and a staging texture. That conversion was only enabled for
+the typeless R24G8_TYPELESS and R32G8X24_TYPELESS. A staging texture of
+the typed formats had no texel size, so creating it failed with "not an
+ordinary or packed format", and readbacks of depth stencil textures in
+those formats returned no texture (test_clear_depth_stencil_view and
+test_depth_bias in Wine's d3d11 tests crashed on it).
+
+Give both formats their D3D texel size (4 and 8 bytes) and the emulated
+linear layout, as the typeless formats have. UpdateSubresource keeps
+ignoring them: a buffer to texture blit cannot write a Metal depth
+stencil texture, and Windows does not allow updating depth stencil
+resources. Buffer views now reject depth and stencil formats, which have
+a texel size now but are not valid for buffers.
+
+(cherry picked from commit 6bd60f72b1a66095c847509840dccde8d0cfe28b)
+---
+ src/d3d11/d3d11_buffer.cpp       |  4 ++--
+ src/d3d11/d3d11_context_impl.cpp |  5 +++++
+ src/dxmt/dxmt_format.cpp         | 10 ++++++++--
+ 3 files changed, 15 insertions(+), 4 deletions(-)
+
+diff --git a/src/d3d11/d3d11_buffer.cpp b/src/d3d11/d3d11_buffer.cpp
+index e65c927aaac936ba746e87ba844dfe987f5e4098..71ee479f6071baa430837cc94d3d936cc14c7a2c 100644
+--- a/src/d3d11/d3d11_buffer.cpp
++++ b/src/d3d11/d3d11_buffer.cpp
+@@ -204,7 +204,7 @@ public:
+       if (FAILED(MTLQueryDXGIFormat(m_parent->GetMTLDevice(), finalDesc.Format, format))) {
+         return E_FAIL;
+       }
+-      if (!format.BytesPerTexel) {
++      if (!format.BytesPerTexel || (format.Flag & (MTL_DXGI_FORMAT_DEPTH_PLANER | MTL_DXGI_FORMAT_STENCIL_PLANER))) {
+         ERR("D3D11Buffer::CreateShaderResourceView: not an ordinary or packed format: ", finalDesc.Format);
+         return E_FAIL;
+       }
+@@ -282,7 +282,7 @@ public:
+       if (FAILED(MTLQueryDXGIFormat(m_parent->GetMTLDevice(), finalDesc.Format, format))) {
+         return E_FAIL;
+       }
+-      if (!format.BytesPerTexel) {
++      if (!format.BytesPerTexel || (format.Flag & (MTL_DXGI_FORMAT_DEPTH_PLANER | MTL_DXGI_FORMAT_STENCIL_PLANER))) {
+         ERR("D3D11Buffer::CreateUnorderedAccessView: not an ordinary or packed format: ", finalDesc.Format);
+         return E_FAIL;
+       }
+diff --git a/src/d3d11/d3d11_context_impl.cpp b/src/d3d11/d3d11_context_impl.cpp
+index 4bf2e8f20ab1414ee996c58042cc82f621f021b2..a546909038267ba3cbd59dcb1e4e728ba2577cf5 100644
+--- a/src/d3d11/d3d11_context_impl.cpp
++++ b/src/d3d11/d3d11_context_impl.cpp
+@@ -511,6 +511,11 @@ public:
+ 
+     if (DstFormat.PixelFormat == WMTPixelFormatInvalid || DstFormat.BytesPerTexel == 0)
+       return;
++    // D24_UNORM_S8_UINT and D32_FLOAT_S8X24_UINT have a texel size only for
++    // their staging layout; a plain blit cannot write the Metal depth stencil
++    // texture, and depth stencil resources cannot be updated on Windows
++    if ((DstFormat.Flag & MTL_DXGI_FORMAT_EMULATED_LINEAR_DEPTH_STENCIL) && !(DstFormat.Flag & MTL_DXGI_FORMAT_TYPELESS))
++      return;
+ 
+     switch (Dst_.Dimension) {
+     default: {
+diff --git a/src/dxmt/dxmt_format.cpp b/src/dxmt/dxmt_format.cpp
+index 6183453b1903b4238c18b36af9f012af709ca08c..96de08f8ae0c02e94e30ca58aca992e6923251fb 100644
+--- a/src/dxmt/dxmt_format.cpp
++++ b/src/dxmt/dxmt_format.cpp
+@@ -562,7 +562,10 @@ MTLQueryDXGIFormat(WMT::Device device, uint32_t format, MTL_DXGI_FORMAT_DESC &de
+   }
+   case DXGI_FORMAT_D32_FLOAT_S8X24_UINT: {
+     description.PixelFormat = WMTPixelFormatDepth32Float_Stencil8;
+-    description.Flag = MTL_DXGI_FORMAT_DEPTH_PLANER | MTL_DXGI_FORMAT_STENCIL_PLANER;
++    // staging textures hold the D3D layout, as for R32G8X24_TYPELESS
++    description.Flag = MTL_DXGI_FORMAT_DEPTH_PLANER | MTL_DXGI_FORMAT_STENCIL_PLANER |
++                       MTL_DXGI_FORMAT_EMULATED_LINEAR_DEPTH_STENCIL;
++    description.BytesPerTexel = 8;
+     description.PlanarCount = 2;
+     break;
+   }
+@@ -716,8 +719,11 @@ MTLQueryDXGIFormat(WMT::Device device, uint32_t format, MTL_DXGI_FORMAT_DESC &de
+     break;
+   }
+   case DXGI_FORMAT_D24_UNORM_S8_UINT: {
+-    description.Flag = MTL_DXGI_FORMAT_DEPTH_PLANER | MTL_DXGI_FORMAT_STENCIL_PLANER | MTL_DXGI_FORMAT_EMULATED_D24;
++    // staging textures hold the D3D layout, as for R24G8_TYPELESS
++    description.Flag = MTL_DXGI_FORMAT_DEPTH_PLANER | MTL_DXGI_FORMAT_STENCIL_PLANER |
++                       MTL_DXGI_FORMAT_EMULATED_LINEAR_DEPTH_STENCIL | MTL_DXGI_FORMAT_EMULATED_D24;
+     description.PixelFormat = WMTPixelFormatDepth32Float_Stencil8;
++    description.BytesPerTexel = 4;
+     description.PlanarCount = 2;
+     break;
+   }

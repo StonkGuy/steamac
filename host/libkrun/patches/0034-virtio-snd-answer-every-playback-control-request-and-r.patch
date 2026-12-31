@@ -1,0 +1,1034 @@
+From: steamac <steamac@local>
+Date: Sun, 11 Oct 2026 01:38:12 +0300
+Subject: [PATCH] virtio-snd: answer every playback control request in time and recover
+
+The guest driver counts a playback message as in flight until the device
+completes it and refuses PREPARE while any is, and a control message that
+timed out is never retired. One CoreAudio call that does not return, or a
+failed PREPARE that leaves I/O held by the device, therefore ended in a
+storm of "invalid I/O queue state" and a frozen game.
+
+On top of patch 0009, which gives each stream its own lock, isolates
+capture in a worker and names the stuck CoreAudio step:
+
+- PREPARE, START, STOP and RELEASE of a playback stream run on their own
+  thread. The caller waits at most CTL_DEADLINE (8 s, below the guest's
+  virtio_snd.msg_timeout_ms of 10 s) and then answers IO_ERR. The job
+  finishes in the background; a request meanwhile fails as busy.
+- A failed request completes the stream's queued I/O with IO_ERR, so the
+  guest's next PREPARE is accepted.
+- A watchdog thread fails a stream's queued I/O once the pump has made no
+  progress for IO_STALL (3 s). In-flight messages moved into Shared so
+  that it needs no stream lock.
+- The control watchdog follows a request to its job thread, so its log
+  still names the step.
+
+Upstream state: steamac 1.14.1 logs a stuck control request but does not
+bound it or release the queued I/O.
+
+Tests: virtio::snd (a stuck request fails in time, then recovers; a failed
+request releases the queued I/O; the watchdog with a stuck and with a
+healthy pump; STOP; the watchdog's description of a handed-over request).
+---
+ src/devices/src/virtio/snd/audio_backends.rs       |   7 +
+ .../virtio/snd/audio_backends/control_watchdog.rs  |  25 +
+ .../src/virtio/snd/audio_backends/coreaudio.rs     | 702 ++++++++++++++++-----
+ 3 files changed, 588 insertions(+), 146 deletions(-)
+
+diff --git a/src/devices/src/virtio/snd/audio_backends.rs b/src/devices/src/virtio/snd/audio_backends.rs
+index 71b7df743dfba4f3a71f11baff702fb08adbd035..41270315669f283d869cd1c7c83485978ac047ec 100644
+--- a/src/devices/src/virtio/snd/audio_backends.rs
++++ b/src/devices/src/virtio/snd/audio_backends.rs
+@@ -49,6 +49,13 @@ fn control_stage(stage: &'static str) {
+     }
+ }
+ 
++/// The current control request goes on on the calling thread: `control_stage` counts from there.
++fn control_thread() {
++    if let Some(dog) = CONTROL_WATCHDOG.as_ref() {
++        dog.adopt();
++    }
++}
++
+ pub trait AudioBackend {
+     fn write(&self, stream_id: u32) -> Result<()>;
+ 
+diff --git a/src/devices/src/virtio/snd/audio_backends/control_watchdog.rs b/src/devices/src/virtio/snd/audio_backends/control_watchdog.rs
+index af2d4c4d20f2e83333f70b5f2d57672b3a85cc74..76523e96227435443cccf0ca3fe06622ceb9ab8f 100644
+--- a/src/devices/src/virtio/snd/audio_backends/control_watchdog.rs
++++ b/src/devices/src/virtio/snd/audio_backends/control_watchdog.rs
+@@ -91,6 +91,13 @@ impl ControlWatchdog {
+         });
+     }
+ 
++    /// The request in flight goes on on the calling thread, which names its steps from now on.
++    pub(super) fn adopt(&self) {
++        if let Some(req) = self.shared.0.lock().unwrap().current.as_mut() {
++            req.thread = thread::current().id();
++        }
++    }
++
+     pub(super) fn stage(&self, stage: &'static str) {
+         let mut state = self.shared.0.lock().unwrap();
+         if let Some(req) = state
+@@ -177,6 +184,24 @@ mod tests {
+         );
+     }
+ 
++    #[test]
++    fn a_request_handed_to_another_thread_is_described_by_that_thread() {
++        let (dog, rx) = watchdog(Duration::from_millis(50));
++        dog.begin("PCM_START");
++        std::thread::scope(|s| {
++            s.spawn(|| {
++                dog.adopt();
++                dog.stage("playback AudioOutputUnitStart");
++            });
++        });
++        dog.stage("the control thread");
++        let stuck = rx.recv_timeout(Duration::from_secs(2)).unwrap();
++        assert!(
++            stuck.contains("in playback AudioOutputUnitStart for"),
++            "{stuck}"
++        );
++    }
++
+     #[test]
+     fn fast_requests_log_nothing_and_slow_ones_name_the_slowest_step() {
+         let (dog, rx) = watchdog(Duration::from_secs(5));
+diff --git a/src/devices/src/virtio/snd/audio_backends/coreaudio.rs b/src/devices/src/virtio/snd/audio_backends/coreaudio.rs
+index a0d16e62c8d82ce25d9c3de19218128e295cd3a6..f270b5120e9dbc62984943f23e96c47d4fcfc27d 100644
+--- a/src/devices/src/virtio/snd/audio_backends/coreaudio.rs
++++ b/src/devices/src/virtio/snd/audio_backends/coreaudio.rs
+@@ -25,6 +25,11 @@
+ // delivering); the worker tries again once a second. Only STOP, RELEASE, PREPARE or a new
+ // START abandon a start. PREPARE/RELEASE return queued buffers even if HAL is stuck.
+ //
++// Stalls: no CoreAudio call may keep the guest waiting for ever. Playback PREPARE/START/STOP/RELEASE
++// run on a short-lived thread and are answered with an error after CTL_DEADLINE, which also
++// returns the stream's queued I/O. A watchdog fails queued I/O with IO_ERR once the pump has made
++// no progress for IO_STALL, so the guest's queues always drain and it can start over.
++//
+ // Underruns: after START, and again after the ring ran dry, the callback plays silence until
+ // the ring holds a FIFO's worth (or a FIFO's time has passed), then plays on; each gap followed
+ // by more data counts as one underrun and is logged by the pump thread. Device and device
+@@ -42,7 +47,7 @@ use std::os::unix::fs::FileExt;
+ use std::path::{Path, PathBuf};
+ use std::ptr;
+ use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, Ordering};
+-use std::sync::{Arc, LazyLock, Mutex, RwLock};
++use std::sync::{Arc, LazyLock, Mutex, RwLock, mpsc};
+ use std::thread::JoinHandle;
+ use std::time::{Duration, Instant};
+ 
+@@ -54,7 +59,7 @@ use super::super::{
+ use super::capture::{CaptureWorker, InputProgress, Operation, Outcome};
+ use super::capture_silence::SilentClock;
+ use super::channel_layout::{self, MAX_CHANNELS, MAX_DEVICE_CHANNELS, Mixer};
+-use super::{AudioBackend, control_stage};
++use super::{AudioBackend, control_stage, control_thread};
+ 
+ #[allow(non_upper_case_globals, non_snake_case, clippy::upper_case_acronyms)]
+ mod ffi {
+@@ -375,6 +380,17 @@ const RING_BYTES: usize = 1 << 20;
+ /// Capture: largest IO slice the input callback accepts (frames).
+ const CAPTURE_MAX_FRAMES: usize = 16384;
+ const HOUSEKEEPING: Duration = Duration::from_secs(1);
++/// A playback control request (PREPARE, START, STOP, RELEASE) is answered, with an error if need
++/// be, within this long. It is a rescue for a CoreAudio call that does not return, not a latency
++/// target: under load (a starved coreaudiod, memory pressure) a healthy AudioUnit start takes
++/// seconds, and failing it early only makes the guest tear the stream down and retry. It must
++/// stay below the guest driver's virtio_snd.msg_timeout_ms (the launcher sets 10 s; the kernel
++/// default is 1 s).
++const CTL_DEADLINE: Duration = Duration::from_secs(8);
++/// The pump thread has made no progress for this long: queued I/O is failed (see
++/// `io_watchdog_thread`).
++const IO_STALL: Duration = Duration::from_secs(3);
++const WATCHDOG_PERIOD: Duration = Duration::from_millis(250);
+ /// Non-zero status the converter input proc returns when the ring has no more frames now.
+ const NO_MORE_INPUT: OSStatus = 0x6e6f6d6f; // 'nomo'
+ 
+@@ -644,6 +660,10 @@ struct Shared {
+     scratch: UnsafeCell<Box<[u8]>>,
+     /// Changed only while the output unit is stopped/uninitialized.
+     mixer: UnsafeCell<Mixer>,
++    /// Playback messages fully copied into the ring, completed once the device has played up
++    /// to `fifo_bytes` before the stream offset they end at. Here rather than in HostStream so
++    /// that they can be failed while a stuck CoreAudio call holds the host lock.
++    inflight: Mutex<VecDeque<(u64, Buffer)>>,
+     wake: Arc<Semaphore>,
+ }
+ 
+@@ -687,6 +707,7 @@ impl Shared {
+             input_progress: InputProgress::default(),
+             scratch: UnsafeCell::new(scratch),
+             mixer: UnsafeCell::new(Mixer::default()),
++            inflight: Mutex::new(VecDeque::new()),
+             wake,
+         }
+     }
+@@ -1566,9 +1587,6 @@ struct HostStream {
+     device: AudioObjectID,
+     device_rate: f64,
+     converter: Option<Converter>,
+-    /// Playback messages fully copied into the ring, completed once the device has played up
+-    /// to `fifo_bytes` before the stream offset they end at.
+-    inflight: VecDeque<(u64, Buffer)>,
+     /// Playback: ring position up to which messages have been completed (the guest's hw_ptr).
+     completed: u64,
+     /// Playback: host FIFO the guest's hw_ptr runs ahead of the device by (one device IO
+@@ -1615,7 +1633,6 @@ impl HostStream {
+             device: 0,
+             device_rate: 0.0,
+             converter: None,
+-            inflight: VecDeque::new(),
+             completed: 0,
+             fifo_bytes: 0,
+             latency_bytes: 0,
+@@ -1660,6 +1677,10 @@ impl HostStream {
+             t => ticks_to_nanos(now.saturating_sub(t)) as f64 / 1e6,
+         };
+         let limit = sh.limit.load(Ordering::Acquire);
++        let (inflight, first_end) = {
++            let inflight = sh.inflight.lock().unwrap();
++            (inflight.len(), inflight.front().map_or(0, |(end, _)| *end))
++        };
+         trace!(
+             "stream {} {what}: guest {} | unit {} running {} written {} read {} limit {} \
+              completed {} inflight {} (first end {}) | clock {} chunk {} {:.1} ms ago, \
+@@ -1686,8 +1707,8 @@ impl HostStream {
+                 limit.to_string()
+             },
+             self.completed,
+-            self.inflight.len(),
+-            self.inflight.front().map_or(0, |(end, _)| *end),
++            inflight,
++            first_end,
+             consumed,
+             chunk,
+             ago(time),
+@@ -2113,7 +2134,7 @@ impl HostStream {
+         self.shared.ring.clear();
+         self.completed = self.shared.ring.written();
+         self.shared.limit.store(self.completed, Ordering::Release);
+-        for (_, buf) in self.inflight.drain(..) {
++        for (_, buf) in self.shared.inflight.lock().unwrap().drain(..) {
+             buf.message.latency_bytes.store(0, Ordering::Relaxed);
+         }
+         for buf in guest.buffers.drain(..) {
+@@ -2148,7 +2169,7 @@ impl HostStream {
+ 
+     /// Time until the oldest in-flight playback message is due, if the device has taken it.
+     fn next_completion(&self) -> Option<Duration> {
+-        let (end, _) = self.inflight.front()?;
++        let end = self.shared.inflight.lock().unwrap().front()?.0;
+         let fmt = self.format?;
+         let due_at = end.saturating_sub(self.fifo_bytes);
+         if due_at > self.shared.clock.read().1 {
+@@ -2166,12 +2187,15 @@ impl HostStream {
+         } else {
+             0
+         };
+-        while self.inflight.front().is_some_and(|(end, _)| *end <= hw_ptr) {
+-            let (end, buf) = self.inflight.pop_front().unwrap();
+-            self.completed = end;
+-            buf.message
+-                .latency_bytes
+-                .store(self.latency_bytes, Ordering::Relaxed);
++        {
++            let mut inflight = self.shared.inflight.lock().unwrap();
++            while inflight.front().is_some_and(|(end, _)| *end <= hw_ptr) {
++                let (end, buf) = inflight.pop_front().unwrap();
++                self.completed = end;
++                buf.message
++                    .latency_bytes
++                    .store(self.latency_bytes, Ordering::Relaxed);
++            }
+         }
+ 
+         let mut streams = streams.write().unwrap();
+@@ -2272,7 +2296,11 @@ impl HostStream {
+                 break; // ring full
+             }
+             let buf = guest.buffers.pop_front().unwrap();
+-            self.inflight.push_back((ring.written(), buf));
++            self.shared
++                .inflight
++                .lock()
++                .unwrap()
++                .push_back((ring.written(), buf));
+         }
+     }
+ 
+@@ -2412,7 +2440,7 @@ impl HostStream {
+             let callbacks = self.shared.callbacks.load(Ordering::Relaxed);
+             let guest = &streams.read().unwrap()[self.id];
+             if callbacks != self.traced_callbacks
+-                || !self.inflight.is_empty()
++                || !self.shared.inflight.lock().unwrap().is_empty()
+                 || !guest.buffers.is_empty()
+             {
+                 self.traced_callbacks = callbacks;
+@@ -2438,6 +2466,51 @@ struct Inner {
+     quit: AtomicBool,
+     /// Set by `route_listener`: recheck the output route on the next pass.
+     route_changed: AtomicBool,
++    /// Per stream: a playback control request still runs (possibly past its deadline).
++    busy: Vec<AtomicBool>,
++    /// Pump heartbeat: milliseconds since `epoch` at the start of its last iteration.
++    epoch: Instant,
++    beat_ms: AtomicU64,
++    ctl_deadline: Duration,
++    io_stall: Duration,
++}
++
++impl Inner {
++    fn beat(&self) {
++        self.beat_ms
++            .store(self.epoch.elapsed().as_millis() as u64, Ordering::Release);
++    }
++
++    /// How long ago the pump thread began its last iteration.
++    fn stalled_for(&self) -> Duration {
++        let beat = self.beat_ms.load(Ordering::Acquire);
++        Duration::from_millis((self.epoch.elapsed().as_millis() as u64).saturating_sub(beat))
++    }
++
++    /// Complete the queued I/O messages of one stream with IO_ERR, without its host lock.
++    /// Returns how many. The guest driver refuses PREPARE while any of its messages is in flight,
++    /// and the device only completes held messages at PREPARE (or START and playback): after a
++    /// failed control request nothing else would ever release them.
++    fn fail_stream_io(&self, id: usize) -> usize {
++        // Same order as the pump, which holds the stream lock while it adds to `inflight`.
++        let mut streams = self.streams.write().unwrap();
++        let mut inflight = self.shared[id].inflight.lock().unwrap();
++        let failed = inflight.len() + streams[id].buffers.len();
++        let inflight = inflight.drain(..).map(|(_, buf)| buf);
++        for buf in inflight.chain(streams[id].buffers.drain(..)) {
++            buf.message
++                .status
++                .store(VIRTIO_SND_S_IO_ERR, Ordering::SeqCst);
++            buf.message.latency_bytes.store(0, Ordering::Relaxed);
++        }
++        failed
++    }
++
++    fn trace(&self, host: &HostStream, what: &str) {
++        if *TRACE {
++            host.trace_state(what, Some(&self.streams.read().unwrap()[host.id]));
++        }
++    }
+ }
+ 
+ /// System properties after which the output route is rechecked at once: the default output
+@@ -2511,6 +2584,7 @@ fn pump_thread(inner: Arc<Inner>) {
+     let mut timeout = HOUSEKEEPING;
+     while !inner.quit.load(Ordering::Acquire) {
+         inner.wake.wait(timeout);
++        inner.beat();
+         timeout = HOUSEKEEPING;
+         // Capture's worker may be inside a TCC/device call: never wait for it here.
+         let recheck =
+@@ -2549,13 +2623,54 @@ fn pump_thread(inner: Arc<Inner>) {
+     }
+ }
+ 
++/// While the pump makes no progress (it waits at most HOUSEKEEPING between iterations, so a longer
++/// silence means it is stuck in a CoreAudio call), the guest's playback messages are never
++/// completed: its driver counts them as in flight, refuses the next PREPARE with "invalid I/O
++/// queue state" and, with a stopped audio thread, stalls whatever waits on the audio device. Fail
++/// them with IO_ERR so the driver sees the stream break and restarts it.
++fn io_watchdog_thread(inner: Arc<Inner>) {
++    let period = (inner.io_stall / 4).clamp(Duration::from_millis(1), WATCHDOG_PERIOD);
++    let mut reported = false;
++    while !inner.quit.load(Ordering::Acquire) {
++        std::thread::park_timeout(period);
++        let stalled = inner.stalled_for();
++        if stalled < inner.io_stall {
++            reported = false;
++            continue;
++        }
++        let failed: usize = (0..inner.shared.len())
++            .map(|id| inner.fail_stream_io(id))
++            .sum();
++        if failed > 0 || !reported {
++            log::error!(
++                "snd: the audio pump has been stuck for {:.1} s; failed {failed} queued I/O \
++                 messages",
++                stalled.as_secs_f32()
++            );
++            reported = true;
++        }
++    }
++}
++
+ pub struct CoreAudioBackend {
+     inner: Arc<Inner>,
+     pump: Option<JoinHandle<()>>,
++    io_watchdog: Option<JoinHandle<()>>,
+ }
+ 
+ impl CoreAudioBackend {
+     pub fn new(streams: Arc<RwLock<Vec<Stream>>>, control: Arc<SndControl>) -> Result<Self> {
++        let backend = Self::with_deadlines(streams, control, CTL_DEADLINE, IO_STALL)?;
++        backend.warm_up()?;
++        Ok(backend)
++    }
++
++    fn with_deadlines(
++        streams: Arc<RwLock<Vec<Stream>>>,
++        control: Arc<SndControl>,
++        ctl_deadline: Duration,
++        io_stall: Duration,
++    ) -> Result<Self> {
+         let wake = Arc::new(Semaphore::new()?);
+         let waker = wake.clone();
+         control.set_waker(Box::new(move || waker.signal()));
+@@ -2683,6 +2798,7 @@ impl CoreAudioBackend {
+                 .map_err(|err| Error::UnexpectedAudioBackendError(err.to_string()))
+             })
+             .collect::<Result<Vec<_>>>()?;
++        let busy = hosts.iter().map(|_| AtomicBool::new(false)).collect();
+         let inner = Arc::new(Inner {
+             streams,
+             hosts,
+@@ -2691,29 +2807,21 @@ impl CoreAudioBackend {
+             shared,
+             quit: AtomicBool::new(false),
+             route_changed: AtomicBool::new(false),
++            busy,
++            epoch: Instant::now(),
++            beat_ms: AtomicU64::new(0),
++            ctl_deadline,
++            io_stall,
+         });
+         let pump_inner = inner.clone();
+         let pump = std::thread::Builder::new()
+             .name("virtio-snd coreaudio".into())
+             .spawn(move || pump_thread(pump_inner))
+             .map_err(|e| Error::UnexpectedAudioBackendError(e.to_string()))?;
+-        // Create the playback unit while the guest boots: on a cold CoreAudio the first
+-        // AudioComponentInstanceNew/CurrentDevice took 2 s here, longer than the guest's 1 s
+-        // control timeout, so its first PCM_PREPARE (and the SET_PARAMS behind it) timed out
+-        // (STEAMAC-DA). PREPARE waits on the stream lock if this is still running.
+-        let warm_inner = inner.clone();
+-        std::thread::Builder::new()
+-            .name("virtio-snd warm-up".into())
+-            .spawn(move || {
+-                for host in &warm_inner.hosts {
+-                    let mut host = host.lock().unwrap();
+-                    if host.direction == Direction::Output && host.unit.is_none() {
+-                        if let Err(err) = host.create_unit() {
+-                            log::debug!("snd: stream {}: output warm-up: {err}", host.id);
+-                        }
+-                    }
+-                }
+-            })
++        let watchdog_inner = inner.clone();
++        let io_watchdog = std::thread::Builder::new()
++            .name("virtio-snd io-watchdog".into())
++            .spawn(move || io_watchdog_thread(watchdog_inner))
+             .map_err(|e| Error::UnexpectedAudioBackendError(e.to_string()))?;
+         for selector in ROUTE_SELECTORS {
+             let addr = property_address(selector, kAudioObjectPropertyScopeGlobal);
+@@ -2736,9 +2844,32 @@ impl CoreAudioBackend {
+         Ok(Self {
+             inner,
+             pump: Some(pump),
++            io_watchdog: Some(io_watchdog),
+         })
+     }
+ 
++    /// Create the playback unit while the guest boots: on a cold CoreAudio the first
++    /// AudioComponentInstanceNew/CurrentDevice took 2 s here, longer than the guest's 1 s
++    /// control timeout, so its first PCM_PREPARE (and the SET_PARAMS behind it) timed out
++    /// (STEAMAC-DA). PREPARE waits on the stream lock if this is still running.
++    fn warm_up(&self) -> Result<()> {
++        let warm_inner = self.inner.clone();
++        std::thread::Builder::new()
++            .name("virtio-snd warm-up".into())
++            .spawn(move || {
++                for host in &warm_inner.hosts {
++                    let mut host = host.lock().unwrap();
++                    if host.direction == Direction::Output && host.unit.is_none() {
++                        if let Err(err) = host.create_unit() {
++                            log::debug!("snd: stream {}: output warm-up: {err}", host.id);
++                        }
++                    }
++                }
++            })
++            .map_err(|e| Error::UnexpectedAudioBackendError(e.to_string()))?;
++        Ok(())
++    }
++
+     /// Move the stream to the state of a PCM command. Linux sends STOP, RELEASE, PREPARE,
+     /// START in the order the spec allows, but a guest that does not (or a resume after
+     /// suspend) must not end up with the device stopped while it runs and waits forever for
+@@ -2773,10 +2904,64 @@ impl CoreAudioBackend {
+         });
+     }
+ 
+-    fn trace(&self, host: &HostStream, what: &str) {
+-        if *TRACE {
+-            host.trace_state(what, Some(&self.inner.streams.read().unwrap()[host.id]));
++    /// Run the CoreAudio part of a playback control request on a thread of its own, with the
++    /// stream's host lock. The caller, the device's single worker thread, waits at most
++    /// `ctl_deadline` and otherwise returns an error (the guest sees IO_ERR instead of no answer);
++    /// the job still finishes in the background, and a further one meanwhile fails at once.
++    fn playback_job(
++        &self,
++        stream_id: u32,
++        what: &'static str,
++        job: impl FnOnce(&Inner, &mut HostStream) -> Result<()> + Send + 'static,
++    ) -> Result<()> {
++        let id = stream_id as usize;
++        if self.inner.busy[id].swap(true, Ordering::AcqRel) {
++            return Err(Error::UnexpectedAudioBackendError(format!(
++                "stream {id}: {what}: the previous request has not finished"
++            )));
++        }
++        let (tx, rx) = mpsc::channel();
++        let inner = self.inner.clone();
++        let spawned = std::thread::Builder::new()
++            .name(format!("virtio-snd control {id}"))
++            .spawn(move || {
++                control_thread();
++                // The playback pump holds this while it talks to the HAL (device switch,
++                // restart), and the warm-up while it creates the output unit.
++                control_stage("the playback stream lock (held by the audio pump or warm-up)");
++                let mut host = inner.hosts[id].lock().unwrap();
++                let result = job(&inner, &mut host);
++                drop(host);
++                inner.busy[id].store(false, Ordering::Release);
++                let _ = tx.send(result);
++            });
++        if let Err(err) = spawned {
++            self.inner.busy[id].store(false, Ordering::Release);
++            return Err(Error::UnexpectedAudioBackendError(err.to_string()));
++        }
++        rx.recv_timeout(self.inner.ctl_deadline).map_err(|_| {
++            log::error!(
++                "snd: stream {id}: {what} took more than {:?}; failing it so the guest recovers",
++                self.inner.ctl_deadline
++            );
++            Error::UnexpectedAudioBackendError(format!("stream {id}: {what} timed out"))
++        })?
++    }
++
++    /// A failed control request leaves the guest's queued I/O held by the device, and the guest
++    /// driver refuses its next PREPARE ("invalid I/O queue state") while any is: complete it
++    /// with IO_ERR so the driver can start over.
++    fn recover(&self, stream_id: u32, result: Result<()>) -> Result<()> {
++        if result.is_err() && (stream_id as usize) < self.inner.shared.len() {
++            let failed = self.inner.fail_stream_io(stream_id as usize);
++            if failed > 0 {
++                log::warn!(
++                    "snd: stream {stream_id}: failed {failed} queued I/O messages after a \
++                     failed control request"
++                );
++            }
+         }
++        result
+     }
+ }
+ 
+@@ -2796,62 +2981,18 @@ impl Drop for CoreAudioBackend {
+         }
+         self.inner.quit.store(true, Ordering::Release);
+         self.inner.wake.signal();
++        if let Some(watchdog) = self.io_watchdog.take() {
++            watchdog.thread().unpark();
++            let _ = watchdog.join();
++        }
+         if let Some(pump) = self.pump.take() {
+             let _ = pump.join();
+         }
+     }
+ }
+ 
+-impl AudioBackend for CoreAudioBackend {
+-    fn write(&self, stream_id: u32) -> Result<()> {
+-        if self
+-            .inner
+-            .capture
+-            .get(stream_id as usize)
+-            .is_some_and(Option::is_some)
+-        {
+-            let mut streams = self.inner.streams.write().unwrap();
+-            let stream = &mut streams[stream_id as usize];
+-            // The control queue can process RELEASE before the RX queue's already-posted
+-            // descriptors. Return those too: no capture callback will consume them now.
+-            if stream.state == PCMState::Release {
+-                stream.buffers.clear();
+-            }
+-        }
+-        self.inner.wake.signal();
+-        Ok(())
+-    }
+-
+-    fn read(&self, _stream_id: u32) -> Result<()> {
+-        self.inner.wake.signal();
+-        Ok(())
+-    }
+-
+-    fn set_parameters(&self, stream_id: u32, request: VirtioSndPcmSetParams) -> Result<()> {
+-        let mut streams = self.inner.streams.write().unwrap();
+-        let st = streams
+-            .get_mut(stream_id as usize)
+-            .ok_or(Error::StreamWithIdNotFound(stream_id))?;
+-        if !st.supports_format(request.format)
+-            || !st.supports_rate(request.rate)
+-            || !(st.channels_min..=st.channels_max).contains(&request.channels)
+-        {
+-            return Err(Error::UnexpectedAudioBackendConfiguration);
+-        }
+-        st.state.set_parameters().map_err(|err| {
+-            log::error!("snd: stream {stream_id} set_parameters: {err}");
+-            Error::Stream(err)
+-        })?;
+-        st.params.features = request.features;
+-        st.params.buffer_bytes = request.buffer_bytes;
+-        st.params.period_bytes = request.period_bytes;
+-        st.params.channels = request.channels;
+-        st.params.format = request.format;
+-        st.params.rate = request.rate;
+-        Ok(())
+-    }
+-
+-    fn prepare(&self, stream_id: u32) -> Result<()> {
++impl CoreAudioBackend {
++    fn do_prepare(&self, stream_id: u32) -> Result<()> {
+         control_stage("the stream state lock");
+         self.transition(stream_id, "prepare", PCMState::Prepare, PCMState::prepare)?;
+         if let Some(capture) = &self.inner.capture[stream_id as usize] {
+@@ -2871,18 +3012,13 @@ impl AudioBackend for CoreAudioBackend {
+             );
+             (fmt, buffer)
+         };
+-        // The playback pump holds this while it talks to the HAL (device switch, restart),
+-        // and the warm-up while it creates the output unit.
+-        control_stage("the playback stream lock (held by the audio pump or warm-up)");
+-        let mut host = self.inner.hosts[stream_id as usize].lock().unwrap();
+-        let host = &mut *host;
+-        self.trace(host, "PREPARE");
+-        control_stage("AudioOutputUnitStop");
+-        host.stop_unit();
+-        control_stage("flushing queued buffers");
+-        host.flush(&mut self.inner.streams.write().unwrap()[stream_id as usize]);
+-        host.guest_format = Some(fmt);
+-        if host.direction == Direction::Output {
++        self.playback_job(stream_id, "prepare", move |inner, host| {
++            inner.trace(host, "PREPARE");
++            control_stage("AudioOutputUnitStop");
++            host.stop_unit();
++            control_stage("flushing queued buffers");
++            host.flush(&mut inner.streams.write().unwrap()[host.id]);
++            host.guest_format = Some(fmt);
+             host.guest_buffer = Some(buffer);
+             if host.format != Some(fmt) || host.unit.is_none() {
+                 host.configure(fmt)?;
+@@ -2895,12 +3031,12 @@ impl AudioBackend for CoreAudioBackend {
+             // silence until then.
+             control_stage("AudioOutputUnitStart");
+             host.start_unit()?;
+-        }
+-        self.trace(host, "PREPARE done");
+-        Ok(())
++            inner.trace(host, "PREPARE done");
++            Ok(())
++        })
+     }
+ 
+-    fn release(&self, stream_id: u32) -> Result<()> {
++    fn do_release(&self, stream_id: u32) -> Result<()> {
+         self.transition(stream_id, "release", PCMState::Release, PCMState::release)?;
+         if let Some(capture) = &self.inner.capture[stream_id as usize] {
+             self.stop_capture(capture, stream_id);
+@@ -2909,19 +3045,17 @@ impl AudioBackend for CoreAudioBackend {
+                 .clear();
+             return Ok(());
+         }
+-        let mut host = self.inner.hosts[stream_id as usize].lock().unwrap();
+-        let host = &mut *host;
+-        self.trace(host, "RELEASE");
+-        if host.direction == Direction::Output {
++        self.playback_job(stream_id, "release", |inner, host| {
++            inner.trace(host, "RELEASE");
+             host.play_out();
+-        }
+-        host.stop_unit();
+-        host.flush(&mut self.inner.streams.write().unwrap()[stream_id as usize]);
+-        self.trace(host, "RELEASE done");
+-        Ok(())
++            host.stop_unit();
++            host.flush(&mut inner.streams.write().unwrap()[host.id]);
++            inner.trace(host, "RELEASE done");
++            Ok(())
++        })
+     }
+ 
+-    fn start(&self, stream_id: u32) -> Result<()> {
++    fn do_start(&self, stream_id: u32) -> Result<()> {
+         self.transition(stream_id, "start", PCMState::Start, PCMState::start)?;
+         if let Some(capture) = &self.inner.capture[stream_id as usize] {
+             let fmt =
+@@ -2950,51 +3084,327 @@ impl AudioBackend for CoreAudioBackend {
+             self.inner.wake.signal();
+             return Ok(());
+         }
+-        let mut host = self.inner.hosts[stream_id as usize].lock().unwrap();
+-        let host = &mut *host;
+-        host.shared.primed.store(false, Ordering::Relaxed);
+-        host.shared.starved.store(false, Ordering::Relaxed);
+-        // SAFETY: plain clock read.
+-        host.shared
+-            .prime_since
+-            .store(unsafe { mach_absolute_time() }, Ordering::Relaxed);
+-        // A guest starting without a PREPARE after RELEASE (which stopped the unit), or
+-        // a unit that failed to start at PREPARE: make sure the device is playing.
+-        if host.unit.as_ref().is_none_or(|u| !u.started) {
+-            let fmt = match host.guest_format {
+-                Some(fmt) => fmt,
+-                None => Format::from_params(
+-                    &self.inner.streams.read().unwrap()[stream_id as usize].params,
+-                )
+-                .ok_or(Error::UnexpectedAudioBackendConfiguration)?,
+-            };
+-            if host.format != Some(fmt) || host.unit.is_none() {
+-                host.configure(fmt)?;
++        self.playback_job(stream_id, "start", |inner, host| {
++            host.shared.primed.store(false, Ordering::Relaxed);
++            host.shared.starved.store(false, Ordering::Relaxed);
++            // SAFETY: plain clock read.
++            host.shared
++                .prime_since
++                .store(unsafe { mach_absolute_time() }, Ordering::Relaxed);
++            // A guest starting without a PREPARE after RELEASE (which stopped the unit), or
++            // a unit that failed to start at PREPARE: make sure the device is playing.
++            if host.unit.as_ref().is_none_or(|u| !u.started) {
++                let fmt = match host.guest_format {
++                    Some(fmt) => fmt,
++                    None => Format::from_params(&inner.streams.read().unwrap()[host.id].params)
++                        .ok_or(Error::UnexpectedAudioBackendConfiguration)?,
++                };
++                if host.format != Some(fmt) || host.unit.is_none() {
++                    host.configure(fmt)?;
++                }
++                host.start_unit()?;
++            }
++            inner.trace(host, "START");
++            Ok(())
++        })?;
++        // Here, not in the job: one that outlives its deadline must not start a stream whose
++        // START the guest saw fail.
++        let shared = &self.inner.shared[stream_id as usize];
++        shared.limit.store(u64::MAX, Ordering::Release);
++        shared.running.store(true, Ordering::Release);
++        self.inner.wake.signal();
++        Ok(())
++    }
++}
++
++impl AudioBackend for CoreAudioBackend {
++    fn write(&self, stream_id: u32) -> Result<()> {
++        if self
++            .inner
++            .capture
++            .get(stream_id as usize)
++            .is_some_and(Option::is_some)
++        {
++            let mut streams = self.inner.streams.write().unwrap();
++            let stream = &mut streams[stream_id as usize];
++            // The control queue can process RELEASE before the RX queue's already-posted
++            // descriptors. Return those too: no capture callback will consume them now.
++            if stream.state == PCMState::Release {
++                stream.buffers.clear();
+             }
+-            host.start_unit()?;
+         }
+-        host.shared.limit.store(u64::MAX, Ordering::Release);
+-        host.shared.running.store(true, Ordering::Release);
+-        self.trace(host, "START");
+         self.inner.wake.signal();
+         Ok(())
+     }
+ 
++    fn read(&self, _stream_id: u32) -> Result<()> {
++        self.inner.wake.signal();
++        Ok(())
++    }
++
++    fn set_parameters(&self, stream_id: u32, request: VirtioSndPcmSetParams) -> Result<()> {
++        let mut streams = self.inner.streams.write().unwrap();
++        let st = streams
++            .get_mut(stream_id as usize)
++            .ok_or(Error::StreamWithIdNotFound(stream_id))?;
++        if !st.supports_format(request.format)
++            || !st.supports_rate(request.rate)
++            || !(st.channels_min..=st.channels_max).contains(&request.channels)
++        {
++            return Err(Error::UnexpectedAudioBackendConfiguration);
++        }
++        st.state.set_parameters().map_err(|err| {
++            log::error!("snd: stream {stream_id} set_parameters: {err}");
++            Error::Stream(err)
++        })?;
++        st.params.features = request.features;
++        st.params.buffer_bytes = request.buffer_bytes;
++        st.params.period_bytes = request.period_bytes;
++        st.params.channels = request.channels;
++        st.params.format = request.format;
++        st.params.rate = request.rate;
++        Ok(())
++    }
++
++    fn prepare(&self, stream_id: u32) -> Result<()> {
++        self.recover(stream_id, self.do_prepare(stream_id))
++    }
++
++    fn release(&self, stream_id: u32) -> Result<()> {
++        self.recover(stream_id, self.do_release(stream_id))
++    }
++
++    fn start(&self, stream_id: u32) -> Result<()> {
++        self.recover(stream_id, self.do_start(stream_id))
++    }
++
+     fn stop(&self, stream_id: u32) -> Result<()> {
+         self.transition(stream_id, "stop", PCMState::Stop, PCMState::stop)?;
+         if let Some(capture) = &self.inner.capture[stream_id as usize] {
+             self.stop_capture(capture, stream_id);
+             return Ok(());
+         }
+-        let mut host = self.inner.hosts[stream_id as usize].lock().unwrap();
+-        let host = &mut *host;
+-        host.shared.running.store(false, Ordering::Release);
+-        match host.direction {
++        // At once, whoever holds the stream.
++        self.inner.shared[stream_id as usize]
++            .running
++            .store(false, Ordering::Release);
++        self.playback_job(stream_id, "stop", |inner, host| {
+             // Play out what the guest already saw completed (drain), keep the rest (pause).
+-            Direction::Output => host.shared.limit.store(host.completed, Ordering::Release),
+-            Direction::Input => host.stop_unit(),
++            host.shared.limit.store(host.completed, Ordering::Release);
++            inner.trace(host, "STOP");
++            Ok(())
++        })
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use vm_memory::{GuestAddress, GuestMemoryMmap};
++
++    use super::*;
++    use crate::legacy::DummyIrqChip;
++    use crate::virtio::snd::{IOMessage, Vring};
++    use crate::virtio::{Descriptor, InterruptTransport, Queue};
++
++    const CTL: Duration = Duration::from_millis(300);
++    const STALL: Duration = Duration::from_millis(400);
++
++    /// A backend with two playback streams in state Release (not prepared yet), without
++    /// touching CoreAudio devices.
++    fn backend(ctl: Duration, stall: Duration) -> CoreAudioBackend {
++        let stream = || {
++            let mut stream = Stream::default();
++            stream.params.rate = VIRTIO_SND_PCM_RATE_48000;
++            stream.params.channels = 2;
++            stream.state = PCMState::Release;
++            stream
++        };
++        let streams = Arc::new(RwLock::new(vec![stream(), stream()]));
++        CoreAudioBackend::with_deadlines(streams, Arc::new(SndControl::default()), ctl, stall)
++            .unwrap()
++    }
++
++    /// A message with one queued buffer of `len` bytes at guest address 0x200;
++    /// `Arc::strong_count(&msg) == 1` once the device has dropped (completed) it.
++    fn queue_message(
++        backend: &CoreAudioBackend,
++        id: usize,
++        len: u32,
++        direction: Direction,
++    ) -> Arc<IOMessage> {
++        let mem = GuestMemoryMmap::<()>::from_ranges(&[(GuestAddress(0), 0x4000)]).unwrap();
++        let interrupt =
++            InterruptTransport::new(DummyIrqChip::new().into(), "snd-test".into()).unwrap();
++        let descriptor = |addr, len| Descriptor {
++            addr,
++            len,
++            flags: 0,
++            next: 0,
++        };
++        let message = Arc::new(IOMessage {
++            status: VIRTIO_SND_S_OK.into(),
++            used_len: 0.into(),
++            latency_bytes: 0.into(),
++            head_index: 0,
++            response_descriptor: descriptor(0x100, 8),
++            vring: Arc::new(Mutex::new(Vring {
++                mem,
++                queue: Queue::new(16),
++                interrupt,
++            })),
++        });
++        backend.inner.streams.write().unwrap()[id]
++            .buffers
++            .push_back(Buffer::new(
++                descriptor(0x200, len),
++                message.clone(),
++                direction,
++            ));
++        backend.inner.wake.signal();
++        message
++    }
++
++    fn completed(message: &Arc<IOMessage>) -> bool {
++        Arc::strong_count(message) == 1
++    }
++
++    fn wait_for(what: &str, limit: Duration, mut done: impl FnMut() -> bool) {
++        let start = Instant::now();
++        while !done() {
++            assert!(start.elapsed() < limit, "timed out waiting for {what}");
++            std::thread::sleep(Duration::from_millis(5));
++        }
++    }
++
++    /// A request that does not finish is failed after the deadline instead of blocking the
++    /// device's worker thread; the next one fails at once, the other stream is served all the
++    /// while, and the stream is usable again once the stuck call returns.
++    #[test]
++    fn stuck_request_fails_in_time_then_recovers() {
++        let backend = backend(CTL, Duration::from_secs(60));
++        let (release, gate) = mpsc::channel::<()>();
++        let start = Instant::now();
++        let err = backend
++            .playback_job(0, "test", move |_, _| {
++                gate.recv().ok(); // a CoreAudio call that does not return
++                Ok(())
++            })
++            .unwrap_err();
++        assert!(err.to_string().contains("timed out"), "{err}");
++        assert!(start.elapsed() >= CTL && start.elapsed() < CTL * 3);
++
++        // Not prepared: the pump completes I/O queued outside PREPARE..RELEASE at once.
++        let other = queue_message(&backend, 1, 0, Direction::Output);
++        wait_for("the other stream", Duration::from_secs(2), || {
++            completed(&other)
++        });
++        assert_eq!(other.status.load(Ordering::SeqCst), VIRTIO_SND_S_BAD_MSG);
++
++        let ops: [(&str, &dyn Fn() -> Result<()>); 4] = [
++            ("prepare", &|| backend.prepare(0)),
++            ("release", &|| backend.release(0)),
++            ("start", &|| backend.start(0)),
++            ("stop", &|| backend.stop(0)),
++        ];
++        for (what, op) in ops {
++            let start = Instant::now();
++            assert!(op().is_err(), "{what} on a busy stream");
++            assert!(start.elapsed() < CTL / 2, "{what} must fail at once");
++        }
++
++        release.send(()).unwrap();
++        wait_for("the stuck job to finish", Duration::from_secs(2), || {
++            !backend.inner.busy[0].load(Ordering::Acquire)
++        });
++        backend.playback_job(0, "after", |_, _| Ok(())).unwrap();
++    }
++
++    /// A request is answered within the deadline also while the pump holds the stream in a
++    /// CoreAudio call, and its queued I/O is completed with IO_ERR: held, it would keep the
++    /// guest's queue busy, and the driver would refuse every further PREPARE ("invalid I/O queue
++    /// state") while the device waits for that PREPARE to flush it.
++    #[test]
++    fn failed_request_releases_the_queued_io() {
++        let backend = backend(CTL, Duration::from_secs(60));
++        let _stuck = backend.inner.hosts[0].lock().unwrap();
++        let queued = queue_message(&backend, 0, 0, Direction::Output);
++        let played = queue_message(&backend, 0, 0, Direction::Output);
++        let buf = backend.inner.streams.write().unwrap()[0]
++            .buffers
++            .pop_back()
++            .unwrap();
++        backend.inner.shared[0]
++            .inflight
++            .lock()
++            .unwrap()
++            .push_back((0, buf));
++        let start = Instant::now();
++        assert!(backend.prepare(0).is_err());
++        assert!(start.elapsed() < CTL * 3);
++        for message in [queued, played] {
++            assert!(completed(&message), "the failed PREPARE left I/O queued");
++            assert_eq!(message.status.load(Ordering::SeqCst), VIRTIO_SND_S_IO_ERR);
++        }
++    }
++
++    /// STOP takes effect at once, whoever holds the stream.
++    #[test]
++    fn stop_does_not_wait_to_stop_playing() {
++        let backend = backend(CTL, Duration::from_secs(60));
++        backend.inner.shared[0]
++            .running
++            .store(true, Ordering::Release);
++        let _stuck = backend.inner.hosts[0].lock().unwrap();
++        assert!(backend.stop(0).is_err());
++        assert!(!backend.inner.shared[0].running.load(Ordering::Acquire));
++    }
++
++    /// The deadline rescues a call that never returns; it must not fire on the seconds an
++    /// AudioUnit start takes under load, and must stay below the launcher's 10 s guest timeout.
++    #[test]
++    fn control_deadline_leaves_room_for_a_loaded_hal() {
++        assert!((5..10).contains(&CTL_DEADLINE.as_secs()));
++    }
++
++    /// Queued I/O is failed when the pump stops making progress, so the guest's queues drain.
++    #[test]
++    fn watchdog_fails_io_while_the_pump_is_stuck() {
++        let mut backend = backend(CTL, STALL);
++        // A pump that makes no more progress: end it, and keep the watchdog running alone.
++        backend.inner.quit.store(true, Ordering::Release);
++        backend.inner.wake.signal();
++        backend.pump.take().unwrap().join().unwrap();
++        let old = backend.io_watchdog.take().unwrap();
++        old.thread().unpark();
++        old.join().unwrap();
++        backend.inner.quit.store(false, Ordering::Release);
++        backend.inner.beat();
++        let message = queue_message(&backend, 0, 0, Direction::Output);
++        let inner = backend.inner.clone();
++        backend.io_watchdog = Some(std::thread::spawn(move || io_watchdog_thread(inner)));
++        std::thread::sleep(STALL / 2);
++        assert!(
++            !completed(&message),
++            "failed before the pump counts as stuck"
++        );
++        // Also while a CoreAudio call holds the stream.
++        let _stuck = backend.inner.hosts[0].lock().unwrap();
++        wait_for("the watchdog", STALL * 10, || completed(&message));
++        assert_eq!(message.status.load(Ordering::SeqCst), VIRTIO_SND_S_IO_ERR);
++    }
++
++    /// An idle but healthy pump (it only wakes every HOUSEKEEPING) is not mistaken for a stuck
++    /// one.
++    #[test]
++    fn watchdog_leaves_a_healthy_pump_alone() {
++        let backend = backend(CTL, IO_STALL);
++        let start = Instant::now();
++        while start.elapsed() < Duration::from_millis(2500) {
++            assert!(
++                backend.inner.stalled_for() < Duration::from_millis(1500),
++                "an idle pump looks stuck"
++            );
++            std::thread::sleep(Duration::from_millis(50));
+         }
+-        self.trace(host, "STOP");
+-        Ok(())
+     }
+ }

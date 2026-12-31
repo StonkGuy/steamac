@@ -48,13 +48,33 @@ enum GameLayerSelfTest {
               "HUD enabled after an off boot: configured layers without loading the library")
         // Bitmap size and hotspot follow gamescope before mapping into view points.
         func frame(window: CGSize, image: CGSize, hotspot: CGPoint = .zero,
-                   shown: CGRect, flipped: Bool = false) -> CGRect {
+                   shown: CGRect, flipped: Bool = false, cursorSize: LauncherSettings.CursorSize = .standard) -> CGRect {
             VMView.cursorFrame(position: CGPoint(x: window.width / 2, y: window.height / 2),
                                window: window, image: image, hotspot: hotspot, shown: shown,
-                               parent: CGRect(x: 0, y: 0, width: 1200, height: 900), flipped: flipped)
+                               parent: CGRect(x: 0, y: 0, width: 1200, height: 900), flipped: flipped, cursorSize: cursorSize)
         }
         let hd = CGSize(width: 1920, height: 1080)
         let letterbox = Renderer.fit(content: hd, in: CGRect(x: 0, y: 0, width: 1200, height: 900))
+        let key = "steamac.cursor_scale_height="
+        let presets: [(String, CGFloat, CGPoint, CGRect)] = [
+            ("0",   24, CGPoint(x: 4, y: 2), CGRect(x: 598, y: 449, width: 15, height: 15)),
+            ("30",  48, CGPoint(x: 8, y: 5), CGRect(x: 595, y: 447, width: 30, height: 30)),
+            ("720", 32, CGPoint(x: 5, y: 3), CGRect(x: 596, y: 448, width: 23, height: 23)),
+            ("360", 32, CGPoint(x: 5, y: 3), CGRect(x: 589, y: 444, width: 68, height: 68)),
+            ("240", 32, CGPoint(x: 5, y: 3), CGRect(x: 586, y: 442, width: 90, height: 90)),
+        ]
+        for (height, pixels, hotspot, expected) in presets {
+            var options = Options()
+            options.cmdline = "\(key)360\trootwait\n\(key)\(height)"
+            check(frame(window: hd, image: CGSize(width: pixels, height: pixels), hotspot: hotspot,
+                        shown: letterbox, flipped: true, cursorSize: options.cursorSize) == expected,
+                  "cursor preset \(height) bitmap and hotspot / letterbox")
+        }
+        for args in ["rootwait"] + ["", "030", "+30", "-0", "720px", "48"].map({ "\(key)360 \(key)\($0)" }) {
+            var options = Options()
+            options.cmdline = args
+            check(options.cursorSize == .standard, "missing or invalid cursor preset falls back to default: \(args)")
+        }
         check(frame(window: hd, image: CGSize(width: 256, height: 256), shown: letterbox)
                 == CGRect(x: 600, y: 428, width: 23, height: 23), "256px theme cursor / letterbox")
         check(frame(window: hd, image: CGSize(width: 32, height: 32), shown: letterbox)
@@ -232,6 +252,8 @@ enum GameLayerSelfTest {
         progress.guestLine("future-cursor-command ignored")
         check(images == 2 && positions == 1 && visible == [true, false] && ready == 1,
               "cursor protocol validation / forward compatibility")
+        for f in GameFrameCap.selfTest() { check(false, f) }
+        check(steamacGamePresentInterval() == 0, "frame cap set without a GameFrameCap")
         log(failures == 0 ? "selftest-game-layers: PASS" : "selftest-game-layers: \(failures) FAILED")
         exit(failures == 0 ? 0 : 1)
     }

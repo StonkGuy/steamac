@@ -1,0 +1,37 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Alexander=20Thei=C3=9Fen?= <alex@theissen.io>
+Date: Mon, 19 Oct 2026 10:02:26 +0800
+Subject: [PATCH 099/147] d3d11: Reject 3D textures that would be depth stencil
+ textures.
+
+D3D11 has no 3D depth stencil textures: Texture3D creation with
+D3D11_BIND_DEPTH_STENCIL or a depth or stencil format fails with
+E_INVALIDARG. DXMT went on and created a 3D Metal texture of a depth
+stencil pixel format, which Metal aborts on ("depth/stencil pixel formats
+require texture type of MTLTextureType2D[Array] or Cube"), killing the
+process in Wine's d3d11 test_create_texture3d. Return E_INVALIDARG before
+the texture reaches Metal.
+
+(cherry picked from commit 661c6a90877b9c46eb61e29d0760859489dbc206)
+---
+ src/d3d11/d3d11_resource_helper.cpp | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/src/d3d11/d3d11_resource_helper.cpp b/src/d3d11/d3d11_resource_helper.cpp
+index a530be274678b953cf894c2f53bb4624e2c7cc73..ebd7e02f5c8618c95ce75deabba82f3a0b6375bc 100644
+--- a/src/d3d11/d3d11_resource_helper.cpp
++++ b/src/d3d11/d3d11_resource_helper.cpp
+@@ -458,6 +458,13 @@ CreateMTLTextureDescriptorInternal(
+     }
+     break;
+   case D3D11_RESOURCE_DIMENSION_TEXTURE3D:
++    // D3D11 has no 3D depth stencil textures, and Metal aborts on a 3D texture
++    // of a depth or stencil pixel format
++    if ((BindFlags & D3D11_BIND_DEPTH_STENCIL) ||
++        (metal_format.Flag & (MTL_DXGI_FORMAT_DEPTH_PLANER | MTL_DXGI_FORMAT_STENCIL_PLANER))) {
++      ERR("CreateMTLTextureDescriptorInternal: invalid depth stencil 3D texture of format ", Format);
++      return E_INVALIDARG;
++    }
+     pDescOut->type = WMTTextureType3D;
+     break;
+   }

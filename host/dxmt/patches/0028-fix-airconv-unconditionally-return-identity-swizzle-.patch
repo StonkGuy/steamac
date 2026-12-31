@@ -1,0 +1,28 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Feifan He <feifan@codeweavers.com>
+Date: Mon, 14 Dec 2026 17:52:41 +0800
+Subject: [PATCH 028/147] fix(airconv): unconditionally return identity swizzle
+ for invalid dxbc component selection mode
+
+Signed-off-by: Feifan He <feifan@codeweavers.com>
+---
+ src/airconv/dxbc_instructions.cpp | 5 ++---
+ 1 file changed, 2 insertions(+), 3 deletions(-)
+
+diff --git a/src/airconv/dxbc_instructions.cpp b/src/airconv/dxbc_instructions.cpp
+index b557724b9092d65fa4cbc53cc19866feb45ded48..72720635e59a73c3d3f3cc933d16732da0f5b804 100644
+--- a/src/airconv/dxbc_instructions.cpp
++++ b/src/airconv/dxbc_instructions.cpp
+@@ -188,10 +188,9 @@ auto readSrcOperandSwizzle(const microsoft::D3D10ShaderBinary::COperandBase &O
+       .w = (uint8_t)O.m_ComponentName,
+     };
+   }
+-  case D3D10_SB_OPERAND_4_COMPONENT_MASK_MODE: {
++  default: {
+     DXASSERT_DXBC(false && "can not read swizzle from mask");
+-    // DXASSERT_DXBC(O.m_WriteMask >> 4 == 0b1111);
+-    // return swizzle_identity;
++    return swizzle_identity;
+   }
+   }
+ }

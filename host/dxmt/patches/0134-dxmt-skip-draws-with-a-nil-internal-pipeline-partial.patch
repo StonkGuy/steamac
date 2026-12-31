@@ -1,0 +1,51 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: osy <osy@turing.llc>
+Date: Thu, 31 Dec 2026 01:23:06 +0100
+Subject: [PATCH 134/147] dxmt: skip draws with a nil internal pipeline
+ (partial pick of c719d4c)
+
+The depth-stencil blit and the GS/TS argument-marshal draws no longer encode a draw when their startup-created PSO is nil. The presenter part does not apply here: it submits its pipeline through a command list, which already drops draws without one.
+
+(cherry picked from commit 9cc46e380, partial: dxmt_command.{cpp,hpp})
+---
+ src/dxmt/dxmt_command.cpp | 4 ++++
+ src/dxmt/dxmt_command.hpp | 4 ++++
+ 2 files changed, 8 insertions(+)
+
+diff --git a/src/dxmt/dxmt_command.cpp b/src/dxmt/dxmt_command.cpp
+index b9eeaed0c91189b9abd6d479beb72231908a9256..db665788bac52b4e68bd80143451b7cc0bde13a7 100644
+--- a/src/dxmt/dxmt_command.cpp
++++ b/src/dxmt/dxmt_command.cpp
+@@ -167,6 +167,10 @@ DepthStencilBlitContext::copyFromBuffer(
+     const Rc<Buffer> &src, uint64_t src_offset, uint64_t src_length, uint32_t bytes_per_row, uint32_t bytes_per_image,
+     const Rc<Texture> &depth_stencil, uint32_t level, uint32_t slice, bool from_d24s8
+ ) {
++  /* PSO creation failed at startup; drop the blit (like the clear
++   * path) instead of encoding a draw with no pipeline state. */
++  if (!(from_d24s8 ? pso_copy_d24s8_ : pso_copy_d32s8_))
++    return;
+ 
+   TextureViewDescriptor view_desc;
+   switch (depth_stencil->textureType()) {
+diff --git a/src/dxmt/dxmt_command.hpp b/src/dxmt/dxmt_command.hpp
+index c9697aeade0522717b120c531e67da2dbb20a304..67d1ff4d910dca137b22789496aaeb0444006995 100644
+--- a/src/dxmt/dxmt_command.hpp
++++ b/src/dxmt/dxmt_command.hpp
+@@ -156,6 +156,8 @@ public:
+ 
+   void
+   MarshalGSDispatchArguments(WMT::RenderCommandEncoder encoder, WMT::Buffer commands, uint32_t commands_offset) {
++    if (!gs_draw_arguments_marshal)
++      return; /* PSO creation failed at startup; never draw without one */
+     encoder.setRenderPipelineState(gs_draw_arguments_marshal);
+     encoder.setVertexBuffer(commands, commands_offset, kCustomBufferArgumentIndex0);
+     encoder.drawPrimitives(WMTPrimitiveTypePoint, 0, 1);
+@@ -164,6 +166,8 @@ public:
+ 
+   void
+   MarshalTSDispatchArguments(WMT::RenderCommandEncoder encoder, WMT::Buffer commands, uint32_t commands_offset) {
++    if (!ts_draw_arguments_marshal)
++      return; /* PSO creation failed at startup; never draw without one */
+     encoder.setRenderPipelineState(ts_draw_arguments_marshal);
+     encoder.setVertexBuffer(commands, commands_offset, kCustomBufferArgumentIndex0);
+     encoder.drawPrimitives(WMTPrimitiveTypePoint, 0, 1);

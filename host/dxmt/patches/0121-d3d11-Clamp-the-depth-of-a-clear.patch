@@ -1,0 +1,28 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Alexander=20Thei=C3=9Fen?= <alex@theissen.io>
+Date: Thu, 24 Dec 2026 15:11:44 -0600
+Subject: [PATCH 121/147] d3d11: Clamp the depth of a clear.
+
+ClearDepthStencilView and ClearView passed a depth outside of 0 to 1 on to the
+render pass. Metal stores the clamped value, but its API validation ends the
+process there.
+
+(cherry picked from commit 13696861fa73b9e55be42ae6ac9edb8577dc3505)
+---
+ src/d3d11/d3d11_context_impl.cpp | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/src/d3d11/d3d11_context_impl.cpp b/src/d3d11/d3d11_context_impl.cpp
+index c9cf8c04568d5426762ab67bae737cb2b08caaf6..435e8b68dfa49c1535e1ec4814ba5b3cb4a89aa4 100644
+--- a/src/d3d11/d3d11_context_impl.cpp
++++ b/src/d3d11/d3d11_context_impl.cpp
+@@ -4874,6 +4874,9 @@ public:
+   ClearDepthStencilView(D3D11DepthStencilView *pDepthStencilView, UINT ClearFlags, FLOAT Depth, UINT8 Stencil) {
+     if (ClearFlags == 0)
+       return;
++    // Direct3D clamps the depth, Metal's API validation refuses one outside
++    // of 0 to 1
++    Depth = std::fmin(std::fmax(Depth, 0.0f), 1.0f);
+     InvalidateCurrentPass();
+     auto &props = pDepthStencilView->description();
+ 

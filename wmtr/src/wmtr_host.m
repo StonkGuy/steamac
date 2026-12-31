@@ -23,6 +23,7 @@ extern void objc_autoreleasePoolPop(void *);
 #include <stdlib.h>
 #include <string.h>
 #include <malloc/malloc.h>
+#include <dlfcn.h>
 
 #define WINEMETAL_API
 #include "winemetal_thunks.h"
@@ -32,6 +33,7 @@ extern void objc_autoreleasePoolPop(void *);
 #include "wmtr_host.h"
 #include "wmtr_vr.h"
 #include "steamac_vr_guest.h"
+#import "CFrameGeneration.h"
 
 typedef int NTSTATUS;
 typedef NTSTATUS (*impl_fn)(void *);
@@ -127,13 +129,14 @@ static NSView *resolve_vm_view_for_layer(CALayer *layer) {
   return nil;
 }
 
-static void stream_capture_layer_changed(uint16_t call, uint8_t *params) {
+/* opened: a frame generator reads this layer's drawables, whatever the guest asked for */
+static void stream_capture_layer_changed(uint16_t call, uint8_t *params, int opened) {
   CAMetalLayer *layer = (CAMetalLayer *)((struct unixcall_generic_obj_noret *)params)->handle;
   if (!layer) return;
   NSNumber *requested = nil;
   if (call == 70) {
     const struct WMTLayerProps *props = ((struct unixcall_generic_obj_constptr_noret *)params)->arg.ptr;
-    if (props) requested = @(props->framebuffer_only);
+    if (props) requested = @((bool)(props->framebuffer_only && !opened));
   }
   [layer retain];
   [requested retain];
@@ -181,7 +184,7 @@ struct wmtr_host {
   /* the last calls (index, slot, first params after the call), dumped when a call faults */
   struct { uint16_t call, slot; uint32_t st; uint64_t q[4]; } trace[128];
   _Atomic uint32_t trace_n;
-  dispatch_queue_t compile_q, compile_low_q, block_q, present_q, fx_present_q;
+  dispatch_queue_t compile_q, compile_low_q, block_q, present_q;
   _Atomic uint32_t present_inflight;
   _Atomic uint32_t off_drop_inflight;
   _Atomic uint32_t slot_deferred[WMTR_SLOTS];
@@ -677,6 +680,78 @@ layer_policy_due(CALayer *layer) {
   return due;
 }
 
+/* Minimum seconds between a game layer's presents that the embedding launcher asks for (0 = none), read on
+ * each present from its exported `steamac_game_present_interval` (a plain atomic load there). A launcher
+ * without that symbol (wmtr-server, tests, older launchers) gets no cap. On screen the pacing is Metal's own
+ * presentDrawable:afterMinimumDuration:, as DXMT uses for SyncInterval; off screen it is frame_cap_wait. */
+static double
+present_floor(void) {
+  static double (*_Atomic fn)(void);
+  static atomic_int resolved;
+  if (!atomic_load_explicit(&resolved, memory_order_acquire)) {
+    atomic_store(&fn, (double (*)(void))dlsym(RTLD_DEFAULT, "steamac_game_present_interval"));
+    atomic_store_explicit(&resolved, 1, memory_order_release);
+  }
+  double (*f)(void) = atomic_load(&fn);
+  double v = f ? f() : 0;
+  return v > 0 && v <= 1 ? v : 0;
+}
+
+/* Presents `drawable` after at least the launcher's cap when that is longer than the game's own `duration`
+ * and returns the duration used; 0 = not paced (the caller presents as the game asked). */
+static double
+present_paced(id<MTLCommandBuffer> cb, id drawable, double duration, int vr) {
+  double floor = vr || !drawable ? 0 : present_floor();
+  if (floor <= duration) return 0;
+  [cb presentDrawable:(id<MTLDrawable>)drawable afterMinimumDuration:floor];
+  return floor;
+}
+
+/* Metal enforces the minimum duration only for drawables it shows: with the window minimized, covered or hidden,
+ * nextDrawable returns at once and the game runs uncapped. So a capped layer's nextDrawable also waits here.
+ * Nanoseconds to wait before the next frame may start; `next` is the earliest start of that frame. A frame that
+ * is less than one interval late keeps the schedule (the average stays at the cap); a longer pause, or a cap
+ * that became shorter, restarts it. */
+static uint64_t
+frame_wait_ns(uint64_t *next, uint64_t now, uint64_t interval) {
+  if (*next + interval < now || *next > now + interval) *next = now;
+  uint64_t wait = *next > now ? *next - now : 0;
+  *next += interval;
+  return wait;
+}
+
+/* Before nextDrawable of `layer` (call 67, on a worker where that call may block anyway). */
+static void
+frame_cap_wait(uint64_t layer, int vr) {
+  static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
+  static struct { uint64_t layer, next; } slots[8]; /* game layers seen last; one or two in practice */
+  double floor = vr || !layer ? 0 : present_floor();
+  if (floor <= 0) return;
+  uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+  os_unfair_lock_lock(&lock);
+  unsigned s = 0;
+  for (unsigned i = 0; i < 8; i++) {
+    if (slots[i].layer == layer) { s = i; break; }
+    if (slots[i].next < slots[s].next) s = i;
+  }
+  if (slots[s].layer != layer) { slots[s].layer = layer; slots[s].next = now; }
+  uint64_t wait = frame_wait_ns(&slots[s].next, now, (uint64_t)(floor * 1e9));
+  os_unfair_lock_unlock(&lock);
+  if (wait) nanosleep(&(struct timespec){.tv_sec = (time_t)(wait / 1000000000), .tv_nsec = (long)(wait % 1000000000)}, NULL);
+}
+
+/* test hooks */
+__attribute__((visibility("default"))) uint64_t
+wmtr_debug_frame_wait_ns(uint64_t *next, uint64_t now, uint64_t interval) { return frame_wait_ns(next, now, interval); }
+__attribute__((visibility("default"))) void
+wmtr_debug_frame_cap_wait(uint64_t layer, int vr) { frame_cap_wait(layer, vr); }
+
+/* test hook: present_paced on `cb` (a real command buffer) and `drawable` */
+__attribute__((visibility("default"))) double
+wmtr_debug_present_paced(void *cb, void *drawable, double duration, int vr) {
+  return present_paced((__bridge id<MTLCommandBuffer>)cb, (__bridge id)drawable, duration, vr);
+}
+
 static void
 layer_policy_on_present(id<MTLCommandBuffer> cb, id drawable) {
   if (![drawable respondsToSelector:@selector(layer)]) return;
@@ -689,25 +764,6 @@ layer_policy_on_present(id<MTLCommandBuffer> cb, id drawable) {
       if (view && [view respondsToSelector:@selector(gameLayersVisible)])
         [view setValue:[view valueForKey:@"gameLayersVisible"] forKey:@"gameLayersVisible"];
     });
-  }];
-}
-
-/* Actual drawable timings, not completed-command-buffer or extrapolated scanout times.
- * No executor/context capture: Metal may deliver this after the guest exits. */
-static void
-trace_drawable_present(id drawable, double duration) {
-  static _Atomic int enabled = -1;
-  int on = atomic_load_explicit(&enabled, memory_order_relaxed);
-  if (on < 0) {
-    on = getenv("WMTR_PRESENT_TRACE") != NULL;
-    atomic_store_explicit(&enabled, on, memory_order_relaxed);
-  }
-  if (!on || !drawable) return;
-  double submitted = CACurrentMediaTime();
-  [drawable addPresentedHandler:^(id<MTLDrawable> shown) {
-    double t = shown.presentedTime;
-    LOG(0, "present timing: drawable=%llu submitted=%.9f presented=%.9f latency_ms=%.3f minimum_ms=%.3f\n",
-        (unsigned long long)shown.drawableID, submitted, t, t > 0 ? (t - submitted) * 1000 : -1, duration * 1000);
   }];
 }
 
@@ -774,6 +830,27 @@ vr_mirror_throttle_due(_Atomic uint64_t *last_ns) {
                                                  memory_order_relaxed, memory_order_relaxed);
 }
 
+/* The game's frame is in `drawable`, encoded on `cb`: hand it to the layer's frame generator, or present it with
+ * the launcher's cap. 0 = the caller presents it as the game asked. The cap does not apply with a VR link (the
+ * headset's pacing comes from the VR exporter), and neither VR nor stream capture gets generated frames. */
+static int
+present_frame(struct wmtr_host *h, id<MTLCommandBuffer> cb, id drawable, double duration) {
+  int vr_link = atomic_load(&h->vr) != NULL;
+  if (h->frames_on) frame_record_on_completion(cb, frame_counters_take(h)); /* record when the frame is done */
+  layer_policy_on_present(cb, drawable);
+  stream_capture_present(cb, drawable);
+  if ([drawable respondsToSelector:@selector(layer)]) {
+    /* The generator times the presents itself: the cap is the least time between the game's own frames. */
+    double floor = vr_link ? 0 : present_floor();
+    if ([fx_framegen_for_drawable((id<CAMetalDrawable>)drawable)
+            submitDrawable:(id<CAMetalDrawable>)drawable buffer:cb duration:floor > duration ? floor : duration
+                    bypass:vr_link || atomic_load_explicit(&stream_capture_active, memory_order_relaxed)])
+      return 1;
+  }
+  double paced = present_paced(cb, drawable, duration, vr_link);
+  fx_framegen_trace((id<MTLDrawable>)drawable, paced > 0 ? paced : duration, NO);
+  return paced > 0;
+}
 
 /* ------------------------------------------------------------------------------------------- *
  * shared resources (calls 120-124): DXMT shares a D3D11 MISC_SHARED texture or a shared fence through a Mach port
@@ -2065,7 +2142,16 @@ host_call(struct wmtr_host *h, uint16_t call, uint8_t *params, const struct wmtr
     }
     if (call == 118) break;
     /* fallthrough: without the store, CacheReader/CacheWriter_alloc_init take a guest path */
-  case 112: case 113: case 119: if (h->ops->map_path) {
+  case 112: case 113: case 119:
+    if (call == 113 && !((struct unixcall_mtlbinaryarchive_serialize *)params)->url.ptr) {
+      /* serialize without a path: DXMT's unix side reads it unchecked (STEAMAC-Z9/ZA, Overwatch) */
+      struct unixcall_mtlbinaryarchive_serialize *p = (void *)params;
+      LOG(0, "call 113 slot %u: archive %llx serialized without a path; refusing call\n", r->h.slot,
+          (unsigned long long)p->archive);
+      p->ret_error = 0;
+      return STATUS_INVALID_PARAMETER;
+    }
+    if (h->ops->map_path) {
     /* the path is the first relocated field of these calls */
     for (int i = 0; i < r->n_reloc; i++) {
       if (relocs[i] >= r->h.params_size) continue;
@@ -2112,7 +2198,9 @@ host_call(struct wmtr_host *h, uint16_t call, uint8_t *params, const struct wmtr
                                   : ((async_drawable && !props->display_sync_enabled) ? 3 : 2);
       int need_apply = 1, max_changed = 0;
 
-      int want_sp_top = 0, want_fi_top = 0, cfg_changed = 0;
+      int want_sp_top = 0, cfg_changed = 0;
+      int framegen = fx_framegen_for_layer(layer) != nil;
+      if (framegen) want_max_drawables = 3;
       wmtr_u_lock(&fx_lock);
       struct fx_layer_state *fl = fx_layer_get_locked(layer, 1);
       if (fl) {
@@ -2120,18 +2208,21 @@ host_call(struct wmtr_host *h, uint16_t call, uint8_t *params, const struct wmtr
         fl->has_props = 1;
         uint32_t out_w = (uint32_t)props->drawable_width, out_h = (uint32_t)props->drawable_height;
         fx_compute_target_locked(layer.device, (uint32_t)props->drawable_width, (uint32_t)props->drawable_height,
-                                 &out_w, &out_h, &want_sp_top, &want_fi_top);
-        if (want_fi_top || want_sp_top) adj.framebuffer_only = false;
+                                 &out_w, &out_h, &want_sp_top);
+        if (want_sp_top) adj.framebuffer_only = false;
         if (overlay && fx_cfg.backing_scale > 0.0f)
           adj.contents_scale = fx_cfg.backing_scale;
-        if (overlay && (want_sp_top || want_fi_top) && fx_cfg.backing_w >= 64 && fx_cfg.backing_h >= 64) {
-          if (want_sp_top) {
-            adj.drawable_width = fx_cfg.backing_w;
-            adj.drawable_height = fx_cfg.backing_h;
-          }
+        if (overlay && want_sp_top && fx_cfg.backing_w >= 64 && fx_cfg.backing_h >= 64) {
+          adj.drawable_width = fx_cfg.backing_w;
+          adj.drawable_height = fx_cfg.backing_h;
+        }
+        if (framegen && adj.framebuffer_only) {
+          adj.framebuffer_only = false;
+          fx_layer_mark_opened(layer);
+        } else {
+          fx_layer_clear_opened(layer); /* open or closed as these properties say */
         }
         uint64_t cfg_gen = atomic_load_explicit(&fx_cfg_gen, memory_order_acquire);
-        if (want_fi_top) want_max_drawables = 3;
         if (fl->has_applied && fl->last_cfg_gen == cfg_gen &&
             memcmp(&fl->last_applied_props, &adj, sizeof adj) == 0 &&
             fl->last_max_drawables == want_max_drawables) {
@@ -2163,13 +2254,11 @@ host_call(struct wmtr_host *h, uint16_t call, uint8_t *params, const struct wmtr
             NSScreen *scr = [NSScreen mainScreen];
             if (scr && [scr respondsToSelector:@selector(maximumExtendedDynamicRangeColorComponentValue)])
               fx_set_edr_scale((float)scr.maximumExtendedDynamicRangeColorComponentValue);
-            if (scr && [scr respondsToSelector:@selector(maximumFramesPerSecond)])
-              fx_set_panel_fps((float)scr.maximumFramesPerSecond);
           });
         }
         ready_layer_clear(h, lp->handle);
         display_invalidate_layer(h, lp->handle);
-        stream_capture_layer_changed(call, params);
+        stream_capture_layer_changed(call, params, framegen);
       }
       keep_autoreleased(h, r->h.slot, call, params);
       return st;
@@ -2187,7 +2276,6 @@ host_call(struct wmtr_host *h, uint16_t call, uint8_t *params, const struct wmtr
       id<MTLTexture> dtex = (id<MTLTexture>)(uintptr_t)info->colors[0].texture;
       int redirected = 0, newly_reserved = 0;
       id<MTLTexture> slot_tex = nil;
-      id<MTLCommandBuffer> dummy_cb = nil;
       uint32_t gw = 0, gh = 0, cur_idx = 0, drawable_matches_view = 0;
       struct fx_layer_state *fl = NULL;
 
@@ -2235,18 +2323,16 @@ host_call(struct wmtr_host *h, uint16_t call, uint8_t *params, const struct wmtr
           drawable_matches_view = (fx_cfg.backing_w > 0 && fx_cfg.backing_h > 0 &&
                                    dw == fx_cfg.backing_w && dh == fx_cfg.backing_h) ? 1u : 0u;
           uint32_t out_w = gw, out_h = gh;
-          int want_sp = 0, want_fi = 0;
+          int want_sp = 0;
           if (!vr_mirror_suppress(h))
-            fx_compute_target_locked(drv_layer.device ? drv_layer.device : dtex.device, gw, gh, &out_w, &out_h, &want_sp, &want_fi);
-          if (compat && (want_sp || want_fi)) {
+            fx_compute_target_locked(drv_layer.device ? drv_layer.device : dtex.device, gw, gh, &out_w, &out_h, &want_sp);
+          if (compat && want_sp) {
             fx_rebuild_layer_locked(fl, drv_layer.device ? drv_layer.device : dtex.device, gw, gh,
-                                    dtex.pixelFormat, out_w, out_h, dw, dh, dtex.usage,
-                                    want_sp, want_fi, &dummy_cb);
-            if (fl->spatial_active || fl->fi_active) {
+                                    dtex.pixelFormat, out_w, out_h, want_sp);
+            if (fl->spatial_active) {
               int chosen = -1;
               for (int k = 0; k < 3; k++) {
                 uint32_t cand = (fl->cur_idx + 1u + (uint32_t)k) % 3u;
-                if (fl->fi_active && fl->frames_since_reset > 0 && cand == fl->prev_idx) continue;
                 if (atomic_load_explicit(&fl->slot_busy[cand], memory_order_acquire) == 0) {
                   chosen = (int)cand;
                   break;
@@ -2267,11 +2353,6 @@ host_call(struct wmtr_host *h, uint16_t call, uint8_t *params, const struct wmtr
         }
       }
       wmtr_u_unlock(&fx_lock);
-
-      if (dummy_cb) {
-        [dummy_cb waitUntilCompleted];
-        [dummy_cb release];
-      }
 
       if (redirected && slot_tex) {
         struct WMTRenderPassInfo local_info = *info;
@@ -2355,11 +2436,12 @@ host_call(struct wmtr_host *h, uint16_t call, uint8_t *params, const struct wmtr
     }
   }
 
-  /* call 47 / 48: Path B (SpatialScaler + 2x FrameInterpolator + fused quad/cursor) or Path A present */
+  /* call 47 / 48: Path B (SpatialScaler + fused quad/cursor) or Path A present; present_frame shows either */
   if (call == 47 || call == 48) {
     id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)(uintptr_t)((struct unixcall_generic_obj_obj_noret *)params)->handle;
     id drawable = (id)(uintptr_t)((struct unixcall_generic_obj_obj_noret *)params)->arg;
     double duration = call == 48 ? ((struct unixcall_generic_obj_obj_double_noret *)params)->arg1 : 0.0;
+    int stand_in = fx_is_stand_in(drawable);
 
     struct cb_fx_ent fx_ent;
     int has_fx = 0;
@@ -2377,89 +2459,17 @@ host_call(struct wmtr_host *h, uint16_t call, uint8_t *params, const struct wmtr
       if (cb && dst && fx_ent.fl) {
         struct fx_layer_state *fl = fx_ent.fl;
         uint32_t cur = fx_ent.cur_idx;
-        int sc_on = atomic_load_explicit(&stream_capture_active, memory_order_relaxed);
-        int inflight = atomic_load_explicit(&fl->inflight_real_cbs, memory_order_acquire);
         int vr_sup = vr_mirror_suppress(h);
-        int fg_mode = fx_framegen_mode(); /* 0=off, 1=adaptive, 2=force */
-        float panel_fps = fx_get_panel_fps();
-        double panel_period = 1.0 / (double)(panel_fps > 0.0f ? panel_fps : 60.0f);
 
         wmtr_u_lock(&fx_lock);
-        double now = (double)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) * 1e-9;
         id<MTLTexture> src_tex = [fl->color_slot[cur] retain];
         id<MTLFXSpatialScaler> scaler = (!vr_sup && fl->spatial_active && fl->scaler) ? [fl->scaler retain] : nil;
-        id<MTLTexture> sp_out = scaler ? [(fl->fi_active ? fl->scaled_slot[cur] : fl->spatial_out) retain] : nil;
-        int fi_want = (!vr_sup && fl->fi_active && fl->fi && !sc_on && fg_mode != 0);
-        id<MTLTexture> prev_tex = nil;
-        id<MTLTexture> fi_tmp = nil;
-        int release_slot_now = 1;
-        double clamped_dt = panel_period, half_dur = panel_period * 0.5;
-        int warmup = 0;
-        BOOL reset_hist = NO;
-
-        if (fi_want) {
-          double dt = (fl->last_present_t > 0.0) ? (now - fl->last_present_t) : panel_period;
-          clamped_dt = dt < (1.0 / 240.0) ? (1.0 / 240.0) : (dt > 0.1 ? 0.1 : dt);
-          if (fl->last_present_t > 0.0 && dt <= 0.1) {
-            fl->ema_frame_dt = (fl->dt_samples == 0) ? clamped_dt : (fl->ema_frame_dt * 0.75 + clamped_dt * 0.25);
-            if (fl->dt_samples < UINT64_MAX) fl->dt_samples++;
-          }
-          if (fg_mode == 1) {
-            int near_refresh = (fl->dt_samples >= 8 && fl->ema_frame_dt <= panel_period * 1.15);
-            int gpu_congested = (fx_gpu_samples >= 16 && fx_ema_gpu_wait > panel_period * 0.45);
-            if (near_refresh || gpu_congested) {
-              fl->fi_bypass_active = 1;
-              fl->fi_cooldown_until = now + 2.0;
-            } else if (fl->fi_bypass_active) {
-              int rate_clear = (fl->dt_samples < 8 || fl->ema_frame_dt > panel_period * 1.25);
-              int gpu_clear = (fx_gpu_samples < 16 || fx_ema_gpu_wait <= panel_period * 0.30);
-              if (now >= fl->fi_cooldown_until && rate_clear && gpu_clear)
-                fl->fi_bypass_active = 0;
-            }
-          } else {
-            fl->fi_bypass_active = 0;
-          }
-        } else {
-          fl->fi_bypass_active = 0;
-        }
-
-        int fi_soft_skip = fi_want && (inflight >= 2 || fl->fi_bypass_active);
-        id fi = (fi_want && !fi_soft_skip) ? [fl->fi retain] : nil;
-        uint32_t fi_w = fl->fi_w, fi_h = fl->fi_h;
+        id<MTLTexture> sp_out = scaler ? [fl->spatial_out retain] : nil;
         uint32_t out_w = fl->out_w, out_h = fl->out_h;
         MTLPixelFormat guest_pf = fl->guest_pf;
-        uint32_t spatial_on = vr_sup ? 0u : fl->spatial_active;
-
-        if (!fi_want) {
-          fl->frames_since_reset = 0;
-          if (vr_sup) fl->last_present_t = now;
-        } else if (fi_soft_skip) {
-          double dt = (fl->last_present_t > 0.0) ? (now - fl->last_present_t) : panel_period;
-          if (fl->fi_bypass_active || dt > 0.1) fl->frames_since_reset = 0;
-          else if (fl->frames_since_reset > 2) fl->frames_since_reset = 2;
-          fl->prev_idx = cur;
-          fl->last_present_t = now;
-        } else {
-          double dt = (fl->last_present_t > 0.0) ? (now - fl->last_present_t) : (1.0 / 60.0);
-          clamped_dt = dt < (1.0 / 240.0) ? (1.0 / 240.0) : (dt > 0.1 ? 0.1 : dt);
-          if (dt > 0.1) fl->frames_since_reset = 0;
-          half_dur = fl->ema_frame_dt * 0.5;
-          if (half_dur < (1.0 / 240.0)) half_dur = 1.0 / 240.0;
-          if (half_dur > (1.0 / 30.0)) half_dur = 1.0 / 30.0;
-
-          warmup = (fl->frames_since_reset < 2);
-          reset_hist = (fl->frames_since_reset == 2) ? YES : NO;
-          uint32_t prev_i = fl->prev_idx;
-          prev_tex = [(spatial_on ? fl->scaled_slot[prev_i] : fl->color_slot[prev_i]) retain];
-          fi_tmp = [fl->interp_tmp retain];
-
-          fl->prev_idx = cur;
-          fl->frames_since_reset++;
-          fl->last_present_t = now;
-        }
         wmtr_u_unlock(&fx_lock);
 
-        int direct_sp = (!fi && !vr_sup && scaler && src_tex && matches_view && !cursor_should_draw() &&
+        int direct_sp = (scaler && src_tex && matches_view && (stand_in || !cursor_should_draw()) &&
                          out_w == (uint32_t)dst.width && out_h == (uint32_t)dst.height &&
                          guest_pf == dst.pixelFormat &&
                          ((dst.usage & [scaler outputTextureUsage]) == [scaler outputTextureUsage]));
@@ -2475,107 +2485,17 @@ host_call(struct wmtr_host *h, uint16_t call, uint8_t *params, const struct wmtr
           [active_tex release];
           active_tex = [sp_out retain];
         }
-
-        if (!fi) {
-          if (!direct_sp)
-            fx_encode_quad_and_cursor(cb, active_tex, dst, matches_view);
-          if (h->frames_on) frame_record_on_completion(cb, frame_counters_take(h));
-          layer_policy_on_present(cb, drawable);
-          stream_capture_present(cb, drawable);
-          trace_drawable_present(drawable, duration);
+        if (!direct_sp)
+          fx_encode_quad_and_cursor(cb, active_tex, dst, matches_view, !stand_in);
+        if (!present_frame(h, cb, drawable, duration)) {
           if (call == 48) [cb presentDrawable:d afterMinimumDuration:duration];
           else [cb presentDrawable:d];
-        } else {
-          if (!prev_tex) {
-            prev_tex = [active_tex retain];
-          }
-          id<MTLCommandBuffer> dummy_cb = nil;
-          MTLTextureUsage d_usage = [fi depthTextureUsage];
-          MTLTextureUsage m_usage = [fi motionTextureUsage];
-          wmtr_u_lock(&fx_lock);
-          struct fx_dev_cache *dc = fx_dev_for_locked(dst.device);
-          if (dc && (!dc->dummy_depth || !dc->dummy_motion))
-            fx_ensure_dummies_locked(dc, cb.commandQueue, d_usage, m_usage, &dummy_cb);
-          id<MTLTexture> d_depth = dc ? [dc->dummy_depth retain] : nil;
-          id<MTLTexture> d_motion = dc ? [dc->dummy_motion retain] : nil;
-          wmtr_u_unlock(&fx_lock);
-          if (dummy_cb) {
-            [dummy_cb waitUntilCompleted];
-            [dummy_cb release];
-          }
-
-          MTLTextureUsage fi_out_usage = [fi outputTextureUsage];
-          int direct_fi = (fi_w == (uint32_t)dst.width && fi_h == (uint32_t)dst.height &&
-                           ((dst.usage & fi_out_usage) == fi_out_usage));
-          id<MTLTexture> fi_target = direct_fi ? dst : fi_tmp;
-
-          if (warmup) {
-            fx_encode_quad_and_cursor(cb, active_tex, dst, matches_view);
-            if (h->frames_on) frame_record_on_completion(cb, frame_counters_take(h));
-            layer_policy_on_present(cb, drawable);
-            stream_capture_present(cb, drawable);
-            trace_drawable_present(drawable, duration);
-            if (call == 48) [cb presentDrawable:d afterMinimumDuration:duration];
-            else [cb presentDrawable:d];
-          } else {
-            if (fi_target && d_depth && d_motion) {
-              [fi setColorTexture:active_tex];
-              [fi setPrevColorTexture:prev_tex];
-              [fi setDepthTexture:d_depth];
-              [fi setMotionTexture:d_motion];
-              [fi setMotionVectorScaleX:0.0f];
-              [fi setMotionVectorScaleY:0.0f];
-              [fi setNearPlane:0.1f];
-              [fi setFarPlane:1000.0f];
-              [fi setFieldOfView:60.0f];
-              ((void (*)(id, SEL, float))objc_msgSend)(fi, @selector(setAspectRatio:), (fi_h ? (float)fi_w / (float)fi_h : 1.0f));
-              [fi setDeltaTime:(float)clamped_dt];
-              [fi setShouldResetHistory:reset_hist];
-              [fi setOutputTexture:fi_target];
-              [fi encodeToCommandBuffer:cb];
-
-              if (direct_fi) {
-                if (cursor_should_draw())
-                  fx_encode_cursor_scissored_pass(cb, dst, matches_view);
-              } else {
-                fx_encode_quad_and_cursor(cb, fi_target, dst, matches_view);
-              }
-            } else {
-              fx_encode_quad_and_cursor(cb, active_tex, dst, matches_view);
-            }
-            if (h->frames_on) frame_record_on_completion(cb, frame_counters_take(h));
-            layer_policy_on_present(cb, drawable);
-            trace_drawable_present(drawable, half_dur);
-            [cb presentDrawable:d afterMinimumDuration:half_dur];
-            atomic_store_explicit(&fl->slot_busy[cur], 1, memory_order_release);
-            struct fx_pending_real pr = {
-                (uint64_t)(uintptr_t)cb,
-                [fx_ent.layer retain],
-                [cb.commandQueue retain],
-                [active_tex retain],
-                fx_layer_retain(fl),
-                cur,
-                matches_view,
-                half_dur
-            };
-            wmtr_u_lock(&fx_lock);
-            fx_push_pending_locked(pr);
-            wmtr_u_unlock(&fx_lock);
-            object_mark_flag(h, (uint64_t)(uintptr_t)cb, WMTR_OBJ_IN_FX);
-            release_slot_now = 0;
-          }
-          [d_depth release];
-          [d_motion release];
         }
-        if (release_slot_now)
-          atomic_store_explicit(&fl->slot_busy[cur], 0, memory_order_release);
+        atomic_store_explicit(&fl->slot_busy[cur], 0, memory_order_release);
         [active_tex release];
         [src_tex release];
         [scaler release];
         [sp_out release];
-        [fi release];
-        [prev_tex release];
-        [fi_tmp release];
       } else if (fx_ent.fl && fx_ent.cur_idx < 3) {
         atomic_store_explicit(&fx_ent.fl->slot_busy[fx_ent.cur_idx], 0, memory_order_release);
       }
@@ -2587,7 +2507,7 @@ host_call(struct wmtr_host *h, uint16_t call, uint8_t *params, const struct wmtr
     }
 
     int cursor_drawn = patha_consume_present(drawable);
-    if (!cursor_drawn && cursor_should_draw() && [drawable respondsToSelector:@selector(texture)]) {
+    if (!cursor_drawn && !stand_in && cursor_should_draw() && [drawable respondsToSelector:@selector(texture)]) {
       id<MTLTexture> dtex = [(id<CAMetalDrawable>)drawable texture];
       if (dtex) {
         int matches_view = 0;
@@ -2598,10 +2518,10 @@ host_call(struct wmtr_host *h, uint16_t call, uint8_t *params, const struct wmtr
         fx_encode_cursor_scissored_pass(cb, dtex, matches_view);
       }
     }
-    if (h->frames_on) frame_record_on_completion(cb, frame_counters_take(h)); /* record when the frame is done */
-    layer_policy_on_present(cb, drawable);
-    stream_capture_present(cb, drawable);
-    trace_drawable_present(drawable, duration);
+    if (present_frame(h, cb, drawable, duration)) {
+      keep_autoreleased(h, r->h.slot, call, params);
+      return STATUS_SUCCESS;
+    }
   }
 
   /* call 67: throttle desktop mirror drawable acquisition while VR is actively streaming */
@@ -2613,25 +2533,24 @@ host_call(struct wmtr_host *h, uint16_t call, uint8_t *params, const struct wmtr
     return STATUS_SUCCESS;
   }
 
-  if (call == 12 && fx_cfg_fi_enabled()) {
-    id<MTLCommandBuffer> timing_cb =
-        (id<MTLCommandBuffer>)(uintptr_t)((struct unixcall_generic_obj_noret *)params)->handle;
-    if (timing_cb && [timing_cb respondsToSelector:@selector(addCompletedHandler:)]) {
-      double commit_t = CACurrentMediaTime();
-      [timing_cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
-        if (done.status == MTLCommandBufferStatusCompleted) {
-          double gstart = done.GPUStartTime;
-          double gend = done.GPUEndTime;
-          if (gstart > 0.0 && gend >= gstart) {
-            double qwait = (commit_t > 0.0 && gstart >= commit_t) ? (gstart - commit_t) : 0.0;
-            fx_record_gpu_timing(qwait, gend - gstart);
-          }
-        }
-      }];
+  int framegen_frame = 0;
+  if (call == 67) {
+    struct unixcall_generic_obj_obj_ret *dp = (void *)params;
+    CAMetalLayer *layer = (CAMetalLayer *)(uintptr_t)dp->handle;
+    int vr_link = atomic_load(&h->vr) != NULL;
+    frame_cap_wait(dp->handle, vr_link);
+    id<FXFramePresenting> generator = layer && !vr_link ? fx_framegen_for_layer(layer) : nil;
+    fx_layer_open_for_framegen(layer, generator != nil, atomic_load_explicit(&stream_capture_active, memory_order_relaxed));
+    [generator waitForSlot];
+    id<CAMetalDrawable> frame = [generator nextFrame:layer];
+    if (frame) { /* the game draws into the generator's texture; the layer keeps its drawables */
+      [(id<FXFrameStandIn>)frame setOverlay:^(id<MTLCommandBuffer> cb, id<MTLTexture> dst) { fx_draw_cursor_over(cb, dst); }];
+      dp->ret = (obj_handle_t)frame;
+      framegen_frame = 1;
     }
   }
 
-  NTSTATUS st = f(params);
+  NTSTATUS st = framegen_frame ? STATUS_SUCCESS : f(params);
   if (call == 12) {
     uint64_t cb_val = ((struct unixcall_generic_obj_noret *)params)->handle;
     if (st == STATUS_SUCCESS && cb_val && object_checks(h)) {
@@ -2639,65 +2558,6 @@ host_call(struct wmtr_host *h, uint16_t call, uint8_t *params, const struct wmtr
       struct object_entry *cbe = object_find(h, cb_val, 0);
       if (cbe) cbe->flags |= WMTR_OBJ_CB_COMMITTED;
       wmtr_u_unlock(&h->object_lock);
-    }
-    struct fx_pending_real pr;
-    int has_pr = 0;
-    if (atomic_load_explicit(&fx_active_cb_count, memory_order_acquire)) {
-      wmtr_u_lock(&fx_lock);
-      has_pr = fx_pop_pending_locked(cb_val, &pr);
-      wmtr_u_unlock(&fx_lock);
-    }
-    if (has_pr) {
-      if (st == STATUS_SUCCESS) {
-        CAMetalLayer *layer = pr.layer;
-        id<MTLCommandQueue> queue = pr.queue;
-        id<MTLTexture> src_tex = pr.src_tex;
-        struct fx_layer_state *fl = fx_layer_retain(pr.fl);
-        uint32_t busy_idx = pr.cur_idx;
-        int matches_view = pr.drawable_matches_view;
-        double half_dt = pr.half_dt;
-        int frames_on = h->frames_on;
-        struct frame_counters fr_counters = frames_on ? frame_counters_take(h) : (struct frame_counters){0};
-        dispatch_async(h->fx_present_q, ^{
-          id<CAMetalDrawable> realDrawable = layer ? [layer nextDrawable] : nil;
-          if (realDrawable && realDrawable.texture && queue && src_tex) {
-            id<MTLCommandBuffer> cbReal = [queue commandBuffer];
-            if (cbReal) {
-              fx_encode_quad_and_cursor(cbReal, src_tex, realDrawable.texture, matches_view);
-              if (frames_on) frame_record_on_completion(cbReal, fr_counters);
-              stream_capture_present(cbReal, realDrawable);
-              struct fx_layer_state *cb_fl = fx_layer_retain(fl);
-              atomic_fetch_add_explicit(&cb_fl->inflight_real_cbs, 1, memory_order_acq_rel);
-              [cbReal addCompletedHandler:^(id<MTLCommandBuffer> done) {
-                atomic_store_explicit(&cb_fl->slot_busy[busy_idx], 0, memory_order_release);
-                atomic_fetch_sub_explicit(&cb_fl->inflight_real_cbs, 1, memory_order_acq_rel);
-                if (done.status == MTLCommandBufferStatusError) {
-                  os_unfair_lock_lock(&fx_lock);
-                  cb_fl->frames_since_reset = 0;
-                  os_unfair_lock_unlock(&fx_lock);
-                }
-                fx_layer_release(cb_fl);
-              }];
-              [cbReal presentDrawable:realDrawable afterMinimumDuration:half_dt];
-              [cbReal commit];
-            } else {
-              atomic_store_explicit(&fl->slot_busy[busy_idx], 0, memory_order_release);
-            }
-          } else {
-            atomic_store_explicit(&fl->slot_busy[busy_idx], 0, memory_order_release);
-            os_unfair_lock_lock(&fx_lock);
-            fl->frames_since_reset = 0;
-            os_unfair_lock_unlock(&fx_lock);
-          }
-          fx_layer_release(fl);
-        });
-      } else if (pr.fl && pr.cur_idx < 3) {
-        atomic_store_explicit(&pr.fl->slot_busy[pr.cur_idx], 0, memory_order_release);
-      }
-      [pr.layer release];
-      [pr.queue release];
-      [pr.src_tex release];
-      fx_layer_release(pr.fl);
     }
   }
   if (call == 67) {
@@ -2732,7 +2592,7 @@ host_call(struct wmtr_host *h, uint16_t call, uint8_t *params, const struct wmtr
     uint64_t layer = ((struct unixcall_generic_obj_noret *)params)->handle;
     if (call == 70) ready_layer_clear(h, layer);
     display_invalidate_layer(h, layer);
-    stream_capture_layer_changed(call, params);
+    stream_capture_layer_changed(call, params, 0);
   }
   if (st == STATUS_SUCCESS && call == 9)
     qr_created(h, ((struct unixcall_generic_obj_uint64_obj_ret *)params)->ret, ((struct unixcall_generic_obj_uint64_obj_ret *)params)->arg);
@@ -4091,7 +3951,6 @@ wmtr_host_create(void *ring, const struct wmtr_host_ops *ops, void *ctx) {
   h->compile_low_q = dispatch_queue_create("wmtr.compile.low", qa_util);
   h->block_q = dispatch_queue_create("wmtr.block", qa_ui);
   h->present_q = dispatch_queue_create("wmtr.present", qa_serial_ui);
-  h->fx_present_q = dispatch_queue_create("wmtr.fx.present", qa_serial_ui);
   fx_context_attach();
   pthread_attr_t a;
   pthread_attr_init(&a);
@@ -4156,7 +4015,6 @@ wmtr_host_destroy(struct wmtr_host *h) {
   }
   /* drain present_q first since it can hand off class B/C work onto block_q/compile_q/compile_low_q */
   dispatch_sync(h->present_q, ^{});
-  dispatch_sync(h->fx_present_q, ^{});
   dispatch_barrier_sync(h->compile_q, ^{});
   dispatch_barrier_sync(h->compile_low_q, ^{});
   dispatch_barrier_sync(h->block_q, ^{});
@@ -4218,7 +4076,6 @@ wmtr_host_destroy(struct wmtr_host *h) {
   dispatch_release(h->compile_low_q);
   dispatch_release(h->block_q);
   dispatch_release(h->present_q);
-  dispatch_release(h->fx_present_q);
   if (object_checks(h)) {
     os_unfair_lock_lock(&h->object_lock);
     objects_end_open_encoders(h);
@@ -4307,11 +4164,8 @@ wmtr_present_create_view(void *ctx, uint64_t hwnd, void *device, uint64_t *layer
   __block NSView *view = nil;
   __block CAMetalLayer *layer = nil;
   __block BOOL usedAttach = NO;
-  os_unfair_lock_lock(&fx_lock);
-  int want_fi = fx_cfg.frame_interp && fx_fi_supported_on_device((id<MTLDevice>)device);
-  os_unfair_lock_unlock(&fx_lock);
   const char *nd = getenv("WMTR_DRAWABLES");
-  NSUInteger maxDrawables = want_fi ? 3 : ((nd && atoi(nd) == 3) ? 3 : 2);
+  NSUInteger maxDrawables = (nd && atoi(nd) == 3) ? 3 : 2;
   dispatch_sync(dispatch_get_main_queue(), ^{
     layer = [[CAMetalLayer layer] retain];
     layer.device = (id<MTLDevice>)device;

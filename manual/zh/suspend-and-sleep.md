@@ -6,13 +6,15 @@
 
 ## 挂起
 
-**方式：** 设置 → 通用 → “关闭窗口时” → **挂起**——之后关闭窗口挂起虚拟机而非关机；或用 **FX Steam Launcher → 挂起**（Ctrl+Cmd+S，
-客户机持有键盘时也可用）。`krun_pause`（libkrun 补丁 0011）停止全部 vCPU 与
+**方式：** 设置 → 启动器 → “关闭窗口时” → **挂起**——之后关闭窗口挂起虚拟机而非关机；或用 **FX Steam Launcher → 挂起**（Ctrl+Cmd+S，
+客户机持有键盘时也可用）。`krun_vmm_handle_pause`（libkrun 补丁 0011）停止全部 vCPU 与
 客户机音频，窗口隐藏，菜单栏出现 ⏸ 图标：“SteamOS 已挂起”、
 何时暂停、占用多少内存，**恢复**、**关闭 SteamOS**。挂起的虚拟机不占 CPU（~0%）；Mac 可睡眠。
 
 **恢复：** 点程序坞图标、重新启动应用（访达、`open`、`open -a`）、用菜单栏
 图标，或菜单中选**恢复**。窗口回来（全屏状态也在，若之前是），鼠标捕获恢复；“正在恢复…”进度小条持续到首个新客户机帧（客户机 GPU 空闲如静态 Steam 界面时 0.5 秒；至多 2.5 秒）。
+如果任一虚拟 CPU 无法完成恢复准备，虚拟机就会停止运行，以免各 CPU 的时钟不同步。
+未保存的进度会丢失。请在挂起前保存游戏。
 
 **时钟：** 客户机单调时钟看不到暂停（libkrun 平移虚拟计时器，如 QEMU）——sched_ext 调度器与看门狗不触发。恢复后，
 `fx-clock-sync.service` 立刻校准墙钟（层中的 root 服务，用同一
@@ -33,7 +35,7 @@ Steam → 电源 → **睡眠**、Steam 按空闲自动睡眠（设置 → 电�
 `systemd-suspend.service`（及 `systemd-suspend-then-hibernate` /
 `systemd-hybrid-sleep` 同理；休眠在 `sleep.conf.d` 中禁用）的 `ExecStart` 为
 `fx-progress-agent sleep`：它执行 `system-sleep` 钩子（`pre`），向 virtio 端口 `fx.sleep` 写入
-`sleep <action> <token>` 并等待应答。启动器挂起虚拟机（`krun_pause`，同挂起——CPU ~0%，Mac 可睡），窗口保持打开：帧上覆盖“SteamOS 正在睡眠”卡片。点按、按键、手柄按键或程序坞图标唤醒：`krun_resume`，向客户机发送 `wake <token> <unix_ns>`，命令校准墙钟（如 clock-sync），执行 `post` 钩子后退出——logind 发送
+`sleep <action> <token>` 并等待应答。启动器挂起虚拟机（`krun_vmm_handle_pause`，同挂起——CPU ~0%，Mac 可睡），窗口保持打开：帧上覆盖“SteamOS 正在睡眠”卡片。点按、按键、手柄按键或程序坞图标唤醒：`krun_vmm_handle_resume`，向客户机发送 `wake <token> <unix_ns>`，命令校准墙钟（如 clock-sync），执行 `post` 钩子后退出——logind 发送
 PrepareForSleep(false)，Steam 醒来；“正在唤醒…”进度小条持续到首帧。
 唤醒客户机的那次点按/按键不传给客户机。
 

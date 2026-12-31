@@ -1,0 +1,240 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 01:22:43 +0100
+Subject: [PATCH 098/147] d3d11: a stalled event query commits its own chunk
+ once
+
+A GetData poll with D3D11_ASYNC_GETDATA_DONOTFLUSH that failed eight times
+in a row dropped the flag from then on, so every further poll committed
+whatever had been recorded since. A game that polls while it draws had its
+frame cut into extra command buffers and render passes until the GPU
+reached the event.
+
+The commit is only needed while the chunk that signals the event is still
+being recorded. Ask for that, and answer S_FALSE without a flush once the
+chunk was handed to the encoder.
+
+The problem was described and measured in Orbiters-cc/dxmt ed73857 (an
+opt-in switch there); this is an implementation of our own on the chunk
+event ids this branch already has.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ STEAMAC-README.md                       |  1 +
+ src/d3d11/d3d11_context_imm.cpp         |  9 ++-
+ src/d3d11/d3d11_query.hpp               |  3 +
+ src/dxmt/dxmt_command_queue.hpp         |  7 +++
+ src/dxmt/dxmt_event_rescue.hpp          | 21 +++++++
+ tests/regression/event_query_rescue.cpp | 79 +++++++++++++++++++++++++
+ tests/regression/meson.build            |  3 +
+ 7 files changed, 121 insertions(+), 2 deletions(-)
+ create mode 100644 src/dxmt/dxmt_event_rescue.hpp
+ create mode 100644 tests/regression/event_query_rescue.cpp
+
+diff --git a/STEAMAC-README.md b/STEAMAC-README.md
+index 3458e2ab19041d710cdf7b5a5f7e64a607c1e3b8..b427e0db380b858209e44fc4c30c5648bd559fbf 100644
+--- a/STEAMAC-README.md
++++ b/STEAMAC-README.md
+@@ -53,6 +53,7 @@ original author and names its source commit; a follow-up commit of ours adapts i
+ | 22 | d3d11, winemetal: VR eye-texture export | StonkGuy | steamac (vr-export 507834a) | steamac VR: eye textures to the Mac's VR host (WMTVRSubmit); unused without a VR runtime |
+ | 23 | d3d11: bound the frame queue once frames are exported | StonkGuy | steamac (vr-export 6b9fb22) | only after the first export |
+ | 24 | dxmt: wake the queue threads until they exit | steamac | fxgl/steamac host/dxmt 0028 | exit hang: a lost notify left the encode/finish threads asleep in ~CommandQueue; notify until both leave |
++| 25 | d3d11: a stalled event query commits its own chunk once | StonkGuy | problem described in Orbiters-cc/dxmt ed73857, own implementation | a poll with `DONOTFLUSH` no longer splits the frame at every look, PERF |
+ 
+ PERF rows: kept or dropped on the measurement in "Performance" below.
+ 
+diff --git a/src/d3d11/d3d11_context_imm.cpp b/src/d3d11/d3d11_context_imm.cpp
+index 1c9197f2ff3c25829c7dacab74e00f50e4f562dd..7eb7652cccd1dae4091cc04e15c39665342b7bde 100644
+--- a/src/d3d11/d3d11_context_imm.cpp
++++ b/src/d3d11/d3d11_context_imm.cpp
+@@ -459,11 +459,16 @@ public:
+     switch (desc.Query) {
+     case D3D11_QUERY_EVENT:
+     case D3D11_QUERY_TIMESTAMP_DISJOINT: {
+-      switch (static_cast<MTLD3D11EventQuery *>(pAsync)->CheckEventState(cmd_queue.SignaledEventSeqId())) {
++      auto query = static_cast<MTLD3D11EventQuery *>(pAsync);
++      switch (query->CheckEventState(cmd_queue.SignaledEventSeqId())) {
+       case EventState::Pending:
+         break;
+       case EventState::Stall:
+-        GetDataFlags &= ~D3D11_ASYNC_GETDATA_DONOTFLUSH;
++        if (GetDataFlags & D3D11_ASYNC_GETDATA_DONOTFLUSH) {
++          std::lock_guard<d3d11_device_mutex> lock(mutex);
++          if (cmd_queue.StalledEventNeedsCommit(query->EventSeqId()))
++            GetDataFlags &= ~D3D11_ASYNC_GETDATA_DONOTFLUSH;
++        }
+         break;
+       case EventState::Signaled:
+         hr = S_OK;
+diff --git a/src/d3d11/d3d11_query.hpp b/src/d3d11/d3d11_query.hpp
+index b2db9e340ac8b8878f6e08b01a8e2c403a9466bd..e47b1a08985a4fb28d0c2439123bdb53ec54947b 100644
+--- a/src/d3d11/d3d11_query.hpp
++++ b/src/d3d11/d3d11_query.hpp
+@@ -120,6 +120,7 @@ constexpr size_t kEventStallThreshold = 8;
+ struct MTLD3D11EventQuery : public ID3D11Query1 {
+   virtual void Issue(uint64_t current_seq_id) = 0;
+   virtual EventState CheckEventState(uint64_t coherent_seq_id) = 0;
++  virtual uint64_t EventSeqId() const = 0;
+ };
+ 
+ template <typename DataType>
+@@ -154,6 +155,8 @@ public:
+     return EventState::Stall;
+   };
+ 
++  uint64_t EventSeqId() const override { return should_be_signaled_at; }
++
+ private:
+   QueryState state = QueryState::Undefined;
+   uint32_t stall_counter = 0;
+diff --git a/src/dxmt/dxmt_command_queue.hpp b/src/dxmt/dxmt_command_queue.hpp
+index 2fc64e047fd02eb916d111f19e321d4ec35f1996..b7197c85e497cb0aaf969d420a960011f910148a 100644
+--- a/src/dxmt/dxmt_command_queue.hpp
++++ b/src/dxmt/dxmt_command_queue.hpp
+@@ -26,6 +26,7 @@
+ #include "dxmt_command_list.hpp"
+ #include "dxmt_context.hpp"
+ #include "dxmt_counter.hpp"
++#include "dxmt_event_rescue.hpp"
+ #include "dxmt_event_seq_mirror.hpp"
+ #include "dxmt_occlusion_query.hpp"
+ #include "dxmt_resource_initializer.hpp"
+@@ -267,6 +268,12 @@ public:
+     return pending_chunk_event_id_;
+   };
+ 
++  /* Not thread-safe, as CommitCurrentChunk. */
++  bool
++  StalledEventNeedsCommit(uint64_t event_id) const {
++    return dxmt::StalledEventNeedsCommit(event_id, pending_chunk_event_id_);
++  };
++
+ 
+   /* what `event` has reached, as far as finished chunks show (never ahead of it, see EventSeqMirror) */
+   uint64_t
+diff --git a/src/dxmt/dxmt_event_rescue.hpp b/src/dxmt/dxmt_event_rescue.hpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..fbc172273db4ff773a6776651c9e7d8a05f4be01
+--- /dev/null
++++ b/src/dxmt/dxmt_event_rescue.hpp
+@@ -0,0 +1,21 @@
++#pragma once
++#include <cstdint>
++
++namespace dxmt {
++
++/**
++Whether a look at an event query that keeps failing has to commit the chunk being recorded.
++
++A caller that only polls with D3D11_ASYNC_GETDATA_DONOTFLUSH would wait forever if the chunk that signals its event
++was never committed, so a stalled look commits it. Once that chunk is committed the event is on its way to the GPU:
++committing whatever was recorded since brings it no closer and only splits the frame's render passes.
++
++\param event_id the event the query was issued with
++\param pending_chunk_event_id the event of the chunk being recorded, 0 if no query asked for it yet
++*/
++constexpr bool
++StalledEventNeedsCommit(uint64_t event_id, uint64_t pending_chunk_event_id) {
++  return pending_chunk_event_id != 0 && event_id >= pending_chunk_event_id;
++}
++
++} // namespace dxmt
+diff --git a/tests/regression/event_query_rescue.cpp b/tests/regression/event_query_rescue.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..b3f3f8c4f561a030c6cae460a243fc1b2e50c1bc
+--- /dev/null
++++ b/tests/regression/event_query_rescue.cpp
+@@ -0,0 +1,79 @@
++#include "../../src/dxmt/dxmt_event_rescue.hpp"
++#include <cassert>
++#include <cstdint>
++#include <fstream>
++#include <iterator>
++#include <string>
++
++// The event ids of CommandQueue: one per chunk, taken early when a query is ended in it.
++struct Queue {
++  uint64_t current = 0, pending = 0, commits = 0;
++  uint64_t end() { return pending ? pending : pending = ++current; }
++  uint64_t commit() {
++    const uint64_t id = pending ? pending : ++current;
++    pending = 0;
++    commits++;
++    return id;
++  }
++};
++
++// A caller polls with DONOTFLUSH while it keeps drawing; the GPU signals the event `latency` looks after its chunk was
++// committed. Returns the commits the looks made.
++template <typename Policy>
++static uint64_t poll(unsigned latency, bool committed_by_app, Policy needs_commit) {
++  Queue queue;
++  const uint64_t event = queue.end();
++  uint64_t signaled = 0, by_app = 0;
++  unsigned age = 0;
++  bool submitted = false;
++  if (committed_by_app) {
++    submitted = queue.commit() == event;
++    by_app = 1;
++  }
++  for (unsigned look = 0; signaled < event; look++) {
++    assert(look < 1000 && "a caller that only polls must get its event");
++    if (submitted && ++age > latency)
++      signaled = event;
++    else if (needs_commit(event, queue.pending))
++      submitted |= queue.commit() >= event;
++  }
++  return queue.commits - by_app;
++}
++
++static std::string read(const char *path) {
++  std::ifstream file(path);
++  assert(file);
++  return {std::istreambuf_iterator<char>(file), {}};
++}
++
++int main(int argc, char **argv) {
++  using dxmt::StalledEventNeedsCommit;
++  const auto always = [](uint64_t, uint64_t) { return true; };
++
++  // committed once if nobody else does, never if the application already did, however long the GPU takes
++  assert(poll(100, false, StalledEventNeedsCommit) == 1);
++  assert(poll(100, true, StalledEventNeedsCommit) == 0);
++  assert(poll(0, false, StalledEventNeedsCommit) == 1);
++  // what a commit at every stalled look costs: one per look
++  assert(poll(100, true, always) == 100);
++
++  // an older event stays committed while a later query is ended in the chunk being recorded
++  Queue queue;
++  const uint64_t first = queue.end();
++  assert(queue.end() == first);
++  queue.commit();
++  assert(!StalledEventNeedsCommit(first, queue.pending));
++  const uint64_t second = queue.end();
++  assert(second > first);
++  assert(!StalledEventNeedsCommit(first, queue.pending));
++  assert(StalledEventNeedsCommit(second, queue.pending));
++
++  // GetData asks before it drops DONOTFLUSH for an event query
++  assert(argc == 2);
++  const auto source = read(argv[1]);
++  const auto stall = source.find("case EventState::Stall:");
++  assert(stall != std::string::npos);
++  const auto body = source.substr(stall, source.find("case EventState::Signaled:", stall) - stall);
++  const auto ask = body.find("cmd_queue.StalledEventNeedsCommit(");
++  assert(ask != std::string::npos && ask < body.find("GetDataFlags &= ~D3D11_ASYNC_GETDATA_DONOTFLUSH"));
++}
+diff --git a/tests/regression/meson.build b/tests/regression/meson.build
+index 65c404d58811c2b5ea536d2856abfb50564b02ce..6a499c3c06f9a1856adc8dca3d36e8365dbeebe1 100644
+--- a/tests/regression/meson.build
++++ b/tests/regression/meson.build
+@@ -18,6 +18,9 @@ test('scheduler-thread-limit', executable('scheduler-thread-limit', 'scheduler_t
+      include_directories: inc, dependencies: threads), timeout: 30)
+ test('event-seq-mirror', executable('event-seq-mirror', 'event_seq_mirror.cpp',
+      include_directories: inc))
++test('event-query-rescue', executable('event-query-rescue', 'event_query_rescue.cpp',
++     include_directories: inc),
++     args: [meson.current_source_dir() / '../../src/d3d11/d3d11_context_imm.cpp'])
+ test('linear-alignment-cache', executable('linear-alignment-cache', 'linear_alignment_cache.cpp',
+      include_directories: inc))
+ test('present-blit', executable('present-blit', 'present_blit.cpp', include_directories: inc),

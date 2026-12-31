@@ -26,15 +26,22 @@ enum GuestFocus: Equatable {
     case sessionEnded
 }
 
+/// Wire names shared by requested profiles and the guest's independently reported game-gfx.
+enum GuestGraphicsPath: String, Codable, CaseIterable, Identifiable {
+    case vulkan, dxmt, gptk
+    var id: String { rawValue }
+}
+
 /// A Steam game's lifecycle in the guest, from the agent's cgroup scan (games.rs): its
 /// `app-steam-app<appid>-*.scope` scopes appeared / are gone, its memory every 5 s, the Proton
-/// prefix version it runs with. Feeds GameStats.
+/// prefix version and graphics path it runs with. Feeds GameStats and crash reporting.
 enum GuestGameEvent: Equatable {
     case start(appid: Int)
     /// Anonymous memory of the game's scopes and the guest's used memory (MemTotal - MemAvailable).
     case memory(appid: Int, anonKiB: Int, guestUsedKiB: Int)
     case proton(appid: Int, version: String)
-    case gfx(appid: Int, gfx: String)
+    /// `nil` means a newer agent reported a path this launcher does not recognize.
+    case gfx(appid: Int, path: GuestGraphicsPath?)
     case exit(appid: Int)
 
     var appid: Int {
@@ -88,6 +95,8 @@ final class BootProgress {
     var onChange: ((ProgressState) -> Void)?
     /// Initramfs failed before the guest progress agent could start; shown once as a window sheet.
     var onBootFailure: ((_ detail: String) -> Void)?
+    /// `home-full <free_mib> <total_mib>`: Steam gave up because the SteamOS disk is full.
+    var onHomeFull: (() -> Void)?
     /// Steam UI is up (`ready`).
     var onReady: (() -> Void)?
     /// Shutdown started (phase switched to .shutdown).
@@ -117,7 +126,7 @@ final class BootProgress {
     /// Guest agent heartbeat, once a second: `alive <uptime_ms> <loadavg1>`.
     var onAlive: ((_ uptimeMs: Int, _ load: Double) -> Void)?
     /// `game-start <appid>` / `game-mem <appid> <anon_kib> <guest_used_kib>` /
-    /// `game-proton <appid> <version>` / `game-exit <appid>`.
+    /// `game-proton <appid> <version>` / `game-gfx <appid> <path>` / `game-exit <appid>`.
     var onGameEvent: ((GuestGameEvent) -> Void)?
     /// A freshly opened agent port needs the current tracking policy, even if focus did not change.
     var onCursorReady: (() -> Void)?
@@ -250,6 +259,17 @@ final class BootProgress {
             s.detail = String(line.dropFirst(4))
             s.logDetail = s.detail
             publish(s)
+        case "home-full":
+            guard state.phase == .boot, parts.count == 3, let free = Int(parts[1]), let total = Int(parts[2]) else { return }
+            var s = state
+            s.stageId = "home-full"
+            s.title = String(localized: "The SteamOS disk is full")
+            s.logTitle = "The SteamOS disk is full"
+            s.detail = String(localized: "Steam cannot start. Grow the disk to make room.")
+            s.logDetail = "\(free) of \(total) MiB free"
+            s.indeterminate = false
+            publish(s)
+            onHomeFull?()
         case "ready":
             guard state.phase == .boot else { return }
             var s = state
@@ -323,9 +343,8 @@ final class BootProgress {
                   parts[1].allSatisfy({ $0.isHexDigit }), ["applied", "pending"].contains(parts[2]) else { return }
             onProfilesOK?(parts[1], parts[2] == "pending")
         case "game-gfx":
-            guard parts.count == 3, let id = Int(parts[1]), id > 0,
-                  ["dxmt", "vulkan"].contains(parts[2]) else { return }
-            onGameEvent?(.gfx(appid: id, gfx: parts[2]))
+            guard parts.count == 3, let id = Int(parts[1]), id > 0 else { return }
+            onGameEvent?(.gfx(appid: id, path: GuestGraphicsPath(rawValue: parts[2])))
         case "game-start", "game-exit", "game-mem", "game-proton":
             guard parts.count >= 2, let id = Int(parts[1]), id > 0 else { return }
             switch verb {

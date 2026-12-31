@@ -1,0 +1,43 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Alexander=20Thei=C3=9Fen?= <alex@theissen.io>
+Date: Wed, 11 Nov 2026 19:16:29 +0400
+Subject: [PATCH 106/147] d3d11: Return E_UNEXPECTED from FinishCommandList
+ with a NULL list.
+
+FinishCommandList() on a deferred context wrote the finished command
+list through ppCommandList without checking it, so a NULL pointer
+crashed the program. Windows returns E_UNEXPECTED and still drops the
+recorded commands. Finish the list as before, release it instead of
+returning it, and return E_UNEXPECTED.
+
+(cherry picked from commit 4f9d9e0b8bdab48df01c2e21398182b53281896d)
+---
+ src/d3d11/d3d11_context_def.cpp | 8 ++++++--
+ 1 file changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/src/d3d11/d3d11_context_def.cpp b/src/d3d11/d3d11_context_def.cpp
+index c9709eb943bbd3d76350e746ef8e5730c43c64d3..d2254010e8ba297af6a9a8f40ce650385acb99a3 100644
+--- a/src/d3d11/d3d11_context_def.cpp
++++ b/src/d3d11/d3d11_context_def.cpp
+@@ -467,7 +467,11 @@ public:
+     ctx_state.current_dynamic_buffer_allocations.clear();
+     ctx_state.current_dynamic_texture_allocations.clear();
+ 
+-    *ppCommandList = std::move(ctx_state.current_cmdlist);
++    // Without a pointer to return it in, Windows drops the command list
++    if (ppCommandList)
++      *ppCommandList = std::move(ctx_state.current_cmdlist);
++    else
++      ctx_state.current_cmdlist = nullptr;
+     device->CreateCommandList((ID3D11CommandList **)&ctx_state.current_cmdlist);
+ 
+     if (RestoreDeferredContextState)
+@@ -475,7 +479,7 @@ public:
+     else
+       ResetD3D11ContextState();
+ 
+-    return S_OK;
++    return ppCommandList ? S_OK : E_UNEXPECTED;
+   }
+ 
+   D3D11_DEVICE_CONTEXT_TYPE 

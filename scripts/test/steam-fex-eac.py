@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -134,6 +135,56 @@ class GameSetupTests(unittest.TestCase):
         self.assertIn("changed", output)
         self.assertNotIn("Runtime installed", output)
 
+    def watch(self, *steps):
+        """Runs the watcher for one look per step; each step runs before the next look."""
+        steps = list(steps)
+        with unittest.mock.patch.dict(os.environ, self.env, clear=True):
+            hook = runpy.run_path(str(HOOK))
+            hook["watch"](rounds=len(steps) + 1, sleep=lambda _: steps.pop(0)() if steps else None)
+
+    def steam_update(self, version="FEX-valve-update"):
+        for name in BINS:
+            (self.tool / "usr/bin" / name).write_text(version + " " + name)
+        (self.tool / "VERSIONS.txt").write_text("FEX describe\t" + version + "\n")
+
+    def test_watch_reinstalls_after_an_update_while_steam_runs(self):
+        self.hook()
+        nothing = lambda: None
+        fex = self.tool / "usr/bin/FEX"
+        looks = []
+        self.watch(nothing, self.steam_update, lambda: looks.append(fex.read_text()), nothing, nothing)
+        self.assertEqual(looks, ["FEX-valve-update FEX"])  # one look alone does not act: Steam may still be copying
+        self.assertEqual(fex.read_text(), "FEX-patched FEX")
+        self.assertIn("Runtime installed again", self.hook("status"))
+        # Off restores the build Steam updated to, not the one before it.
+        self.cmdline.write_text("steamac.fex_eac=0")
+        self.hook()
+        self.assertEqual(fex.read_text(), "FEX-valve-update FEX")
+
+    def test_watch_waits_for_the_game_to_end(self):
+        self.hook()
+        self.steam_update()
+        pgrep = self.bin / "pgrep"
+        pgrep.write_text('#!/bin/sh\n[ "$2" = FEXServer ]\n')
+        nothing = lambda: None
+        fex = self.tool / "usr/bin/FEX"
+        looks = []
+        def game_ends():
+            looks.append(fex.read_text())
+            pgrep.write_text("#!/bin/sh\nexit 1\n")
+        self.watch(nothing, nothing, nothing, game_ends, nothing)
+        self.assertEqual(looks, ["FEX-valve-update FEX"])
+        self.assertEqual(fex.read_text(), "FEX-patched FEX")
+
+    def test_watch_leaves_a_runtime_we_did_not_install(self):
+        self.watch(*[lambda: None] * 4)
+        self.assertEqual((self.tool / "usr/bin/FEX").read_text(), "FEX-valve FEX")
+        self.hook()
+        self.steam_update()
+        (self.stage / ".steamac-fex-source").write_text("older\n")
+        self.watch(*[lambda: None] * 4)
+        self.assertEqual((self.tool / "usr/bin/FEX").read_text(), "FEX-valve-update FEX")
+
     def test_running_steam_prevents_runtime_and_config_changes(self):
         (self.bin / "pgrep").write_text('#!/bin/sh\n[ "$2" = steam ]\n')
         self.hook(expected=1)
@@ -242,34 +293,73 @@ class GameSetupTests(unittest.TestCase):
         (payload / "x86_64-unix/winemetal.so").write_bytes(b"x86-64 winemetal")
         self.env["STEAMAC_DXMT_DIR"] = str(payload)
 
-        def compat(mode):
-            result = subprocess.run([sys.executable, "-B", str(COMPAT), mode], env=self.env, text=True, capture_output=True)
+        def compat():
+            result = subprocess.run([sys.executable, "-B", str(COMPAT)], env=self.env, text=True, capture_output=True)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+        def mapped():
+            return compat_fixture["compat"].mappings(compat_fixture["vdf_entries"](config.read_text()))
 
         # Boot 1: DXMT with VRChat profile selects DXMT -> steam-compat-default maps 438100
         self.cmdline.write_text("steamac.fex_eac=1 steamac.gfx=dxmt")
         self.dxmt_profile("438100")
         self.hook()
-        compat("dxmt")
-        mappings = compat_fixture["compat"].mappings(config.read_text())
+        compat()
+        mappings = mapped()
         self.assertEqual(mappings["438100"]["name"], "proton_10")
 
         # Boot 2: switch to Vulkan -> steam-fex-eac runs first and reclaims 438100 back to proton_experimental
         self.cmdline.write_text("steamac.fex_eac=1 steamac.gfx=vulkan")
         self.hook()
-        compat("vulkan")
-        mappings = compat_fixture["compat"].mappings(config.read_text())
+        compat()
+        mappings = mapped()
         self.assertEqual(mappings["438100"]["name"], "proton_experimental")
 
         # Boot 3: back to DXMT, then drop VRChat's DXMT profile -> also reclaims to proton_experimental
         self.cmdline.write_text("steamac.fex_eac=1 steamac.gfx=dxmt")
         self.hook()
-        compat("dxmt")
-        self.assertEqual(compat_fixture["compat"].mappings(config.read_text())["438100"]["name"], "proton_10")
+        compat()
+        self.assertEqual(mapped()["438100"]["name"], "proton_10")
         self.dxmt_profile()
         self.hook()
-        compat("dxmt")
-        self.assertEqual(compat_fixture["compat"].mappings(config.read_text())["438100"]["name"], "proton_experimental")
+        compat()
+        self.assertEqual(mapped()["438100"]["name"], "proton_experimental")
+
+    def test_new_dxmt_payload_keeps_vrchat_on_the_dxmt_tool(self):
+        # An app update replaces the layer's DXMT: the installed tool is stale until steam-gfx-path stages the new one.
+        config = self.vrchat_installed()
+        compat_fixture = runpy.run_path(str(Path(__file__).with_name("steam-compat-default.py")))
+        tool_fixture = runpy.run_path(str(Path(__file__).with_name("steam-dxmt-tool.py")))
+        (self.steam / "appcache").mkdir(parents=True, exist_ok=True)
+        (self.steam / "appcache/appinfo.vdf").write_bytes(compat_fixture["appinfo_v29"]({"438100": ("Game", "windows")}))
+        (self.steam / "steamapps/libraryfolders.vdf").write_text(
+            '"libraryfolders" { "0" { "path" "/x" "apps" { "438100" "1" } } }\n')
+        payload = self.home / "dxmt"
+        tool_fixture["make_fixture"](self.steam, payload, tool_fixture["VARIANTS"]["x86_64"])
+        self.env["STEAMAC_DXMT_DIR"] = str(payload)
+        self.cmdline.write_text("steamac.fex_eac=1 steamac.gfx=dxmt")
+        self.dxmt_profile("438100")
+        layer = ROOT / "guest/layer/usr/lib"
+        # steam-gfx-path stages the tool through steam-dxmt-tool; the hooks run in the unit's order
+        hooks = {"steam-gfx-path": "steam-dxmt-tool", "steam-fex-eac": "steam-fex-eac",
+                 "steam-compat-default": "steam-compat-default"}
+        order = [Path(line.split()[0]).name for line in (layer / "systemd/user/steam.service.d/50-steamac.conf")
+                 .read_text().splitlines() if line.startswith("ExecStartPre=")]
+        order = [hooks[name] for name in order if name in hooks]
+        self.assertCountEqual(order, hooks.values())
+
+        def boot():
+            for name in order:
+                result = subprocess.run([sys.executable, "-B", str(layer / "steamac" / name)],
+                                        env=self.env, text=True, capture_output=True)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            mapped = compat_fixture["compat"].mappings(compat_fixture["vdf_entries"](config.read_text()))
+            return mapped["438100"]["name"]
+
+        self.assertEqual(boot(), "steamac_dxmt_x86_64")
+        with (payload / "x86_64-unix/winemetal.so").open("ab") as winemetal:
+            winemetal.write(b"next release")
+        self.assertEqual(boot(), "steamac_dxmt_x86_64")
 
     def test_keeping_user_tool_still_sets_missing_launch_options(self):
         self.vrchat_installed('"438100" { "name" "proton_10" "config" "" "priority" "250" } ')

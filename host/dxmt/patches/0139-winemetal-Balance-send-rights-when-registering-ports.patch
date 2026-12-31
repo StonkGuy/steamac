@@ -1,0 +1,75 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Chen <civitas@u.northwestern.edu>
+Date: Thu, 31 Dec 2026 01:37:09 +0100
+Subject: [PATCH 139/147] winemetal: Balance send rights when registering ports
+ and importing shared events
+
+bootstrap_register2 copies its right and Metal retains its own on import. Release the references acquired by createMachPort and bootstrap_look_up, including on failure.
+
+(cherry picked from commit d6c64ce12455f6160e88f793fe682500a2320006)
+---
+ src/winemetal/unix/winemetal_unix.c | 17 ++++++++++++-----
+ src/winemetal/winemetal.h           |  2 ++
+ 2 files changed, 14 insertions(+), 5 deletions(-)
+
+diff --git a/src/winemetal/unix/winemetal_unix.c b/src/winemetal/unix/winemetal_unix.c
+index 3bab10f6df39396e74d6494f24b34efae4f3c355..c1c61f062e3110e101201a7391b05a025bc6fac9 100644
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -3827,10 +3827,14 @@ _WMTBootstrapRegister(void *obj) {
+   mach_port_t rp = params->mach_port;
+   mach_port_t bp;
+ 
+-  if (task_get_bootstrap_port(mach_task_self(), &bp) != KERN_SUCCESS)
+-    return STATUS_UNSUCCESSFUL;
+-  NTSTATUS ret = bootstrap_register2(bp, params->name, rp, 0) != KERN_SUCCESS ? STATUS_UNSUCCESSFUL : STATUS_SUCCESS;
+-  mach_port_deallocate(mach_task_self(), bp);
++  NTSTATUS ret = STATUS_UNSUCCESSFUL;
++  if (task_get_bootstrap_port(mach_task_self(), &bp) == KERN_SUCCESS) {
++    if (bootstrap_register2(bp, params->name, rp, 0) == KERN_SUCCESS)
++      ret = STATUS_SUCCESS;
++    mach_port_deallocate(mach_task_self(), bp);
++  }
++  // Registration copies the right. Drop the local reference from createMachPort.
++  mach_port_deallocate(mach_task_self(), rp);
+   return ret;
+ }
+ 
+@@ -3870,7 +3874,8 @@ _MTLSharedEvent_createMachPort(void *obj) {
+   // The eventPort method returns a send right that's owned by the handle.
+   // We need to add our own send right since we're keeping the port but releasing the handle.
+   // This increments the send right count so the port remains valid.
+-  mach_port_mod_refs(mach_task_self(), port, MACH_PORT_RIGHT_SEND, 1);
++  if (mach_port_mod_refs(mach_task_self(), port, MACH_PORT_RIGHT_SEND, 1) != KERN_SUCCESS)
++    port = MACH_PORT_NULL;
+   
+   params->ret_mach_port = port;
+   [handle release];
+@@ -3883,6 +3888,8 @@ _MTLDevice_newSharedEventWithMachPort(void *obj) {
+   id<MTLDevice> device = (id<MTLDevice>)params->device;
+   id<MTLDeviceSPI> deviceSPI = (id<MTLDeviceSPI>)device;
+   params->ret_event = (obj_handle_t)[deviceSPI newSharedEventWithMachPort:params->mach_port];
++  // Metal retains its own reference. Release the send right from bootstrap_look_up.
++  mach_port_deallocate(mach_task_self(), params->mach_port);
+   return STATUS_SUCCESS;
+ }
+ 
+diff --git a/src/winemetal/winemetal.h b/src/winemetal/winemetal.h
+index 9516b7a03934b919e957c9c69ef43f6a972a3ba5..97e6b71a88fd9cf8a2e3abd9a87f59c105dfd73c 100644
+--- a/src/winemetal/winemetal.h
++++ b/src/winemetal/winemetal.h
+@@ -2019,12 +2019,14 @@ WINEMETAL_API bool WMTSetMetalShaderCachePath(const char *path);
+ 
+ WINEMETAL_API obj_handle_t MTLDevice_newSharedTexture(obj_handle_t device, struct WMTTextureInfo *info);
+ 
++// Consumes the send right, including on failure.
+ WINEMETAL_API bool WMTBootstrapRegister(const char *name, mach_port_t mach_port);
+ 
+ WINEMETAL_API bool WMTBootstrapLookUp(const char *name, mach_port_t *mach_port);
+ 
+ WINEMETAL_API mach_port_t MTLSharedEvent_createMachPort(obj_handle_t event);
+ 
++// Consumes the send right obtained from WMTBootstrapLookUp.
+ WINEMETAL_API obj_handle_t MTLDevice_newSharedEventWithMachPort(obj_handle_t device, mach_port_t mach_port);
+ 
+ WINEMETAL_API uint64_t MTLDevice_registryID(obj_handle_t device);

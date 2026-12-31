@@ -56,7 +56,7 @@ final class OverlayView: NSView {
 
     /// Host Vulkan driver and graphics path of this boot (VM.start).
     static var vulkanDriver = LauncherSettings.VulkanDriver.moltenvk
-    static var graphicsPath = LauncherSettings.GraphicsPath.vulkan
+    static var graphicsPath = GuestGraphicsPath.vulkan
 
     static var gpuFooter: String {
         let gpu = MTLCreateSystemDefaultDevice()?.name ?? "Apple GPU"

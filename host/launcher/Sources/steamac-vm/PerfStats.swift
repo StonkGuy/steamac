@@ -639,7 +639,7 @@ final class PerfStats {
         PerfStats.setEnabled(true)
         if PerfStats.shared == nil { failures.append("perf stats inactive after enable") }
         memDiag.sample()
-        let memOnLast = memDiag.history().split(separator: "\n").last.map(String.init) ?? ""
+        let memOnLast = memDiag.history().split(separator: "\n").dropFirst().first.map(String.init) ?? ""
         if HostTelemetry.parse(formatted: memOnLast) == nil {
             failures.append("memory heartbeat missing GPU/thermal telemetry while enabled: \(memOnLast)")
         }
@@ -676,10 +676,9 @@ final class VMMemoryDiagnostics: @unchecked Sendable {
     private var samples: [String] = []
     private var cachedHistory = ""
     private var cachedMallocSummary = "malloc-in-use=0 malloc-allocated=0"
+    private var guest: (at: TimeInterval, counters: String)?
     private let device = MTLCreateSystemDefaultDevice()
     private let regionDiagnostics = MemoryRegionDiagnostics()
-    /// Guest RAM, which sizes the region walk (MemoryRegionDiagnostics.regionLimit). Set by VM.init.
-    private var guestMemMiB = 0
     private var instrumentation = MetalInstrumentation()
     private typealias VulkanStats = @convention(c) (UnsafeMutablePointer<UInt64>) -> Void
     private let vulkanStats: VulkanStats? = {
@@ -689,9 +688,27 @@ final class VMMemoryDiagnostics: @unchecked Sendable {
 
     fileprivate init() { samples.reserveCapacity(12) }
 
-    func setGuestMemory(miB: Int) {
-        lock.lock(); defer { lock.unlock() }
-        guestMemMiB = miB
+    /// Only known numeric fields from fx.progress may enter crash diagnostics.
+    func guestMemory(_ line: String) {
+        let fields = line.split(separator: " ")
+        let keys = ["free", "available", "cached", "anon", "swap", "swap-total", "stall"]
+        guard fields.count == keys.count + 1 else { return }
+        var counters = ""
+        for (field, key) in zip(fields.dropFirst(), keys) {
+            let pair = field.split(separator: "=", maxSplits: 1)
+            guard pair.count == 2, pair[0] == key, let value = UInt64(pair[1]) else { return }
+            counters += " guest-\(key)=\(value)"
+        }
+        lock.withLock { guest = (CACurrentMediaTime(), counters) }
+    }
+
+    static func readVMInfo(_ info: inout task_vm_info_data_t) -> kern_return_t {
+        var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<integer_t>.size)
+        return withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
+            }
+        }
     }
 
     func start() {
@@ -727,8 +744,10 @@ final class VMMemoryDiagnostics: @unchecked Sendable {
     }
 
     private static func formatHistory(mallocSummary: String, samples: [String]) -> String {
-        "VM memory snapshots (MiB; overlapping logical categories, not additive; \(mallocSummary)):\n"
-            + samples.joined(separator: "\n")
+        // The combined GPU report has a hard size cap. Preserve the sample
+        // nearest the failure, not the one from two minutes before it.
+        "VM memory snapshots (newest first; MiB; overlapping categories, not additive; \(mallocSummary)):\n"
+            + samples.reversed().joined(separator: "\n")
     }
 
     fileprivate func sample() {
@@ -738,24 +757,28 @@ final class VMMemoryDiagnostics: @unchecked Sendable {
         }
         let host = CrashReporting.HostMemory.current()
         var info = task_vm_info_data_t()
-        var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<integer_t>.size)
-        let result = withUnsafeMutablePointer(to: &info) {
-            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
-                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
-            }
-        }
+        let result = Self.readVMInfo(&info)
         var line = "t=\(Int(ProcessInfo.processInfo.systemUptime))"
         if result == KERN_SUCCESS {
             line += " footprint=\(info.phys_footprint >> 20) resident=\(info.resident_size >> 20)"
                 + " internal=\(info.internal >> 20) compressed=\(info.compressed >> 20)"
                 + " external=\(info.external >> 20) reusable=\(info.reusable >> 20)"
-            let guestMemMiB = lock.withLock { self.guestMemMiB }
-            if let regions = regionDiagnostics.sample(footprint: info.phys_footprint, hostPressure: host.pressure,
-                                                      guestMemMiB: guestMemMiB) {
-                line += " " + regions
-            }
+                + " device=\(info.device >> 20) graphics=\(info.ledger_tag_graphics_footprint >> 20)"
+                + " graphics-compressed=\(info.ledger_tag_graphics_footprint_compressed >> 20)"
+                + " vm-regions=\(info.region_count)"
+            line += " footprint-peak=\(info.ledger_phys_footprint_peak >> 20)"
         } else {
             line += " task-info-error=\(result)"
+        }
+        if let counts = ShaderCompileMonitor.driverActivity(includeBackground: true) {
+            line += " kk-pending=\(counts.pending) kk-compiled=\(counts.done)"
+        }
+        if let pool = ShaderCompileMonitor.compileMemory() { line += " " + pool }
+        if let guest = lock.withLock({ guest }), CACurrentMediaTime() - guest.at < 20 {
+            line += guest.counters
+        }
+        if let peak = ShaderCompileMonitor.commandStoragePeak() {
+            line += " kk-command-peak=\(peak >> 20)"
         }
         if let device {
             line += " metal-allocated=\(device.currentAllocatedSize >> 20)"
@@ -780,6 +803,12 @@ final class VMMemoryDiagnostics: @unchecked Sendable {
             var malloc = malloc_statistics_t()
             malloc_zone_statistics(nil, &malloc)
             mallocSummary = "malloc-in-use=\(malloc.size_in_use >> 20) malloc-allocated=\(malloc.size_allocated >> 20)"
+        }
+        // Capture the quick counters together before walking thousands of mappings.
+        if result == KERN_SUCCESS,
+           let regions = regionDiagnostics.sample(footprint: info.phys_footprint, hostPressure: host.pressure,
+                                                   regionCount: Int(info.region_count)) {
+            line += " " + regions
         }
         lock.lock()
         if samples.count == 12 { samples.removeFirst() }

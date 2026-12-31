@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Alexander=20Thei=C3=9Fen?= <alex@theissen.io>
+Date: Thu, 24 Dec 2026 12:41:32 -0600
+Subject: [PATCH 118/147] d3d11: Hold a staging resource's new allocation for
+ its command.
+
+Map for writing gives a staging resource that the GPU still reads a new
+allocation, and queued a command that looked it up in the resource's
+pool by index. The encoding thread runs that command without the pool's
+lock while a later Map can add to the pool and move its storage, so it
+could read freed memory.
+
+The command now holds the allocation.
+
+(cherry picked from commit 8ddcb8c842016f6ca75fd770ddad33bc5dfb2eee)
+---
+ src/d3d11/d3d11_context_imm.cpp | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/src/d3d11/d3d11_context_imm.cpp b/src/d3d11/d3d11_context_imm.cpp
+index fa32be301e9c5a222ec017ccfdddf9ad70acae86..8ec3106850a53c650ae79e0fb291f4e47ae19229 100644
+--- a/src/d3d11/d3d11_context_imm.cpp
++++ b/src/d3d11/d3d11_context_imm.cpp
+@@ -299,8 +299,10 @@ public:
+           // can't guarantee a full overwrite
+           std::memcpy(staging->mappedMemory(next_name), staging->mappedImmediateMemory(), staging->length);
+           staging->updateImmediateName(current_seq_id, next_name);
+-          EmitST([staging, next_name](ArgumentEncodingContext &enc) mutable { 
+-            auto _ = staging->buffer()->rename(staging->allocation(next_name));
++          // the pool can grow while the encoding thread runs this
++          EmitST([buffer = staging->buffer(),
++                  next = staging->allocation(next_name)](ArgumentEncodingContext &enc) mutable {
++            auto _ = buffer->rename(std::move(next));
+           });
+           result = StagingMapResult::Mappable;
+         }

@@ -67,12 +67,12 @@ Switching between Steam client builds downloads up to about 1 GB; progress shows
    its Android build by default, which cannot run here; Proton Experimental selects the Windows build. This is the only
    compatibility tool you pick; the graphics path does not change it.
 3. Install **Proton EasyAntiCheat Runtime** (Steam tool 1826330) from Steam. It supplies the stock EAC launcher and client.
-4. Enable **Settings > Advanced > Experimental game support** to prepare FEX and add VRChat launch options where none exist,
+4. Enable **Settings > SteamOS > Experimental game support** to prepare FEX and add VRChat launch options where none exist,
    or use the manual steps under Easy Anti-Cheat below. The automatic setup has not had a live game test yet.
 
 ## Choosing the graphics path
 
-Settings > Advanced > **Allow DXMT (D3D11 on the Mac's Metal)**: on is **DXMT (lean)**, off is **Vulkan (classic)**.
+Settings > 3D > DXMT > **Allow DXMT (D3D11 on the Mac's Metal)**: on is **DXMT (lean)**, off is **Vulkan (classic)**.
 Restart the launcher to switch. Settings > Games can also give a game a profile; one that selects DXMT moves a game
 without a compatibility tool of its own to Proton 10.0 (DXMT needs an x86-64 Proton).
 
@@ -103,23 +103,23 @@ falls back to Vulkan.
 - Direct3D 11 stream output with rasterization, or from a geometry shader, is not implemented in DXMT upstream. Games
   that use it render wrongly on DXMT (Unigine Superposition shows black shadow areas); use **Vulkan** for them.
 
-Settings > Advanced > **Vulkan driver** (KosmicKrisp or MoltenVK) applies to the Vulkan path only.
+Settings > 3D > **Default 3D engine** (KosmicKrisp or MoltenVK) applies to the Vulkan path only.
 
 ## Metal HUD and frame counter
 
 Apple's Metal Performance HUD shows the frame rate in the window. Toggle it with **Ctrl+Cmd+P**, **View > Show Metal
-Performance HUD**, or Settings > Display. It can be switched on and off while a game runs, on both graphics paths. On the
+Performance HUD**, or Settings > Help and Diagnostics. It can be switched on and off while a game runs, on both graphics paths. On the
 DXMT path it is drawn on the game's layer while a game has focus.
 
 ## Disk size
 
-Settings > Advanced > **Grow Disk...** enlarges the SteamOS home partition without recreating the disk
+Settings > SteamOS > **Grow Disk...** enlarges the SteamOS home partition without recreating the disk
 or deleting games (grow only, up to 4096 GiB). It shuts SteamOS down, enlarges the image and boots again. The disk can live
 on an external APFS, Mac OS Extended or exFAT volume (FAT32 is rejected). exFAT needs the full disk size free up front.
 
 ## Easy Anti-Cheat
 
-- This development version can prepare the runtime automatically: enable **Settings > Advanced > Experimental game
+- This development version can prepare the runtime automatically: enable **Settings > SteamOS > Experimental game
   support**, install Proton Experimental and Proton EasyAntiCheat Runtime in guest Steam, and let the first background
   build finish. Restart Steam to install it. Check `/usr/lib/steamac/steam-fex-eac status` in the guest; build output is
   in `journalctl --user -u steamac-fex-build.service`. VRChat is configured only where no user choice exists. Existing
@@ -127,12 +127,12 @@ on an external APFS, Mac OS Extended or exFAT volume (FAT32 is rejected). exFAT 
 - Games with Linux Easy Anti-Cheat run its stock client from Valve's Proton EasyAntiCheat Runtime. Nothing fakes, replays,
   short-circuits or modifies EAC or its result.
 - Valve's FEX build in Steam's FEX tool fails EAC's `ptrace` injection and signal semantics. This project replaces it with a
-  patched FEX-2611 (`eac-2611.3`) that emulates those parts of Linux more faithfully.
-- **Installing the patched FEX manually.** Enable SSH in the guest (Settings > Advanced > Enable SSH), copy the
+  patched FEX-2611 (`eac-2611.9`) that emulates those parts of Linux more faithfully.
+- **Installing the patched FEX manually.** Enable SSH in the guest (Settings > Network and Streaming > Enable SSH), copy the
   `fex-eac/` folder of this repository into the guest, and run there:
 
   ```sh
-  sh build-fex.sh            # clones StonkGuy/FEX at eac-2611.3, builds, stages
+  sh build-fex.sh            # clones StonkGuy/FEX at eac-2611.9, builds, stages
   sh install-fex-tool.sh     # swaps the build into Steam's FEX tool; Valve's files are backed up first
   sh install-fex-tool.sh status    # which build is installed
   sh install-fex-tool.sh restore   # put Valve's build back
@@ -174,7 +174,7 @@ on an external APFS, Mac OS Extended or exFAT volume (FAT32 is rejected). exFAT 
 | low frame rate | the game is GPU-bound on a fanless M2. Lower in-game graphics, use a lower guest resolution (Retina has about 4x the pixels of the matching non-Retina mode), keep the charger connected, close other Mac apps (these suggestions were not benchmarked) |
 | game freezes after a microphone start or audio change | see the microphone row above; a fix for the capture start is part of the app, but the freeze risk is not fully ruled out |
 | audio | audio goes through CoreAudio with about 65 ms latency on built-in speakers; choose the output device and buffer size in Settings > Sound |
-| game needs more memory than the VM has | raise VM RAM in Settings > Advanced; Settings warns when less than 2 GiB is left for graphics |
+| game needs more memory than the VM has | raise VM RAM in Settings > SteamOS; Settings warns when less than 2 GiB is left for graphics |
 | Direct3D 11 games fail on Vulkan after using DXMT | a Proton kept DXMT's files (boot log `WARNING: no original ... kept`): Steam > the Proton tool > Properties > Installed Files > Verify integrity of tool files |
 
 ## Known limits

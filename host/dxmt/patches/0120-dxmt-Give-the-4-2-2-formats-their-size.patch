@@ -1,0 +1,42 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Alexander=20Thei=C3=9Fen?= <alex@theissen.io>
+Date: Thu, 24 Dec 2026 15:17:11 -0600
+Subject: [PATCH 120/147] dxmt: Give the 4:2:2 formats their size.
+
+R8G8_B8G8 and G8R8_G8B8 have 4 bytes for two texels. One table had 4 bytes for
+each texel, so updates read twice the row, and the other had 1, so initial data
+got half of it.
+
+(cherry picked from commit 364945114f652cfa83c14a922c4f4c2a2288df3f)
+---
+ src/dxmt/dxmt_format.cpp | 6 +++---
+ 1 file changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/src/dxmt/dxmt_format.cpp b/src/dxmt/dxmt_format.cpp
+index 96de08f8ae0c02e94e30ca58aca992e6923251fb..84afa1285daefb291f33fe126564ddaa5139558f 100644
+--- a/src/dxmt/dxmt_format.cpp
++++ b/src/dxmt/dxmt_format.cpp
+@@ -857,12 +857,12 @@ MTLQueryDXGIFormat(WMT::Device device, uint32_t format, MTL_DXGI_FORMAT_DESC &de
+   }
+   case DXGI_FORMAT_R8G8_B8G8_UNORM: {
+     description.PixelFormat = WMTPixelFormatBGRG422;
+-    description.BytesPerTexel = 4;
++    description.BytesPerTexel = 2;
+     break;
+   }
+   case DXGI_FORMAT_G8R8_G8B8_UNORM: {
+     description.PixelFormat = WMTPixelFormatGBGR422;
+-    description.BytesPerTexel = 4;
++    description.BytesPerTexel = 2;
+     break;
+   }
+   case DXGI_FORMAT_BC1_TYPELESS: {
+@@ -1218,7 +1218,7 @@ MTLGetTexelSize(WMTPixelFormat format) {
+     return 0;
+   case WMTPixelFormatGBGR422:
+   case WMTPixelFormatBGRG422:
+-    return 1;
++    return 2;
+   case WMTPixelFormatDepth16Unorm:
+     return 2;
+   case WMTPixelFormatDepth32Float:

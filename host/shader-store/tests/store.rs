@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use rusqlite::{params, Connection};
 use steamac_shader_store::store::INLINE_MAX;
-use steamac_shader_store::{Options, Store, Usage};
+use steamac_shader_store::{Error, Options, Store, Usage};
 
 const GB: u64 = 1 << 30;
 
@@ -20,6 +20,18 @@ fn value(len: usize, seed: u8) -> Vec<u8> {
 
 fn open(dir: &Path, budget: u64) -> Store {
     Store::open(dir, budget).expect("open")
+}
+
+fn put_all(s: &Store, ns: &str, key: &[u8], value: &[u8]) {
+    loop {
+        match s.put(ns, key, value) {
+            Ok(()) => return,
+            Err(Error::Busy) => {
+                s.flush();
+            }
+            Err(e) => panic!("put: {e}"),
+        }
+    }
 }
 
 fn blob_files(dir: &Path) -> usize {
@@ -194,6 +206,33 @@ fn open_reconciles_files_and_rows() {
     assert!(!dir.path().join("blobs/not-a-number").exists());
     assert!(!dir.path().join("tmp/12.345").exists());
     assert_eq!(s.get("ns", b"keep").unwrap(), Some(value(INLINE_MAX + 1, 1)));
+}
+
+#[test]
+fn opening_during_a_write_keeps_the_shared_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = open(dir.path(), GB);
+    let blob = value(INLINE_MAX + 1, 1);
+    s.put("ns", b"small", b"hot").unwrap();
+    s.put("ns", b"large", &blob).unwrap();
+    s.flush();
+
+    let writer = index(dir.path());
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let second = open(dir.path(), GB);
+    writer.execute_batch("ROLLBACK").unwrap();
+    assert_eq!(second.get("ns", b"small").unwrap().as_deref(), Some(&b"hot"[..]));
+    assert_eq!(second.get("ns", b"large").unwrap(), Some(blob));
+}
+
+#[test]
+fn an_open_error_preserves_the_blobs() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir(dir.path().join("index.sqlite")).unwrap();
+    fs::create_dir(dir.path().join("blobs")).unwrap();
+    fs::write(dir.path().join("blobs/1"), b"keep").unwrap();
+    assert!(Store::open(dir.path(), GB).is_err());
+    assert_eq!(blob_files(dir.path()), 1);
 }
 
 #[test]
@@ -416,7 +455,7 @@ fn threads_read_and_write_at_once() {
                 for i in 0..200u32 {
                     let key = [t, (i % 50) as u8];
                     let len = if i % 17 == 0 { INLINE_MAX + 3 } else { 64 + i as usize };
-                    s.put("ns", &key, &value(len, t ^ i as u8)).unwrap();
+                    put_all(&s, "ns", &key, &value(len, t ^ i as u8));
                     if let Some(v) = s.get("ns", &key).unwrap() {
                         assert!(v.len() == INLINE_MAX + 3 || v.len() >= 64, "torn value of {} bytes", v.len());
                     }
@@ -494,6 +533,8 @@ fn killed_mid_write_recovers() {
         child.wait().unwrap();
 
         let s = Store::open_with(dir.path(), Options { budget: GB, orphan_age: Duration::ZERO }).unwrap();
+        // The child can die between commit and eviction. Let the reopened store finish evicting before listing keys.
+        s.flush();
         let keys: Vec<Vec<u8>> = {
             let conn = index(dir.path());
             let mut stmt = conn.prepare("SELECT key FROM entries").unwrap();
@@ -522,7 +563,7 @@ fn reads_do_not_wait_for_a_busy_writer() {
     s.flush();
     // a large backlog of writes
     for i in 0..300u32 {
-        s.put("ns", &i.to_le_bytes(), &value(INLINE_MAX + 1, i as u8)).unwrap();
+        put_all(&s, "ns", &i.to_le_bytes(), &value(INLINE_MAX + 1, i as u8));
     }
     let start = Instant::now();
     for _ in 0..100 {
@@ -659,17 +700,31 @@ fn staged_blob_put_uses_short_write_lock() {
     assert_eq!(blob_files(dir.path()), 1);
     assert_eq!(s.get("ns", b"staged").unwrap(), Some(big));
 
-    // Staged temp files and moved blob files are cleaned up if the batch rolls back
+    // Staged temp files and moved blob files are cleaned up if the batch rolls back. The writer has
+    // taken its batch once "plug" is staged and then waits for the write lock, so the two puts after
+    // it are one batch; the second one fails it.
     let ext = index(dir.path());
-    ext.execute_batch("CREATE TRIGGER fail_del BEFORE DELETE ON entries BEGIN SELECT RAISE(ABORT, 'fail'); END;")
-        .unwrap();
-    let rollback_big = value(INLINE_MAX + 4096, 9);
-    s.put("ns", b"will_rollback", &rollback_big).unwrap();
-    assert!(!s.clear(), "batch containing put + failing clear must roll back");
+    ext.execute_batch(
+        "CREATE TRIGGER fail_put BEFORE INSERT ON entries WHEN NEW.key = CAST('poison' AS BLOB)
+             BEGIN SELECT RAISE(ABORT, 'fail'); END;
+         BEGIN IMMEDIATE;",
+    )
+    .unwrap();
+    s.put("ns", b"plug", &value(INLINE_MAX + 1024, 7)).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while fs::read_dir(&tmp_dir).unwrap().count() == 0 {
+        assert!(Instant::now() < deadline, "plug was not staged");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    s.put("ns", b"will_rollback", &value(INLINE_MAX + 4096, 9)).unwrap();
+    s.put("ns", b"poison", b"x").unwrap();
+    ext.execute_batch("COMMIT;").unwrap();
+    s.flush(); // false when it shares the batch that fails
     assert_eq!(fs::read_dir(&tmp_dir).unwrap().count(), 0, "tmp/ must be clean after rollback");
-    assert_eq!(blob_files(dir.path()), 1, "rolled-back blob file must be deleted");
+    assert_eq!(blob_files(dir.path()), 2, "rolled-back blob file must be deleted");
     assert_eq!(s.get("ns", b"will_rollback").unwrap(), None);
-    ext.execute_batch("DROP TRIGGER fail_del;").unwrap();
+    assert!(s.get("ns", b"plug").unwrap().is_some());
+    ext.execute_batch("DROP TRIGGER fail_put;").unwrap();
 }
 
 #[test]
@@ -902,9 +957,9 @@ fn backpressure_caps_queued_bytes_without_blocking_clear() {
 
     let chunk = value(1 << 20, 9);
     for i in 0..100u32 {
-        s.put("ns", &i.to_le_bytes(), &chunk).unwrap();
+        assert!(matches!(s.put("ns", &i.to_le_bytes(), &chunk), Ok(()) | Err(Error::Busy)));
     }
-    assert!(s.queued_bytes() <= steamac_shader_store::store::MAX_QUEUED_BYTES + chunk.len());
+    assert!(s.queued_bytes() <= steamac_shader_store::store::MAX_QUEUED_BYTES);
     assert!(s.dropped() > 0, "puts past MAX_QUEUED_BYTES must be shed");
 
     release_tx.send(()).unwrap();
@@ -1030,6 +1085,16 @@ mod ffi {
             // reopening replaces the store; the data stays
             assert_eq!(steamac_store_open(path.as_ptr(), 1 << 30), 0);
             assert_eq!(get(&ns, b"k"), (1, Some(b"value".to_vec())));
+            // Abort the transaction without waiting for the SQLite lock timeout.
+            let db = super::index(dir.path());
+            db.execute_batch(
+                "CREATE TRIGGER fail_clear BEFORE DELETE ON entries BEGIN SELECT RAISE(ABORT, 'blocked'); END;",
+            )
+            .unwrap();
+            assert_eq!(steamac_store_clear(), -1);
+            assert_eq!(steamac_store_clear_app(0), -1);
+            assert_eq!(get(&ns, b"k"), (1, Some(b"value".to_vec())));
+            db.execute_batch("DROP TRIGGER fail_clear").unwrap();
             assert_eq!(steamac_store_clear(), 0);
             assert_eq!(get(&ns, b"k"), (0, None));
             steamac_store_set_app(42);

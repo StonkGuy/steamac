@@ -1,0 +1,47 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Alexander=20Thei=C3=9Fen?= <alex@theissen.io>
+Date: Sat, 26 Dec 2026 14:01:15 -0600
+Subject: [PATCH 124/147] dxmt: Merge no passes without attachments of
+ different sample counts.
+
+A pass without attachments rasterizes with ForcedSampleCount. A change of the
+count starts a new pass, but the encoder merged it with the one before, so both
+ran with the count of the later one: a triangle at 4 samples covered the 1791
+pixels it has at 8 instead of 1783, and an occlusion query counted for 8.
+
+Passes with attachments merge as before. Those that DXMT encodes itself set the
+default count and those of D3D11 do not, so the count is not compared there.
+
+(cherry picked from commit 3226cfe2a4a7d2f3aed2bb4aac484781d8e94b43)
+---
+ src/dxmt/dxmt_context.cpp | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/src/dxmt/dxmt_context.cpp b/src/dxmt/dxmt_context.cpp
+index 6d99943d1e0e1de44dbd36789defef81c8f5753d..ff9545870fa2c231d49032abcf0bfa59b6bf1edd 100644
+--- a/src/dxmt/dxmt_context.cpp
++++ b/src/dxmt/dxmt_context.cpp
+@@ -2929,6 +2929,7 @@ ArgumentEncodingContext::isEncoderSignatureMatched(RenderEncoderData *r0, Render
+         return false;
+     }
+   }
++  bool has_attachment = r0->dsv_planar_flags;
+   for (unsigned i = 0; i < r0->render_target_count; i++) {
+     auto &a0 = r0->colors[i];
+     auto &a1 = r1->colors[i];
+@@ -2938,12 +2939,14 @@ ArgumentEncodingContext::isEncoderSignatureMatched(RenderEncoderData *r0, Render
+       return false;
+     if (!a0.attachment)
+       continue;
++    has_attachment = true;
+     if (a0.store_action != WMTStoreActionStore)
+       return false;
+     if (a1.load_action != WMTLoadActionLoad)
+       return false;
+   }
+-  return true;
++  // Attachments decide about the sample count, and passes with them do not all set the default one
++  return has_attachment || r0->default_raster_sample_count == r1->default_raster_sample_count;
+ }
+ 
+ RenderEncoderColorAttachmentData *

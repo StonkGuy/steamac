@@ -1,0 +1,77 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Alexander=20Thei=C3=9Fen?= <alex@theissen.io>
+Date: Thu, 24 Dec 2026 15:16:05 -0600
+Subject: [PATCH 122/147] airconv: Ignore the depth of a shader with forced
+ early tests.
+
+With earlydepthstencil the depth and stencil tests run in front of the pixel
+shader, and Direct3D ignores the depth the shader writes. DXMT still made it an
+output of the fragment function, so Metal ran the tests again after it. Stencil
+operations ran twice, an occlusion query counted such pixels twice, and pixels
+that fail the second test lost their color.
+
+(cherry picked from commit 3747f9680b61fb4d31e6b1f367bb9db7da0180c2)
+
+[steamac: record the flag from the shader declarations here; it comes from another commit there]
+---
+ src/airconv/dxbc_converter.cpp     | 4 +++-
+ src/airconv/dxbc_converter.hpp     | 1 +
+ src/airconv/dxbc_converter_cfg.cpp | 1 +
+ src/airconv/dxil_converter.cpp     | 4 +++-
+ 4 files changed, 8 insertions(+), 2 deletions(-)
+
+diff --git a/src/airconv/dxbc_converter.cpp b/src/airconv/dxbc_converter.cpp
+index 1eb61dfd30121caf843523914e24cfbc54858b8f..353c24a34e828c63a56ab75aca58850ffd0a571d 100644
+--- a/src/airconv/dxbc_converter.cpp
++++ b/src/airconv/dxbc_converter.cpp
+@@ -354,7 +354,9 @@ llvm::Error convert_dxbc_pixel_shader(
+   {
+     SignatureContext sig_ctx(prologue, epilogue, func_signature, resource_map);
+     sig_ctx.dual_source_blending = pso_dual_source_blending;
+-    sig_ctx.disable_depth_output = pso_disable_depth_output;
++    // Tests forced in front of the shader ignore its depth (D3D11.3 16.12.1),
++    // and Metal would run them again with it
++    sig_ctx.disable_depth_output = pso_disable_depth_output || pShaderInternal->ps_early_fragment_tests;
+     sig_ctx.pull_mode_reg_mask = shader_info->pull_mode_reg_mask;
+     sig_ctx.unorm_output_reg_mask = pso_unorm_output_reg_mask;
+     sig_ctx.pso_sample_mask = pso_sample_mask;
+diff --git a/src/airconv/dxbc_converter.hpp b/src/airconv/dxbc_converter.hpp
+index dee015630a3462696087ea1ac31eea9727af7931..920a5afcb331262e071d23e0494346e265303534 100644
+--- a/src/airconv/dxbc_converter.hpp
++++ b/src/airconv/dxbc_converter.hpp
+@@ -381,6 +381,7 @@ public:
+   uint32_t gs_max_vertex_output = 0;
+   uint32_t gs_instance_count = 1;
+   uint32_t ps_has_coverage_output = 0;
++  bool ps_early_fragment_tests = false;
+ 
+   BasicBlock *entry() const {
+     return bbs.front().get();
+diff --git a/src/airconv/dxbc_converter_cfg.cpp b/src/airconv/dxbc_converter_cfg.cpp
+index 360e325eeca9acebca576e5e5d47b0a6de70cdd4..7f3e1e33572bbc66d46af826b9e590c72c7cc2e7 100644
+--- a/src/airconv/dxbc_converter_cfg.cpp
++++ b/src/airconv/dxbc_converter_cfg.cpp
+@@ -538,6 +538,7 @@ read_control_flow(
+     case D3D10_SB_OPCODE_DCL_GLOBAL_FLAGS: {
+       if (Inst.m_GlobalFlagsDecl.Flags & D3D11_SB_GLOBAL_FLAG_FORCE_EARLY_DEPTH_STENCIL) {
+         func_signature.UseEarlyFragmentTests();
++        sm50_shader->ps_early_fragment_tests = true;
+       }
+       if (Inst.m_GlobalFlagsDecl.Flags & D3D11_1_SB_GLOBAL_FLAG_SKIP_OPTIMIZATION) {
+         shader_info.skipOptimization = true;
+diff --git a/src/airconv/dxil_converter.cpp b/src/airconv/dxil_converter.cpp
+index cba415359a17d6173723cf30c6a998f9398fde2d..65c795cf1e21a6bad9f3c3f8e63c4c6da43e3f81 100644
+--- a/src/airconv/dxil_converter.cpp
++++ b/src/airconv/dxil_converter.cpp
+@@ -954,8 +954,10 @@ initialize_shader(dxmt::dxbc::SM50ShaderInternal *shader, const Info &info) {
+   for (auto &property : entry.properties) {
+     switch (property.tag) {
+     case EntryPropertyTag::ShaderFlags: {
+-      if (property.shader_flags & kShaderFlagForceEarlyDepthStencilTest)
++      if (property.shader_flags & kShaderFlagForceEarlyDepthStencilTest) {
+         func_signature.UseEarlyFragmentTests();
++        shader->ps_early_fragment_tests = true;
++      }
+       break;
+     }
+     case EntryPropertyTag::NumThreads: {

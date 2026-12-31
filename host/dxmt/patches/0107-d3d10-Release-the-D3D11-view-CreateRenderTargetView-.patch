@@ -1,0 +1,30 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Alexander=20Thei=C3=9Fen?= <alex@theissen.io>
+Date: Wed, 11 Nov 2026 21:11:25 +0400
+Subject: [PATCH 107/147] d3d10: Release the D3D11 view CreateRenderTargetView
+ queries from.
+
+CreateRenderTargetView() kept the D3D11 render target view it created in
+a raw pointer and returned the D3D10 interface through QueryInterface(),
+so every view kept one reference the program never got: its last
+Release() returned 1 and the view was never destroyed. Hold it in a Com
+pointer, as the other D3D10 Create methods do.
+
+(cherry picked from commit ddb7d76a315735ccbf1cb545d806014a855cb942)
+---
+ src/d3d10/d3d10_device.cpp | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/d3d10/d3d10_device.cpp b/src/d3d10/d3d10_device.cpp
+index 83d1e6df0d461a54bf5db72edce41c68c5e1fafb..ec0a9cf7c8914bb88f6b282938d4aac191f3b764 100644
+--- a/src/d3d10/d3d10_device.cpp
++++ b/src/d3d10/d3d10_device.cpp
+@@ -897,7 +897,7 @@ MTLD3D10Device::CreateRenderTargetView(
+   if (!pResource)
+     return E_INVALIDARG;
+ 
+-  ID3D11RenderTargetView *d3d11_view = nullptr;
++  Com<ID3D11RenderTargetView> d3d11_view;
+   HRESULT hr = d3d11_device_->CreateRenderTargetView(
+       /* compatible memory layout to MTLD3D10Texture1/2/3D */
+       GetD3D11Interface<MTLD3D10Buffer>(pResource), reinterpret_cast<const D3D11_RENDER_TARGET_VIEW_DESC *>(pDesc),

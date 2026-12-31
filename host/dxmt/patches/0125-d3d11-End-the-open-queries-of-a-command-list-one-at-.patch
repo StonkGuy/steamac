@@ -1,0 +1,40 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Alexander=20Thei=C3=9Fen?= <alex@theissen.io>
+Date: Sat, 26 Dec 2026 19:02:14 -0600
+Subject: [PATCH 125/147] d3d11: End the open queries of a command list one at
+ a time.
+
+FinishCommandList ended the occlusion queries that were still open in a loop
+over their map. End() erases the entry the loop was at, so the next step read
+a freed node.
+
+It also set promote_flush after the list had taken the flag, which gave it to
+the next list. End the queries first.
+
+(cherry picked from commit f30272eb6a942fc35523dfc9d4f3b6015883f1bd)
+---
+ src/d3d11/d3d11_context_def.cpp | 8 ++++----
+ 1 file changed, 4 insertions(+), 4 deletions(-)
+
+diff --git a/src/d3d11/d3d11_context_def.cpp b/src/d3d11/d3d11_context_def.cpp
+index ba97f5da2903a35e280235144b556e9fb5bebb86..c012f2eb88a532df0f87ac47ca94c34f4000268e 100644
+--- a/src/d3d11/d3d11_context_def.cpp
++++ b/src/d3d11/d3d11_context_def.cpp
+@@ -456,13 +456,13 @@ public:
+   FinishCommandList(BOOL RestoreDeferredContextState, ID3D11CommandList **ppCommandList) override {
+     ResetEncodingContextState();
+ 
++    // End() erases the entry
++    while (!ctx_state.building_visibility_queries.empty())
++      End(ctx_state.building_visibility_queries.begin()->second.first.ptr());
++
+     ctx_state.current_cmdlist->promote_flush = promote_flush;
+     promote_flush = false;
+ 
+-    for (const auto &[_, building_query] : ctx_state.building_visibility_queries) {
+-      End(building_query.first.ptr());
+-    }
+-    ctx_state.building_visibility_queries.clear();
+     D3D11_ASSERT(
+         ctx_state.current_cmdlist->visibility_query_count == ctx_state.current_cmdlist->issued_visibility_query.size()
+     );
