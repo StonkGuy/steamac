@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Alexander=20Thei=C3=9Fen?= <alex@theissen.io>
 Date: Fri, 23 Oct 2026 13:10:20 +0800
-Subject: [PATCH 129/135] winemetal: Fix the shared event listener's start and
+Subject: [PATCH 129/147] winemetal: Fix the shared event listener's start and
  destroy races.
 
 SharedEventListener_start runs on the listener thread a command queue

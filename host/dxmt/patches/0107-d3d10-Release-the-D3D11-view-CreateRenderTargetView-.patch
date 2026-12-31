@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Alexander=20Thei=C3=9Fen?= <alex@theissen.io>
 Date: Wed, 11 Nov 2026 21:11:25 +0400
-Subject: [PATCH 107/135] d3d10: Release the D3D11 view CreateRenderTargetView
+Subject: [PATCH 107/147] d3d10: Release the D3D11 view CreateRenderTargetView
  queries from.
 
 CreateRenderTargetView() kept the D3D11 render target view it created in

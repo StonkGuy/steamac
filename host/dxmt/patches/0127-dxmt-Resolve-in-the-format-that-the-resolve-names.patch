@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Alexander=20Thei=C3=9Fen?= <alex@theissen.io>
 Date: Sun, 27 Dec 2026 10:41:14 -0600
-Subject: [PATCH 127/135] dxmt: Resolve in the format that the resolve names.
+Subject: [PATCH 127/147] dxmt: Resolve in the format that the resolve names.
 
 A typeless target can have a view in one format and be resolved in another.
 The format of the resolve says how to read and average the samples (5.6.6

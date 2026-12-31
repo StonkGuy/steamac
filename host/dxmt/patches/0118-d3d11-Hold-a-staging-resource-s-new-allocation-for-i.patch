@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Alexander=20Thei=C3=9Fen?= <alex@theissen.io>
 Date: Thu, 24 Dec 2026 12:41:32 -0600
-Subject: [PATCH 118/135] d3d11: Hold a staging resource's new allocation for
+Subject: [PATCH 118/147] d3d11: Hold a staging resource's new allocation for
  its command.
 
 Map for writing gives a staging resource that the GPU still reads a new

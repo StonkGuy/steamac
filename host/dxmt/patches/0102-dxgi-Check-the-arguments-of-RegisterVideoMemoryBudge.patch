@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Alexander=20Thei=C3=9Fen?= <alex@theissen.io>
 Date: Mon, 19 Oct 2026 12:18:24 +0800
-Subject: [PATCH 102/135] dxgi: Check the arguments of
+Subject: [PATCH 102/147] dxgi: Check the arguments of
  RegisterVideoMemoryBudgetChangeNotificationEvent.
 
 IDXGIAdapter3::RegisterVideoMemoryBudgetChangeNotificationEvent wrote the

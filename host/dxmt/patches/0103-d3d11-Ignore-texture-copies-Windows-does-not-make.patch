@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Alexander=20Thei=C3=9Fen?= <alex@theissen.io>
 Date: Fri, 23 Oct 2026 11:07:26 +0800
-Subject: [PATCH 103/135] d3d11: Ignore texture copies Windows does not make.
+Subject: [PATCH 103/147] d3d11: Ignore texture copies Windows does not make.
 
 CopyResource and CopySubresourceRegion between textures do nothing on
 Windows when the formats are not in one typeless group, with two

@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Alexander=20Thei=C3=9Fen?= <alex@theissen.io>
 Date: Fri, 25 Dec 2026 10:49:32 -0600
-Subject: [PATCH 123/135] d3d11: Copy to the sRGB twin of a format through a
+Subject: [PATCH 123/147] d3d11: Copy to the sRGB twin of a format through a
  view.
 
 A copy between textures whose formats differ only in sRGB went to Metal with two

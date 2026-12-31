@@ -1,0 +1,46 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ngo Quoc Dat <datlechin@gmail.com>
+Date: Thu, 31 Dec 2026 01:37:10 +0100
+Subject: [PATCH 140/147] fix(dxmt): count an indirect mesh draw's threadgroups
+ in 64 bits, and none for less than a patch
+
+Signed-off-by: Ngo Quoc Dat <datlechin@gmail.com>
+
+(cherry picked from commit 1312d95919550fef9318ab38f88d0d9278e6008f)
+---
+ src/dxmt/dxmt_command.metal | 15 ++++++++-------
+ 1 file changed, 8 insertions(+), 7 deletions(-)
+
+diff --git a/src/dxmt/dxmt_command.metal b/src/dxmt/dxmt_command.metal
+index 9b885f45b1337c618d0fd8b8a8d912ca4c806941..ce953aa94f0d11945bc5b55a04140e56eb0061cf 100644
+--- a/src/dxmt/dxmt_command.metal
++++ b/src/dxmt/dxmt_command.metal
+@@ -396,10 +396,11 @@ struct DXMTTSDispatchMarshal {
+ 
+     device DXMTDispatchArguments& output = task.dispatch_arguments_out;
+ 
+-    uint patch_count_per_instance = task.draw_arguments.x / (uint)task.control_point_count;
+-    uint x = (patch_count_per_instance - 1) / task.patch_per_group + 1;
+-    if ((task.draw_arguments.x * task.draw_arguments.y) == 0 ||
+-        x * task.draw_arguments.y > task.max_object_threadgroups) {
++    uint patch_count_per_instance =
++        task.control_point_count ? task.draw_arguments.x / (uint)task.control_point_count : 0;
++    uint x = patch_count_per_instance ? (patch_count_per_instance - 1) / task.patch_per_group + 1 : 0;
++    ulong threadgroups = (ulong)x * task.draw_arguments.y;
++    if (threadgroups == 0 || threadgroups > task.max_object_threadgroups) {
+       output.x = 0;
+       output.y = 0;
+       output.z = 0;
+@@ -432,9 +433,9 @@ struct DXMTGSDispatchMarshal {
+ 
+     device DXMTDispatchArguments& output = task.dispatch_arguments_out;
+ 
+-    uint x = (task.draw_arguments.x - 1) / task.vertex_count_per_warp + 1;
+-    if ((task.draw_arguments.x * task.draw_arguments.y) == 0 ||
+-        x * task.draw_arguments.y > task.max_object_threadgroups) {
++    uint x = task.draw_arguments.x ? (task.draw_arguments.x - 1) / task.vertex_count_per_warp + 1 : 0;
++    ulong threadgroups = (ulong)x * task.draw_arguments.y;
++    if (threadgroups == 0 || threadgroups > task.max_object_threadgroups) {
+       output.x = 0;
+       output.y = 0;
+       output.z = 0;

@@ -1,0 +1,26 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Firas Dweik <dweikmferris@gmail.com>
+Date: Thu, 31 Dec 2026 01:37:09 +0100
+Subject: [PATCH 138/147] fix(d3d11): isolate immediate renames from replayed
+ command lists
+
+(cherry picked from commit cd1b85686d0bb23ad85d14253faceba66bec5329)
+---
+ src/dxmt/dxmt_dynamic.cpp | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/src/dxmt/dxmt_dynamic.cpp b/src/dxmt/dxmt_dynamic.cpp
+index fffc34bacf9560b05cd68f16dcbb1346e2fe97d3..140072fd2d8f20d716fb91b6edffe4155f7ab194 100644
+--- a/src/dxmt/dxmt_dynamic.cpp
++++ b/src/dxmt/dxmt_dynamic.cpp
+@@ -72,6 +72,10 @@ DynamicBuffer::recycle(uint64_t current_seq_id, Rc<BufferAllocation> &&allocatio
+ 
+ uint32_t
+ DynamicBuffer::nextSuballocation() {
++  // Replaying a command list restores its recorded cursor. Its later slots may
++  // still be in use by earlier immediate updates, so obtain a separate page.
++  if (owned_by_command_list_)
++    return 0;
+   if (name_->hasSuballocatoin(name_suballocation_ + 1)) {
+     return ++name_suballocation_;
+   }

@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Alexander=20Thei=C3=9Fen?= <alex@theissen.io>
 Date: Wed, 25 Nov 2026 23:00:43 -0500
-Subject: [PATCH 111/135] airconv: Leave out the triangles past the end of a
+Subject: [PATCH 111/147] airconv: Leave out the triangles past the end of a
  strip with adjacency.
 
 The vertex function of a triangle strip with adjacency gives each thread

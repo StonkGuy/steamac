@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Jan=20Drl=C3=BD?= <jd@jandrly.cz>
 Date: Mon, 14 Dec 2026 05:52:08 +0100
-Subject: [PATCH 130/135] Airconv: Preserve packed variants on self-assignment
+Subject: [PATCH 130/147] Airconv: Preserve packed variants on self-assignment
  and free replaced storage
 
 I reproduced a bad tag on self-copy, leaked allocations on overwrite and a null source on empty copy. I copy before releasing the destination and terminate on allocation failure in this exception-free build. I checked the list under sanitizers without changing shader generation.

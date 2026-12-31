@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: osy <osy@turing.llc>
 Date: Thu, 31 Dec 2026 01:23:06 +0100
-Subject: [PATCH 134/135] dxmt: skip draws with a nil internal pipeline
+Subject: [PATCH 134/147] dxmt: skip draws with a nil internal pipeline
  (partial pick of c719d4c)
 
 The depth-stencil blit and the GS/TS argument-marshal draws no longer encode a draw when their startup-created PSO is nil. The presenter part does not apply here: it submits its pipeline through a command list, which already drops draws without one.

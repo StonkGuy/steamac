@@ -2,7 +2,7 @@ From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: ProbabilityEngineer
  <38498804+ProbabilityEngineer@users.noreply.github.com>
 Date: Wed, 18 Nov 2026 00:40:36 +0000
-Subject: [PATCH 133/135] d3d11: free idle MetalFX temporal scalers when a new
+Subject: [PATCH 133/147] d3d11: free idle MetalFX temporal scalers when a new
  one is made
 
 The temporal scaler cache kept every scaler for the life of the context.

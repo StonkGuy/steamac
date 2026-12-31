@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Alexander=20Thei=C3=9Fen?= <alex@theissen.io>
 Date: Sat, 19 Dec 2026 15:15:28 -0600
-Subject: [PATCH 114/135] d3d11: Free textures opened from a shared handle.
+Subject: [PATCH 114/147] d3d11: Free textures opened from a shared handle.
 
 ImportSharedTextureInternal() wrapped the new texture in ref() before
 storing it in a Com pointer, whose constructor adds a reference of its

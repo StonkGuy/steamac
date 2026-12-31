@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Alexander=20Thei=C3=9Fen?= <alex@theissen.io>
 Date: Wed, 11 Nov 2026 19:16:29 +0400
-Subject: [PATCH 106/135] d3d11: Return E_UNEXPECTED from FinishCommandList
+Subject: [PATCH 106/147] d3d11: Return E_UNEXPECTED from FinishCommandList
  with a NULL list.
 
 FinishCommandList() on a deferred context wrote the finished command

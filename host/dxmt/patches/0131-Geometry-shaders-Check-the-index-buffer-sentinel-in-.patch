@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Jan=20Drl=C3=BD?= <jd@jandrly.cz>
 Date: Wed, 11 Nov 2026 13:51:55 +0100
-Subject: [PATCH 131/135] Geometry shaders: Check the index buffer sentinel in
+Subject: [PATCH 131/147] Geometry shaders: Check the index buffer sentinel in
  the GS vertex stage (port of upstream 0df8610) (#165)
 
 * fix(airconv): correct index buffer sentinel value check in gs converter

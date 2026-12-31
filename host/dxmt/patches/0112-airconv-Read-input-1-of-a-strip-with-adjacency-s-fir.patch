@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Alexander=20Thei=C3=9Fen?= <alex@theissen.io>
 Date: Sat, 28 Nov 2026 04:51:51 -0500
-Subject: [PATCH 112/135] airconv: Read input[1] of a strip with adjacency's
+Subject: [PATCH 112/147] airconv: Read input[1] of a strip with adjacency's
  first triangle from slot 31.
 
 The mesh function of a triangle strip with adjacency takes input[1] of
